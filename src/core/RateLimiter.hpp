@@ -1,0 +1,76 @@
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+#include <boost/cobalt/promise.hpp>
+
+namespace aria2_next::core
+{
+    enum class ProtocolBucket : std::uint8_t
+    {
+        http = 0,
+        ftp = 1,
+        bt = 2,
+    };
+
+    class TokenBucket
+    {
+        public:
+            explicit TokenBucket(std::uint64_t bytes_per_sec = 0U) noexcept;
+
+            auto setRate(std::uint64_t bytes_per_sec) noexcept -> void;
+            [[nodiscard]] auto rate() const noexcept -> std::uint64_t;
+            [[nodiscard]] auto unlimited() const noexcept -> bool;
+
+            [[nodiscard]] auto reserve(std::size_t bytes) noexcept -> std::chrono::nanoseconds;
+
+        private:
+            std::uint64_t bytes_per_sec_ = 0U;
+            double tokens_ = 0.0;
+            double burst_cap_ = 0.0;
+            std::chrono::steady_clock::time_point last_refill_;
+    };
+
+    class RateLimiter
+    {
+        public:
+            RateLimiter() = default;
+
+            auto setGlobalDownloadLimit(std::uint64_t bytes_per_sec) noexcept -> void;
+            auto setGlobalUploadLimit(std::uint64_t bytes_per_sec) noexcept -> void;
+            auto setProtocolDownloadLimit(ProtocolBucket proto,
+                                          std::uint64_t bytes_per_sec) noexcept -> void;
+            auto setProtocolUploadLimit(ProtocolBucket proto, std::uint64_t bytes_per_sec) noexcept
+                -> void;
+
+            [[nodiscard]] auto createTaskDownloadBucket(std::uint64_t bytes_per_sec)
+                -> std::shared_ptr<TokenBucket>;
+            [[nodiscard]] auto createTaskUploadBucket(std::uint64_t bytes_per_sec)
+                -> std::shared_ptr<TokenBucket>;
+
+            auto acquireDownload(ProtocolBucket proto,
+                                 const std::shared_ptr<TokenBucket>& task_bucket, std::size_t bytes)
+                -> boost::cobalt::promise<void>;
+
+            auto acquireUpload(ProtocolBucket proto,
+                               const std::shared_ptr<TokenBucket>& task_bucket, std::size_t bytes)
+                -> boost::cobalt::promise<void>;
+
+        private:
+            [[nodiscard]] auto protocolDownloadBucket(ProtocolBucket proto) noexcept
+                -> TokenBucket&;
+            [[nodiscard]] auto protocolUploadBucket(ProtocolBucket proto) noexcept -> TokenBucket&;
+
+            TokenBucket global_download_;
+            TokenBucket global_upload_;
+            TokenBucket http_download_;
+            TokenBucket http_upload_;
+            TokenBucket ftp_download_;
+            TokenBucket ftp_upload_;
+            TokenBucket bt_download_;
+            TokenBucket bt_upload_;
+    };
+} // namespace aria2_next::core

@@ -1,0 +1,53 @@
+#pragma once
+
+#include "segment/ByteRange.hpp"
+#include "segment/ByteRangeSet.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+namespace aria2_next::segment
+{
+    struct ActiveSegment
+    {
+            std::uint64_t id_ = 0U;
+            std::uint64_t start_ = 0U;
+            std::uint64_t cursor_ = 0U;
+            std::uint64_t end_ = 0U; // half-open [start_, end_)
+    };
+
+    class SegmentScheduler
+    {
+        public:
+            SegmentScheduler(std::uint64_t total_length, std::uint64_t min_split_size,
+                             ByteRangeSet completed_ranges);
+
+            // Claim next pending range, or dynamically tail-split the largest active range.
+            [[nodiscard]] auto claimSegment() -> std::optional<ActiveSegment>;
+
+            // Advance active segment cursor and record completed bytes.
+            // Returns the updated remaining end (may shrink if tail-stolen by another worker).
+            [[nodiscard]] auto reportProgress(std::uint64_t segment_id, std::uint64_t bytes_written)
+                -> std::uint64_t;
+
+            // Release unfinished portion back to pending pool (e.g. on worker failure/cancel).
+            auto releaseSegment(std::uint64_t segment_id) -> void;
+
+            // Mark segment completely done and remove from active list.
+            auto finishSegment(std::uint64_t segment_id) -> void;
+
+            [[nodiscard]] auto isComplete() const noexcept -> bool;
+            [[nodiscard]] auto completedBytes() const noexcept -> std::uint64_t;
+            [[nodiscard]] auto totalLength() const noexcept -> std::uint64_t;
+            [[nodiscard]] auto completedRanges() const -> const ByteRangeSet&;
+
+        private:
+            std::uint64_t total_length_ = 0U;
+            std::uint64_t min_split_size_ = 1048576U;
+            std::uint64_t next_segment_id_ = 1U;
+            ByteRangeSet completed_;
+            std::vector<ByteRange> pending_;
+            std::vector<ActiveSegment> active_;
+    };
+} // namespace aria2_next::segment

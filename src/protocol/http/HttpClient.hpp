@@ -1,0 +1,107 @@
+#pragma once
+
+#include "net/DnsResolver.hpp"
+#include "net/HandshakeSplit.hpp"
+#include "net/ProxyTunnel.hpp"
+#include "protocol/http/CookieStore.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <boost/asio/ssl/context.hpp>
+#include <boost/cobalt/promise.hpp>
+
+namespace aria2_next::protocol::http
+{
+    struct HttpClientConfig
+    {
+            std::string user_agent_ = "aria2-next/0.1.0";
+            std::string referer_;
+            std::vector<std::pair<std::string, std::string>> custom_headers_;
+            std::string http_user_;
+            std::string http_passwd_;
+            std::string netrc_path_;
+            bool no_netrc_ = false;
+            bool accept_gzip_ = false;
+            bool check_certificate_ = true;
+            std::size_t tls_split_size_ = 0U;
+            net::TlsSplitMode tls_split_mode_ = net::TlsSplitMode::record;
+            net::ProxyConfig http_proxy_;
+            net::ProxyConfig https_proxy_;
+            std::string no_proxy_;
+            std::uint32_t max_redirects_ = 10U;
+            std::uint32_t connect_timeout_sec_ = 60U;
+            std::uint32_t io_timeout_sec_ = 60U;
+    };
+
+    struct HttpProbeResult
+    {
+            std::string final_uri_;
+            std::uint32_t status_code_ = 0U;
+            std::optional<std::uint64_t> total_length_;
+            bool accept_ranges_ = false;
+            std::string etag_;
+            std::string last_modified_;
+            std::string suggested_filename_;
+            std::string content_encoding_;
+    };
+
+    class HttpRangeStream
+    {
+        public:
+            HttpRangeStream() noexcept;
+            ~HttpRangeStream();
+
+            HttpRangeStream(HttpRangeStream&&) noexcept;
+            auto operator=(HttpRangeStream&&) noexcept -> HttpRangeStream&;
+
+            HttpRangeStream(const HttpRangeStream&) = delete;
+            auto operator=(const HttpRangeStream&) -> HttpRangeStream& = delete;
+
+            [[nodiscard]] auto statusCode() const noexcept -> std::uint32_t;
+            [[nodiscard]] auto isPartialContent() const noexcept -> bool;
+            [[nodiscard]] auto contentLength() const noexcept -> std::optional<std::uint64_t>;
+            [[nodiscard]] auto etag() const noexcept -> std::string_view;
+            [[nodiscard]] auto lastModified() const noexcept -> std::string_view;
+
+            // Returns 0 on clean EOF.
+            [[nodiscard]] auto asyncReadChunk(std::span<std::byte> out)
+                -> boost::cobalt::promise<std::size_t>;
+
+            auto close() noexcept -> void;
+
+        private:
+            friend class HttpClient;
+            struct Impl;
+            std::unique_ptr<Impl> impl_;
+            explicit HttpRangeStream(std::unique_ptr<Impl> impl) noexcept;
+    };
+
+    class HttpClient
+    {
+        public:
+            HttpClient(net::DnsResolver& resolver, boost::asio::ssl::context& ssl_ctx,
+                       CookieStore& cookie_store, HttpClientConfig config);
+
+            [[nodiscard]] auto asyncProbe(std::string uri)
+                -> boost::cobalt::promise<HttpProbeResult>;
+
+            [[nodiscard]] auto asyncOpenRange(std::string uri, std::uint64_t range_start,
+                                              std::optional<std::uint64_t> range_end_inclusive,
+                                              std::string_view if_range = {})
+                -> boost::cobalt::promise<HttpRangeStream>;
+
+        private:
+            net::DnsResolver* resolver_ = nullptr;
+            boost::asio::ssl::context* ssl_ctx_ = nullptr;
+            CookieStore* cookie_store_ = nullptr;
+            HttpClientConfig config_;
+    };
+} // namespace aria2_next::protocol::http

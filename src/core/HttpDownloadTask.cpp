@@ -1,0 +1,609 @@
+#include "core/HttpDownloadTask.hpp"
+#include "checksum/DigestEngine.hpp"
+#include "core/BlockingPool.hpp"
+#include "core/ExitCode.hpp"
+#include "core/RateLimiter.hpp"
+#include "net/DnsResolver.hpp"
+#include "net/HandshakeSplit.hpp"
+#include "net/ProxyTunnel.hpp"
+#include "net/TlsContextFactory.hpp"
+#include "option/PrefId.hpp"
+#include "protocol/http/CookieStore.hpp"
+#include "protocol/http/HttpClient.hpp"
+#include "segment/ByteRangeSet.hpp"
+#include "segment/RangeSourceFacade.hpp"
+#include "segment/SegmentScheduler.hpp"
+#include "segment/SegmentWorker.hpp"
+#include "storage/DiskAdaptor.hpp"
+#include "storage/LegacyAria2ControlReader.hpp"
+#include "storage/ResumeDatabase.hpp"
+#include "storage/SingleFileDiskAdaptor.hpp"
+#include "storage/WriteDiskCache.hpp"
+#include "util/Compiler.hpp"
+#include "util/Log.hpp"
+#include "util/StringUtil.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <format>
+#include <memory>
+#include <optional>
+#include <random>
+#include <span>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include <boost/asio/steady_timer.hpp>
+#include <boost/cobalt/gather.hpp>
+#include <boost/cobalt/op.hpp>
+#include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/this_thread.hpp>
+
+#include <proxy/proxy.h>
+
+namespace aria2_next::core
+{
+    namespace
+    {
+        auto toFsPath(std::string_view utf8_path) -> std::filesystem::path
+        {
+            const std::u8string_view u8(
+                reinterpret_cast<const char8_t*>(utf8_path.data()),
+                utf8_path.size()); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+            return std::filesystem::path(u8);
+        }
+
+        auto fromFsPath(const std::filesystem::path& path) -> std::string
+        {
+            const auto u8 = path.u8string();
+            return {reinterpret_cast<const char*>(u8.data()),
+                    u8.size()}; // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+        }
+
+        auto generateGid() -> std::string
+        {
+            static constexpr std::string_view hex = "0123456789abcdef";
+            std::random_device rd;
+            std::mt19937_64 gen(rd());
+            std::uniform_int_distribution<std::uint64_t> dist;
+            const std::uint64_t val = dist(gen);
+            std::string out(16U, '0');
+            for (std::size_t i = 0U; i < 16U; ++i)
+            {
+                out[15U - i] = hex[(val >> (i * 4U)) & 0xFU];
+            }
+            return out;
+        }
+
+        auto parseCustomHeaders(std::string_view multiline)
+            -> std::vector<std::pair<std::string, std::string>>
+        {
+            std::vector<std::pair<std::string, std::string>> out;
+            std::size_t pos = 0U;
+            while (pos < multiline.size())
+            {
+                const auto nl = multiline.find('\n', pos);
+                const auto line =
+                    util::trim(nl == std::string_view::npos ? multiline.substr(pos)
+                                                            : multiline.substr(pos, nl - pos));
+                pos = nl == std::string_view::npos ? multiline.size() : nl + 1U;
+                const auto colon = line.find(':');
+                if (colon != std::string_view::npos && colon > 0U)
+                {
+                    out.emplace_back(std::string(util::trim(line.substr(0U, colon))),
+                                     std::string(util::trim(line.substr(colon + 1U))));
+                }
+            }
+            return out;
+        }
+
+        auto resolveOutputPath(const option::OptionStore& opts, std::string_view suggested_filename,
+                               bool will_resume) -> std::filesystem::path
+        {
+            using option::PrefId;
+
+            std::filesystem::path dir_path = toFsPath(opts.getView(PrefId::dir));
+            if (dir_path.empty())
+            {
+                dir_path = std::filesystem::current_path();
+            }
+
+            std::filesystem::path target;
+            if (const auto out_opt = opts.getView(PrefId::out); !out_opt.empty())
+            {
+                const auto out_path = toFsPath(out_opt);
+                target = out_path.is_absolute() ? out_path : (dir_path / out_path);
+            }
+            else
+            {
+                target = dir_path / toFsPath(suggested_filename);
+            }
+
+            if (will_resume || opts.getBool(PrefId::allow_overwrite) ||
+                !std::filesystem::exists(target))
+            {
+                return target;
+            }
+
+            if (!opts.getBool(PrefId::auto_file_renaming))
+            {
+                throw std::runtime_error(
+                    std::format("File already exists: '{}'", fromFsPath(target)));
+            }
+
+            for (std::uint32_t idx = 1U; idx <= 9999U; ++idx)
+            {
+                auto candidate = target;
+                const std::string suffixed = fromFsPath(target) + "." + std::to_string(idx);
+                candidate = toFsPath(suffixed);
+                if (!std::filesystem::exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+            throw std::runtime_error("Auto file renaming exceeded 9999 attempts");
+        }
+
+        // Checksum verification uses DigestEngine::asyncVerifyFile directly.
+
+        class HttpRangeSourceImpl
+        {
+            public:
+                HttpRangeSourceImpl(protocol::http::HttpClient& client,
+                                    std::vector<std::string> uris, std::size_t initial_uri_idx,
+                                    std::string if_range)
+                    : client_(&client), uris_(std::move(uris)), uri_idx_(initial_uri_idx),
+                      if_range_(std::move(if_range))
+                {
+                }
+
+                auto openRange(std::uint64_t start, std::optional<std::uint64_t> end_inclusive)
+                    -> boost::cobalt::promise<bool>
+                {
+                    const auto& uri = uris_[uri_idx_ % uris_.size()];
+                    ++uri_idx_;
+                    stream_ =
+                        co_await client_->asyncOpenRange(uri, start, end_inclusive, if_range_);
+                    co_return stream_.isPartialContent();
+                }
+
+                auto readChunk(std::span<std::byte> out) -> boost::cobalt::promise<std::size_t>
+                {
+                    co_return co_await stream_.asyncReadChunk(out);
+                }
+
+                auto close() noexcept -> void { stream_.close(); }
+
+            private:
+                protocol::http::HttpClient* client_ = nullptr;
+                std::vector<std::string> uris_;
+                std::size_t uri_idx_ = 0U;
+                std::string if_range_;
+                protocol::http::HttpRangeStream stream_;
+        };
+    } // namespace
+
+    HttpDownloadTask::HttpDownloadTask(std::vector<std::string> uris,
+                                       const option::OptionStore& options,
+                                       BlockingPool& blocking_pool,
+                                       storage::ResumeDatabase& resume_db,
+                                       RateLimiter& rate_limiter, std::atomic<bool>& stop_flag)
+        : uris_(std::move(uris)), options_(&options), blocking_pool_(&blocking_pool),
+          resume_db_(&resume_db), rate_limiter_(&rate_limiter), stop_flag_(&stop_flag)
+    {
+    }
+
+    auto HttpDownloadTask::asyncRun() -> boost::cobalt::promise<HttpDownloadResult>
+    {
+        using option::PrefId;
+
+        HttpDownloadResult result;
+        if (uris_.empty())
+        {
+            result.exit_code_ = ExitCode::option_error;
+            result.error_message_ = "No URIs specified";
+            co_return result;
+        }
+
+        const auto& opts = *options_;
+
+        // 1. Configure DNS, TLS, Cookies, and HTTP client.
+        net::DnsConfig dns_cfg;
+        dns_cfg.async_dns_ = opts.getBool(PrefId::async_dns);
+        dns_cfg.disable_ipv6_ = opts.getBool(PrefId::disable_ipv6);
+        dns_cfg.async_dns_servers_ = std::string(opts.getView(PrefId::async_dns_server));
+        net::DnsResolver dns_resolver(dns_cfg);
+
+        net::TlsContextOptions tls_opts;
+        tls_opts.check_certificate_ = opts.getBool(PrefId::check_certificate);
+        tls_opts.min_tls_version_ = std::string(opts.getView(PrefId::min_tls_version));
+        tls_opts.ca_certificate_path_ = std::string(opts.getView(PrefId::ca_certificate));
+        tls_opts.client_certificate_path_ = std::string(opts.getView(PrefId::certificate));
+        tls_opts.client_private_key_path_ = std::string(opts.getView(PrefId::private_key));
+        auto ssl_ctx = net::createClientTlsContext(tls_opts);
+
+        protocol::http::CookieStore cookie_store;
+        if (const auto load_cookies = opts.getView(PrefId::load_cookies); !load_cookies.empty())
+        {
+            cookie_store.loadFromFile(load_cookies);
+        }
+
+        protocol::http::HttpClientConfig http_cfg;
+        if (const auto ua = opts.getView(PrefId::user_agent); !ua.empty())
+        {
+            http_cfg.user_agent_ = std::string(ua);
+        }
+        http_cfg.referer_ = std::string(opts.getView(PrefId::referer));
+        http_cfg.custom_headers_ = parseCustomHeaders(opts.getView(PrefId::header));
+        http_cfg.http_user_ = std::string(opts.getView(PrefId::http_user));
+        http_cfg.http_passwd_ = std::string(opts.getView(PrefId::http_passwd));
+        http_cfg.netrc_path_ = std::string(opts.getView(PrefId::netrc_path));
+        http_cfg.no_netrc_ = opts.getBool(PrefId::no_netrc);
+        http_cfg.accept_gzip_ = opts.getBool(PrefId::http_accept_gzip);
+        http_cfg.check_certificate_ = tls_opts.check_certificate_;
+        http_cfg.tls_split_size_ = static_cast<std::size_t>(
+            std::max<std::int64_t>(0, opts.getInt64(PrefId::tls_split_client_hello)));
+        http_cfg.tls_split_mode_ = util::iequalsAscii(opts.getView(PrefId::tls_split_mode), "tcp")
+                                       ? net::TlsSplitMode::tcp
+                                       : net::TlsSplitMode::record;
+        http_cfg.no_proxy_ = std::string(opts.getView(PrefId::no_proxy));
+
+        const auto all_proxy_str = opts.getView(PrefId::all_proxy);
+        const auto all_proxy_user = opts.getView(PrefId::all_proxy_user);
+        const auto all_proxy_pass = opts.getView(PrefId::all_proxy_passwd);
+        const auto http_proxy_str = opts.getView(PrefId::http_proxy);
+        const auto https_proxy_str = opts.getView(PrefId::https_proxy);
+
+        if (!http_proxy_str.empty())
+        {
+            http_cfg.http_proxy_ =
+                net::parseProxyUrl(http_proxy_str, opts.getView(PrefId::http_proxy_user),
+                                   opts.getView(PrefId::http_proxy_passwd));
+        }
+        else if (!all_proxy_str.empty())
+        {
+            http_cfg.http_proxy_ =
+                net::parseProxyUrl(all_proxy_str, all_proxy_user, all_proxy_pass);
+        }
+
+        if (!https_proxy_str.empty())
+        {
+            http_cfg.https_proxy_ =
+                net::parseProxyUrl(https_proxy_str, opts.getView(PrefId::https_proxy_user),
+                                   opts.getView(PrefId::https_proxy_passwd));
+        }
+        else if (!all_proxy_str.empty())
+        {
+            http_cfg.https_proxy_ =
+                net::parseProxyUrl(all_proxy_str, all_proxy_user, all_proxy_pass);
+        }
+
+        protocol::http::HttpClient http_client(dns_resolver, ssl_ctx, cookie_store, http_cfg);
+
+        // 2. Probe primary URI.
+        const auto probe = co_await http_client.asyncProbe(uris_.front());
+        if (probe.status_code_ == 404U)
+        {
+            result.exit_code_ = ExitCode::resource_not_found;
+            result.error_message_ = "HTTP 404 Not Found";
+            co_return result;
+        }
+        if (probe.status_code_ >= 400U)
+        {
+            result.exit_code_ = ExitCode::http_protocol_error;
+            result.error_message_ = [&]() NO_INLINE
+            { return std::format("HTTP status {}", probe.status_code_); }();
+            co_return result;
+        }
+
+        std::vector<std::string> effective_uris = uris_;
+        effective_uris.front() = probe.final_uri_;
+
+        // 3. Check resume DB / legacy .aria2 migration.
+        const bool continue_opt = opts.getBool(PrefId::continue_download);
+        std::filesystem::path candidate_path =
+            resolveOutputPath(opts, probe.suggested_filename_, /*will_resume=*/true);
+        const std::string normalized_primary = fromFsPath(candidate_path.lexically_normal());
+
+        segment::ByteRangeSet completed_ranges;
+        std::string gid = std::string(opts.getView(PrefId::gid));
+        if (gid.empty())
+        {
+            gid = generateGid();
+        }
+        std::string saved_etag = probe.etag_;
+        bool resumed = false;
+
+        if (const auto existing = co_await resume_db_->asyncFindByPrimaryPath(normalized_primary))
+        {
+            if (probe.total_length_.has_value() &&
+                existing->total_length_ == *probe.total_length_ &&
+                std::filesystem::exists(candidate_path))
+            {
+                const bool etag_ok = probe.etag_.empty() || existing->sources_.empty() ||
+                                     existing->sources_.front().etag_.empty() ||
+                                     existing->sources_.front().etag_ == probe.etag_;
+                if (etag_ok)
+                {
+                    gid = existing->gid_;
+                    completed_ranges = existing->completed_ranges_;
+                    resumed = true;
+                    A2_LOG_NOTICE("Resuming from resume.db: {} ({}/{} bytes completed)",
+                                  normalized_primary, completed_ranges.completedBytes(),
+                                  *probe.total_length_);
+                }
+            }
+        }
+        else if (continue_opt && std::filesystem::exists(candidate_path))
+        {
+            // Read-only import of legacy .aria2 control file (never write new .aria2 files).
+            const auto legacy_path = toFsPath(fromFsPath(candidate_path) + ".aria2");
+            if (std::filesystem::exists(legacy_path))
+            {
+                if (const auto legacy = storage::loadLegacyAria2ControlFile(legacy_path);
+                    legacy.has_value() && probe.total_length_.has_value() &&
+                    legacy->total_length_ == *probe.total_length_)
+                {
+                    completed_ranges = legacy->completed_ranges_;
+                    resumed = true;
+                    A2_LOG_NOTICE("Imported legacy .aria2 control file for {} ({}/{} bytes)",
+                                  normalized_primary, completed_ranges.completedBytes(),
+                                  *probe.total_length_);
+                }
+            }
+        }
+
+        const std::filesystem::path final_path =
+            resumed ? candidate_path
+                    : resolveOutputPath(opts, probe.suggested_filename_, /*will_resume=*/false);
+        const std::string final_path_str = fromFsPath(final_path.lexically_normal());
+        result.output_path_ = final_path_str;
+
+        // 4. Open DiskAdaptor + WriteDiskCache.
+        const auto lower_ce = util::toLowerAscii(util::trim(probe.content_encoding_));
+        const bool is_compressed_transfer = (lower_ce == "gzip" || lower_ce == "deflate");
+        auto disk_adaptor = storage::SingleFileDiskAdaptor::makeProxy(final_path, *blocking_pool_);
+        const std::uint64_t initial_len =
+            is_compressed_transfer ? 0U : probe.total_length_.value_or(0U);
+        co_await disk_adaptor->openOrCreate(initial_len, !resumed);
+        if (initial_len > 0U && !resumed)
+        {
+            const auto alloc_mode =
+                storage::parseFileAllocMode(opts.getView(PrefId::file_allocation));
+            const auto no_alloc_limit = static_cast<std::uint64_t>(
+                std::max<std::int64_t>(0, opts.getInt64(PrefId::no_file_allocation_limit)));
+            co_await disk_adaptor->allocateSpace(alloc_mode, no_alloc_limit);
+        }
+
+        const auto cache_bytes =
+            static_cast<std::size_t>(std::max<std::int64_t>(0, opts.getInt64(PrefId::disk_cache)));
+        storage::WriteDiskCache disk_cache(disk_adaptor, cache_bytes);
+
+        auto task_bucket = rate_limiter_->createTaskDownloadBucket(static_cast<std::uint64_t>(
+            std::max<std::int64_t>(0, opts.getInt64(PrefId::max_download_limit))));
+
+        std::int64_t persisted_task_id = 0LL;
+        if (resumed)
+        {
+            if (const auto found = co_await resume_db_->asyncFindByGid(gid))
+            {
+                persisted_task_id = found->task_id_;
+            }
+        }
+
+        auto buildResumeRecord = [&](storage::PersistedTaskState state,
+                                     const segment::ByteRangeSet& ranges,
+                                     std::uint64_t total_len) -> storage::ResumeRecord
+        {
+            storage::ResumeRecord rec;
+            rec.task_id_ = persisted_task_id;
+            rec.gid_ = gid;
+            rec.protocol_ = "http";
+            rec.state_ = state;
+            rec.base_dir_ = fromFsPath(final_path.parent_path());
+            rec.primary_path_ = final_path_str;
+            rec.total_length_ = total_len;
+            rec.downloaded_bytes_ = ranges.completedBytes();
+            rec.completed_ranges_ = ranges;
+            for (const auto& u : effective_uris)
+            {
+                rec.sources_.push_back({u, probe.etag_, probe.last_modified_});
+            }
+            return rec;
+        };
+
+        std::atomic<std::uint64_t> live_bytes{completed_ranges.completedBytes()};
+
+        // 5. Execute download (multi-segment if length known & Range supported, else single
+        // stream).
+        if (!is_compressed_transfer && probe.total_length_.has_value() &&
+            *probe.total_length_ > 0U && probe.accept_ranges_)
+        {
+            const std::uint64_t total_len = *probe.total_length_;
+            result.total_bytes_ = total_len;
+
+            const auto min_split = static_cast<std::uint64_t>(
+                std::max<std::int64_t>(1024, opts.getInt64(PrefId::min_split_size)));
+            segment::SegmentScheduler scheduler(total_len, min_split, completed_ranges);
+
+            // Persist initial task record in resume.db.
+            persisted_task_id = co_await resume_db_->asyncUpsertTask(buildResumeRecord(
+                storage::PersistedTaskState::active, completed_ranges, total_len));
+
+            const auto split_opt =
+                static_cast<std::size_t>(std::max<std::int64_t>(1, opts.getInt64(PrefId::split)));
+            const auto max_conn_per_srv = static_cast<std::size_t>(
+                std::max<std::int64_t>(1, opts.getInt64(PrefId::max_connection_per_server)));
+            const std::size_t max_possible_splits =
+                static_cast<std::size_t>(std::max<std::uint64_t>(1U, total_len / min_split));
+            const std::size_t worker_count = std::min(
+                {split_opt, max_conn_per_srv * effective_uris.size(), max_possible_splits});
+
+            segment::WorkerContext worker_ctx;
+            worker_ctx.scheduler_ = &scheduler;
+            worker_ctx.disk_cache_ = &disk_cache;
+            worker_ctx.rate_limiter_ = rate_limiter_;
+            worker_ctx.task_download_bucket_ = task_bucket;
+            worker_ctx.stop_flag_ = stop_flag_;
+            worker_ctx.live_bytes_counter_ = &live_bytes;
+            worker_ctx.options_.max_tries_ = static_cast<std::uint32_t>(
+                std::max<std::int64_t>(0, opts.getInt64(PrefId::max_tries)));
+            worker_ctx.options_.retry_wait_sec_ = static_cast<std::uint32_t>(
+                std::max<std::int64_t>(0, opts.getInt64(PrefId::retry_wait)));
+            worker_ctx.options_.lowest_speed_limit_ = static_cast<std::uint64_t>(
+                std::max<std::int64_t>(0, opts.getInt64(PrefId::lowest_speed_limit)));
+            worker_ctx.options_.protocol_bucket_ = ProtocolBucket::http;
+
+            std::atomic<bool> workers_done{false};
+            const auto auto_save_sec =
+                std::max<std::int64_t>(0, opts.getInt64(PrefId::auto_save_interval));
+
+            boost::asio::steady_timer autosave_timer(boost::cobalt::this_thread::get_executor());
+            auto auto_saver = [&]() -> boost::cobalt::promise<void>
+            {
+                if (auto_save_sec <= 0)
+                {
+                    co_return;
+                }
+                while (!workers_done.load(std::memory_order_relaxed) &&
+                       !stop_flag_->load(std::memory_order_relaxed))
+                {
+                    autosave_timer.expires_after(std::chrono::seconds(auto_save_sec));
+                    try
+                    {
+                        co_await autosave_timer.async_wait(boost::cobalt::use_op);
+                    }
+                    catch (...)
+                    {
+                        co_return;
+                    }
+                    if (!workers_done.load(std::memory_order_relaxed))
+                    {
+                        persisted_task_id = co_await resume_db_->asyncUpsertTask(
+                            buildResumeRecord(storage::PersistedTaskState::active,
+                                              scheduler.completedRanges(), total_len));
+                    }
+                }
+            };
+
+            std::vector<boost::cobalt::promise<void>> tasks;
+            tasks.reserve(worker_count);
+            for (std::size_t i = 0U; i < worker_count; ++i)
+            {
+                auto source = pro::make_proxy<segment::RangeSourceFacade, HttpRangeSourceImpl>(
+                    http_client, effective_uris, i, saved_etag);
+                tasks.push_back(segment::runSegmentWorker(std::move(source), worker_ctx));
+            }
+
+            auto autosave_task = auto_saver();
+            auto outcomes = co_await boost::cobalt::gather(std::move(tasks));
+            workers_done.store(true, std::memory_order_relaxed);
+            autosave_timer.cancel();
+            co_await autosave_task;
+
+            co_await disk_cache.flush();
+            co_await disk_adaptor->flushAndClose();
+
+            result.downloaded_bytes_ = scheduler.completedBytes();
+
+            if (!scheduler.isComplete())
+            {
+                persisted_task_id = co_await resume_db_->asyncUpsertTask(buildResumeRecord(
+                    storage::PersistedTaskState::paused, scheduler.completedRanges(), total_len));
+                if (stop_flag_->load(std::memory_order_relaxed))
+                {
+                    result.exit_code_ = ExitCode::in_progress;
+                    co_return result;
+                }
+                // Propagate first worker error.
+                for (const auto& outcome : outcomes)
+                {
+                    if (outcome.has_error())
+                    {
+                        try
+                        {
+                            std::rethrow_exception(outcome.error());
+                        }
+                        catch (const std::exception& ex)
+                        {
+                            result.error_message_ = ex.what();
+                            break;
+                        }
+                    }
+                }
+                result.exit_code_ = ExitCode::network_problem;
+                co_return result;
+            }
+        }
+        else
+        {
+            // Single-stream fallback (unknown length or server does not support Range).
+            auto stream =
+                co_await http_client.asyncOpenRange(effective_uris.front(), 0U, std::nullopt, {});
+            std::vector<std::byte> buf(65536U);
+            std::uint64_t offset = 0U;
+            while (!stop_flag_->load(std::memory_order_relaxed))
+            {
+                const std::size_t got = co_await stream.asyncReadChunk(buf);
+                if (got == 0U)
+                {
+                    break;
+                }
+                co_await rate_limiter_->acquireDownload(ProtocolBucket::http, task_bucket, got);
+                co_await disk_cache.write(offset, std::span<const std::byte>(buf.data(), got));
+                offset += got;
+            }
+            stream.close();
+            co_await disk_cache.flush();
+            co_await disk_adaptor->flushAndClose();
+
+            result.total_bytes_ = offset;
+            result.downloaded_bytes_ = offset;
+
+            if (stop_flag_->load(std::memory_order_relaxed))
+            {
+                result.exit_code_ = ExitCode::in_progress;
+                co_return result;
+            }
+        }
+
+        // 6. Verify --checksum if configured.
+        if (const auto checksum_spec = opts.getView(PrefId::checksum); !checksum_spec.empty())
+        {
+            const bool matched = co_await checksum::DigestEngine::asyncVerifyFile(
+                *blocking_pool_, final_path, checksum_spec);
+            if (!matched)
+            {
+                result.exit_code_ = ExitCode::checksum_error;
+                result.error_message_ = [&]() NO_INLINE
+                { return std::format("Checksum verification failed for '{}'", checksum_spec); }();
+                co_return result;
+            }
+        }
+
+        // 7. Cleanup resume DB entry and save cookies if requested.
+        if (persisted_task_id > 0LL)
+        {
+            co_await resume_db_->asyncDeleteTask(persisted_task_id);
+        }
+        if (const auto save_cookies = opts.getView(PrefId::save_cookies); !save_cookies.empty())
+        {
+            cookie_store.saveToNetscapeFile(save_cookies);
+        }
+
+        A2_LOG_NOTICE("Download complete: '{}' ({} bytes)", final_path_str,
+                      result.downloaded_bytes_);
+        result.exit_code_ = ExitCode::finished;
+        co_return result;
+    }
+} // namespace aria2_next::core

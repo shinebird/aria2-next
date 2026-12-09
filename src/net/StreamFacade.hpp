@@ -1,0 +1,44 @@
+#pragma once
+
+#include "net/CoroIoBridge.hpp"
+
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/buffer.hpp>
+
+#include <proxy/proxy.h>
+#include <proxy/proxy_macros.h>
+
+namespace aria2_next::net
+{
+    PRO_DEF_MEM_DISPATCH(MemFirstMutable, firstMutable);
+    PRO_DEF_MEM_DISPATCH(MemFirstConst, firstConst);
+
+    struct MutableBufferSeqFacade
+        : pro::facade_builder::add_convention<MemFirstMutable, auto() const noexcept
+                                              -> boost::asio::mutable_buffer>::build
+    {
+    };
+
+    struct ConstBufferSeqFacade
+        : pro::facade_builder::add_convention<MemFirstConst, auto() const noexcept
+                                              -> boost::asio::const_buffer>::build
+    {
+    };
+
+    PRO_DEF_MEM_DISPATCH(MemAsyncReadSome, asyncReadSome);
+    PRO_DEF_MEM_DISPATCH(MemAsyncWriteSome, asyncWriteSome);
+    PRO_DEF_MEM_DISPATCH(MemGetExecutor, getExecutor);
+    PRO_DEF_MEM_DISPATCH(MemCancel, cancel);
+    PRO_DEF_MEM_DISPATCH(MemClose, close);
+
+    struct StreamFacade
+        : pro::facade_builder::add_convention<
+              MemAsyncReadSome, auto(boost::asio::mutable_buffer, IoCompletionHandler)->void>::
+              add_convention<MemAsyncWriteSome,
+                             auto(boost::asio::const_buffer, IoCompletionHandler)->void>::
+                  add_convention<MemGetExecutor, auto() const->boost::asio::any_io_executor>::
+                      add_convention<MemCancel, auto() noexcept -> void>::add_convention<
+                          MemClose, auto() noexcept -> void>::build
+    {
+    };
+} // namespace aria2_next::net

@@ -10,16 +10,35 @@ project(
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(CTest)
+include(GNUInstallDirs)
 
 find_package(
     Boost 1.93 CONFIG REQUIRED
-    COMPONENTS cobalt cobalt_io url json
+    COMPONENTS cobalt cobalt_io cobalt_io_ssl url json
 )
 find_package(spdlog CONFIG REQUIRED)
 find_package(msft_proxy4 CONFIG REQUIRED)
+find_package(OpenSSL CONFIG REQUIRED)
+find_package(c-ares CONFIG REQUIRED)
+find_package(ZLIB CONFIG REQUIRED)
+find_package(SQLite3 REQUIRED)
+find_package(ICU QUIET COMPONENTS uc i18n data)
+
+if(TARGET c-ares::cares_static)
+    set(ARIA2_NEXT_CARES_TARGET c-ares::cares_static)
+else()
+    set(ARIA2_NEXT_CARES_TARGET c-ares::cares)
+endif()
+
+if(TARGET ZLIB::ZLIBSTATIC)
+    set(ARIA2_NEXT_ZLIB_TARGET ZLIB::ZLIBSTATIC)
+else()
+    set(ARIA2_NEXT_ZLIB_TARGET ZLIB::ZLIB)
+endif()
 
 add_library(
     aria2next_core STATIC
@@ -29,6 +48,29 @@ add_library(
     src/option/OptionStore.cpp
     src/option/OptionValidator.cpp
     src/option/OptionParser.cpp
+    src/core/BlockingPool.cpp
+    src/core/RateLimiter.cpp
+    src/segment/ByteRangeSet.cpp
+    src/checksum/DigestEngine.cpp
+    src/storage/SingleFileDiskAdaptor.cpp
+    src/storage/WriteDiskCache.cpp
+    src/storage/LegacyAria2ControlReader.cpp
+    src/storage/ResumeDatabase.cpp
+    src/net/CoroIoBridge.cpp
+    src/net/AnyStream.cpp
+    src/net/DnsResolver.cpp
+    src/net/TlsContextFactory.cpp
+    src/net/HandshakeSplit.cpp
+    src/net/TlsStream.cpp
+    src/net/ProxyTunnel.cpp
+    src/protocol/http/CookieStore.cpp
+    src/protocol/http/HttpAuth.cpp
+    src/protocol/http/ContentDisposition.cpp
+    src/protocol/http/GzipDecoder.cpp
+    src/protocol/http/HttpClient.cpp
+    src/segment/SegmentScheduler.cpp
+    src/segment/SegmentWorker.cpp
+    src/core/HttpDownloadTask.cpp
     $<$<PLATFORM_ID:Windows>:src/pal/PlatformWin.cpp>
     $<$<NOT:$<PLATFORM_ID:Windows>>:src/pal/PlatformPosix.cpp>
 )
@@ -51,26 +93,108 @@ target_compile_definitions(
 target_link_libraries(
     aria2next_core
     PUBLIC
+        Boost::headers
         Boost::cobalt
         Boost::cobalt_io
+        Boost::cobalt_io_ssl
         Boost::url
         Boost::json
         spdlog::spdlog
         msft_proxy4::proxy
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        ${ARIA2_NEXT_CARES_TARGET}
+        ${ARIA2_NEXT_ZLIB_TARGET}
+        $<$<TARGET_EXISTS:SQLite3::SQLite3>:SQLite3::SQLite3>
+        $<$<NOT:$<TARGET_EXISTS:SQLite3::SQLite3>>:SQLite::SQLite3>
+        $<$<TARGET_EXISTS:ICU::uc>:ICU::uc>
+        $<$<TARGET_EXISTS:ICU::i18n>:ICU::i18n>
+        $<$<TARGET_EXISTS:ICU::data>:ICU::data>
         $<$<PLATFORM_ID:Windows>:shell32 ws2_32 crypt32>
 )
 
 add_executable(aria2-next src/app/Main.cpp)
 target_link_libraries(aria2-next PRIVATE aria2next_core)
 
+set(ARIA2_NEXT_EXTRA_RUNTIME_DLLS "")
+if(WIN32 AND DEFINED OPENSSL_INCLUDE_DIR AND NOT OPENSSL_USE_STATIC_LIBS)
+    get_filename_component(_aria2_openssl_root "${OPENSSL_INCLUDE_DIR}" DIRECTORY)
+    file(GLOB ARIA2_NEXT_EXTRA_RUNTIME_DLLS "${_aria2_openssl_root}/bin/libcrypto*.dll" "${_aria2_openssl_root}/bin/libssl*.dll")
+endif()
+
+install(
+    TARGETS aria2-next
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    COMPONENT Runtime
+)
+
+if(WIN32)
+    if(ARIA2_NEXT_EXTRA_RUNTIME_DLLS)
+        add_custom_command(
+            TARGET aria2-next
+            POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    ${ARIA2_NEXT_EXTRA_RUNTIME_DLLS}
+                    $<TARGET_FILE_DIR:aria2-next>
+            COMMAND_EXPAND_LISTS
+        )
+        install(
+            FILES ${ARIA2_NEXT_EXTRA_RUNTIME_DLLS}
+            DESTINATION "${CMAKE_INSTALL_BINDIR}"
+            COMPONENT Runtime
+        )
+    endif()
+    install(
+        FILES $<TARGET_RUNTIME_DLLS:aria2-next>
+        DESTINATION "${CMAKE_INSTALL_BINDIR}"
+        COMPONENT Runtime
+    )
+endif()
+
+install(
+    FILES LICENSE
+    DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/licenses/${PROJECT_NAME}"
+    COMPONENT Runtime
+)
+
 if(BUILD_TESTING)
     find_package(Boost 1.93 CONFIG REQUIRED COMPONENTS unit_test_framework)
-    add_executable(aria2_next_option_tests tests/OptionParserTest.cpp)
-    target_link_libraries(
-        aria2_next_option_tests
-        PRIVATE
-            aria2next_core
-            Boost::unit_test_framework
-    )
-    add_test(NAME option_parser_tests COMMAND aria2_next_option_tests)
+
+    function(aria2_next_add_test target_name source_file)
+        add_executable(${target_name} ${source_file})
+        target_link_libraries(
+            ${target_name}
+            PRIVATE
+                aria2next_core
+                Boost::unit_test_framework
+        )
+        add_test(NAME ${target_name} COMMAND ${target_name})
+        if(WIN32)
+            if(ARIA2_NEXT_EXTRA_RUNTIME_DLLS)
+                add_custom_command(
+                    TARGET ${target_name}
+                    POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                            ${ARIA2_NEXT_EXTRA_RUNTIME_DLLS}
+                            $<TARGET_FILE_DIR:${target_name}>
+                    COMMAND_EXPAND_LISTS
+                )
+            endif()
+            add_custom_command(
+                TARGET ${target_name}
+                POST_BUILD
+                COMMAND
+                    ${CMAKE_COMMAND} -E
+                    $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:${target_name}>>,copy_if_different,true>
+                    $<TARGET_RUNTIME_DLLS:${target_name}>
+                    $<$<BOOL:$<TARGET_RUNTIME_DLLS:${target_name}>>:$<TARGET_FILE_DIR:${target_name}>>
+                COMMAND_EXPAND_LISTS
+            )
+        endif()
+    endfunction()
+
+    aria2_next_add_test(aria2_next_option_tests tests/OptionParserTest.cpp)
+    aria2_next_add_test(aria2_next_storage_tests tests/StorageAndResumeTest.cpp)
+    aria2_next_add_test(aria2_next_net_tests tests/NetAndTlsSplitTest.cpp)
+    aria2_next_add_test(aria2_next_http_tests tests/HttpDownloadTest.cpp)
 endif()

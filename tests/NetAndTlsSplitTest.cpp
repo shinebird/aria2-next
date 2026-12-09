@@ -1,0 +1,339 @@
+#define BOOST_TEST_MODULE Aria2NextNetTests
+#include "core/RateLimiter.hpp"
+#include "net/AnyStream.hpp"
+#include "net/DnsResolver.hpp"
+#include "net/HandshakeSplit.hpp"
+#include "net/ProxyTunnel.hpp"
+#include "net/TlsContextFactory.hpp"
+#include "net/TlsStream.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <boost/asio/buffer.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/read.hpp>
+#include <boost/asio/ssl/context.hpp>
+#include <boost/asio/ssl/stream.hpp>
+#include <boost/asio/ssl/stream_base.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/cobalt/join.hpp>
+#include <boost/cobalt/op.hpp>
+#include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/run.hpp>
+#include <boost/cobalt/task.hpp>
+#include <boost/cobalt/this_thread.hpp>
+#include <boost/test/unit_test.hpp>
+
+#include <openssl/evp.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+namespace
+{
+    using aria2_next::core::ProtocolBucket;
+    using aria2_next::core::RateLimiter;
+    using aria2_next::net::AnyStream;
+    using aria2_next::net::CobaltTcpSocket;
+    using aria2_next::net::connectThroughProxy;
+    using aria2_next::net::createClientTlsContext;
+    using aria2_next::net::DnsConfig;
+    using aria2_next::net::DnsResolver;
+    using aria2_next::net::matchesNoProxy;
+    using aria2_next::net::parseProxyUrl;
+    using aria2_next::net::ProxyKind;
+    using aria2_next::net::reframeTlsClientHelloRecords;
+    using aria2_next::net::TlsContextOptions;
+    using aria2_next::net::TlsHandshakeOptions;
+    using aria2_next::net::TlsSplitMode;
+    using aria2_next::net::upgradeToTlsStream;
+
+    auto createSelfSignedServerContext() -> boost::asio::ssl::context
+    {
+        boost::asio::ssl::context ctx(boost::asio::ssl::context::tls_server);
+        ctx.set_options(boost::asio::ssl::context::default_workarounds |
+                        boost::asio::ssl::context::no_sslv2 | boost::asio::ssl::context::no_sslv3);
+
+        std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(EVP_RSA_gen(2048U),
+                                                                 &EVP_PKEY_free);
+        BOOST_REQUIRE(pkey != nullptr);
+
+        std::unique_ptr<X509, decltype(&X509_free)> x509(X509_new(), &X509_free);
+        BOOST_REQUIRE(x509 != nullptr);
+        ASN1_INTEGER_set(X509_get_serialNumber(x509.get()), 1L);
+        X509_gmtime_adj(X509_get_notBefore(x509.get()), 0L);
+        X509_gmtime_adj(X509_get_notAfter(x509.get()), 86400L);
+        X509_set_pubkey(x509.get(), pkey.get());
+
+        std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> name(X509_NAME_new(),
+                                                                   &X509_NAME_free);
+        BOOST_REQUIRE(name != nullptr);
+        X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>("localhost"), -1, -1, 0);
+        BOOST_REQUIRE_EQUAL(X509_set_subject_name(x509.get(), name.get()), 1);
+        BOOST_REQUIRE_EQUAL(X509_set_issuer_name(x509.get(), name.get()), 1);
+        BOOST_REQUIRE_EQUAL(X509_sign(x509.get(), pkey.get(), EVP_sha256()), 256);
+
+        BOOST_REQUIRE_EQUAL(SSL_CTX_use_certificate(ctx.native_handle(), x509.get()), 1);
+        BOOST_REQUIRE_EQUAL(SSL_CTX_use_PrivateKey(ctx.native_handle(), pkey.get()), 1);
+        return ctx;
+    }
+
+    auto runTlsSplitRoundtrip(TlsSplitMode mode, std::size_t split_size)
+        -> boost::cobalt::task<void>
+    {
+        auto server_ctx = createSelfSignedServerContext();
+        TlsContextOptions client_opts;
+        client_opts.check_certificate_ = false;
+        auto client_ctx = createClientTlsContext(client_opts);
+
+        boost::asio::ip::tcp::acceptor acceptor(
+            boost::cobalt::this_thread::get_executor(),
+            boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address_v4("127.0.0.1"), 0U));
+        const auto port = acceptor.local_endpoint().port();
+
+        auto server_coro = [&]() -> boost::cobalt::promise<void>
+        {
+            CobaltTcpSocket peer(boost::cobalt::this_thread::get_executor());
+            co_await acceptor.async_accept(peer, boost::cobalt::use_op);
+
+            boost::asio::ssl::stream<CobaltTcpSocket> ssl_srv(std::move(peer), server_ctx);
+            co_await ssl_srv.async_handshake(boost::asio::ssl::stream_base::server,
+                                             boost::cobalt::use_op);
+
+            std::array<char, 64> buf{};
+            const std::size_t n =
+                co_await ssl_srv.async_read_some(boost::asio::buffer(buf), boost::cobalt::use_op);
+            co_await boost::asio::async_write(ssl_srv, boost::asio::buffer(buf.data(), n),
+                                              boost::cobalt::use_op);
+        };
+
+        auto client_coro = [&]() -> boost::cobalt::promise<void>
+        {
+            DnsConfig dns_cfg;
+            dns_cfg.async_dns_ = false;
+            DnsResolver resolver(dns_cfg);
+            const auto eps = co_await resolver.asyncResolve("127.0.0.1", port);
+
+            CobaltTcpSocket sock(boost::cobalt::this_thread::get_executor());
+            co_await sock.async_connect(eps.front(), boost::cobalt::use_op);
+
+            TlsHandshakeOptions hs_opts;
+            hs_opts.sni_host_ = "localhost";
+            hs_opts.verify_peer_ = false;
+            hs_opts.split_client_hello_size_ = split_size;
+            hs_opts.split_mode_ = mode;
+
+            AnyStream stream = co_await upgradeToTlsStream(std::move(sock), client_ctx, hs_opts);
+            constexpr std::string_view payload = "hello-split-tls-payload";
+            co_await stream.writeAll(std::as_bytes(std::span<const char>(payload)));
+
+            std::array<std::byte, 64> reply{};
+            const std::size_t n = co_await stream.readSome(reply);
+            const std::string_view got(reinterpret_cast<const char*>(reply.data()), n);
+            BOOST_CHECK_EQUAL(got, payload);
+            stream.close();
+        };
+
+        co_await boost::cobalt::join(server_coro(), client_coro());
+    }
+
+    auto runSocks5HandshakeTest() -> boost::cobalt::task<void>
+    {
+        boost::asio::ip::tcp::acceptor acceptor(
+            boost::cobalt::this_thread::get_executor(),
+            boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address_v4("127.0.0.1"), 0U));
+        const auto port = acceptor.local_endpoint().port();
+
+        std::string observed_host;
+        std::uint16_t observed_port = 0U;
+
+        auto mock_proxy = [&]() -> boost::cobalt::promise<void>
+        {
+            CobaltTcpSocket peer(boost::cobalt::this_thread::get_executor());
+            co_await acceptor.async_accept(peer, boost::cobalt::use_op);
+
+            // 1. Greeting
+            std::array<std::uint8_t, 4> greet{};
+            co_await boost::asio::async_read(peer, boost::asio::buffer(greet),
+                                             boost::cobalt::use_op);
+            BOOST_CHECK_EQUAL(greet[0], 0x05U);
+            BOOST_CHECK_EQUAL(greet[1], 0x02U);
+            const std::array<std::uint8_t, 2> select_auth{0x05U, 0x02U};
+            co_await boost::asio::async_write(peer, boost::asio::buffer(select_auth),
+                                              boost::cobalt::use_op);
+
+            // 2. RFC 1929 Username/Password auth
+            std::array<std::uint8_t, 2> u_hdr{};
+            co_await boost::asio::async_read(peer, boost::asio::buffer(u_hdr),
+                                             boost::cobalt::use_op);
+            std::string user(u_hdr[1], '\0');
+            co_await boost::asio::async_read(peer, boost::asio::buffer(user),
+                                             boost::cobalt::use_op);
+            std::uint8_t p_len = 0U;
+            co_await boost::asio::async_read(peer, boost::asio::buffer(&p_len, 1U),
+                                             boost::cobalt::use_op);
+            std::string pass(p_len, '\0');
+            co_await boost::asio::async_read(peer, boost::asio::buffer(pass),
+                                             boost::cobalt::use_op);
+            BOOST_CHECK_EQUAL(user, "alice");
+            BOOST_CHECK_EQUAL(pass, "secret");
+
+            const std::array<std::uint8_t, 2> auth_ok{0x01U, 0x00U};
+            co_await boost::asio::async_write(peer, boost::asio::buffer(auth_ok),
+                                              boost::cobalt::use_op);
+
+            // 3. CONNECT request (socks5h -> ATYP=0x03 domain)
+            std::array<std::uint8_t, 5> req_hdr{};
+            co_await boost::asio::async_read(peer, boost::asio::buffer(req_hdr),
+                                             boost::cobalt::use_op);
+            BOOST_CHECK_EQUAL(req_hdr[0], 0x05U);
+            BOOST_CHECK_EQUAL(req_hdr[1], 0x01U);
+            BOOST_CHECK_EQUAL(req_hdr[3], 0x03U);
+            observed_host.resize(req_hdr[4]);
+            co_await boost::asio::async_read(peer, boost::asio::buffer(observed_host),
+                                             boost::cobalt::use_op);
+            std::array<std::uint8_t, 2> port_bytes{};
+            co_await boost::asio::async_read(peer, boost::asio::buffer(port_bytes),
+                                             boost::cobalt::use_op);
+            observed_port = static_cast<std::uint16_t>((port_bytes[0] << 8U) | port_bytes[1]);
+
+            const std::array<std::uint8_t, 10> reply{0x05U, 0x00U, 0x00U, 0x01U, 127U,
+                                                     0U,    0U,    1U,    0x1FU, 0x90U};
+            co_await boost::asio::async_write(peer, boost::asio::buffer(reply),
+                                              boost::cobalt::use_op);
+
+            // Echo 4 bytes over established tunnel
+            std::array<char, 4> ping{};
+            co_await boost::asio::async_read(peer, boost::asio::buffer(ping),
+                                             boost::cobalt::use_op);
+            co_await boost::asio::async_write(peer, boost::asio::buffer(ping),
+                                              boost::cobalt::use_op);
+        };
+
+        auto client = [&]() -> boost::cobalt::promise<void>
+        {
+            DnsConfig dns_cfg;
+            dns_cfg.async_dns_ = false;
+            DnsResolver resolver(dns_cfg);
+
+            auto proxy = parseProxyUrl("socks5h://alice:secret@127.0.0.1:" + std::to_string(port));
+            BOOST_CHECK(proxy.kind_ == ProxyKind::socks5h);
+            auto sock = co_await connectThroughProxy(resolver, proxy, "example.test", 443U);
+
+            constexpr std::array<char, 4> ping{'P', 'I', 'N', 'G'};
+            co_await boost::asio::async_write(sock, boost::asio::buffer(ping),
+                                              boost::cobalt::use_op);
+            std::array<char, 4> pong{};
+            co_await boost::asio::async_read(sock, boost::asio::buffer(pong),
+                                             boost::cobalt::use_op);
+            BOOST_CHECK(pong == ping);
+        };
+
+        co_await boost::cobalt::join(mock_proxy(), client());
+        BOOST_CHECK_EQUAL(observed_host, "example.test");
+        BOOST_CHECK_EQUAL(observed_port, 443U);
+    }
+
+    auto runRateLimiterTest() -> boost::cobalt::task<void>
+    {
+        RateLimiter limiter;
+        auto task_bucket = limiter.createTaskDownloadBucket(0U);
+
+        // Unlimited fast path
+        const auto t0 = std::chrono::steady_clock::now();
+        co_await limiter.acquireDownload(ProtocolBucket::http, task_bucket, 1048576U);
+        const auto fast_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count();
+        BOOST_CHECK_LT(fast_ms, 50);
+
+        // Protocol limit: 200 KB/s, consume 16KB burst + 20KB deficit -> >= ~50ms sleep
+        limiter.setProtocolDownloadLimit(ProtocolBucket::http, 200000U);
+        const auto t1 = std::chrono::steady_clock::now();
+        co_await limiter.acquireDownload(ProtocolBucket::http, task_bucket, 60000U);
+        co_await limiter.acquireDownload(ProtocolBucket::http, task_bucket, 20000U);
+        const auto throttled_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - t1)
+                                      .count();
+        BOOST_CHECK_GE(throttled_ms, 40);
+    }
+} // namespace
+
+BOOST_AUTO_TEST_CASE(reframeTlsClientHelloRecordsTest)
+{
+    // Synthetic TLS 1.2 ClientHello record (payload 200 bytes) + 10-byte trailing record
+    std::vector<std::byte> flight;
+    flight.push_back(std::byte{0x16U});
+    flight.push_back(std::byte{0x03U});
+    flight.push_back(std::byte{0x01U});
+    flight.push_back(std::byte{0x00U});
+    flight.push_back(std::byte{200U});
+    flight.push_back(std::byte{0x01U}); // HandshakeType::client_hello
+    for (std::size_t i = 1U; i < 200U; ++i)
+    {
+        flight.push_back(static_cast<std::byte>(i & 0xFFU));
+    }
+    for (std::size_t i = 0U; i < 10U; ++i)
+    {
+        flight.push_back(std::byte{0xAAU});
+    }
+
+    const auto frames = reframeTlsClientHelloRecords(flight, 64U);
+    // 200 / 64 = 4 ClientHello records (64, 64, 64, 8) + 1 trailing chunk = 5 frames
+    BOOST_REQUIRE_EQUAL(frames.size(), 5U);
+
+    std::vector<std::byte> reassembled;
+    for (std::size_t i = 0U; i < 4U; ++i)
+    {
+        BOOST_CHECK(frames[i][0] == std::byte{0x16U});
+        BOOST_CHECK(frames[i][1] == std::byte{0x03U});
+        BOOST_CHECK(frames[i][2] == std::byte{0x01U});
+        const std::size_t len =
+            (static_cast<std::size_t>(std::to_integer<std::uint8_t>(frames[i][3])) << 8U) |
+            static_cast<std::size_t>(std::to_integer<std::uint8_t>(frames[i][4]));
+        BOOST_CHECK_LE(len, 64U);
+        BOOST_CHECK_EQUAL(frames[i].size(), 5U + len);
+        reassembled.insert(reassembled.end(), frames[i].begin() + 5, frames[i].end());
+    }
+    BOOST_CHECK_EQUAL(reassembled.size(), 200U);
+    BOOST_CHECK(reassembled[0] == std::byte{0x01U});
+    BOOST_CHECK_EQUAL(frames[4].size(), 10U);
+}
+
+BOOST_AUTO_TEST_CASE(noProxyAndProxyUrlParseTest)
+{
+    BOOST_CHECK(matchesNoProxy("sub.example.com", "example.com,localhost"));
+    BOOST_CHECK(matchesNoProxy("example.com", ".example.com"));
+    BOOST_CHECK(!matchesNoProxy("badexample.com", "example.com"));
+    BOOST_CHECK(matchesNoProxy("10.20.30.40", "10.0.0.0/8,192.168.1.0/24"));
+    BOOST_CHECK(!matchesNoProxy("11.20.30.40", "10.0.0.0/8"));
+    BOOST_CHECK(matchesNoProxy("any.host", "*"));
+
+    const auto p1 = parseProxyUrl("socks5://user:pass@127.0.0.1:1080");
+    BOOST_CHECK(p1.kind_ == ProxyKind::socks5);
+    BOOST_CHECK_EQUAL(p1.host_, "127.0.0.1");
+    BOOST_CHECK_EQUAL(p1.port_, 1080U);
+    BOOST_CHECK_EQUAL(p1.username_, "user");
+    BOOST_CHECK_EQUAL(p1.password_, "pass");
+}
+
+BOOST_AUTO_TEST_CASE(tlsSplitRecordAndTcpLoopbackTest)
+{
+    boost::cobalt::run(runTlsSplitRoundtrip(TlsSplitMode::record, 64U));
+    boost::cobalt::run(runTlsSplitRoundtrip(TlsSplitMode::tcp, 64U));
+}
+
+BOOST_AUTO_TEST_CASE(socks5hLoopbackHandshakeTest) { boost::cobalt::run(runSocks5HandshakeTest()); }
+
+BOOST_AUTO_TEST_CASE(rateLimiterThreeTierTest) { boost::cobalt::run(runRateLimiterTest()); }
