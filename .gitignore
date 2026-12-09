@@ -1,0 +1,29 @@
+# Build directories
+/build/
+/out/
+CMakeUserPresets.json
+
+# Compiled artifacts
+*.o
+*.obj
+*.lo
+*.la
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# IDE / Editor / Tool caches
+.cache/
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+*~
