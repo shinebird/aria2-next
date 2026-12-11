@@ -25,6 +25,7 @@ find_package(msft_proxy4 CONFIG REQUIRED)
 find_package(OpenSSL CONFIG REQUIRED)
 find_package(c-ares CONFIG REQUIRED)
 find_package(ZLIB CONFIG REQUIRED)
+find_package(LibXml2 CONFIG REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(libssh2 CONFIG REQUIRED)
 find_package(ICU QUIET COMPONENTS uc i18n data)
@@ -49,6 +50,9 @@ add_library(
     src/core/SessionFile.cpp
     src/app/ConsoleProgress.cpp
     src/core/DownloadIoPool.cpp
+    src/rpc/Dispatcher.cpp
+    src/rpc/Server.cpp
+    src/rpc/Xml.cpp
     src/core/DownloadEngine.cpp
     src/option/InputFileReader.cpp
     src/pal/HookProcess.cpp
@@ -115,6 +119,7 @@ target_link_libraries(
         Boost::json
         spdlog::spdlog
         msft_proxy4::proxy
+        LibXml2::LibXml2
         OpenSSL::SSL
         OpenSSL::Crypto
         libssh2::libssh2
@@ -210,6 +215,7 @@ if(BUILD_TESTING)
 
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME aria2_next_rpc_tests COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/RpcTest.py" $<TARGET_FILE:aria2-next>)
         add_executable(aria2_next_hook_recorder tests/HookRecorder.cpp)
         target_link_libraries(aria2_next_hook_recorder PRIVATE aria2next_core)
         add_test(NAME aria2_next_queue_cli_tests COMMAND Python3::Interpreter

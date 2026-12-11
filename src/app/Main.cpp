@@ -6,6 +6,7 @@
 #include "option/OptionParser.hpp"
 #include "option/PrefId.hpp"
 #include "pal/Platform.hpp"
+#include "rpc/Rpc.hpp"
 #include "storage/ResumeDatabase.hpp"
 #include "util/Compiler.hpp"
 #include "util/Log.hpp"
@@ -80,6 +81,7 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
         co_return static_cast<int>(ExitCode::finished);
     }
 
+    aria2_next::core::DownloadEngine* active_engine = nullptr;
     std::atomic<bool> stop_flag{false};
     boost::cobalt::io::signal_set signals{SIGINT, SIGTERM};
     auto signal_watcher = [&]() -> boost::cobalt::promise<void>
@@ -89,6 +91,8 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
         {
             A2_LOG_NOTICE("Received signal {}, flushing progress and shutting down...", sig_num);
             stop_flag.store(true, std::memory_order_relaxed);
+            if (active_engine)
+                active_engine->requestStop();
         }
     };
     auto signal_task = signal_watcher();
@@ -101,7 +105,11 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
         stop_timer.expires_after(std::chrono::seconds(seconds));
         auto [ec] = co_await boost::cobalt::as_tuple(stop_timer.async_wait(boost::cobalt::use_op));
         if (!ec)
+        {
             stop_flag = true;
+            if (active_engine)
+                active_engine->requestStop();
+        }
     };
     auto stop_task = deadline();
     ExitCode final_code = ExitCode::finished;
@@ -128,24 +136,32 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
             ProtocolBucket::bt, static_cast<std::uint64_t>(std::max<std::int64_t>(
                                     0, opts.getInt64(PrefId::max_bt_download_limit))));
 
-        if (!outcome.positional_uris_.empty() || !opts.isBlank(PrefId::input_file))
         {
             aria2_next::core::DownloadEngine engine(opts, blocking_pool, resume_db, rate_limiter,
                                                     stop_flag);
-            final_code = co_await engine.asyncRun(std::move(outcome.positional_uris_));
-        }
-        else if (opts.getBool(PrefId::enable_rpc))
-        {
-            A2_LOG_NOTICE("RPC listener skeleton on port {} waiting for signal...",
-                          opts.getInt64(PrefId::rpc_listen_port));
-            while (!stop_flag.load(std::memory_order_relaxed))
+            active_engine = &engine;
+            struct Reset
             {
-                boost::asio::steady_timer timer(boost::cobalt::this_thread::get_executor(),
-                                                std::chrono::milliseconds(200));
-                co_await timer.async_wait(boost::cobalt::use_op);
+                    aria2_next::core::DownloadEngine*& pointer;
+                    ~Reset() { pointer = nullptr; }
+            } reset{active_engine};
+            std::optional<aria2_next::rpc::Server> rpc;
+            if (opts.getBool(PrefId::enable_rpc))
+                rpc.emplace(engine).start();
+            std::exception_ptr failure;
+            try
+            {
+                final_code = co_await engine.asyncRun(std::move(outcome.positional_uris_));
             }
+            catch (...)
+            {
+                failure = std::current_exception();
+            }
+            if (rpc)
+                co_await rpc->asyncClose();
+            if (failure)
+                std::rethrow_exception(failure);
         }
-
         co_await resume_db.asyncClose();
     }
     catch (const std::invalid_argument& ex)

@@ -305,7 +305,8 @@ namespace aria2_next::core
                     }
                     catch (...)
                     {
-                        failed_ = !(runtime_ && runtime_->stop_ && runtime_->stop_->load());
+                        failed_ = !(runtime_ && (*runtime_->stopping_ ||
+                                                 (runtime_->stop_ && runtime_->stop_->load())));
                         close();
                         throw;
                     }
@@ -344,7 +345,8 @@ namespace aria2_next::core
                     }
                     catch (...)
                     {
-                        failed_ = !(runtime_ && runtime_->stop_ && runtime_->stop_->load());
+                        failed_ = !(runtime_ && (*runtime_->stopping_ ||
+                                                 (runtime_->stop_ && runtime_->stop_->load())));
                         throw;
                     }
                     co_return 0U;
@@ -433,8 +435,13 @@ namespace aria2_next::core
     {
         using option::PrefId;
 
+        auto stopping = [&]
+        {
+            return (runtime_ && *runtime_->stopping_) ||
+                   stop_flag_->load(std::memory_order_relaxed);
+        };
         StreamDownloadResult result;
-        if (stop_flag_->load(std::memory_order_relaxed))
+        if (stopping())
         {
             result.exit_code_ = ExitCode::in_progress;
             co_return result;
@@ -579,7 +586,7 @@ namespace aria2_next::core
         std::size_t primary = 0;
         for (; primary < uris_.size(); ++primary)
         {
-            if (stop_flag_->load())
+            if (stopping())
             {
                 result.exit_code_ = ExitCode::in_progress;
                 co_return result;
@@ -651,7 +658,7 @@ namespace aria2_next::core
             }
             catch (const std::exception&)
             {
-                if (!stop_flag_->load())
+                if (!stopping())
                     probe_selector.probeFailed((preferred + primary) % uris_.size());
                 if (primary + 1 == uris_.size())
                     throw;
@@ -895,6 +902,7 @@ namespace aria2_next::core
             worker_ctx.rate_limiter_ = rate_limiter_;
             worker_ctx.task_download_bucket_ = task_bucket;
             worker_ctx.stop_flag_ = stop_flag_;
+            worker_ctx.task_stopping_ = runtime_ ? runtime_->stopping_.get() : nullptr;
             worker_ctx.live_bytes_counter_ = runtime_ ? &runtime_->bytes_ : &live_bytes;
             worker_ctx.live_bytes_counter_->store(completed_ranges.completedBytes());
             worker_ctx.options_.max_tries_ = static_cast<std::uint32_t>(
@@ -915,8 +923,7 @@ namespace aria2_next::core
                 {
                     co_return;
                 }
-                while (!workers_done.load(std::memory_order_relaxed) &&
-                       !stop_flag_->load(std::memory_order_relaxed))
+                while (!workers_done.load(std::memory_order_relaxed) && !stopping())
                 {
                     autosave_timer.expires_after(std::chrono::seconds(auto_save_sec));
                     try
@@ -963,7 +970,7 @@ namespace aria2_next::core
             {
                 persisted_task_id = co_await resume_db_->asyncUpsertTask(buildResumeRecord(
                     storage::PersistedTaskState::paused, disk_cache.committedRanges(), total_len));
-                if (stop_flag_->load(std::memory_order_relaxed))
+                if (stopping())
                 {
                     result.exit_code_ = ExitCode::in_progress;
                     co_return result;
@@ -1000,27 +1007,39 @@ namespace aria2_next::core
 
             std::vector<std::byte> buf(65536U);
             std::uint64_t offset = 0U;
-            while (!stop_flag_->load(std::memory_order_relaxed))
+            std::exception_ptr read_error;
+            try
             {
-                const std::size_t got = co_await source->readChunk(buf);
-                if (got == 0U)
+                while (!stopping())
                 {
-                    break;
+                    const std::size_t got = co_await source->readChunk(buf);
+                    if (got == 0U)
+                    {
+                        break;
+                    }
+                    co_await rate_limiter_->acquireDownload(source->protocolBucket(), task_bucket,
+                                                            got);
+                    co_await disk_cache.write(offset, std::span<const std::byte>(buf.data(), got));
+                    offset += got;
+                    if (runtime_)
+                        runtime_->bytes_ = offset;
                 }
-                co_await rate_limiter_->acquireDownload(source->protocolBucket(), task_bucket, got);
-                co_await disk_cache.write(offset, std::span<const std::byte>(buf.data(), got));
-                offset += got;
-                if (runtime_)
-                    runtime_->bytes_ = offset;
             }
+            catch (...)
+            {
+                read_error = std::current_exception();
+            }
+            co_await boost::asio::this_coro::reset_cancellation_state();
             source->close();
             co_await disk_cache.flush();
             co_await disk_adaptor->flushAndClose();
 
+            if (read_error && !stopping())
+                std::rethrow_exception(read_error);
             result.total_bytes_ = offset;
             result.downloaded_bytes_ = offset;
 
-            if (stop_flag_->load(std::memory_order_relaxed))
+            if (stopping())
             {
                 result.exit_code_ = ExitCode::in_progress;
                 co_return result;

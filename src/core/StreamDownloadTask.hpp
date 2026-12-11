@@ -42,6 +42,8 @@ namespace aria2_next::core
     };
     struct DownloadRuntime
     {
+            std::shared_ptr<bool> stopping_ =
+                std::make_shared<bool>(false); // Accessed on the task executor.
             std::atomic<bool>* stop_ = nullptr;
             segment::ServerStat* stats_ = nullptr;
             OutputReservations* active_paths_ = nullptr;
@@ -80,6 +82,8 @@ namespace aria2_next::core
             BlockingPool* blocking_pool_ = nullptr;
             storage::ResumeDatabase* resume_db_ = nullptr;
             RateLimiter* rate_limiter_ = nullptr;
+            std::shared_ptr<bool> stopping_ =
+                std::make_shared<bool>(false); // Accessed on the task executor.
             std::atomic<bool>* stop_flag_ = nullptr;
     };
 } // namespace aria2_next::core

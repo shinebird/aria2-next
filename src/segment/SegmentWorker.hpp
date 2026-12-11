@@ -31,6 +31,7 @@ namespace aria2_next::segment
             std::shared_ptr<core::TokenBucket> task_download_bucket_;
             std::atomic<bool>* stop_flag_ = nullptr;
             std::atomic<std::uint64_t>* live_bytes_counter_ = nullptr;
+            const bool* task_stopping_ = nullptr;
             WorkerOptions options_;
     };
 

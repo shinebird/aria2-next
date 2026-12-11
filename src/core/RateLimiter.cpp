@@ -47,7 +47,10 @@ namespace aria2_next::core
 
     auto TokenBucket::rate() const noexcept -> std::uint64_t { return bytes_per_sec_; }
 
-    auto TokenBucket::unlimited() const noexcept -> bool { return bytes_per_sec_ == 0U; }
+    auto TokenBucket::unlimited() const noexcept -> bool
+    {
+        return bytes_per_sec_.load(std::memory_order_relaxed) == 0U;
+    }
 
     auto TokenBucket::reserve(std::size_t bytes) noexcept -> std::chrono::nanoseconds
     {
@@ -76,23 +79,27 @@ namespace aria2_next::core
 
     auto RateLimiter::setGlobalDownloadLimit(std::uint64_t bytes_per_sec) noexcept -> void
     {
+        std::lock_guard lock(reservation_mutex_);
         global_download_.setRate(bytes_per_sec);
     }
 
     auto RateLimiter::setGlobalUploadLimit(std::uint64_t bytes_per_sec) noexcept -> void
     {
+        std::lock_guard lock(reservation_mutex_);
         global_upload_.setRate(bytes_per_sec);
     }
 
     auto RateLimiter::setProtocolDownloadLimit(ProtocolBucket proto,
                                                std::uint64_t bytes_per_sec) noexcept -> void
     {
+        std::lock_guard lock(reservation_mutex_);
         protocolDownloadBucket(proto).setRate(bytes_per_sec);
     }
 
     auto RateLimiter::setProtocolUploadLimit(ProtocolBucket proto,
                                              std::uint64_t bytes_per_sec) noexcept -> void
     {
+        std::lock_guard lock(reservation_mutex_);
         protocolUploadBucket(proto).setRate(bytes_per_sec);
     }
 

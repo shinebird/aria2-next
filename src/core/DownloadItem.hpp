@@ -14,6 +14,11 @@ namespace aria2_next::core
             DownloadState state_ = DownloadState::waiting;
             StreamDownloadResult result_;
             std::uint64_t previous_wire_ = 0;
+            std::optional<TaskAction> pending_;
+            bool requeue_ = false;
+            bool finishing_ = false;
+            bool hidden_ = false;
+            std::optional<boost::cobalt::executor> executor_;
             double rate_ = 0;
             std::list<DownloadItem>::iterator self_;
             std::optional<boost::cobalt::promise<void>> job_;

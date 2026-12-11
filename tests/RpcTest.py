@@ -1,0 +1,178 @@
+"""Exercise the public RPC transports and download lifecycle against loopback."""
+import base64
+import shutil
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import xmlrpc.client
+
+EXE = Path(sys.argv[1]).resolve()
+DATA = bytes(range(256)) * 16384
+RESUME_OFFSETS = []
+
+
+class Origin(http.server.BaseHTTPRequestHandler):
+    def serve(self, body):
+        start, end = 0, len(DATA) - 1
+        partial = self.headers.get("Range")
+        if partial:
+            low, high = partial.removeprefix("bytes=").split("-")
+            start = int(low)
+            if high:
+                end = int(high)
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        if partial:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(DATA)}")
+        self.end_headers()
+        if body:
+            if self.path == "/slow":
+                RESUME_OFFSETS.append(start)
+            try:
+                for offset in range(start, end + 1, 32768):
+                    self.wfile.write(DATA[offset:min(offset + 32768, end + 1)])
+                    if self.path in ("/slow", "/peer"):
+                        time.sleep(.025 if self.path == "/peer" else .012)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
+    def do_GET(self): self.serve(True)
+    def do_HEAD(self): self.serve(False)
+    def log_message(self, *args): pass
+
+
+def until(f):
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        value = f()
+        if value:
+            return value
+        time.sleep(.04)
+    raise AssertionError("Timed out waiting for " + str(f))
+
+
+def exercise(root, port, origin, tls):
+    def post(request):
+        c = (http.client.HTTPSConnection("127.0.0.1", port, timeout=5, context=tls) if tls
+             else http.client.HTTPConnection("127.0.0.1", port, timeout=5))
+        try:
+            c.request("POST", "/jsonrpc", json.dumps(request))
+            return json.loads(c.getresponse().read())
+        finally:
+            c.close()
+
+    def request(method, *params):
+        return {"jsonrpc":"2.0", "id":"test", "method":method, "params":list(params)}
+
+    def call(name, *params):
+        return post(request("aria2." + name, "token:test", *params))["result"]
+
+    def ready():
+        try:
+            return call("getVersion")
+        except OSError:
+            return False
+
+    until(ready)
+    assert "error" in post(request("aria2.getVersion"))
+    batch = post([request("system.listMethods"), request("aria2.getSessionInfo","token:test")])
+    assert "aria2.addUri" in batch[0]["result"] and batch[1]["result"]["sessionId"]
+    scheme = "https" if tls else "http"
+    xml = xmlrpc.client.ServerProxy(f"{scheme}://127.0.0.1:{port}/rpc", context=tls)
+    assert xml.aria2.getSessionInfo("token:test") == batch[1]["result"]
+    nested = [{"methodName":"aria2.getVersion","params":[]},
+              {"methodName":"aria2.getVersion","params":["token:test"]}]
+    multicall = xml.system.multicall(nested)
+    assert "faultCode" in multicall[0] and multicall[1][0]["product"] == "aria2-next"
+
+    peer = call("addUri", [origin+"/peer"], {"out":"peer","split":"1"})
+    until(lambda: int(call("tellStatus", peer)["completedLength"]) > 0)
+    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+    with (tls.wrap_socket(raw, server_hostname="127.0.0.1") if tls else raw) as sock:
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall((f"GET /jsonrpc HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                      f"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n").encode())
+        stream = sock.makefile("rb")
+        assert b"101 " in stream.readline()
+        while stream.readline().strip():
+            pass
+        slow = call("addUri", [origin+"/slow"], {"out":"slow","split":"1"})
+        while True:
+            first, size = stream.read(2)
+            assert first == 129 and size < 126
+            event = json.loads(stream.read(size))
+            if event["params"][0]["gid"] == slow:
+                assert event["method"] == "aria2.onDownloadStart"
+                break
+        stream.close()
+
+    def status(gid):
+        return call("tellStatus", gid, ["status", "completedLength"])
+    until(lambda: int(status(slow)["completedLength"]) >= 65536)
+    fast = call("addUri", [origin+"/fast"], {"out":"fast"})
+    assert call("pause", slow) == slow
+    until(lambda: status(slow)["status"] == "paused")
+    until(lambda: status(fast)["status"] == "complete")
+    assert call("unpause", slow) == slow
+    until(lambda: status(slow)["status"] == "complete")
+    assert (root/"slow").read_bytes() == DATA == (root/"fast").read_bytes()
+    until(lambda: status(peer)["status"] == "complete")
+    assert (root/"peer").read_bytes() == DATA
+    assert max(RESUME_OFFSETS) > 0
+    paused = call("addUri", [origin+"/unused"], {"pause":"true"})
+    assert call("saveSession") == "OK"
+    session = (root/"session.txt").read_text()
+    assert paused in session and "pause=true" in session
+    call("remove",paused)
+    assert status(paused)["status"] == "removed"
+    call("removeDownloadResult",paused)
+    assert "error" in post(request("aria2.tellStatus","token:test",paused))
+    assert call("shutdown") == "OK"
+
+
+def run(root, origin, tls=None, extra=()):
+    RESUME_OFFSETS.clear()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    proc = subprocess.Popen([str(EXE), "--no-conf", "--enable-rpc", "--rpc-secret=test",
+        f"--rpc-listen-port={port}", "--resume-db=resume.db", "--dir=.", "--no-proxy=127.0.0.1",
+        "--io-threads=2", "--disk-cache=0", "--file-allocation=none", "--save-session=session.txt",
+        "--quiet", *extra], cwd=root)
+    try:
+        exercise(root, port, origin, tls)
+        assert proc.wait(8) in (0, 7)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    try:
+        run(Path(tmp), origin)
+        openssl = shutil.which("openssl")
+        if openssl:
+            secure = Path(tmp)/"secure"
+            secure.mkdir()
+            cert, key = secure/"cert.pem", secure/"key.pem"
+            subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                "-keyout", str(key), "-out", str(cert)], check=True, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, env={**os.environ, "OPENSSL_CONF": os.devnull})
+            run(secure, origin, ssl.create_default_context(cafile=str(cert)),
+                ["--rpc-secure", f"--rpc-certificate={cert}", f"--rpc-private-key={key}"])
+    finally:
+        server.shutdown()

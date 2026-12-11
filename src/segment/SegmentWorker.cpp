@@ -31,7 +31,12 @@ namespace aria2_next::segment
         std::vector<std::byte> io_buf(io_buffer_size);
         std::uint32_t consecutive_errors = 0U;
 
-        while (!ctx.stop_flag_->load(std::memory_order_relaxed))
+        auto stopping = [&]
+        {
+            return (ctx.task_stopping_ && *ctx.task_stopping_) ||
+                   ctx.stop_flag_->load(std::memory_order_relaxed);
+        };
+        while (!stopping())
         {
             const auto seg_opt = ctx.scheduler_->claimSegment();
             if (!seg_opt.has_value())
@@ -58,7 +63,7 @@ namespace aria2_next::segment
                 auto speed_window_start = std::chrono::steady_clock::now();
                 std::uint64_t speed_window_bytes = 0U;
 
-                while (cursor < seg_end && !ctx.stop_flag_->load(std::memory_order_relaxed))
+                while (cursor < seg_end && !stopping())
                 {
                     const std::size_t want = static_cast<std::size_t>(
                         std::min<std::uint64_t>(io_buf.size(), seg_end - cursor));
@@ -132,7 +137,7 @@ namespace aria2_next::segment
                 A2_LOG_WARN("Segment {} attempt {} failed: {}", seg_id, consecutive_errors,
                             ex.what());
 
-                if (ctx.stop_flag_->load(std::memory_order_relaxed))
+                if (stopping())
                 {
                     co_return;
                 }
@@ -158,7 +163,7 @@ namespace aria2_next::segment
             if (!succeeded)
             {
                 ctx.scheduler_->releaseSegment(seg_id);
-                if (ctx.stop_flag_->load(std::memory_order_relaxed))
+                if (stopping())
                 {
                     co_return;
                 }

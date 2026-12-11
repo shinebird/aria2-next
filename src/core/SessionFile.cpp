@@ -31,6 +31,8 @@ namespace aria2_next::core
         std::string text;
         for (const auto& item : items)
         {
+            if (item.hidden_ || item.result_.exit_code_ == ExitCode::removed)
+                continue;
             const auto& options = item.request_.options_;
             if (item.state_ == DownloadState::finished && !options.getBool(PrefId::force_save) &&
                 (item.result_.exit_code_ == ExitCode::finished ||
@@ -45,10 +47,12 @@ namespace aria2_next::core
             }
             text += '\n';
             appendOption(text, "gid", item.gid_);
+            if (item.state_ == DownloadState::paused)
+                appendOption(text, "pause", "true");
             for (const auto& spec : option::allOptionSpecs())
             {
                 if (spec.id_ == PrefId::gid || spec.id_ == PrefId::out ||
-                    !(spec.flags_ & option::perm::initial) ||
+                    spec.id_ == PrefId::pause || !(spec.flags_ & option::perm::initial) ||
                     (!options.isDefinedLocal(spec.id_) &&
                      !(options.parent() && options.parent()->isDefinedLocal(spec.id_) &&
                        options.parent()->parent())))

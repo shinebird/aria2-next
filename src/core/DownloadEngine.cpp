@@ -39,7 +39,7 @@ namespace aria2_next::core
         auto hook(Item& item, PrefId event, BlockingPool& pool) -> boost::cobalt::promise<void>
         {
             const auto& opts = item.request_.options_;
-            auto cmd = opts.getView(event);
+            auto cmd = std::string(opts.getView(event));
             if (cmd.empty() &&
                 (event == PrefId::on_download_complete || event == PrefId::on_download_error))
                 cmd = opts.getView(PrefId::on_download_stop);
@@ -48,8 +48,7 @@ namespace aria2_next::core
             try
             {
                 co_await pool.asyncRun(
-                    [&]
-                    { pal::launchHook(std::string(cmd), item.gid_, item.runtime_.output_path_); });
+                    [&] { pal::launchHook(cmd, item.gid_, item.runtime_.output_path_); });
             }
             catch (const std::exception& ex)
             {
@@ -70,6 +69,31 @@ namespace aria2_next::core
             OutputReservations active_paths;
             segment::ServerStat stats;
             protocol::http::CookieStore cookies;
+            boost::asio::steady_timer wake{boost::cobalt::this_thread::get_executor()};
+            Listener listener;
+            std::size_t finished_count = 0;
+            Item& find(std::string_view gid)
+            {
+                if (gid.empty() || gid.size() > 16 || !util::isValidHex(gid))
+                    throw std::invalid_argument("Invalid GID");
+                const auto prefix = util::toLowerAscii(gid);
+                Item* result = nullptr;
+                for (auto& item : items)
+                    if (!item.hidden_ && item.gid_.starts_with(prefix))
+                    {
+                        if (result)
+                            throw std::invalid_argument("Ambiguous GID");
+                        result = &item;
+                    }
+                if (!result)
+                    throw std::invalid_argument("GID not found");
+                return *result;
+            }
+            void emit(std::string_view event, const Item& item)
+            {
+                if (listener)
+                    listener(event, item.gid_);
+            }
     };
     DownloadEngine::DownloadEngine(const option::OptionStore& options, BlockingPool& pool,
                                    storage::ResumeDatabase& db, RateLimiter& limiter,
@@ -78,23 +102,170 @@ namespace aria2_next::core
     {
     }
     DownloadEngine::~DownloadEngine() = default;
-    void DownloadEngine::requestStop() noexcept { impl_->stop = true; }
+    void DownloadEngine::requestStop() noexcept
+    {
+        impl_->stop = true;
+        impl_->wake.cancel();
+    }
     auto DownloadEngine::snapshot() const -> std::vector<DownloadSnapshot>
     {
         std::vector<DownloadSnapshot> result;
         for (const auto& item : impl_->items)
         {
+            if (item.hidden_)
+                continue;
             std::lock_guard lock(item.runtime_.metadata_mutex_);
             result.push_back({item.gid_, item.state_, item.runtime_.total_,
                               item.runtime_.bytes_.load(), item.rate_, item.runtime_.output_path_,
                               item.result_.exit_code_});
         }
-        return result;
+        // Match RPC queue order even after a position change.
+        std::vector<DownloadSnapshot> ordered;
+        std::map<std::string_view, std::size_t> positions;
+        for (std::size_t i = 0; i < result.size(); ++i)
+            if (result[i].state_ == State::waiting)
+                positions.emplace(result[i].gid_, i);
+        for (auto* item : impl_->waiting)
+            ordered.push_back(result.at(positions.at(item->gid_)));
+        for (auto& entry : result)
+            if (entry.state_ != State::waiting)
+                ordered.push_back(std::move(entry));
+        return ordered;
+    }
+    std::size_t DownloadEngine::finishedCount() const noexcept { return impl_->finished_count; }
+    void DownloadEngine::setListener(Listener listener) { impl_->listener = std::move(listener); }
+    const option::OptionStore& DownloadEngine::options(std::string_view gid) const
+    {
+        return gid.empty() ? impl_->opts : impl_->find(gid).request_.options_;
+    }
+    std::vector<std::string> DownloadEngine::sources(std::string_view gid) const
+    {
+        return impl_->find(gid).request_.uris_;
+    }
+    void DownloadEngine::setOptions(std::string_view gid, option::OptionStore opts)
+    {
+        if (gid.empty())
+        {
+            auto changed = [&](PrefId id) { return opts.getInt64(id) != impl_->opts.getInt64(id); };
+            if (changed(PrefId::max_overall_download_limit))
+                impl_->limiter.setGlobalDownloadLimit(
+                    opts.getInt64(PrefId::max_overall_download_limit));
+            if (changed(PrefId::max_overall_upload_limit))
+                impl_->limiter.setGlobalUploadLimit(
+                    opts.getInt64(PrefId::max_overall_upload_limit));
+            for (auto [id, proto] : {
+                     std::pair{PrefId::max_http_download_limit, ProtocolBucket::http},
+                     std::pair{ PrefId::max_ftp_download_limit,  ProtocolBucket::ftp},
+                     std::pair{  PrefId::max_bt_download_limit,   ProtocolBucket::bt}
+            })
+                if (changed(id))
+                    impl_->limiter.setProtocolDownloadLimit(proto, opts.getInt64(id));
+            impl_->opts = std::move(opts);
+        }
+        else
+        {
+            auto& item = impl_->find(gid);
+            if (item.state_ == State::finished)
+                throw std::invalid_argument("Task has finished");
+            if (item.state_ == State::active)
+            {
+                control(gid, TaskAction::pause);
+                item.requeue_ = true;
+            }
+            item.request_.options_ = std::move(opts);
+        }
+        impl_->wake.cancel();
+    }
+    std::size_t DownloadEngine::move(std::string_view gid, std::int64_t pos, std::string_view how)
+    {
+        auto& item = impl_->find(gid);
+        auto& q = impl_->waiting;
+        auto it = std::ranges::find(q, &item);
+        if (it == q.end())
+            throw std::invalid_argument("Task is not waiting");
+        auto end = static_cast<std::int64_t>(q.size() - 1);
+        std::int64_t base = 0;
+        if (how == "POS_CUR")
+            base = it - q.begin();
+        else if (how == "POS_END")
+            base = end;
+        else if (how != "POS_SET")
+            throw std::invalid_argument("Invalid position mode");
+        pos = base + std::clamp(pos, -base, end - base);
+        q.erase(it);
+        q.insert(q.begin() + pos, &item);
+        return static_cast<std::size_t>(pos);
+    }
+    void DownloadEngine::clearResults(std::string_view gid)
+    {
+        auto hide = [](Item& item)
+        {
+            if (item.state_ != State::finished)
+                throw std::invalid_argument("Task is not stopped");
+            item.hidden_ = true;
+        };
+        impl_->wake.cancel();
+        if (!gid.empty())
+            hide(impl_->find(gid));
+        else
+            for (auto& item : impl_->items)
+                if (item.state_ == State::finished)
+                    hide(item);
+    }
+    boost::cobalt::promise<void> DownloadEngine::persist()
+    {
+        auto path = impl_->opts.getView(PrefId::save_session);
+        if (path.empty())
+            throw std::invalid_argument("No session file configured");
+        co_await saveSession(impl_->items, impl_->pool, std::string(path));
+    }
+    std::string DownloadEngine::control(std::string_view gid, TaskAction action)
+    {
+        auto& item = impl_->find(gid);
+        if (action == TaskAction::resume)
+        {
+            if (item.pending_ == TaskAction::pause)
+                item.requeue_ = true;
+            else if (item.state_ == State::paused)
+            {
+                item.state_ = State::waiting;
+                impl_->waiting.push_back(&item);
+            }
+            else
+                throw std::invalid_argument("Task is not paused");
+        }
+        else if (item.state_ == State::active && !item.finishing_ && !item.pending_)
+        {
+            item.pending_ = action;
+            // Queue the flag before Cobalt forwards cancellation to the same executor.
+            boost::asio::dispatch(*item.executor_,
+                                  [flag = item.runtime_.stopping_] { *flag = true; });
+            if (item.job_)
+                item.job_->cancel();
+        }
+        else if (item.state_ == State::waiting ||
+                 (item.state_ == State::paused && action == TaskAction::remove))
+        {
+            std::erase(impl_->waiting, &item);
+            item.state_ = action == TaskAction::pause ? State::paused : State::finished;
+            if (action == TaskAction::remove)
+            {
+                ++impl_->finished_count;
+                item.result_.exit_code_ = ExitCode::removed;
+            }
+            impl_->emit(action == TaskAction::pause ? "aria2.onDownloadPause"
+                                                    : "aria2.onDownloadStop",
+                        item);
+        }
+        else
+            throw std::invalid_argument("Task cannot be changed in its current state");
+        impl_->wake.cancel();
+        return item.gid_;
     }
     auto DownloadEngine::enqueue(option::DownloadRequest req) -> std::string
     {
-        auto& [opts, pool, db, limiter, stop, items, waiting, gids, active_paths, stats, cookies] =
-            *impl_;
+        auto& [opts, pool, db, limiter, stop, items, waiting, gids, active_paths, stats, cookies,
+               wake, listener, finished_count] = *impl_;
         std::string first_gid;
         auto add = [&](std::vector<std::string> sources)
         {
@@ -137,12 +308,13 @@ namespace aria2_next::core
         }
         else
             add(std::move(req.uris_));
+        wake.cancel();
         return first_gid;
     }
     auto DownloadEngine::asyncRun(std::vector<std::string> uris) -> boost::cobalt::promise<ExitCode>
     {
-        auto& [opts, pool, db, limiter, stop, items, waiting, gids, active_paths, stats, cookies] =
-            *impl_;
+        auto& [opts, pool, db, limiter, stop, items, waiting, gids, active_paths, stats, cookies,
+               wake, listener, finished_count] = *impl_;
         if (!opts.isBlank(PrefId::server_stat_if))
         {
             auto data = co_await util::asyncReadFile(
@@ -198,14 +370,15 @@ namespace aria2_next::core
             std::max<std::int64_t>(1, opts.getInt64(PrefId::max_concurrent_downloads)));
         DownloadIoPool io_pool(static_cast<std::size_t>(opts.getInt64(PrefId::io_threads)), limit);
         auto target = limit;
-        boost::asio::steady_timer wake(boost::cobalt::this_thread::get_executor());
+
         auto run = [&](Item& item, std::size_t thread_index) -> boost::cobalt::promise<void>
         {
             try
             {
                 co_await hook(item, PrefId::on_download_start, pool);
-                StreamDownloadTask task(item.request_.uris_, item.request_.options_, pool, db,
-                                        limiter, stop, &item.runtime_);
+                const auto attempt_options = item.request_.options_;
+                StreamDownloadTask task(item.request_.uris_, attempt_options, pool, db, limiter,
+                                        stop, &item.runtime_);
                 if (thread_index == 0)
                     item.result_ = co_await task.asyncRun();
                 else
@@ -221,21 +394,51 @@ namespace aria2_next::core
                 item.result_.exit_code_ = stop ? ExitCode::in_progress : ExitCode::unknown_error;
                 item.result_.error_message_ = ex.what();
             }
+            item.finishing_ = true;
+            if (item.pending_ == TaskAction::pause)
+            {
+                co_await boost::asio::this_coro::reset_cancellation_state();
+                co_await hook(item, PrefId::on_download_pause, pool);
+                if (!item.runtime_.output_path_.empty())
+                    item.request_.options_.put(PrefId::out, item.runtime_.output_path_);
+                item.pending_.reset();
+                item.state_ = State::paused;
+                impl_->emit("aria2.onDownloadPause", item);
+                if (item.requeue_)
+                {
+                    item.requeue_ = false;
+                    item.state_ = State::waiting;
+                    waiting.push_back(&item);
+                }
+                io_pool.release(thread_index);
+                --active;
+                wake.cancel();
+                co_return;
+            }
+            if (item.pending_ == TaskAction::remove)
+                item.result_.exit_code_ = ExitCode::removed;
             auto code = item.result_.exit_code_;
             if (code == ExitCode::in_progress)
                 interrupted = true;
-            else if (code != ExitCode::finished)
+            else if (code != ExitCode::finished && code != ExitCode::removed)
             {
                 last_error = code;
                 A2_LOG_ERROR("[{}] {}", item.gid_, item.result_.error_message_);
             }
             co_await boost::asio::this_coro::reset_cancellation_state();
             co_await hook(item,
-                          code == ExitCode::finished      ? PrefId::on_download_complete
-                          : code == ExitCode::in_progress ? PrefId::on_download_stop
-                                                          : PrefId::on_download_error,
+                          code == ExitCode::finished ? PrefId::on_download_complete
+                          : (code == ExitCode::in_progress || code == ExitCode::removed)
+                              ? PrefId::on_download_stop
+                              : PrefId::on_download_error,
                           pool);
             item.state_ = State::finished;
+            ++finished_count;
+            impl_->emit(code == ExitCode::finished ? "aria2.onDownloadComplete"
+                        : code == ExitCode::removed || code == ExitCode::in_progress
+                            ? "aria2.onDownloadStop"
+                            : "aria2.onDownloadError",
+                        item);
             if ((code == ExitCode::finished &&
                  !item.request_.options_.getBool(PrefId::force_save)) ||
                 !opts.getBool(PrefId::keep_unfinished_download_result))
@@ -257,6 +460,19 @@ namespace aria2_next::core
         bool cancelled = false;
         auto prune = [&]
         {
+            for (auto it = items.begin(); it != items.end();)
+            {
+                if (!it->hidden_)
+                {
+                    ++it;
+                    continue;
+                }
+                std::erase(history, it);
+                std::erase(discard, it);
+                retired_bytes += it->runtime_.received_;
+                gids.erase(it->gid_);
+                it = items.erase(it);
+            }
             while (!discard.empty())
             {
                 auto it = discard.front();
@@ -270,8 +486,12 @@ namespace aria2_next::core
         std::uint64_t previous_bytes = 0;
         try
         {
-            while (active || (!stop && (reader || !waiting.empty())))
+            while (active ||
+                   (!stop && (reader || !waiting.empty() || opts.getBool(PrefId::enable_rpc))))
             {
+                limit = static_cast<std::size_t>(opts.getInt64(PrefId::max_concurrent_downloads));
+                if (!opts.getBool(PrefId::optimize_concurrent_downloads))
+                    target = limit;
                 prune();
                 while (!stop && active < target)
                 {
@@ -286,14 +506,23 @@ namespace aria2_next::core
                     waiting.pop_front();
                     auto thread_index = io_pool.acquire();
                     item->state_ = State::active;
+                    item->executor_ = io_pool.executor(thread_index);
+                    item->runtime_.stopping_ = std::make_shared<bool>(false);
+                    item->finishing_ = false;
+                    impl_->emit("aria2.onDownloadStart", *item);
                     ++active;
                     item->job_.emplace(run(*item, thread_index));
                 }
                 if (!active)
+                {
+                    if (!stop && opts.getBool(PrefId::enable_rpc) && waiting.empty() && !reader)
+                    {
+                        wake.expires_at(Clock::time_point::max());
+                        (void)co_await boost::cobalt::as_tuple(
+                            wake.async_wait(boost::cobalt::use_op));
+                    }
                     continue;
-                wake.expires_after(std::chrono::milliseconds(200));
-                (void)co_await boost::cobalt::as_tuple(wake.async_wait(boost::cobalt::use_op));
-                auto now = Clock::now();
+                }
                 if (stop && !cancelled)
                 {
                     cancelled = true;
@@ -301,6 +530,9 @@ namespace aria2_next::core
                         if (item.state_ == State::active && item.job_)
                             item.job_->cancel();
                 }
+                wake.expires_after(std::chrono::milliseconds(200));
+                (void)co_await boost::cobalt::as_tuple(wake.async_wait(boost::cobalt::use_op));
+                auto now = Clock::now();
                 if (now - last_display >= std::chrono::seconds(1))
                 {
                     std::uint64_t bytes = retired_bytes;
@@ -403,6 +635,8 @@ namespace aria2_next::core
         }
         interrupted |= std::ranges::any_of(items, [](const Item& item)
                                            { return item.state_ == State::paused; });
+        if (opts.getBool(PrefId::enable_rpc) && stop && !interrupted)
+            co_return ExitCode::finished;
         co_return last_error != ExitCode::finished ? last_error
         : interrupted || stop                      ? ExitCode::in_progress
                                                    : ExitCode::finished;

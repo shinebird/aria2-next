@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -29,7 +30,7 @@ namespace aria2_next::core
             [[nodiscard]] auto reserve(std::size_t bytes) noexcept -> std::chrono::nanoseconds;
 
         private:
-            std::uint64_t bytes_per_sec_ = 0U;
+            std::atomic<std::uint64_t> bytes_per_sec_{0};
             double tokens_ = 0.0;
             double burst_cap_ = 0.0;
             std::chrono::steady_clock::time_point last_refill_;

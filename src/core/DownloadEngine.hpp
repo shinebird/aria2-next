@@ -2,6 +2,8 @@
 #include "core/StreamDownloadTask.hpp"
 #include "option/InputFileReader.hpp"
 
+#include <functional>
+
 namespace aria2_next::core
 {
     enum class DownloadState
@@ -10,6 +12,12 @@ namespace aria2_next::core
         active,
         paused,
         finished
+    };
+    enum class TaskAction
+    {
+        pause,
+        resume,
+        remove
     };
     struct DownloadSnapshot
     {
@@ -32,6 +40,16 @@ namespace aria2_next::core
             auto asyncRun(std::vector<std::string> positional_uris = {})
                 -> boost::cobalt::promise<ExitCode>;
             auto snapshot() const -> std::vector<DownloadSnapshot>;
+            std::size_t finishedCount() const noexcept;
+            using Listener = std::function<void(std::string_view, std::string_view)>;
+            void setListener(Listener listener);
+            std::string control(std::string_view gid, TaskAction action);
+            const option::OptionStore& options(std::string_view gid = {}) const;
+            std::vector<std::string> sources(std::string_view gid) const;
+            void setOptions(std::string_view gid, option::OptionStore options);
+            std::size_t move(std::string_view gid, std::int64_t position, std::string_view how);
+            void clearResults(std::string_view gid = {});
+            boost::cobalt::promise<void> persist();
             void requestStop() noexcept;
 
         private:
