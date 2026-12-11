@@ -1,7 +1,7 @@
 #include "core/BlockingPool.hpp"
 #include "core/ExitCode.hpp"
-#include "core/HttpDownloadTask.hpp"
 #include "core/RateLimiter.hpp"
+#include "core/StreamDownloadTask.hpp"
 #include "option/OptionParser.hpp"
 #include "option/PrefId.hpp"
 #include "pal/Platform.hpp"
@@ -32,9 +32,9 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
 {
     using aria2_next::core::BlockingPool;
     using aria2_next::core::ExitCode;
-    using aria2_next::core::HttpDownloadTask;
     using aria2_next::core::ProtocolBucket;
     using aria2_next::core::RateLimiter;
+    using aria2_next::core::StreamDownloadTask;
     using aria2_next::option::ImmediateAction;
     using aria2_next::option::PrefId;
     using aria2_next::storage::ResumeDatabase;
@@ -114,8 +114,8 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
 
         if (!outcome.positional_uris_.empty())
         {
-            HttpDownloadTask task(outcome.positional_uris_, opts, blocking_pool, resume_db,
-                                  rate_limiter, stop_flag);
+            StreamDownloadTask task(outcome.positional_uris_, opts, blocking_pool, resume_db,
+                                    rate_limiter, stop_flag);
             const auto res = co_await task.asyncRun();
             final_code = res.exit_code_;
             if (!res.error_message_.empty())

@@ -18,7 +18,10 @@
 #include <utility>
 #include <vector>
 
+#include <boost/asio/buffer.hpp>
+#include <boost/cobalt/io/stream_file.hpp>
 #include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/result.hpp>
 
 #include <openssl/evp.h>
 
@@ -189,6 +192,50 @@ namespace aria2_next::checksum
                                         std::string_view algorithm)
         -> boost::cobalt::promise<std::string>
     {
+#if defined(BOOST_ASIO_HAS_FILE)
+        auto engine = create(algorithm);
+        if (!engine)
+            throw std::invalid_argument(
+                [&]() NO_INLINE
+                { return std::format("Unsupported digest algorithm '{}'", algorithm); }());
+        auto u8 = file_path.u8string();
+        std::string path(u8.begin(), u8.end());
+        boost::cobalt::io::stream_file file;
+        co_await pool.asyncRun([&]
+                               { file.open(path, boost::cobalt::io::file::read_only).value(); });
+        std::array<std::vector<std::byte>, 2> buffers{
+            std::vector<std::byte>(file_hash_chunk_bytes),
+            std::vector<std::byte>(file_hash_chunk_bytes)};
+        auto readChunk = [&](std::size_t index) -> boost::cobalt::promise<std::size_t>
+        {
+            auto [ec, n] = co_await boost::cobalt::as_tuple(
+                file.read_some(boost::asio::buffer(buffers.at(index))));
+            if (ec && ec != boost::asio::error::eof)
+                throw boost::system::system_error(ec);
+            co_return n;
+        };
+        std::size_t index = 0;
+        auto count = co_await readChunk(index);
+        while (count)
+        {
+            auto job = pool.asyncRun(
+                [&, index, count] { engine->update(std::span(buffers.at(index)).first(count)); });
+            index = 1 - index;
+            std::exception_ptr failure;
+            try
+            {
+                count = co_await readChunk(index);
+            }
+            catch (...)
+            {
+                failure = std::current_exception();
+            }
+            co_await std::move(job);
+            if (failure)
+                std::rethrow_exception(failure);
+        }
+        co_return engine->finalizeHex();
+#else
         std::string algo_copy(algorithm);
         std::string hex_result;
         co_await pool.asyncRun(
@@ -216,9 +263,12 @@ namespace aria2_next::checksum
                             std::as_bytes(std::span<const char>(chunk.data(), read_count)));
                     }
                 }
+                if (!input.eof() || input.bad())
+                    throw std::runtime_error("File checksum read failed");
                 hex_result = engine->finalizeHex();
             });
         co_return hex_result;
+#endif
     }
 
     auto DigestEngine::asyncVerifyFile(core::BlockingPool& pool,

@@ -147,7 +147,7 @@ namespace aria2_next::protocol::http
                 throw std::invalid_argument(std::format("Invalid HTTP URI: '{}'", uri));
             }
             const auto scheme = util::toLowerAscii(res->scheme());
-            if (scheme != "http" && scheme != "https")
+            if (scheme != "http" && scheme != "https" && scheme != "ftp")
             {
                 throw std::invalid_argument(std::format("Unsupported HTTP scheme: '{}'", scheme));
             }
@@ -160,7 +160,8 @@ namespace aria2_next::protocol::http
                 throw std::invalid_argument(std::format("HTTP URI missing host: '{}'", uri));
             }
 
-            const std::uint16_t default_port = out.is_https_ ? 443U : 80U;
+            const std::uint16_t default_port =
+                (scheme == "https") ? 443U : ((scheme == "ftp") ? 21U : 80U);
             out.port_ =
                 (res->has_port() && res->port_number() != 0U) ? res->port_number() : default_port;
 
@@ -293,9 +294,9 @@ namespace aria2_next::protocol::http
                 req.set(boost::beast::http::field::authorization,
                         encodeBasicAuthHeader(cfg.http_user_, cfg.http_passwd_));
             }
-            else if (!cfg.no_netrc_ && !cfg.netrc_path_.empty())
+            else if (cfg.netrc_)
             {
-                if (const auto creds = lookupNetrcCredentials(cfg.netrc_path_, parsed.host_))
+                if (const auto creds = lookupNetrcCredentials(*cfg.netrc_, parsed.host_))
                 {
                     req.set(boost::beast::http::field::authorization,
                             encodeBasicAuthHeader(creds->username_, creds->password_));

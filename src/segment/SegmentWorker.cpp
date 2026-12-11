@@ -76,8 +76,7 @@ namespace aria2_next::segment
                         if (ctx.rate_limiter_ != nullptr)
                         {
                             co_await ctx.rate_limiter_->acquireDownload(
-                                ctx.options_.protocol_bucket_, ctx.task_download_bucket_,
-                                write_len);
+                                source->protocolBucket(), ctx.task_download_bucket_, write_len);
                         }
 
                         co_await ctx.disk_cache_->write(

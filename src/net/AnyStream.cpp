@@ -6,6 +6,7 @@
 
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/error.hpp>
+#include <boost/asio/ssl/error.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
 #include <boost/system/error_code.hpp>
@@ -108,6 +109,29 @@ namespace aria2_next::net
             throw boost::system::system_error(boost::asio::error::bad_descriptor);
         }
         co_return co_await ErasedReadOp{impl_, boost::asio::buffer(buffer.data(), buffer.size())};
+    }
+
+    auto AnyStream::readSomeOrEof(std::span<std::byte> buffer)
+        -> boost::cobalt::promise<std::size_t>
+    {
+        if (!impl_.has_value())
+        {
+            throw boost::system::system_error(boost::asio::error::bad_descriptor);
+        }
+        try
+        {
+            co_return co_await ErasedReadOp{impl_,
+                                            boost::asio::buffer(buffer.data(), buffer.size())};
+        }
+        catch (const boost::system::system_error& se)
+        {
+            if (se.code() == boost::asio::error::eof ||
+                se.code() == boost::asio::ssl::error::stream_truncated)
+            {
+                co_return 0U;
+            }
+            throw;
+        }
     }
 
     auto AnyStream::writeSome(std::span<const std::byte> buffer)

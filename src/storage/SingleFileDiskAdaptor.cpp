@@ -1,6 +1,7 @@
 #include "storage/SingleFileDiskAdaptor.hpp"
 #include "core/BlockingPool.hpp"
 #include "storage/DiskAdaptor.hpp"
+#include "util/AsyncFile.hpp"
 #include "util/Compiler.hpp"
 
 #include <algorithm>
@@ -52,6 +53,9 @@ namespace aria2_next::storage
             bool opened_ = false;
 #if defined(BOOST_ASIO_HAS_FILE)
             std::unique_ptr<boost::cobalt::io::random_access_file> async_file_;
+#else
+            std::fstream stream_;
+            core::SerialQueuePtr queue_;
 #endif
     };
 
@@ -61,6 +65,9 @@ namespace aria2_next::storage
     {
         impl_->file_path_ = std::move(file_path);
         impl_->pool_ = &pool;
+#ifndef BOOST_ASIO_HAS_FILE
+        impl_->queue_ = pool.createSerialQueue();
+#endif
     }
 
     SingleFileDiskAdaptor::~SingleFileDiskAdaptor() = default;
@@ -73,20 +80,7 @@ namespace aria2_next::storage
     {
         impl_->total_length_ = total_length;
 
-        const auto parent_dir = impl_->file_path_.parent_path();
-        if (!parent_dir.empty())
-        {
-            std::error_code dir_ec;
-            std::filesystem::create_directories(parent_dir, dir_ec);
-            if (dir_ec)
-            {
-                const auto msg = [&]() NO_INLINE
-                {
-                    return std::format("Failed to create parent directory: {}", dir_ec.message());
-                }();
-                throw std::runtime_error(msg);
-            }
-        }
+        co_await util::asyncCreateDirectories(*impl_->pool_, impl_->file_path_.parent_path());
 
 #if defined(BOOST_ASIO_HAS_FILE)
         using OpenFlags = boost::cobalt::io::file::flags;
@@ -98,29 +92,26 @@ namespace aria2_next::storage
         }
 
         const auto utf8_path = pathToUtf8String(impl_->file_path_);
-        impl_->async_file_ =
-            std::make_unique<boost::cobalt::io::random_access_file>(utf8_path, flags);
+        impl_->async_file_ = std::make_unique<boost::cobalt::io::random_access_file>();
+        co_await impl_->pool_->asyncRun(
+            [&]
+            {
+                impl_->async_file_->open(utf8_path, flags).value();
+                if (truncate_existing)
+                    impl_->async_file_->resize(0).value();
+            });
         impl_->opened_ = true;
         co_return;
 #else
-        const auto target_path = impl_->file_path_;
-        co_await impl_->pool_->asyncRun(
-            [target_path, truncate_existing]() -> void
+        co_await impl_->pool_->asyncRunSerial(
+            *impl_->queue_, [&]
             {
-                auto mode = std::ios::binary | std::ios::out;
-                if (truncate_existing || !std::filesystem::exists(target_path))
-                {
+                auto mode = std::ios::binary | std::ios::in | std::ios::out;
+                if (truncate_existing || !std::filesystem::exists(impl_->file_path_))
                     mode |= std::ios::trunc;
-                }
-                else
-                {
-                    mode |= std::ios::in;
-                }
-                std::fstream stream(target_path, mode);
-                if (!stream)
-                {
+                impl_->stream_.open(impl_->file_path_, mode);
+                if (!impl_->stream_)
                     throw std::runtime_error("Failed to open output file");
-                }
             });
         impl_->opened_ = true;
 #endif
@@ -139,63 +130,41 @@ namespace aria2_next::storage
 #if defined(BOOST_ASIO_HAS_FILE)
         if (mode == FileAllocMode::trunc || mode == FileAllocMode::falloc)
         {
-            const auto res = impl_->async_file_->resize(target_size);
-            if (res.has_error())
-            {
-                const auto err_msg = [&]() NO_INLINE
-                {
-                    return std::format("Failed to resize file to {} bytes: {}", target_size,
-                                       res.error().message());
-                }();
-                throw std::runtime_error(err_msg);
-            }
+            co_await impl_->pool_->asyncRun([&]
+                                            { impl_->async_file_->resize(target_size).value(); });
             co_return;
         }
-#endif
-        const auto file_path = impl_->file_path_;
-        co_await impl_->pool_->asyncRun(
-            [file_path, target_size, mode]() -> void
+        std::uint64_t offset = 0;
+        co_await impl_->pool_->asyncRun([&] { offset = impl_->async_file_->size().value(); });
+        std::vector<std::byte> zeros(prealloc_zero_chunk);
+        while (offset < target_size)
+        {
+            const auto n = static_cast<std::size_t>(
+                std::min<std::uint64_t>(zeros.size(), target_size - offset));
+            co_await writeAt(offset, std::span(zeros).first(n));
+            offset += n;
+        }
+#else
+        std::uint64_t current = 0;
+        co_await impl_->pool_->asyncRunSerial(
+            *impl_->queue_, [&]
             {
-                std::error_code ec;
-                const auto cur_size = std::filesystem::exists(file_path, ec)
-                                          ? std::filesystem::file_size(file_path, ec)
-                                          : 0ULL;
-                if (cur_size >= target_size)
-                {
-                    return;
-                }
-                if (mode == FileAllocMode::trunc || mode == FileAllocMode::falloc)
-                {
-                    std::filesystem::resize_file(file_path, target_size, ec);
-                    if (ec)
-                    {
-                        throw std::runtime_error(
-                            std::format("Failed to allocate file space: {}", ec.message()));
-                    }
-                    return;
-                }
-
-                // FileAllocMode::prealloc: sequentially zero-fill remaining tail
-                std::fstream out(file_path, std::ios::binary | std::ios::in | std::ios::out);
-                if (!out)
-                {
-                    throw std::runtime_error("Failed to open file for preallocation");
-                }
-                out.seekp(static_cast<std::streamoff>(cur_size));
-                std::vector<char> zeros(prealloc_zero_chunk, '\0');
-                std::uint64_t remaining = target_size - cur_size;
-                while (remaining > 0ULL)
-                {
-                    const auto chunk =
-                        static_cast<std::size_t>(std::min<std::uint64_t>(remaining, zeros.size()));
-                    out.write(zeros.data(), static_cast<std::streamsize>(chunk));
-                    if (!out)
-                    {
-                        throw std::runtime_error("Write failure during file preallocation");
-                    }
-                    remaining -= chunk;
-                }
+                current = std::filesystem::file_size(impl_->file_path_);
+                if (mode != FileAllocMode::prealloc && current < target_size)
+                    std::filesystem::resize_file(impl_->file_path_, target_size);
             });
+        if (mode == FileAllocMode::prealloc)
+        {
+            std::vector<std::byte> zeros(prealloc_zero_chunk);
+            while (current < target_size)
+            {
+                auto count = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(target_size - current, zeros.size()));
+                co_await writeAt(current, std::span(zeros).first(count));
+                current += count;
+            }
+        }
+#endif
     }
 
     auto SingleFileDiskAdaptor::writeAt(std::uint64_t offset, std::span<const std::byte> data)
@@ -229,24 +198,16 @@ namespace aria2_next::storage
             written_total += bytes_written;
         }
 #else
-        std::vector<std::byte> copy(data.begin(), data.end());
-        const auto file_path = impl_->file_path_;
-        co_await impl_->pool_->asyncRun(
-            [file_path, offset, copy = std::move(copy)]() -> void
+        co_await impl_->pool_->asyncRunSerial(
+            *impl_->queue_, [&]
             {
-                std::fstream out(file_path, std::ios::binary | std::ios::in | std::ios::out);
-                if (!out)
-                {
-                    throw std::runtime_error("Failed to open file for writeAt");
-                }
+                auto& out = impl_->stream_;
+                out.clear();
                 out.seekp(static_cast<std::streamoff>(offset));
-                out.write(reinterpret_cast<const char*>(
-                              copy.data()), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-                          static_cast<std::streamsize>(copy.size()));
+                out.write(reinterpret_cast<const char*>(data.data()),
+                          static_cast<std::streamsize>(data.size()));
                 if (!out)
-                {
                     throw std::runtime_error("Failed to write bytes to disk");
-                }
             });
 #endif
     }
@@ -272,23 +233,20 @@ namespace aria2_next::storage
         }
         co_return bytes_read;
 #else
-        std::size_t bytes_read = 0U;
-        const auto file_path = impl_->file_path_;
-        co_await impl_->pool_->asyncRun(
-            [file_path, offset, buffer, &bytes_read]() -> void
+        std::size_t count = 0;
+        co_await impl_->pool_->asyncRunSerial(
+            *impl_->queue_, [&]
             {
-                std::ifstream in(file_path, std::ios::binary);
-                if (!in)
-                {
-                    throw std::runtime_error("Failed to open file for readAt");
-                }
+                auto& in = impl_->stream_;
+                in.clear();
                 in.seekg(static_cast<std::streamoff>(offset));
-                in.read(reinterpret_cast<char*>(
-                            buffer.data()), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                in.read(reinterpret_cast<char*>(buffer.data()),
                         static_cast<std::streamsize>(buffer.size()));
-                bytes_read = static_cast<std::size_t>(in.gcount());
+                if (in.bad() || (!in && !in.eof()))
+                    throw std::runtime_error("Failed to read from disk");
+                count = static_cast<std::size_t>(in.gcount());
             });
-        co_return bytes_read;
+        co_return count;
 #endif
     }
 
@@ -297,10 +255,24 @@ namespace aria2_next::storage
 #if defined(BOOST_ASIO_HAS_FILE)
         if (impl_->async_file_)
         {
-            (void)impl_->async_file_->sync_all();
-            (void)impl_->async_file_->close();
+            co_await impl_->pool_->asyncRun(
+                [&]
+                {
+                    impl_->async_file_->sync_all().value();
+                    impl_->async_file_->close().value();
+                });
             impl_->async_file_.reset();
         }
+#else
+        if (impl_->opened_)
+            co_await impl_->pool_->asyncRunSerial(*impl_->queue_, [&]
+                                                  {
+                                                      impl_->stream_.clear();
+                                                      impl_->stream_.close();
+                                                      if (!impl_->stream_)
+                                                          throw std::runtime_error(
+                                                              "Failed to close output file");
+                                                  });
 #endif
         impl_->opened_ = false;
         co_return;

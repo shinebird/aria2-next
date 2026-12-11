@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/BlockingPool.hpp"
+
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -24,8 +26,10 @@ namespace aria2_next::protocol::http
         public:
             CookieStore() = default;
 
-            auto loadFromFile(std::string_view file_path) -> void;
-            auto saveToNetscapeFile(std::string_view file_path) const -> void;
+            auto asyncLoadFromFile(core::BlockingPool& pool, std::string file_path)
+                -> boost::cobalt::promise<void>;
+            auto asyncSaveToNetscapeFile(core::BlockingPool& pool, std::string file_path) const
+                -> boost::cobalt::promise<void>;
 
             auto ingestSetCookie(std::string_view set_cookie_header, std::string_view request_host,
                                  std::string_view request_path) -> void;
@@ -36,6 +40,7 @@ namespace aria2_next::protocol::http
             [[nodiscard]] auto size() const noexcept -> std::size_t;
 
         private:
+            auto loadSqlite(std::string_view file_path) -> void;
             auto upsertCookie(Cookie cookie) -> void;
 
             std::vector<Cookie> cookies_;

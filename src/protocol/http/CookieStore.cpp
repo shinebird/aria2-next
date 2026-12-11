@@ -1,4 +1,5 @@
 #include "protocol/http/CookieStore.hpp"
+#include "util/AsyncFile.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -72,7 +74,7 @@ namespace aria2_next::protocol::http
             }
             std::string magic(16U, '\0');
             in.read(magic.data(), 16);
-            return in.gcount() == 16 && magic == "SQLite format 3\0";
+            return in.gcount() == 16 && magic == std::string_view("SQLite format 3\0", 16);
         }
 
         auto readColumnStr(sqlite3_stmt* stmt, int col) -> std::string
@@ -89,85 +91,88 @@ namespace aria2_next::protocol::http
         }
     } // namespace
 
-    auto CookieStore::loadFromFile(std::string_view file_path) -> void
+    auto CookieStore::loadSqlite(std::string_view file_path) -> void
     {
-        if (file_path.empty())
+        sqlite3* db = nullptr;
+        if (sqlite3_open_v2(std::string(file_path).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) !=
+                SQLITE_OK ||
+            db == nullptr)
         {
-            return;
-        }
-        const std::u8string_view u8(
-            reinterpret_cast<const char8_t*>(file_path.data()),
-            file_path.size()); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-        const std::filesystem::path fs_path(u8);
-        if (!std::filesystem::exists(fs_path))
-        {
+            if (db != nullptr)
+            {
+                sqlite3_close_v2(db);
+            }
             return;
         }
 
-        if (isSqliteFile(fs_path))
+        // Try Firefox moz_cookies first, then Chromium cookies.
+        sqlite3_stmt* stmt = nullptr;
+        bool is_firefox = true;
+        if (sqlite3_prepare_v2(db,
+                               "SELECT host, path, isSecure, expiry, name, value FROM moz_cookies;",
+                               -1, &stmt, nullptr) != SQLITE_OK)
         {
-            sqlite3* db = nullptr;
-            if (sqlite3_open_v2(std::string(file_path).c_str(), &db, SQLITE_OPEN_READONLY,
-                                nullptr) != SQLITE_OK ||
-                db == nullptr)
+            is_firefox = false;
+            if (sqlite3_prepare_v2(
+                    db, "SELECT host_key, path, is_secure, expires_utc, name, value FROM cookies;",
+                    -1, &stmt, nullptr) != SQLITE_OK)
             {
-                if (db != nullptr)
-                {
-                    sqlite3_close_v2(db);
-                }
+                sqlite3_close_v2(db);
                 return;
             }
-
-            // Try Firefox moz_cookies first, then Chromium cookies.
-            sqlite3_stmt* stmt = nullptr;
-            bool is_firefox = true;
-            if (sqlite3_prepare_v2(
-                    db, "SELECT host, path, isSecure, expiry, name, value FROM moz_cookies;", -1,
-                    &stmt, nullptr) != SQLITE_OK)
-            {
-                is_firefox = false;
-                if (sqlite3_prepare_v2(
-                        db,
-                        "SELECT host_key, path, is_secure, expires_utc, name, value FROM cookies;",
-                        -1, &stmt, nullptr) != SQLITE_OK)
-                {
-                    sqlite3_close_v2(db);
-                    return;
-                }
-            }
-
-            while (sqlite3_step(stmt) == SQLITE_ROW)
-            {
-                Cookie c;
-                c.domain_ = readColumnStr(stmt, 0);
-                c.include_subdomains_ = !c.domain_.empty() && c.domain_.front() == '.';
-                c.path_ = readColumnStr(stmt, 1);
-                c.secure_ = sqlite3_column_int(stmt, 2) != 0;
-                const std::int64_t raw_exp = sqlite3_column_int64(stmt, 3);
-                if (is_firefox)
-                {
-                    c.expires_unix_ = raw_exp;
-                }
-                else if (raw_exp > 0)
-                {
-                    // Chromium timestamps are microseconds since 1601-01-01.
-                    constexpr std::int64_t chrome_epoch_offset = 11644473600LL;
-                    c.expires_unix_ = (raw_exp / 1000000LL) - chrome_epoch_offset;
-                }
-                c.name_ = readColumnStr(stmt, 4);
-                c.value_ = readColumnStr(stmt, 5);
-                if (!c.name_.empty() && !c.domain_.empty())
-                {
-                    upsertCookie(std::move(c));
-                }
-            }
-            sqlite3_finalize(stmt);
-            sqlite3_close_v2(db);
-            return;
         }
 
+        while (sqlite3_step(stmt) == SQLITE_ROW)
+        {
+            Cookie c;
+            c.domain_ = readColumnStr(stmt, 0);
+            c.include_subdomains_ = !c.domain_.empty() && c.domain_.front() == '.';
+            c.path_ = readColumnStr(stmt, 1);
+            c.secure_ = sqlite3_column_int(stmt, 2) != 0;
+            const std::int64_t raw_exp = sqlite3_column_int64(stmt, 3);
+            if (is_firefox)
+            {
+                c.expires_unix_ = raw_exp;
+            }
+            else if (raw_exp > 0)
+            {
+                // Chromium timestamps are microseconds since 1601-01-01.
+                constexpr std::int64_t chrome_epoch_offset = 11644473600LL;
+                c.expires_unix_ = (raw_exp / 1000000LL) - chrome_epoch_offset;
+            }
+            c.name_ = readColumnStr(stmt, 4);
+            c.value_ = readColumnStr(stmt, 5);
+            if (!c.name_.empty() && !c.domain_.empty())
+            {
+                upsertCookie(std::move(c));
+            }
+        }
+        sqlite3_finalize(stmt);
+        sqlite3_close_v2(db);
+    }
+
+    auto CookieStore::asyncLoadFromFile(core::BlockingPool& pool, std::string file_path)
+        -> boost::cobalt::promise<void>
+    {
+        if (file_path.empty())
+            co_return;
+        const std::filesystem::path fs_path(std::u8string_view(
+            reinterpret_cast<const char8_t*>(file_path.data()), file_path.size()));
+        bool sqlite = false;
+        co_await pool.asyncRun([&] { sqlite = isSqliteFile(fs_path); });
+        if (sqlite)
+        {
+            CookieStore imported;
+            co_await pool.asyncRun([&] { imported.loadSqlite(file_path); });
+            for (auto& cookie : imported.cookies_)
+                upsertCookie(std::move(cookie));
+            co_return;
+        }
+        auto raw = co_await util::asyncReadFile(pool, fs_path);
+        if (!raw || raw->empty())
+            co_return;
         // Netscape / Mozilla cookies.txt format
-        std::ifstream in(fs_path);
+        std::istringstream in(std::string(reinterpret_cast<const char*>(raw->data()), raw->size()));
         std::string line;
         while (std::getline(in, line))
         {
@@ -225,23 +230,18 @@ namespace aria2_next::protocol::http
         }
     }
 
-    auto CookieStore::saveToNetscapeFile(std::string_view file_path) const -> void
+    auto CookieStore::asyncSaveToNetscapeFile(core::BlockingPool& pool, std::string file_path) const
+        -> boost::cobalt::promise<void>
     {
         if (file_path.empty())
         {
-            return;
+            co_return;
         }
         const std::u8string_view u8(
             reinterpret_cast<const char8_t*>(file_path.data()),
             file_path.size()); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
         const std::filesystem::path fs_path(u8);
-        if (const auto parent = fs_path.parent_path(); !parent.empty())
-        {
-            std::error_code ec;
-            std::filesystem::create_directories(parent, ec);
-        }
-
-        std::ofstream out(fs_path, std::ios::binary | std::ios::trunc);
+        std::ostringstream out;
         out << "# Netscape HTTP Cookie File\n";
         const std::int64_t now = unixNow();
         for (const auto& c : cookies_)
@@ -258,6 +258,9 @@ namespace aria2_next::protocol::http
                 << (c.path_.empty() ? "/" : c.path_) << '\t' << (c.secure_ ? "TRUE" : "FALSE")
                 << '\t' << c.expires_unix_ << '\t' << c.name_ << '\t' << c.value_ << '\n';
         }
+        const auto data = std::as_bytes(std::span(out.view()));
+        co_await util::asyncWriteFileAtomic(pool, fs_path,
+                                            std::vector<std::byte>(data.begin(), data.end()));
     }
 
     auto CookieStore::ingestSetCookie(std::string_view set_cookie_header,

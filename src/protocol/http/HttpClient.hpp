@@ -4,6 +4,7 @@
 #include "net/HandshakeSplit.hpp"
 #include "net/ProxyTunnel.hpp"
 #include "protocol/http/CookieStore.hpp"
+#include "util/Netrc.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -27,8 +28,7 @@ namespace aria2_next::protocol::http
             std::vector<std::pair<std::string, std::string>> custom_headers_;
             std::string http_user_;
             std::string http_passwd_;
-            std::string netrc_path_;
-            bool no_netrc_ = false;
+            std::shared_ptr<const util::NetrcStore> netrc_;
             bool accept_gzip_ = false;
             bool check_certificate_ = true;
             std::size_t tls_split_size_ = 0U;

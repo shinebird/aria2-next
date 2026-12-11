@@ -1,15 +1,15 @@
 #include "storage/LegacyAria2ControlReader.hpp"
 #include "segment/ByteRangeSet.hpp"
+#include "util/AsyncFile.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <optional>
 #include <span>
-#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace aria2_next::storage
@@ -234,32 +234,12 @@ namespace aria2_next::storage
         return result;
     }
 
-    auto loadLegacyAria2ControlFile(const std::filesystem::path& control_file_path)
-        -> std::optional<LegacyAria2Progress>
+    auto asyncLoadLegacyAria2ControlFile(core::BlockingPool& pool, std::filesystem::path path)
+        -> boost::cobalt::promise<std::optional<LegacyAria2Progress>>
     {
-        std::error_code ec;
-        if (!std::filesystem::is_regular_file(control_file_path, ec) || ec)
-        {
-            return std::nullopt;
-        }
-        std::ifstream input(control_file_path, std::ios::binary | std::ios::ate);
-        if (!input)
-        {
-            return std::nullopt;
-        }
-        const auto file_size = static_cast<std::size_t>(input.tellg());
-        input.seekg(0, std::ios::beg);
-        std::vector<std::byte> raw(file_size);
-        if (file_size > 0U)
-        {
-            input.read(reinterpret_cast<char*>(
-                           raw.data()), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-                       static_cast<std::streamsize>(file_size));
-            if (!input)
-            {
-                return std::nullopt;
-            }
-        }
-        return parseLegacyAria2ControlBytes(raw);
+        auto raw = co_await util::asyncReadFile(pool, std::move(path));
+        if (!raw)
+            co_return std::nullopt;
+        co_return parseLegacyAria2ControlBytes(*raw);
     }
 } // namespace aria2_next::storage

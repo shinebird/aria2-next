@@ -1,14 +1,10 @@
 #include "protocol/http/HttpAuth.hpp"
-#include "util/StringUtil.hpp"
+#include "util/Netrc.hpp"
 
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace aria2_next::protocol::http
 {
@@ -51,93 +47,13 @@ namespace aria2_next::protocol::http
         return "Basic " + encodeBase64(raw);
     }
 
-    auto lookupNetrcCredentials(std::string_view netrc_path, std::string_view host)
+    auto lookupNetrcCredentials(const util::NetrcStore& netrc, std::string_view host)
         -> std::optional<Credentials>
     {
-        if (netrc_path.empty() || host.empty())
+        if (const auto found = netrc.lookup(host))
         {
-            return std::nullopt;
+            return Credentials{found->username_, found->password_};
         }
-        const std::u8string_view u8(
-            reinterpret_cast<const char8_t*>(netrc_path.data()),
-            netrc_path.size()); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-        std::ifstream in{std::filesystem::path(u8)};
-        if (!in)
-        {
-            return std::nullopt;
-        }
-
-        std::vector<std::string> tokens;
-        std::string line;
-        while (std::getline(in, line))
-        {
-            if (const auto hash = line.find('#'); hash != std::string::npos)
-            {
-                line.resize(hash);
-            }
-            std::istringstream iss(line);
-            std::string tok;
-            while (iss >> tok)
-            {
-                tokens.push_back(std::move(tok));
-            }
-        }
-
-        std::optional<Credentials> default_creds;
-        bool in_target = false;
-        bool in_default = false;
-        Credentials current;
-
-        auto flushCurrent = [&]() -> std::optional<Credentials>
-        {
-            if (in_target && !current.username_.empty())
-            {
-                return current;
-            }
-            if (in_default && !current.username_.empty() && !default_creds)
-            {
-                default_creds = current;
-            }
-            return std::nullopt;
-        };
-
-        for (std::size_t i = 0U; i < tokens.size(); ++i)
-        {
-            const auto& tok = tokens[i];
-            if (tok == "machine" && i + 1U < tokens.size())
-            {
-                if (auto found = flushCurrent())
-                {
-                    return found;
-                }
-                current = {};
-                in_target = util::iequalsAscii(tokens[++i], host);
-                in_default = false;
-            }
-            else if (tok == "default")
-            {
-                if (auto found = flushCurrent())
-                {
-                    return found;
-                }
-                current = {};
-                in_target = false;
-                in_default = true;
-            }
-            else if (tok == "login" && i + 1U < tokens.size())
-            {
-                current.username_ = tokens[++i];
-            }
-            else if (tok == "password" && i + 1U < tokens.size())
-            {
-                current.password_ = tokens[++i];
-            }
-        }
-
-        if (auto found = flushCurrent())
-        {
-            return found;
-        }
-        return default_creds;
+        return std::nullopt;
     }
 } // namespace aria2_next::protocol::http

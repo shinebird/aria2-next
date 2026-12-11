@@ -1,4 +1,4 @@
-#include "core/HttpDownloadTask.hpp"
+#include "core/StreamDownloadTask.hpp"
 #include "checksum/DigestEngine.hpp"
 #include "core/BlockingPool.hpp"
 #include "core/ExitCode.hpp"
@@ -8,8 +8,11 @@
 #include "net/ProxyTunnel.hpp"
 #include "net/TlsContextFactory.hpp"
 #include "option/PrefId.hpp"
+#include "protocol/ftp/FtpClient.hpp"
+#include "protocol/ftp/FtpReply.hpp"
 #include "protocol/http/CookieStore.hpp"
 #include "protocol/http/HttpClient.hpp"
+#include "protocol/sftp/SftpClient.hpp"
 #include "segment/ByteRangeSet.hpp"
 #include "segment/RangeSourceFacade.hpp"
 #include "segment/SegmentScheduler.hpp"
@@ -22,9 +25,9 @@
 #include "util/Compiler.hpp"
 #include "util/Log.hpp"
 #include "util/StringUtil.hpp"
+#include "util/TimeParse.hpp"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -36,11 +39,11 @@
 #include <optional>
 #include <random>
 #include <span>
-#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <boost/asio/steady_timer.hpp>
@@ -48,6 +51,7 @@
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/this_thread.hpp>
+#include <boost/url/parse.hpp>
 
 #include <proxy/proxy.h>
 
@@ -55,6 +59,64 @@ namespace aria2_next::core
 {
     namespace
     {
+        enum class UriProtocol : std::uint8_t
+        {
+            http = 0,
+            https = 1,
+            ftp = 2,
+            ftps = 3,
+            sftp = 4,
+        };
+
+        auto detectUriProtocol(std::string_view uri) -> UriProtocol
+        {
+            const auto parsed = boost::urls::parse_uri(uri);
+            if (!parsed)
+            {
+                throw std::invalid_argument(std::format("Invalid URI: '{}'", uri));
+            }
+            const auto scheme = util::toLowerAscii(parsed->scheme());
+            if (scheme == "http")
+            {
+                return UriProtocol::http;
+            }
+            if (scheme == "https")
+            {
+                return UriProtocol::https;
+            }
+            if (scheme == "ftp")
+            {
+                return UriProtocol::ftp;
+            }
+            if (scheme == "ftps" || scheme == "ftpes")
+            {
+                return UriProtocol::ftps;
+            }
+            if (scheme == "sftp")
+            {
+                return UriProtocol::sftp;
+            }
+            throw std::invalid_argument(std::format("Unsupported URI scheme: '{}'", scheme));
+        }
+
+        auto protocolName(UriProtocol proto) noexcept -> std::string_view
+        {
+            switch (proto)
+            {
+            case UriProtocol::http:
+                return "http";
+            case UriProtocol::https:
+                return "https";
+            case UriProtocol::ftp:
+                return "ftp";
+            case UriProtocol::ftps:
+                return "ftps";
+            case UriProtocol::sftp:
+                return "sftp";
+            }
+            return "http";
+        }
+
         auto toFsPath(std::string_view utf8_path) -> std::filesystem::path
         {
             const std::u8string_view u8(
@@ -143,9 +205,8 @@ namespace aria2_next::core
 
             for (std::uint32_t idx = 1U; idx <= 9999U; ++idx)
             {
-                auto candidate = target;
                 const std::string suffixed = fromFsPath(target) + "." + std::to_string(idx);
-                candidate = toFsPath(suffixed);
+                auto candidate = toFsPath(suffixed);
                 if (!std::filesystem::exists(candidate))
                 {
                     return candidate;
@@ -154,16 +215,32 @@ namespace aria2_next::core
             throw std::runtime_error("Auto file renaming exceeded 9999 attempts");
         }
 
-        // Checksum verification uses DigestEngine::asyncVerifyFile directly.
+        struct UnifiedProbeResult
+        {
+                UriProtocol protocol_ = UriProtocol::http;
+                std::string final_uri_;
+                std::optional<std::uint64_t> total_length_;
+                bool accept_ranges_ = false;
+                bool is_compressed_transfer_ = false;
+                std::string etag_;
+                std::string last_modified_;
+                std::optional<std::chrono::system_clock::time_point> remote_mtime_;
+                std::string suggested_filename_;
+                ExitCode error_exit_code_ = ExitCode::finished;
+                std::string error_message_;
+        };
 
-        class HttpRangeSourceImpl
+        class MultiProtocolRangeSource
         {
             public:
-                HttpRangeSourceImpl(protocol::http::HttpClient& client,
-                                    std::vector<std::string> uris, std::size_t initial_uri_idx,
-                                    std::string if_range)
-                    : client_(&client), uris_(std::move(uris)), uri_idx_(initial_uri_idx),
-                      if_range_(std::move(if_range))
+                MultiProtocolRangeSource(protocol::http::HttpClient& http_client,
+                                         protocol::ftp::FtpClient& ftp_client,
+                                         protocol::sftp::SftpClient& sftp_client,
+                                         std::vector<std::string> uris, std::size_t initial_uri_idx,
+                                         std::string if_range, bool ftp_via_http_get)
+                    : http_client_(&http_client), ftp_client_(&ftp_client),
+                      sftp_client_(&sftp_client), uris_(std::move(uris)), uri_idx_(initial_uri_idx),
+                      if_range_(std::move(if_range)), ftp_via_http_get_(ftp_via_http_get)
                 {
                 }
 
@@ -172,42 +249,109 @@ namespace aria2_next::core
                 {
                     const auto& uri = uris_[uri_idx_ % uris_.size()];
                     ++uri_idx_;
-                    stream_ =
-                        co_await client_->asyncOpenRange(uri, start, end_inclusive, if_range_);
-                    co_return stream_.isPartialContent();
+                    const UriProtocol proto = detectUriProtocol(uri);
+
+                    if (proto == UriProtocol::http || proto == UriProtocol::https ||
+                        (proto == UriProtocol::ftp && ftp_via_http_get_))
+                    {
+                        active_bucket_ = (proto == UriProtocol::ftp) ? ProtocolBucket::ftp
+                                                                     : ProtocolBucket::http;
+                        auto stream = co_await http_client_->asyncOpenRange(
+                            uri, start, end_inclusive,
+                            (proto == UriProtocol::http || proto == UriProtocol::https)
+                                ? if_range_
+                                : std::string_view{});
+                        const bool partial = stream.isPartialContent();
+                        active_stream_.emplace<protocol::http::HttpRangeStream>(std::move(stream));
+                        co_return partial;
+                    }
+
+                    if (proto == UriProtocol::ftp || proto == UriProtocol::ftps)
+                    {
+                        active_bucket_ = ProtocolBucket::ftp;
+                        auto stream =
+                            co_await ftp_client_->asyncOpenRange(uri, start, end_inclusive);
+                        const bool partial = stream.isPartialContent();
+                        active_stream_.emplace<protocol::ftp::FtpRangeStream>(std::move(stream));
+                        co_return partial || (start == 0U);
+                    }
+
+                    active_bucket_ = ProtocolBucket::ftp;
+                    auto stream = co_await sftp_client_->asyncOpenRange(uri, start, end_inclusive);
+                    active_stream_.emplace<protocol::sftp::SftpRangeStream>(std::move(stream));
+                    co_return true;
                 }
 
                 auto readChunk(std::span<std::byte> out) -> boost::cobalt::promise<std::size_t>
                 {
-                    co_return co_await stream_.asyncReadChunk(out);
+                    if (auto* hs = std::get_if<protocol::http::HttpRangeStream>(&active_stream_))
+                    {
+                        co_return co_await hs->asyncReadChunk(out);
+                    }
+                    if (auto* fs = std::get_if<protocol::ftp::FtpRangeStream>(&active_stream_))
+                    {
+                        co_return co_await fs->asyncReadChunk(out);
+                    }
+                    if (auto* ss = std::get_if<protocol::sftp::SftpRangeStream>(&active_stream_))
+                    {
+                        co_return co_await ss->asyncReadChunk(out);
+                    }
+                    co_return 0U;
                 }
 
-                auto close() noexcept -> void { stream_.close(); }
+                auto close() noexcept -> void
+                {
+                    if (auto* hs = std::get_if<protocol::http::HttpRangeStream>(&active_stream_))
+                    {
+                        hs->close();
+                    }
+                    else if (auto* fs = std::get_if<protocol::ftp::FtpRangeStream>(&active_stream_))
+                    {
+                        fs->close();
+                    }
+                    else if (auto* ss =
+                                 std::get_if<protocol::sftp::SftpRangeStream>(&active_stream_))
+                    {
+                        ss->close();
+                    }
+                    active_stream_.emplace<std::monostate>();
+                }
+
+                [[nodiscard]] auto protocolBucket() const noexcept -> ProtocolBucket
+                {
+                    return active_bucket_;
+                }
 
             private:
-                protocol::http::HttpClient* client_ = nullptr;
+                protocol::http::HttpClient* http_client_ = nullptr;
+                protocol::ftp::FtpClient* ftp_client_ = nullptr;
+                protocol::sftp::SftpClient* sftp_client_ = nullptr;
                 std::vector<std::string> uris_;
                 std::size_t uri_idx_ = 0U;
                 std::string if_range_;
-                protocol::http::HttpRangeStream stream_;
+                bool ftp_via_http_get_ = false;
+                ProtocolBucket active_bucket_ = ProtocolBucket::http;
+                std::variant<std::monostate, protocol::http::HttpRangeStream,
+                             protocol::ftp::FtpRangeStream, protocol::sftp::SftpRangeStream>
+                    active_stream_;
         };
     } // namespace
 
-    HttpDownloadTask::HttpDownloadTask(std::vector<std::string> uris,
-                                       const option::OptionStore& options,
-                                       BlockingPool& blocking_pool,
-                                       storage::ResumeDatabase& resume_db,
-                                       RateLimiter& rate_limiter, std::atomic<bool>& stop_flag)
+    StreamDownloadTask::StreamDownloadTask(std::vector<std::string> uris,
+                                           const option::OptionStore& options,
+                                           BlockingPool& blocking_pool,
+                                           storage::ResumeDatabase& resume_db,
+                                           RateLimiter& rate_limiter, std::atomic<bool>& stop_flag)
         : uris_(std::move(uris)), options_(&options), blocking_pool_(&blocking_pool),
           resume_db_(&resume_db), rate_limiter_(&rate_limiter), stop_flag_(&stop_flag)
     {
     }
 
-    auto HttpDownloadTask::asyncRun() -> boost::cobalt::promise<HttpDownloadResult>
+    auto StreamDownloadTask::asyncRun() -> boost::cobalt::promise<StreamDownloadResult>
     {
         using option::PrefId;
 
-        HttpDownloadResult result;
+        StreamDownloadResult result;
         if (uris_.empty())
         {
             result.exit_code_ = ExitCode::option_error;
@@ -217,7 +361,7 @@ namespace aria2_next::core
 
         const auto& opts = *options_;
 
-        // 1. Configure DNS, TLS, Cookies, and HTTP client.
+        // 1. Configure shared DNS, TLS context, Cookies, and protocol clients.
         net::DnsConfig dns_cfg;
         dns_cfg.async_dns_ = opts.getBool(PrefId::async_dns);
         dns_cfg.disable_ipv6_ = opts.getBool(PrefId::disable_ipv6);
@@ -235,8 +379,48 @@ namespace aria2_next::core
         protocol::http::CookieStore cookie_store;
         if (const auto load_cookies = opts.getView(PrefId::load_cookies); !load_cookies.empty())
         {
-            cookie_store.loadFromFile(load_cookies);
+            co_await cookie_store.asyncLoadFromFile(*blocking_pool_, std::string(load_cookies));
         }
+
+        const std::size_t tls_split_size = static_cast<std::size_t>(
+            std::max<std::int64_t>(0, opts.getInt64(PrefId::tls_split_client_hello)));
+        const net::TlsSplitMode tls_split_mode =
+            util::iequalsAscii(opts.getView(PrefId::tls_split_mode), "tcp")
+                ? net::TlsSplitMode::tcp
+                : net::TlsSplitMode::record;
+        const std::string no_proxy = std::string(opts.getView(PrefId::no_proxy));
+
+        const auto all_proxy_str = opts.getView(PrefId::all_proxy);
+        const auto all_proxy_user = opts.getView(PrefId::all_proxy_user);
+        const auto all_proxy_pass = opts.getView(PrefId::all_proxy_passwd);
+
+        auto resolveProxy = [&](PrefId url_pref, PrefId user_pref,
+                                PrefId pass_pref) -> net::ProxyConfig
+        {
+            if (const auto p = opts.getView(url_pref); !p.empty())
+            {
+                return net::parseProxyUrl(p, opts.getView(user_pref), opts.getView(pass_pref));
+            }
+            if (!all_proxy_str.empty())
+            {
+                return net::parseProxyUrl(all_proxy_str, all_proxy_user, all_proxy_pass);
+            }
+            return {};
+        };
+
+        const net::ProxyConfig http_proxy =
+            resolveProxy(PrefId::http_proxy, PrefId::http_proxy_user, PrefId::http_proxy_passwd);
+        const net::ProxyConfig https_proxy =
+            resolveProxy(PrefId::https_proxy, PrefId::https_proxy_user, PrefId::https_proxy_passwd);
+        const net::ProxyConfig ftp_proxy =
+            resolveProxy(PrefId::ftp_proxy, PrefId::ftp_proxy_user, PrefId::ftp_proxy_passwd);
+
+        const auto ftp_security =
+            protocol::ftp::parseFtpSecurityMode(opts.getView(PrefId::ftp_security));
+        const bool ftp_via_http_get =
+            (ftp_security == protocol::ftp::FtpSecurityMode::none &&
+             ftp_proxy.kind_ == net::ProxyKind::http &&
+             util::iequalsAscii(opts.getView(PrefId::proxy_method), "get"));
 
         protocol::http::HttpClientConfig http_cfg;
         if (const auto ua = opts.getView(PrefId::user_agent); !ua.empty())
@@ -247,72 +431,113 @@ namespace aria2_next::core
         http_cfg.custom_headers_ = parseCustomHeaders(opts.getView(PrefId::header));
         http_cfg.http_user_ = std::string(opts.getView(PrefId::http_user));
         http_cfg.http_passwd_ = std::string(opts.getView(PrefId::http_passwd));
-        http_cfg.netrc_path_ = std::string(opts.getView(PrefId::netrc_path));
-        http_cfg.no_netrc_ = opts.getBool(PrefId::no_netrc);
+        if (!opts.getBool(PrefId::no_netrc) && !opts.getView(PrefId::netrc_path).empty())
+            http_cfg.netrc_ = co_await util::asyncLoadNetrc(
+                *blocking_pool_, toFsPath(opts.getView(PrefId::netrc_path)));
         http_cfg.accept_gzip_ = opts.getBool(PrefId::http_accept_gzip);
         http_cfg.check_certificate_ = tls_opts.check_certificate_;
-        http_cfg.tls_split_size_ = static_cast<std::size_t>(
-            std::max<std::int64_t>(0, opts.getInt64(PrefId::tls_split_client_hello)));
-        http_cfg.tls_split_mode_ = util::iequalsAscii(opts.getView(PrefId::tls_split_mode), "tcp")
-                                       ? net::TlsSplitMode::tcp
-                                       : net::TlsSplitMode::record;
-        http_cfg.no_proxy_ = std::string(opts.getView(PrefId::no_proxy));
+        http_cfg.tls_split_size_ = tls_split_size;
+        http_cfg.tls_split_mode_ = tls_split_mode;
+        http_cfg.http_proxy_ = ftp_via_http_get ? ftp_proxy : http_proxy;
+        http_cfg.https_proxy_ = https_proxy;
+        http_cfg.no_proxy_ = no_proxy;
 
-        const auto all_proxy_str = opts.getView(PrefId::all_proxy);
-        const auto all_proxy_user = opts.getView(PrefId::all_proxy_user);
-        const auto all_proxy_pass = opts.getView(PrefId::all_proxy_passwd);
-        const auto http_proxy_str = opts.getView(PrefId::http_proxy);
-        const auto https_proxy_str = opts.getView(PrefId::https_proxy);
+        protocol::ftp::FtpClientConfig ftp_cfg;
+        ftp_cfg.ftp_user_ = std::string(opts.getView(PrefId::ftp_user));
+        ftp_cfg.ftp_passwd_ = std::string(opts.getView(PrefId::ftp_passwd));
+        ftp_cfg.netrc_ = http_cfg.netrc_;
+        ftp_cfg.pasv_ = opts.getBool(PrefId::ftp_pasv);
+        ftp_cfg.reuse_connection_ = opts.getBool(PrefId::ftp_reuse_connection);
+        ftp_cfg.transfer_type_ = util::iequalsAscii(opts.getView(PrefId::ftp_type), "ascii")
+                                     ? protocol::ftp::FtpTransferType::ascii
+                                     : protocol::ftp::FtpTransferType::binary;
+        ftp_cfg.default_security_ = ftp_security;
+        ftp_cfg.check_certificate_ = tls_opts.check_certificate_;
+        ftp_cfg.tls_split_size_ = tls_split_size;
+        ftp_cfg.tls_split_mode_ = tls_split_mode;
+        ftp_cfg.proxy_ = ftp_proxy;
+        ftp_cfg.no_proxy_ = no_proxy;
 
-        if (!http_proxy_str.empty())
-        {
-            http_cfg.http_proxy_ =
-                net::parseProxyUrl(http_proxy_str, opts.getView(PrefId::http_proxy_user),
-                                   opts.getView(PrefId::http_proxy_passwd));
-        }
-        else if (!all_proxy_str.empty())
-        {
-            http_cfg.http_proxy_ =
-                net::parseProxyUrl(all_proxy_str, all_proxy_user, all_proxy_pass);
-        }
-
-        if (!https_proxy_str.empty())
-        {
-            http_cfg.https_proxy_ =
-                net::parseProxyUrl(https_proxy_str, opts.getView(PrefId::https_proxy_user),
-                                   opts.getView(PrefId::https_proxy_passwd));
-        }
-        else if (!all_proxy_str.empty())
-        {
-            http_cfg.https_proxy_ =
-                net::parseProxyUrl(all_proxy_str, all_proxy_user, all_proxy_pass);
-        }
+        protocol::sftp::SftpClientConfig sftp_cfg;
+        sftp_cfg.user_ = std::string(opts.getView(PrefId::ftp_user));
+        sftp_cfg.password_ = std::string(opts.getView(PrefId::ftp_passwd));
+        sftp_cfg.netrc_ = http_cfg.netrc_;
+        sftp_cfg.public_key_path_ = std::string(opts.getView(PrefId::certificate));
+        sftp_cfg.private_key_path_ = std::string(opts.getView(PrefId::private_key));
+        sftp_cfg.expected_host_key_md_ = std::string(opts.getView(PrefId::ssh_host_key_md));
+        sftp_cfg.proxy_ = ftp_proxy;
+        sftp_cfg.no_proxy_ = no_proxy;
 
         protocol::http::HttpClient http_client(dns_resolver, ssl_ctx, cookie_store, http_cfg);
+        protocol::ftp::FtpClient ftp_client(dns_resolver, ssl_ctx, ftp_cfg);
+        protocol::sftp::SftpClient sftp_client(dns_resolver, sftp_cfg);
 
-        // 2. Probe primary URI.
-        const auto probe = co_await http_client.asyncProbe(uris_.front());
-        if (probe.status_code_ == 404U)
+        // 2. Probe primary URI according to its protocol.
+        UnifiedProbeResult probe;
+        probe.protocol_ = detectUriProtocol(uris_.front());
+        probe.final_uri_ = uris_.front();
+
+        if (probe.protocol_ == UriProtocol::http || probe.protocol_ == UriProtocol::https ||
+            (probe.protocol_ == UriProtocol::ftp && ftp_via_http_get))
         {
-            result.exit_code_ = ExitCode::resource_not_found;
-            result.error_message_ = "HTTP 404 Not Found";
-            co_return result;
+            const auto hp = co_await http_client.asyncProbe(uris_.front());
+            if (hp.status_code_ == 404U)
+            {
+                result.exit_code_ = ExitCode::resource_not_found;
+                result.error_message_ = "HTTP 404 Not Found";
+                co_return result;
+            }
+            if (hp.status_code_ >= 400U)
+            {
+                result.exit_code_ = ExitCode::http_protocol_error;
+                result.error_message_ = [&]() NO_INLINE
+                { return std::format("HTTP status {}", hp.status_code_); }();
+                co_return result;
+            }
+            probe.final_uri_ = hp.final_uri_;
+            probe.total_length_ = hp.total_length_;
+            probe.accept_ranges_ = hp.accept_ranges_;
+            probe.etag_ = hp.etag_;
+            probe.last_modified_ = hp.last_modified_;
+            probe.remote_mtime_ = util::parseHttpDate(hp.last_modified_);
+            probe.suggested_filename_ = hp.suggested_filename_;
+            const auto lower_ce = util::toLowerAscii(util::trim(hp.content_encoding_));
+            probe.is_compressed_transfer_ = (lower_ce == "gzip" || lower_ce == "deflate");
         }
-        if (probe.status_code_ >= 400U)
+        else if (probe.protocol_ == UriProtocol::ftp || probe.protocol_ == UriProtocol::ftps)
         {
-            result.exit_code_ = ExitCode::http_protocol_error;
-            result.error_message_ = [&]() NO_INLINE
-            { return std::format("HTTP status {}", probe.status_code_); }();
-            co_return result;
+            const auto fp = co_await ftp_client.asyncProbe(uris_.front());
+            if (fp.is_ftps_)
+            {
+                probe.protocol_ = UriProtocol::ftps;
+            }
+            probe.total_length_ = fp.total_length_;
+            probe.accept_ranges_ = fp.accept_ranges_;
+            probe.remote_mtime_ = fp.remote_mtime_;
+            probe.suggested_filename_ = fp.suggested_filename_;
+        }
+        else
+        {
+            const auto sp = co_await sftp_client.asyncProbe(uris_.front());
+            probe.total_length_ = sp.total_length_;
+            probe.accept_ranges_ = sp.accept_ranges_;
+            probe.remote_mtime_ = sp.remote_mtime_;
+            probe.suggested_filename_ = sp.suggested_filename_;
         }
 
         std::vector<std::string> effective_uris = uris_;
         effective_uris.front() = probe.final_uri_;
 
-        // 3. Check resume DB / legacy .aria2 migration.
+        // 3. Check ResumeDatabase or read-only legacy .aria2 migration.
         const bool continue_opt = opts.getBool(PrefId::continue_download);
-        std::filesystem::path candidate_path =
-            resolveOutputPath(opts, probe.suggested_filename_, /*will_resume=*/true);
+        std::filesystem::path candidate_path;
+        bool candidate_exists = false;
+        co_await blocking_pool_->asyncRun(
+            [&]
+            {
+                candidate_path = resolveOutputPath(opts, probe.suggested_filename_, true);
+                candidate_exists = std::filesystem::exists(candidate_path);
+            });
         const std::string normalized_primary = fromFsPath(candidate_path.lexically_normal());
 
         segment::ByteRangeSet completed_ranges;
@@ -321,14 +546,12 @@ namespace aria2_next::core
         {
             gid = generateGid();
         }
-        std::string saved_etag = probe.etag_;
         bool resumed = false;
 
         if (const auto existing = co_await resume_db_->asyncFindByPrimaryPath(normalized_primary))
         {
             if (probe.total_length_.has_value() &&
-                existing->total_length_ == *probe.total_length_ &&
-                std::filesystem::exists(candidate_path))
+                existing->total_length_ == *probe.total_length_ && candidate_exists)
             {
                 const bool etag_ok = probe.etag_.empty() || existing->sources_.empty() ||
                                      existing->sources_.front().etag_.empty() ||
@@ -344,37 +567,33 @@ namespace aria2_next::core
                 }
             }
         }
-        else if (continue_opt && std::filesystem::exists(candidate_path))
+        else if (continue_opt && candidate_exists)
         {
-            // Read-only import of legacy .aria2 control file (never write new .aria2 files).
             const auto legacy_path = toFsPath(fromFsPath(candidate_path) + ".aria2");
-            if (std::filesystem::exists(legacy_path))
+            if (const auto legacy =
+                    co_await storage::asyncLoadLegacyAria2ControlFile(*blocking_pool_, legacy_path);
+                legacy.has_value() && probe.total_length_.has_value() &&
+                legacy->total_length_ == *probe.total_length_)
             {
-                if (const auto legacy = storage::loadLegacyAria2ControlFile(legacy_path);
-                    legacy.has_value() && probe.total_length_.has_value() &&
-                    legacy->total_length_ == *probe.total_length_)
-                {
-                    completed_ranges = legacy->completed_ranges_;
-                    resumed = true;
-                    A2_LOG_NOTICE("Imported legacy .aria2 control file for {} ({}/{} bytes)",
-                                  normalized_primary, completed_ranges.completedBytes(),
-                                  *probe.total_length_);
-                }
+                completed_ranges = legacy->completed_ranges_;
+                resumed = true;
+                A2_LOG_NOTICE("Imported legacy .aria2 control file for {} ({}/{} bytes)",
+                              normalized_primary, completed_ranges.completedBytes(),
+                              *probe.total_length_);
             }
         }
 
-        const std::filesystem::path final_path =
-            resumed ? candidate_path
-                    : resolveOutputPath(opts, probe.suggested_filename_, /*will_resume=*/false);
+        auto final_path = candidate_path;
+        if (!resumed)
+            co_await blocking_pool_->asyncRun(
+                [&] { final_path = resolveOutputPath(opts, probe.suggested_filename_, false); });
         const std::string final_path_str = fromFsPath(final_path.lexically_normal());
         result.output_path_ = final_path_str;
 
         // 4. Open DiskAdaptor + WriteDiskCache.
-        const auto lower_ce = util::toLowerAscii(util::trim(probe.content_encoding_));
-        const bool is_compressed_transfer = (lower_ce == "gzip" || lower_ce == "deflate");
         auto disk_adaptor = storage::SingleFileDiskAdaptor::makeProxy(final_path, *blocking_pool_);
         const std::uint64_t initial_len =
-            is_compressed_transfer ? 0U : probe.total_length_.value_or(0U);
+            probe.is_compressed_transfer_ ? 0U : probe.total_length_.value_or(0U);
         co_await disk_adaptor->openOrCreate(initial_len, !resumed);
         if (initial_len > 0U && !resumed)
         {
@@ -408,7 +627,7 @@ namespace aria2_next::core
             storage::ResumeRecord rec;
             rec.task_id_ = persisted_task_id;
             rec.gid_ = gid;
-            rec.protocol_ = "http";
+            rec.protocol_ = std::string(protocolName(probe.protocol_));
             rec.state_ = state;
             rec.base_dir_ = fromFsPath(final_path.parent_path());
             rec.primary_path_ = final_path_str;
@@ -426,7 +645,7 @@ namespace aria2_next::core
 
         // 5. Execute download (multi-segment if length known & Range supported, else single
         // stream).
-        if (!is_compressed_transfer && probe.total_length_.has_value() &&
+        if (!probe.is_compressed_transfer_ && probe.total_length_.has_value() &&
             *probe.total_length_ > 0U && probe.accept_ranges_)
         {
             const std::uint64_t total_len = *probe.total_length_;
@@ -436,7 +655,6 @@ namespace aria2_next::core
                 std::max<std::int64_t>(1024, opts.getInt64(PrefId::min_split_size)));
             segment::SegmentScheduler scheduler(total_len, min_split, completed_ranges);
 
-            // Persist initial task record in resume.db.
             persisted_task_id = co_await resume_db_->asyncUpsertTask(buildResumeRecord(
                 storage::PersistedTaskState::active, completed_ranges, total_len));
 
@@ -462,7 +680,6 @@ namespace aria2_next::core
                 std::max<std::int64_t>(0, opts.getInt64(PrefId::retry_wait)));
             worker_ctx.options_.lowest_speed_limit_ = static_cast<std::uint64_t>(
                 std::max<std::int64_t>(0, opts.getInt64(PrefId::lowest_speed_limit)));
-            worker_ctx.options_.protocol_bucket_ = ProtocolBucket::http;
 
             std::atomic<bool> workers_done{false};
             const auto auto_save_sec =
@@ -500,8 +717,9 @@ namespace aria2_next::core
             tasks.reserve(worker_count);
             for (std::size_t i = 0U; i < worker_count; ++i)
             {
-                auto source = pro::make_proxy<segment::RangeSourceFacade, HttpRangeSourceImpl>(
-                    http_client, effective_uris, i, saved_etag);
+                auto source = pro::make_proxy<segment::RangeSourceFacade, MultiProtocolRangeSource>(
+                    http_client, ftp_client, sftp_client, effective_uris, i, probe.etag_,
+                    ftp_via_http_get);
                 tasks.push_back(segment::runSegmentWorker(std::move(source), worker_ctx));
             }
 
@@ -525,7 +743,6 @@ namespace aria2_next::core
                     result.exit_code_ = ExitCode::in_progress;
                     co_return result;
                 }
-                // Propagate first worker error.
                 for (const auto& outcome : outcomes)
                 {
                     if (outcome.has_error())
@@ -541,29 +758,35 @@ namespace aria2_next::core
                         }
                     }
                 }
-                result.exit_code_ = ExitCode::network_problem;
+                result.exit_code_ =
+                    (probe.protocol_ == UriProtocol::ftp || probe.protocol_ == UriProtocol::ftps)
+                        ? ExitCode::ftp_protocol_error
+                        : ExitCode::network_problem;
                 co_return result;
             }
         }
         else
         {
-            // Single-stream fallback (unknown length or server does not support Range).
-            auto stream =
-                co_await http_client.asyncOpenRange(effective_uris.front(), 0U, std::nullopt, {});
+            // Single-stream fallback (unknown length, gzipped transfer, or server without Range).
+            auto source = pro::make_proxy<segment::RangeSourceFacade, MultiProtocolRangeSource>(
+                http_client, ftp_client, sftp_client, effective_uris, 0U, std::string{},
+                ftp_via_http_get);
+            (void)co_await source->openRange(0U, std::nullopt);
+
             std::vector<std::byte> buf(65536U);
             std::uint64_t offset = 0U;
             while (!stop_flag_->load(std::memory_order_relaxed))
             {
-                const std::size_t got = co_await stream.asyncReadChunk(buf);
+                const std::size_t got = co_await source->readChunk(buf);
                 if (got == 0U)
                 {
                     break;
                 }
-                co_await rate_limiter_->acquireDownload(ProtocolBucket::http, task_bucket, got);
+                co_await rate_limiter_->acquireDownload(source->protocolBucket(), task_bucket, got);
                 co_await disk_cache.write(offset, std::span<const std::byte>(buf.data(), got));
                 offset += got;
             }
-            stream.close();
+            source->close();
             co_await disk_cache.flush();
             co_await disk_adaptor->flushAndClose();
 
@@ -577,7 +800,14 @@ namespace aria2_next::core
             }
         }
 
-        // 6. Verify --checksum if configured.
+        // 6. Apply --remote-time if enabled and timestamp was provided by server.
+        if (opts.getBool(PrefId::remote_time) && probe.remote_mtime_.has_value())
+        {
+            co_await blocking_pool_->asyncRun(
+                [&] { disk_adaptor->applyRemoteTime(*probe.remote_mtime_); });
+        }
+
+        // 7. Verify --checksum if configured.
         if (const auto checksum_spec = opts.getView(PrefId::checksum); !checksum_spec.empty())
         {
             const bool matched = co_await checksum::DigestEngine::asyncVerifyFile(
@@ -591,18 +821,19 @@ namespace aria2_next::core
             }
         }
 
-        // 7. Cleanup resume DB entry and save cookies if requested.
+        // 8. Cleanup resume DB entry and save cookies if requested.
         if (persisted_task_id > 0LL)
         {
             co_await resume_db_->asyncDeleteTask(persisted_task_id);
         }
         if (const auto save_cookies = opts.getView(PrefId::save_cookies); !save_cookies.empty())
         {
-            cookie_store.saveToNetscapeFile(save_cookies);
+            co_await cookie_store.asyncSaveToNetscapeFile(*blocking_pool_,
+                                                          std::string(save_cookies));
         }
 
-        A2_LOG_NOTICE("Download complete: '{}' ({} bytes)", final_path_str,
-                      result.downloaded_bytes_);
+        A2_LOG_NOTICE("Download complete [{}]: '{}' ({} bytes)", protocolName(probe.protocol_),
+                      final_path_str, result.downloaded_bytes_);
         result.exit_code_ = ExitCode::finished;
         co_return result;
     }

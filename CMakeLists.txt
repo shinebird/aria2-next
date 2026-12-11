@@ -26,6 +26,7 @@ find_package(OpenSSL CONFIG REQUIRED)
 find_package(c-ares CONFIG REQUIRED)
 find_package(ZLIB CONFIG REQUIRED)
 find_package(SQLite3 REQUIRED)
+find_package(libssh2 CONFIG REQUIRED)
 find_package(ICU QUIET COMPONENTS uc i18n data)
 
 if(TARGET c-ares::cares_static)
@@ -44,6 +45,9 @@ add_library(
     aria2next_core STATIC
     src/util/StringUtil.cpp
     src/util/Log.cpp
+    src/util/AsyncFile.cpp
+    src/util/Netrc.cpp
+    src/util/TimeParse.cpp
     src/option/OptionTable.cpp
     src/option/OptionStore.cpp
     src/option/OptionValidator.cpp
@@ -68,9 +72,12 @@ add_library(
     src/protocol/http/ContentDisposition.cpp
     src/protocol/http/GzipDecoder.cpp
     src/protocol/http/HttpClient.cpp
+    src/protocol/ftp/FtpReply.cpp
+    src/protocol/ftp/FtpClient.cpp
+    src/protocol/sftp/SftpClient.cpp
     src/segment/SegmentScheduler.cpp
     src/segment/SegmentWorker.cpp
-    src/core/HttpDownloadTask.cpp
+    src/core/StreamDownloadTask.cpp
     $<$<PLATFORM_ID:Windows>:src/pal/PlatformWin.cpp>
     $<$<NOT:$<PLATFORM_ID:Windows>>:src/pal/PlatformPosix.cpp>
 )
@@ -103,6 +110,7 @@ target_link_libraries(
         msft_proxy4::proxy
         OpenSSL::SSL
         OpenSSL::Crypto
+        libssh2::libssh2
         ${ARIA2_NEXT_CARES_TARGET}
         ${ARIA2_NEXT_ZLIB_TARGET}
         $<$<TARGET_EXISTS:SQLite3::SQLite3>:SQLite3::SQLite3>
@@ -197,4 +205,6 @@ if(BUILD_TESTING)
     aria2_next_add_test(aria2_next_storage_tests tests/StorageAndResumeTest.cpp)
     aria2_next_add_test(aria2_next_net_tests tests/NetAndTlsSplitTest.cpp)
     aria2_next_add_test(aria2_next_http_tests tests/HttpDownloadTest.cpp)
+    aria2_next_add_test(aria2_next_async_io_tests tests/AsyncFileIoTest.cpp)
+    aria2_next_add_test(aria2_next_ftp_sftp_tests tests/FtpAndSftpTest.cpp)
 endif()

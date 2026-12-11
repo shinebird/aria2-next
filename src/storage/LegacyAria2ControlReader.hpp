@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/BlockingPool.hpp"
 #include "segment/ByteRangeSet.hpp"
 
 #include <cstddef>
@@ -28,6 +29,7 @@ namespace aria2_next::storage
     [[nodiscard]] auto parseLegacyAria2ControlBytes(std::span<const std::byte> data)
         -> std::optional<LegacyAria2Progress>;
 
-    [[nodiscard]] auto loadLegacyAria2ControlFile(const std::filesystem::path& control_file_path)
-        -> std::optional<LegacyAria2Progress>;
+    [[nodiscard]] auto asyncLoadLegacyAria2ControlFile(core::BlockingPool& pool,
+                                                       std::filesystem::path path)
+        -> boost::cobalt::promise<std::optional<LegacyAria2Progress>>;
 } // namespace aria2_next::storage

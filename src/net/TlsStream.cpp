@@ -188,13 +188,68 @@ namespace aria2_next::net
 
         using CobaltSslStream = boost::asio::ssl::stream<HandshakeSplitLayer>;
 
+        struct TlsSessionState
+        {
+                SSL* live_control_ssl_ = nullptr;
+                SSL_SESSION* cached_session_ = nullptr;
+
+                ~TlsSessionState()
+                {
+                    if (cached_session_ != nullptr)
+                    {
+                        SSL_SESSION_free(cached_session_);
+                        cached_session_ = nullptr;
+                    }
+                }
+
+                auto refreshFromControl() noexcept -> SSL_SESSION*
+                {
+                    if (live_control_ssl_ != nullptr)
+                    {
+                        SSL_SESSION* latest = SSL_get1_session(live_control_ssl_);
+                        if (latest != nullptr)
+                        {
+                            if (cached_session_ != nullptr)
+                            {
+                                SSL_SESSION_free(cached_session_);
+                            }
+                            cached_session_ = latest;
+                        }
+                    }
+                    return cached_session_;
+                }
+        };
+
         class TlsStreamImpl
         {
             public:
-                explicit TlsStreamImpl(std::unique_ptr<CobaltSslStream> stream) noexcept
-                    : stream_(std::move(stream))
+                TlsStreamImpl(std::unique_ptr<CobaltSslStream> stream,
+                              std::shared_ptr<TlsSessionState> bound_session_state) noexcept
+                    : stream_(std::move(stream)),
+                      bound_session_state_(std::move(bound_session_state))
                 {
+                    if (bound_session_state_ != nullptr && stream_ != nullptr)
+                    {
+                        bound_session_state_->live_control_ssl_ = stream_->native_handle();
+                        bound_session_state_->refreshFromControl();
+                    }
                 }
+
+                ~TlsStreamImpl()
+                {
+                    if (bound_session_state_ != nullptr && stream_ != nullptr &&
+                        bound_session_state_->live_control_ssl_ == stream_->native_handle())
+                    {
+                        bound_session_state_->refreshFromControl();
+                        bound_session_state_->live_control_ssl_ = nullptr;
+                    }
+                }
+
+                TlsStreamImpl(TlsStreamImpl&& other) noexcept = default;
+                auto operator=(TlsStreamImpl&& other) noexcept -> TlsStreamImpl& = default;
+
+                TlsStreamImpl(const TlsStreamImpl&) = delete;
+                auto operator=(const TlsStreamImpl&) -> TlsStreamImpl& = delete;
 
                 auto asyncReadSome(boost::asio::mutable_buffer buffer, IoCompletionHandler handler)
                     -> void
@@ -229,8 +284,19 @@ namespace aria2_next::net
 
             private:
                 std::unique_ptr<CobaltSslStream> stream_;
+                std::shared_ptr<TlsSessionState> bound_session_state_;
         };
     } // namespace
+
+    struct TlsSessionSlot::Impl
+    {
+            std::shared_ptr<TlsSessionState> state_ = std::make_shared<TlsSessionState>();
+    };
+
+    TlsSessionSlot::TlsSessionSlot() : impl_(std::make_shared<Impl>()) {}
+    TlsSessionSlot::~TlsSessionSlot() = default;
+    TlsSessionSlot::TlsSessionSlot(TlsSessionSlot&&) noexcept = default;
+    auto TlsSessionSlot::operator=(TlsSessionSlot&&) noexcept -> TlsSessionSlot& = default;
 
     auto upgradeToTlsStream(CobaltTcpSocket socket, boost::asio::ssl::context& ssl_ctx,
                             TlsHandshakeOptions options) -> boost::cobalt::promise<AnyStream>
@@ -239,6 +305,16 @@ namespace aria2_next::net
             HandshakeSplitLayer(std::move(socket), options.split_client_hello_size_,
                                 options.split_mode_),
             ssl_ctx);
+
+        if (options.reuse_control_session_ && options.session_slot_ != nullptr &&
+            options.session_slot_->impl_ != nullptr)
+        {
+            SSL_SESSION* sess = options.session_slot_->impl_->state_->refreshFromControl();
+            if (sess != nullptr)
+            {
+                SSL_set_session(ssl_stream->native_handle(), sess);
+            }
+        }
 
         if (!options.sni_host_.empty())
         {
@@ -265,6 +341,14 @@ namespace aria2_next::net
                                              boost::cobalt::use_op);
         ssl_stream->next_layer().finishHandshake();
 
-        co_return AnyStream(pro::make_proxy<StreamFacade, TlsStreamImpl>(std::move(ssl_stream)));
+        std::shared_ptr<TlsSessionState> bound_state;
+        if (options.bind_control_session_ && options.session_slot_ != nullptr &&
+            options.session_slot_->impl_ != nullptr)
+        {
+            bound_state = options.session_slot_->impl_->state_;
+        }
+
+        co_return AnyStream(pro::make_proxy<StreamFacade, TlsStreamImpl>(std::move(ssl_stream),
+                                                                         std::move(bound_state)));
     }
 } // namespace aria2_next::net
