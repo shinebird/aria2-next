@@ -5,6 +5,7 @@ import hashlib
 import http.server
 from pathlib import Path
 import os
+import re
 import shutil
 import signal
 import socket
@@ -92,6 +93,17 @@ def exercise(root, base):
     for name in ("first", "second", "third"):
         assert (root / (name + ".bin")).read_bytes() == DATA
 
+    for threads, concurrency in ((None, 6), (0, 6), (0, 1), (1, 6), (2, 6), (4, 6)):
+        label = f"{threads}-{concurrency}"
+        log_path = root / f"threads-{label}.log"
+        jobs = "".join(entry(f"thread-{label}-{i}") for i in range(6))
+        options = [] if threads is None else [f"--io-threads={threads}", "--blocking-threads=0"]
+        cli(*options, f"-j{concurrency}", "-i-", "--log=" + str(log_path),
+            "--log-level=debug", input=jobs.encode())
+        ids = re.findall(r"Download [0-9a-f]+ on I/O thread (\d+)", log_path.read_text())
+        expected = threads or min(concurrency, os.cpu_count() or 1)
+        assert len(ids) == 6 and len(set(ids)) == expected, (label, expected, ids)
+
     cli("--out=mirror.bin", base + "/missing", base + "/mirror")
     assert (root / "mirror.bin").read_bytes() == DATA
     cli("-i-", "--save-session=pending", expected=3,
@@ -104,11 +116,13 @@ def exercise(root, base):
 
     cli("-j1", "-i-", "--stop=1", "--save-session=interrupted", expected=7,
         input=(entry("stall") + entry("waiting")).encode())
+    cli("--io-threads=2", "-j2", "-i-", "--stop=1", expected=7,
+        input=(entry("stall") + entry("stall").replace("out=stall.bin", "out=stall2.bin")).encode())
     saved = (root / "interrupted").read_text()
     assert "/stall" in saved and "/waiting" in saved and saved.count("gid=") == 2
 
-    cli("-i-", "-j1", "--stop=2", "--disk-cache=0", "--auto-save-interval=1",
-        "--save-session=resume.txt", expected=7, input=entry("partial").encode())
+    cli("--blocking-threads=1", "--io-threads=2", "-i-", "-j2", "--stop=2", "--disk-cache=0", "--auto-save-interval=1",
+        "--save-session=resume.txt", expected=7, input=(entry("small") + entry("partial")).encode())
     SLOW.set()
     with contextlib.closing(sqlite3.connect(root / "resume.db")) as db:
         row = db.execute("SELECT downloaded_bytes FROM tasks WHERE primary_path LIKE '%partial.bin'").fetchone()
@@ -131,10 +145,10 @@ def exercise(root, base):
                                    (entry("b") + "  gid=123456789abcdeff\n")).encode())
 
     started = time.monotonic()
-    cli("-i-", "-j2", "--max-overall-download-limit=1M", input=(entry("limit1") + entry("limit2")).encode())
+    cli("--io-threads=2", "-i-", "-j2", "--max-overall-download-limit=1M", input=(entry("limit1") + entry("limit2")).encode())
     assert time.monotonic() - started >= 1.4
 
-    cli("-i-", "-j2", "--allow-overwrite=true", "--auto-file-renaming=false", expected=11,
+    cli("--io-threads=2", "-i-", "-j2", "--allow-overwrite=true", "--auto-file-renaming=false", expected=11,
         input=(f"{base}/one\n  out=same.bin\n  max-download-limit=512K\n"
                f"{base}/two\n  out=same.bin\n  max-download-limit=512K\n").encode())
     assert (root / "same.bin").read_bytes() == DATA

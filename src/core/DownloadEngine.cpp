@@ -1,5 +1,6 @@
 #include "core/DownloadEngine.hpp"
 #include "app/ConsoleProgress.hpp"
+#include "core/DownloadIoPool.hpp"
 #include "core/SessionFile.hpp"
 #include "option/InputFileReader.hpp"
 #include "pal/HookProcess.hpp"
@@ -19,9 +20,12 @@
 #include <sstream>
 #include <stdexcept>
 
+#include <boost/asio/bind_allocator.hpp>
+#include <boost/asio/bind_executor.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/result.hpp>
+#include <boost/cobalt/spawn.hpp>
 #include <boost/cobalt/this_thread.hpp>
 
 namespace aria2_next::core
@@ -63,7 +67,7 @@ namespace aria2_next::core
             std::list<Item> items;
             std::deque<Item*> waiting;
             std::set<std::string> gids;
-            std::set<std::filesystem::path> active_paths;
+            OutputReservations active_paths;
             segment::ServerStat stats;
             protocol::http::CookieStore cookies;
     };
@@ -80,6 +84,7 @@ namespace aria2_next::core
         std::vector<DownloadSnapshot> result;
         for (const auto& item : impl_->items)
         {
+            std::lock_guard lock(item.runtime_.metadata_mutex_);
             result.push_back({item.gid_, item.state_, item.runtime_.total_,
                               item.runtime_.bytes_.load(), item.rate_, item.runtime_.output_path_,
                               item.result_.exit_code_});
@@ -191,16 +196,25 @@ namespace aria2_next::core
         bool interrupted = false;
         auto limit = static_cast<std::size_t>(
             std::max<std::int64_t>(1, opts.getInt64(PrefId::max_concurrent_downloads)));
+        DownloadIoPool io_pool(static_cast<std::size_t>(opts.getInt64(PrefId::io_threads)), limit);
         auto target = limit;
         boost::asio::steady_timer wake(boost::cobalt::this_thread::get_executor());
-        auto run = [&](Item& item) -> boost::cobalt::promise<void>
+        auto run = [&](Item& item, std::size_t thread_index) -> boost::cobalt::promise<void>
         {
             try
             {
                 co_await hook(item, PrefId::on_download_start, pool);
                 StreamDownloadTask task(item.request_.uris_, item.request_.options_, pool, db,
                                         limiter, stop, &item.runtime_);
-                item.result_ = co_await task.asyncRun();
+                if (thread_index == 0)
+                    item.result_ = co_await task.asyncRun();
+                else
+                    item.result_ = co_await boost::cobalt::spawn(
+                        io_pool.executor(thread_index), task.asyncRun(),
+                        boost::asio::bind_allocator(
+                            std::allocator<void>{},
+                            boost::asio::bind_executor(io_pool.executor(0),
+                                                       boost::cobalt::use_op)));
             }
             catch (const std::exception& ex)
             {
@@ -233,6 +247,7 @@ namespace aria2_next::core
                     history.pop_front();
                 }
             }
+            io_pool.release(thread_index);
             --active;
             wake.cancel();
         };
@@ -269,9 +284,10 @@ namespace aria2_next::core
                     }
                     auto* item = waiting.front();
                     waiting.pop_front();
+                    auto thread_index = io_pool.acquire();
                     item->state_ = State::active;
                     ++active;
-                    item->job_.emplace(run(*item));
+                    item->job_.emplace(run(*item, thread_index));
                 }
                 if (!active)
                     continue;
@@ -291,7 +307,7 @@ namespace aria2_next::core
                     for (auto& item : items)
                     {
                         const auto received =
-                            item.runtime_.received_;
+                            item.runtime_.received_.load(std::memory_order_relaxed);
                         bytes += received;
                         item.rate_ = static_cast<double>(received - item.previous_wire_) /
                                      std::chrono::duration<double>(now - last_display).count();

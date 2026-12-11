@@ -57,6 +57,7 @@ namespace aria2_next::core
             }
             std::string out(options.getView(PrefId::out));
             {
+                std::lock_guard lock(item.runtime_.metadata_mutex_);
                 if (!item.runtime_.output_path_.empty())
                     out = item.runtime_.output_path_;
             }

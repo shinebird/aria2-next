@@ -42,6 +42,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -428,11 +429,16 @@ namespace aria2_next::core
     {
     }
 
-    auto StreamDownloadTask::asyncRun() -> boost::cobalt::promise<StreamDownloadResult>
+    auto StreamDownloadTask::asyncRun() -> boost::cobalt::task<StreamDownloadResult>
     {
         using option::PrefId;
 
         StreamDownloadResult result;
+        if (stop_flag_->load(std::memory_order_relaxed))
+        {
+            result.exit_code_ = ExitCode::in_progress;
+            co_return result;
+        }
         if (uris_.empty())
         {
             result.exit_code_ = ExitCode::option_error;
@@ -442,6 +448,8 @@ namespace aria2_next::core
 
         const auto& opts = *options_;
 
+        A2_LOG_DEBUG("Download {} on I/O thread {}", opts.getView(PrefId::gid),
+                     std::hash<std::thread::id>{}(std::this_thread::get_id()));
         // 1. Configure shared DNS, TLS context, Cookies, and protocol clients.
         net::DnsConfig dns_cfg;
         dns_cfg.async_dns_ = opts.getBool(PrefId::async_dns);
@@ -651,7 +659,10 @@ namespace aria2_next::core
         }
         uris_.erase(uris_.begin(), uris_.begin() + static_cast<std::ptrdiff_t>(primary));
         if (runtime_)
+        {
+            std::lock_guard lock(runtime_->metadata_mutex_);
             runtime_->total_ = probe.total_length_;
+        }
         std::vector<std::string> effective_uris = uris_;
         effective_uris.front() = probe.final_uri_;
         segment::UriSelector selector(effective_uris, stats, mode, cap);
@@ -753,12 +764,12 @@ namespace aria2_next::core
                 [&] { final_path = resolveOutputPath(opts, probe.suggested_filename_, false); });
         struct Reservation
         {
-                std::set<std::filesystem::path>* paths_ = nullptr;
+                OutputReservations* paths_ = nullptr;
                 std::filesystem::path key_;
                 ~Reservation()
                 {
                     if (paths_)
-                        paths_->erase(key_);
+                        paths_->release(key_);
                 }
         } reservation;
         if (runtime_ && runtime_->active_paths_)
@@ -778,15 +789,18 @@ namespace aria2_next::core
                         CharLowerBuffW(native.data(), static_cast<DWORD>(native.size()));
                         key = std::move(native);
 #endif
-                        exists = std::filesystem::exists(final_path);
                     });
-                if ((!exists ||
-                     (suffix == 0 && (resumed || opts.getBool(PrefId::allow_overwrite)))) &&
-                    runtime_->active_paths_->insert(key).second)
+                if (runtime_->active_paths_->acquire(key))
                 {
                     reservation.key_ = std::move(key);
                     reservation.paths_ = runtime_->active_paths_;
-                    break;
+                    co_await blocking_pool_->asyncRun(
+                        [&] { exists = std::filesystem::exists(final_path); });
+                    if (!exists ||
+                        (suffix == 0 && (resumed || opts.getBool(PrefId::allow_overwrite))))
+                        break;
+                    reservation.paths_->release(reservation.key_);
+                    reservation.paths_ = nullptr;
                 }
                 if (resumed || !opts.getBool(PrefId::auto_file_renaming) || suffix >= 9999)
                 {
@@ -803,7 +817,10 @@ namespace aria2_next::core
         const std::string final_path_str = fromFsPath(final_path.lexically_normal());
         result.output_path_ = final_path_str;
         if (runtime_)
+        {
+            std::lock_guard lock(runtime_->metadata_mutex_);
             runtime_->output_path_ = final_path_str;
+        }
 
         // 4. Open DiskAdaptor + WriteDiskCache.
         auto disk_adaptor = storage::SingleFileDiskAdaptor::makeProxy(final_path, *blocking_pool_);

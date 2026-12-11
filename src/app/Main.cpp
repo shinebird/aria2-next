@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -107,7 +108,8 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
 
     try
     {
-        BlockingPool blocking_pool;
+        BlockingPool blocking_pool(
+            static_cast<std::size_t>(opts.getInt64(PrefId::blocking_threads)));
         ResumeDatabase resume_db(blocking_pool);
         co_await resume_db.asyncOpen(std::string(opts.getView(PrefId::resume_db)));
 

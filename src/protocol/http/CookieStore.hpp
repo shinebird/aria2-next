@@ -3,6 +3,7 @@
 #include "core/BlockingPool.hpp"
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,6 +44,7 @@ namespace aria2_next::protocol::http
             auto loadSqlite(std::string_view file_path) -> void;
             auto upsertCookie(Cookie cookie) -> void;
 
+            mutable std::mutex mutex_;
             std::vector<Cookie> cookies_;
     };
 } // namespace aria2_next::protocol::http

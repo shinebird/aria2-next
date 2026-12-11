@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 #include <boost/cobalt/promise.hpp>
 
@@ -64,6 +65,7 @@ namespace aria2_next::core
                 -> TokenBucket&;
             [[nodiscard]] auto protocolUploadBucket(ProtocolBucket proto) noexcept -> TokenBucket&;
 
+            std::mutex reservation_mutex_;
             TokenBucket global_download_;
             TokenBucket global_upload_;
             TokenBucket http_download_;

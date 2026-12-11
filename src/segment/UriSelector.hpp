@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -21,9 +22,11 @@ namespace aria2_next::segment
             void load(std::string_view text, std::int64_t timeout);
             auto serialize() const -> std::string;
 
+        private:
+            friend class UriSelector;
+            mutable std::mutex mutex_;
             auto sample(const std::string& key) -> ServerSample&;
 
-        private:
             std::map<std::string, ServerSample> samples_;
     };
     class UriSelector

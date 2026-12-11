@@ -243,8 +243,13 @@ namespace aria2_next::protocol::http
         const std::filesystem::path fs_path(u8);
         std::ostringstream out;
         out << "# Netscape HTTP Cookie File\n";
+        const auto snapshot = [&]
+        {
+            std::lock_guard lock(mutex_);
+            return cookies_;
+        }();
         const std::int64_t now = unixNow();
-        for (const auto& c : cookies_)
+        for (const auto& c : snapshot)
         {
             if (c.expires_unix_ > 0 && c.expires_unix_ <= now)
             {
@@ -347,6 +352,7 @@ namespace aria2_next::protocol::http
     auto CookieStore::buildCookieHeader(std::string_view host, std::string_view path,
                                         bool is_https) const -> std::string
     {
+        std::lock_guard lock(mutex_);
         const std::int64_t now = unixNow();
         std::string out;
         for (const auto& c : cookies_)
@@ -374,10 +380,15 @@ namespace aria2_next::protocol::http
         return out;
     }
 
-    auto CookieStore::size() const noexcept -> std::size_t { return cookies_.size(); }
+    auto CookieStore::size() const noexcept -> std::size_t
+    {
+        std::lock_guard lock(mutex_);
+        return cookies_.size();
+    }
 
     auto CookieStore::upsertCookie(Cookie cookie) -> void
     {
+        std::lock_guard lock(mutex_);
         for (auto& existing : cookies_)
         {
             if (existing.name_ == cookie.name_ &&

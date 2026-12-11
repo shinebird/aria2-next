@@ -48,6 +48,7 @@ add_library(
     src/segment/UriSelector.cpp
     src/core/SessionFile.cpp
     src/app/ConsoleProgress.cpp
+    src/core/DownloadIoPool.cpp
     src/core/DownloadEngine.cpp
     src/option/InputFileReader.cpp
     src/pal/HookProcess.cpp

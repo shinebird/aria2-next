@@ -11,22 +11,43 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
 #include <vector>
 
 #include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/task.hpp>
 
 namespace aria2_next::core
 {
+    class OutputReservations
+    {
+        public:
+            bool acquire(const std::filesystem::path& path)
+            {
+                std::lock_guard lock(mutex_);
+                return paths_.insert(path).second;
+            }
+            void release(const std::filesystem::path& path)
+            {
+                std::lock_guard lock(mutex_);
+                paths_.erase(path);
+            }
+
+        private:
+            std::mutex mutex_;
+            std::set<std::filesystem::path> paths_;
+    };
     struct DownloadRuntime
     {
             std::atomic<bool>* stop_ = nullptr;
             segment::ServerStat* stats_ = nullptr;
-            std::set<std::filesystem::path>* active_paths_ = nullptr;
+            OutputReservations* active_paths_ = nullptr;
             protocol::http::CookieStore* cookies_ = nullptr;
-            std::uint64_t received_ = 0;
+            mutable std::mutex metadata_mutex_;
+            std::atomic<std::uint64_t> received_ = 0;
             std::atomic<std::uint64_t> bytes_{0};
             std::optional<std::uint64_t> total_;
             std::string output_path_;
@@ -50,7 +71,7 @@ namespace aria2_next::core
                                RateLimiter& rate_limiter, std::atomic<bool>& stop_flag,
                                DownloadRuntime* runtime = nullptr);
 
-            [[nodiscard]] auto asyncRun() -> boost::cobalt::promise<StreamDownloadResult>;
+            [[nodiscard]] auto asyncRun() -> boost::cobalt::task<StreamDownloadResult>;
 
         private:
             DownloadRuntime* runtime_;

@@ -120,11 +120,14 @@ namespace aria2_next::core
             co_return;
         }
 
-        const auto d_global = global_download_.reserve(bytes);
-        const auto d_proto = proto_bucket.reserve(bytes);
+        const auto shared_delay = [&]
+        {
+            std::lock_guard lock(reservation_mutex_);
+            return std::max(global_download_.reserve(bytes), proto_bucket.reserve(bytes));
+        }();
         const auto d_task =
             task_bucket ? task_bucket->reserve(bytes) : std::chrono::nanoseconds::zero();
-        const auto wait_ns = std::max({d_global, d_proto, d_task});
+        const auto wait_ns = std::max(shared_delay, d_task);
         co_await waitFor(wait_ns);
     }
 
@@ -140,11 +143,14 @@ namespace aria2_next::core
             co_return;
         }
 
-        const auto d_global = global_upload_.reserve(bytes);
-        const auto d_proto = proto_bucket.reserve(bytes);
+        const auto shared_delay = [&]
+        {
+            std::lock_guard lock(reservation_mutex_);
+            return std::max(global_upload_.reserve(bytes), proto_bucket.reserve(bytes));
+        }();
         const auto d_task =
             task_bucket ? task_bucket->reserve(bytes) : std::chrono::nanoseconds::zero();
-        const auto wait_ns = std::max({d_global, d_proto, d_task});
+        const auto wait_ns = std::max(shared_delay, d_task);
         co_await waitFor(wait_ns);
     }
 

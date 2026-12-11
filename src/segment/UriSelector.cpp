@@ -22,6 +22,7 @@ namespace aria2_next::segment
     auto ServerStat::sample(const std::string& key) -> ServerSample& { return samples_[key]; }
     void ServerStat::load(std::string_view text, std::int64_t timeout)
     {
+        std::lock_guard lock(mutex_);
         std::istringstream in{std::string(text)};
         for (std::string line; std::getline(in, line);)
         {
@@ -51,6 +52,7 @@ namespace aria2_next::segment
     }
     auto ServerStat::serialize() const -> std::string
     {
+        std::lock_guard lock(mutex_);
         std::ostringstream out;
         for (const auto& [key, s] : samples_)
         {
@@ -79,6 +81,7 @@ namespace aria2_next::segment
     }
     void UriSelector::probeFailed(std::size_t index)
     {
+        std::lock_guard lock(stats_->mutex_);
         auto& stat = stats_->sample(keys_.at(index));
         stat.failed_ = true;
         stat.updated_ = secondsNow();
@@ -86,6 +89,7 @@ namespace aria2_next::segment
     auto UriSelector::capacity() const -> std::size_t { return cap_ * active_.size(); }
     auto UriSelector::pick(std::size_t start, bool probe) -> std::size_t
     {
+        std::lock_guard lock(stats_->mutex_);
         std::optional<std::size_t> best;
         auto rank = [&](std::size_t i)
         {
@@ -118,6 +122,7 @@ namespace aria2_next::segment
         --used;
         if (!failed && !bytes)
             return;
+        std::lock_guard lock(stats_->mutex_);
         auto& s = stats_->sample(keys_[i]);
         s.updated_ = secondsNow();
         s.failed_ = failed;

@@ -254,6 +254,8 @@ namespace aria2_next::option
         max_bt_download_limit,
         max_bt_upload_limit,
 
+        io_threads,
+        blocking_threads,
         count
     };
 } // namespace aria2_next::option

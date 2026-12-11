@@ -2114,6 +2114,24 @@ namespace aria2_next::option
 
             // aria2-next modern extensions
             {
+             .id_ = PrefId::io_threads,
+             .name_ = "io-threads",
+             .validator_ = ValidatorKind::integer,
+             .default_value_ = "0",
+             .min_int_ = 0,
+             .help_tags_ = tag::basic,
+             .description_ = "Download I/O threads including main (0: grow with active tasks up "
+                                "to hardware concurrency).", },
+            {
+             .id_ = PrefId::blocking_threads,
+             .name_ = "blocking-threads",
+             .validator_ = ValidatorKind::integer,
+             .default_value_ = "0",
+             .min_int_ = 0,
+             .help_tags_ = tag::basic,
+             .description_ = "Background threads for blocking operations (0: hardware "
+                                "concurrency, clamped to 2-8).", },
+            {
              .id_ = PrefId::resume_db,
              .name_ = "resume-db",
              .validator_ = ValidatorKind::local_file_path,
