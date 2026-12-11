@@ -28,6 +28,7 @@ namespace aria2_next::core
             double bytes_per_second_;
             std::string output_path_;
             ExitCode exit_code_;
+            std::vector<std::string> followed_by_;
     };
     class DownloadEngine
     {
@@ -37,6 +38,9 @@ namespace aria2_next::core
                            std::atomic<bool>& stop);
             ~DownloadEngine();
             auto enqueue(option::DownloadRequest request) -> std::string;
+            auto addMetalink(std::string document, option::OptionStore opts,
+                             std::string parent = {})
+                -> boost::cobalt::promise<std::vector<std::string>>;
             auto asyncRun(std::vector<std::string> positional_uris = {})
                 -> boost::cobalt::promise<ExitCode>;
             auto snapshot() const -> std::vector<DownloadSnapshot>;

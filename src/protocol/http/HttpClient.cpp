@@ -565,6 +565,7 @@ namespace aria2_next::protocol::http
             out.status_code_ = status;
             out.etag_ = std::string(msg[boost::beast::http::field::etag]);
             out.last_modified_ = std::string(msg[boost::beast::http::field::last_modified]);
+            out.content_type_ = std::string(msg[boost::beast::http::field::content_type]);
             out.content_encoding_ = std::string(msg[boost::beast::http::field::content_encoding]);
 
             const auto accept_ranges = msg[boost::beast::http::field::accept_ranges];

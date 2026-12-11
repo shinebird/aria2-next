@@ -90,6 +90,12 @@ def exercise(root, port, origin, tls):
     scheme = "https" if tls else "http"
     xml = xmlrpc.client.ServerProxy(f"{scheme}://127.0.0.1:{port}/rpc", context=tls)
     assert xml.aria2.getSessionInfo("token:test") == batch[1]["result"]
+    manifest = f'<metalink xmlns="urn:ietf:params:xml:ns:metalink"><file name="rpc-result"><url>{origin}/fast</url></file></metalink>'.encode()
+    for ids in (xml.aria2.addMetalink("token:test", xmlrpc.client.Binary(manifest), {"pause":"true"}),
+                call("addMetalink", base64.b64encode(manifest).decode(), {"pause":"true"})):
+        assert len(ids) == 1 and call("tellStatus", ids[0])["status"] == "paused"
+        assert Path(call("getFiles", ids[0])[0]["path"]).name == "rpc-result"
+        call("remove", ids[0])
     nested = [{"methodName":"aria2.getVersion","params":[]},
               {"methodName":"aria2.getVersion","params":["token:test"]}]
     multicall = xml.system.multicall(nested)

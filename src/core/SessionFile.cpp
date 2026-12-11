@@ -31,7 +31,8 @@ namespace aria2_next::core
         std::string text;
         for (const auto& item : items)
         {
-            if (item.hidden_ || item.result_.exit_code_ == ExitCode::removed)
+            if (!item.followed_by_.empty() || item.hidden_ ||
+                item.result_.exit_code_ == ExitCode::removed)
                 continue;
             const auto& options = item.request_.options_;
             if (item.state_ == DownloadState::finished && !options.getBool(PrefId::force_save) &&

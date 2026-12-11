@@ -58,6 +58,8 @@ namespace aria2_next::core
 
     struct StreamDownloadResult
     {
+            std::string manifest_uri_;
+            std::string manifest_body_;
             ExitCode exit_code_ = ExitCode::finished;
             std::string output_path_;
             std::uint64_t total_bytes_ = 0U;

@@ -254,6 +254,7 @@ namespace aria2_next::option
         max_bt_download_limit,
         max_bt_upload_limit,
 
+        metalink_integrity,
         io_threads,
         blocking_threads,
         count

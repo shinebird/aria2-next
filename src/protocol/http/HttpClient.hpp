@@ -52,6 +52,7 @@ namespace aria2_next::protocol::http
             std::string last_modified_;
             std::string suggested_filename_;
             std::string content_encoding_;
+            std::string content_type_;
     };
 
     class HttpRangeStream

@@ -2,6 +2,7 @@
 #include "app/ConsoleProgress.hpp"
 #include "core/DownloadIoPool.hpp"
 #include "core/SessionFile.hpp"
+#include "metalink/Metalink.hpp"
 #include "option/InputFileReader.hpp"
 #include "pal/HookProcess.hpp"
 #include "util/AsyncFile.hpp"
@@ -117,7 +118,7 @@ namespace aria2_next::core
             std::lock_guard lock(item.runtime_.metadata_mutex_);
             result.push_back({item.gid_, item.state_, item.runtime_.total_,
                               item.runtime_.bytes_.load(), item.rate_, item.runtime_.output_path_,
-                              item.result_.exit_code_});
+                              item.result_.exit_code_, item.followed_by_});
         }
         // Match RPC queue order even after a position change.
         std::vector<DownloadSnapshot> ordered;
@@ -286,6 +287,10 @@ namespace aria2_next::core
             item.request_ = {std::move(sources), req.options_};
             item.gid_ = gid;
             item.request_.options_.put(PrefId::gid, gid);
+            auto integrity = req.options_.getView(PrefId::metalink_integrity);
+            auto size = util::parseInt64(integrity.substr(0, integrity.find(' ')));
+            if (size && *size >= 0)
+                item.runtime_.total_ = static_cast<uint64_t>(*size);
             item.runtime_.stop_ = &stop;
             item.runtime_.stats_ = &stats;
             item.runtime_.cookies_ = &cookies;
@@ -311,6 +316,19 @@ namespace aria2_next::core
         wake.cancel();
         return first_gid;
     }
+    auto DownloadEngine::addMetalink(std::string document, option::OptionStore opts,
+                                     std::string parent)
+        -> boost::cobalt::promise<std::vector<std::string>>
+    {
+        std::vector<option::DownloadRequest> requests;
+        co_await impl_->pool.asyncRun([&] { requests = metalink::parse(document, opts); });
+        std::vector<std::string> gids;
+        if (impl_->stop || (!parent.empty() && impl_->find(parent).pending_))
+            co_return gids;
+        for (auto& req : requests)
+            gids.push_back(enqueue(std::move(req)));
+        co_return gids;
+    }
     auto DownloadEngine::asyncRun(std::vector<std::string> uris) -> boost::cobalt::promise<ExitCode>
     {
         auto& [opts, pool, db, limiter, stop, items, waiting, gids, active_paths, stats, cookies,
@@ -326,6 +344,40 @@ namespace aria2_next::core
         if (!opts.isBlank(PrefId::load_cookies))
             co_await cookies.asyncLoadFromFile(pool,
                                                std::string(opts.getView(PrefId::load_cookies)));
+        auto local = std::string(opts.getView(PrefId::metalink_file));
+        if (local.empty() && uris.size() == 1 && uris.front().find("://") == std::string::npos &&
+            (uris.front().ends_with(".meta4") || uris.front().ends_with(".metalink")))
+        {
+            local = std::move(uris.front());
+            uris.clear();
+        }
+        if (local == "-")
+        {
+            std::string document;
+            co_await pool.asyncRun(
+                [&]
+                {
+                    std::array<char, 65536> buffer;
+                    while (std::cin.read(buffer.data(), buffer.size()) || std::cin.gcount())
+                    {
+                        auto n = static_cast<size_t>(std::cin.gcount());
+                        if (document.size() + n > util::default_max_whole_file_bytes)
+                            throw std::invalid_argument("Metalink document too large");
+                        document.append(buffer.data(), n);
+                    }
+                    if (std::cin.bad())
+                        throw std::runtime_error("Cannot read Metalink from stdin");
+                });
+            co_await addMetalink(std::move(document), opts);
+        }
+        else if (!local.empty())
+        {
+            auto bytes = co_await util::asyncReadFile(pool, std::filesystem::u8path(local));
+            if (!bytes)
+                throw std::invalid_argument("Cannot read Metalink file");
+            co_await addMetalink(
+                std::string(reinterpret_cast<const char*>(bytes->data()), bytes->size()), opts);
+        }
         if (!uris.empty())
             enqueue({std::move(uris), opts});
         auto globals = std::make_shared<option::OptionStore>(opts);
@@ -388,6 +440,28 @@ namespace aria2_next::core
                             std::allocator<void>{},
                             boost::asio::bind_executor(io_pool.executor(0),
                                                        boost::cobalt::use_op)));
+                if (!item.pending_ && !stop && item.result_.exit_code_ == ExitCode::finished &&
+                    !item.result_.manifest_uri_.empty())
+                {
+                    auto doc = std::move(item.result_.manifest_body_);
+                    if (attempt_options.getView(PrefId::follow_metalink) != "mem")
+                    {
+                        auto bytes = co_await util::asyncReadFile(
+                            pool, std::filesystem::u8path(item.result_.output_path_));
+                        if (!bytes)
+                            throw std::runtime_error("Cannot read downloaded Metalink");
+                        doc.assign(bytes->begin() == bytes->end()
+                                       ? ""
+                                       : reinterpret_cast<const char*>(bytes->data()),
+                                   bytes->size());
+                    }
+                    auto child = attempt_options;
+                    child.put(PrefId::gid, "");
+                    child.put(PrefId::checksum, "");
+                    child.put(PrefId::metalink_base_uri, item.result_.manifest_uri_);
+                    item.followed_by_ =
+                        co_await addMetalink(std::move(doc), std::move(child), item.gid_);
+                }
             }
             catch (const std::exception& ex)
             {

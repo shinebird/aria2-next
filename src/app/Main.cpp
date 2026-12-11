@@ -74,7 +74,7 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
     });
 
     if (outcome.positional_uris_.empty() && opts.isBlank(PrefId::input_file) &&
-        !opts.getBool(PrefId::enable_rpc))
+        opts.isBlank(PrefId::metalink_file) && !opts.getBool(PrefId::enable_rpc))
     {
         A2_LOG_NOTICE("No URI specified.");
         aria2_next::log::shutdown();

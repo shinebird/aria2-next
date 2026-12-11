@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
 #include <stdexcept>
 
 #include <boost/url.hpp>
 
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
 
 namespace aria2_next::rpc
 {
@@ -22,6 +24,7 @@ namespace aria2_next::rpc
                                               "aria2.getVersion",
                                               "aria2.getSessionInfo",
                                               "aria2.addUri",
+                                              "aria2.addMetalink",
                                               "aria2.tellStatus",
                                               "aria2.tellActive",
                                               "aria2.tellWaiting",
@@ -112,9 +115,25 @@ namespace aria2_next::rpc
                 {            "dir",                     e.options(s.gid_).getView(PrefId::dir)},
                 {      "errorCode",             std::to_string(static_cast<int>(s.exit_code_))}
             };
+            if (!s.followed_by_.empty())
+            {
+                json::array ids;
+                for (const auto& id : s.followed_by_)
+                    ids.emplace_back(id);
+                o["followedBy"] = std::move(ids);
+            }
+            auto path = s.output_path_;
+            auto& opts = e.options(s.gid_);
+            if (path.empty() && !opts.isBlank(PrefId::metalink_integrity))
+            {
+                auto joined = std::filesystem::u8path(opts.getView(PrefId::dir)) /
+                              std::filesystem::u8path(opts.getView(PrefId::out));
+                auto utf8 = joined.generic_u8string();
+                path.assign(utf8.begin(), utf8.end());
+            }
             json::object file{
                 {          "index",                     "1"},
-                {           "path",          s.output_path_},
+                {           "path",                    path},
                 {         "length",                    size},
                 {"completedLength",                    done},
                 {       "selected",                  "true"},
@@ -190,9 +209,9 @@ namespace aria2_next::rpc
         auto m = method.substr(6);
         if (m == "getVersion")
             co_return json::object{
-                {        "version",                                 "0.1.0"},
-                {        "product",                            "aria2-next"},
-                {"enabledFeatures", json::array{"HTTPS", "SFTP", "XML-RPC"}}
+                {        "version",                                             "0.1.0"},
+                {        "product",                                        "aria2-next"},
+                {"enabledFeatures", json::array{"HTTPS", "Metalink", "SFTP", "XML-RPC"}}
             };
         if (m == "getSessionInfo")
             co_return json::object{
@@ -202,7 +221,7 @@ namespace aria2_next::rpc
             co_return options(engine_.options());
         if (m == "getOption")
             co_return options(engine_.options(stringAt(p, 0)));
-        if (m == "addUri")
+        if (m == "addUri" || m == "addMetalink")
         {
             auto global = std::make_shared<option::OptionStore>(engine_.options());
             global->remove(PrefId::gid);
@@ -211,6 +230,35 @@ namespace aria2_next::rpc
             if (p.size() > 1)
                 apply(opts, p[1].as_object(), option::perm::initial);
             opts.put(PrefId::force_sequential, "false");
+            if (m == "addMetalink")
+            {
+                auto encoded = stringAt(p, 0);
+                std::erase_if(encoded, [](char c)
+                              { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; });
+                if (encoded.empty() || encoded.size() % 4 || encoded.size() > 128 * 1024 * 1024)
+                    throw std::invalid_argument("Invalid Metalink base64");
+                std::string data(encoded.size(), '\0');
+                int length = EVP_DecodeBlock(reinterpret_cast<unsigned char*>(data.data()),
+                                             reinterpret_cast<const unsigned char*>(encoded.data()),
+                                             static_cast<int>(encoded.size()));
+                if (length < 0)
+                    throw std::invalid_argument("Invalid Metalink base64");
+                data.resize(length - encoded.ends_with("=") - encoded.ends_with("=="));
+                auto pos = p.size() > 2 ? p[2].as_int64() : 0;
+                if (pos < 0)
+                    throw std::invalid_argument("Negative position");
+                auto ids = co_await engine_.addMetalink(std::move(data), std::move(opts));
+                json::array result;
+                for (auto& id : ids)
+                {
+                    if (p.size() > 2 && !engine_.options(id).getBool(PrefId::pause))
+                        engine_.move(id, pos, "POS_SET");
+                    if (pos < INT64_MAX)
+                        ++pos;
+                    result.emplace_back(id);
+                }
+                co_return result;
+            }
             std::vector<std::string> urls;
             for (auto& u : p.at(0).as_array())
             {

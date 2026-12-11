@@ -22,6 +22,7 @@
 #include "storage/ResumeDatabase.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
 #include "storage/WriteDiskCache.hpp"
+#include "util/AsyncFile.hpp"
 #include "util/Compiler.hpp"
 #include "util/Log.hpp"
 #include "util/StringUtil.hpp"
@@ -39,6 +40,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -207,6 +209,7 @@ namespace aria2_next::core
 
         struct UnifiedProbeResult
         {
+                std::string content_type_;
                 UriProtocol protocol_ = UriProtocol::http;
                 std::string final_uri_;
                 std::optional<std::uint64_t> total_length_;
@@ -257,7 +260,8 @@ namespace aria2_next::core
                                                                          : ProtocolBucket::http;
                             auto stream = co_await http_client_->asyncOpenRange(
                                 uri, start, end_inclusive,
-                                (proto == UriProtocol::http || proto == UriProtocol::https)
+                                (*selected_ == 0 &&
+                                 (proto == UriProtocol::http || proto == UriProtocol::https))
                                     ? if_range_
                                     : std::string_view{});
                             if (expected_length_ && stream.rangeTotal() &&
@@ -265,8 +269,9 @@ namespace aria2_next::core
                                 throw std::runtime_error("Mirror size changed");
                             const bool partial = stream.isPartialContent();
                             if (end_inclusive &&
-                                (!partial || (!if_range_.empty() && !stream.etag().empty() &&
-                                              stream.etag() != if_range_)))
+                                (!partial ||
+                                 (*selected_ == 0 && !if_range_.empty() && !stream.etag().empty() &&
+                                  stream.etag() != if_range_)))
                                 throw std::runtime_error(
                                     "Mirror returned incompatible range or validator");
                             active_stream_.emplace<protocol::http::HttpRangeStream>(
@@ -580,6 +585,12 @@ namespace aria2_next::core
             std::max<std::int64_t>(1, opts.getInt64(PrefId::max_connection_per_server)));
         auto mode = std::string(opts.getView(PrefId::uri_selector));
         segment::UriSelector probe_selector(uris_, stats, mode, cap);
+        auto integrity = opts.getView(PrefId::metalink_integrity);
+        std::istringstream metadata{std::string(integrity)};
+        std::optional<uint64_t> declared;
+        std::string size;
+        if (metadata >> size && size != "-")
+            declared = std::stoull(size);
         const auto preferred = probe_selector.pick(0, true);
         std::rotate(uris_.begin(), uris_.begin() + static_cast<std::ptrdiff_t>(preferred),
                     uris_.end());
@@ -621,6 +632,8 @@ namespace aria2_next::core
                         co_return result;
                     }
                     probe.final_uri_ = hp.final_uri_;
+                    probe.content_type_ = util::toLowerAscii(util::trim(
+                        std::string_view(hp.content_type_).substr(0, hp.content_type_.find(';'))));
                     probe.total_length_ = hp.total_length_;
                     probe.accept_ranges_ = hp.accept_ranges_;
                     probe.etag_ = hp.etag_;
@@ -652,6 +665,9 @@ namespace aria2_next::core
                     probe.suggested_filename_ = sp.suggested_filename_;
                 }
 
+                if (declared && probe.total_length_ && !probe.is_compressed_transfer_ &&
+                    declared != probe.total_length_)
+                    throw std::runtime_error("Metalink mirror size mismatch");
                 result.exit_code_ = ExitCode::finished;
                 result.error_message_.clear();
                 break;
@@ -674,6 +690,55 @@ namespace aria2_next::core
         effective_uris.front() = probe.final_uri_;
         segment::UriSelector selector(effective_uris, stats, mode, cap);
 
+        const auto follow = opts.getView(PrefId::follow_metalink);
+        if (follow != "false" && (probe.suggested_filename_.ends_with(".meta4") ||
+                                  probe.suggested_filename_.ends_with(".metalink") ||
+                                  probe.content_type_ == "application/metalink4+xml" ||
+                                  probe.content_type_ == "application/metalink+xml"))
+        {
+            result.manifest_uri_ = probe.final_uri_;
+            if (follow == "mem")
+            {
+                MultiProtocolRangeSource source(http_client, ftp_client, sftp_client,
+                                                effective_uris, 0, std::string{}, ftp_via_http_get,
+                                                selector, runtime_, probe.total_length_);
+                co_await source.openRange(0, std::nullopt);
+                std::vector<std::byte> buffer(65536);
+                auto bucket = rate_limiter_->createTaskDownloadBucket(
+                    opts.getInt64(PrefId::max_download_limit));
+                while (!stopping())
+                {
+                    auto got = co_await source.readChunk(buffer);
+                    if (!got)
+                        break;
+                    if (result.manifest_body_.size() + got > util::default_max_whole_file_bytes)
+                        throw std::invalid_argument("Metalink document too large");
+                    co_await rate_limiter_->acquireDownload(source.protocolBucket(), bucket, got);
+                    result.manifest_body_.append(reinterpret_cast<const char*>(buffer.data()), got);
+                    if (runtime_)
+                        runtime_->bytes_ = result.manifest_body_.size();
+                }
+                source.close();
+                result.downloaded_bytes_ = result.total_bytes_ = result.manifest_body_.size();
+                const auto expected_checksum = opts.getView(PrefId::checksum);
+                if (!stopping() && !expected_checksum.empty())
+                {
+                    auto pos = expected_checksum.find('=');
+                    auto hash = checksum::DigestEngine::create(expected_checksum.substr(0, pos));
+                    if (hash)
+                        hash->update(std::as_bytes(std::span(result.manifest_body_)));
+                    if (!hash || pos == expected_checksum.npos ||
+                        !util::iequalsAscii(hash->finalizeHex(), expected_checksum.substr(pos + 1)))
+                    {
+                        result.exit_code_ = ExitCode::checksum_error;
+                        result.error_message_ = "Metalink document checksum mismatch";
+                    }
+                }
+                if (stopping())
+                    result.exit_code_ = ExitCode::in_progress;
+                co_return result;
+            }
+        }
         // 3. Check ResumeDatabase or read-only legacy .aria2 migration.
         const bool continue_opt = opts.getBool(PrefId::continue_download);
         std::filesystem::path candidate_path;
@@ -682,6 +747,16 @@ namespace aria2_next::core
             [&]
             {
                 candidate_path = resolveOutputPath(opts, probe.suggested_filename_, true);
+                if (!integrity.empty())
+                {
+                    auto base = std::filesystem::weakly_canonical(
+                        std::filesystem::absolute(toFsPath(opts.getView(PrefId::dir))));
+                    auto actual = std::filesystem::weakly_canonical(
+                        std::filesystem::absolute(candidate_path));
+                    auto relative = actual.lexically_relative(base);
+                    if (relative.empty() || relative.is_absolute() || *relative.begin() == "..")
+                        throw std::invalid_argument("Metalink output outside download directory");
+                }
                 candidate_exists = std::filesystem::exists(candidate_path);
             });
         const std::string normalized_primary = fromFsPath(candidate_path.lexically_normal());
@@ -719,9 +794,22 @@ namespace aria2_next::core
         }
         else
             existing = co_await resume_db_->asyncFindByPrimaryPath(normalized_primary);
+        std::string identity;
+        if (!integrity.empty())
+        {
+            auto hash = checksum::DigestEngine::create("sha-256");
+            hash->update(std::as_bytes(std::span(integrity)));
+            hash->update(std::as_bytes(std::span(opts.getView(PrefId::checksum))));
+            identity = hash->finalizeHex();
+        }
         if (existing)
         {
-            if (probe.total_length_.has_value() &&
+            auto stored = std::ranges::find(existing->proto_extensions_, "metalink",
+                                            &storage::ProtocolExtensionBlob::proto_ns_);
+            bool compatible = stored == existing->proto_extensions_.end()
+                                  ? identity.empty()
+                                  : stored->payload_json_ == identity;
+            if (compatible && probe.total_length_.has_value() &&
                 existing->total_length_ == *probe.total_length_ && candidate_exists)
             {
                 const bool etag_ok = probe.etag_.empty() || existing->sources_.empty() ||
@@ -749,7 +837,7 @@ namespace aria2_next::core
                 }
             }
         }
-        else if (continue_opt && candidate_exists)
+        else if (integrity.empty() && continue_opt && candidate_exists)
         {
             const auto legacy_path = toFsPath(fromFsPath(candidate_path) + ".aria2");
             if (const auto legacy =
@@ -843,6 +931,43 @@ namespace aria2_next::core
             co_await disk_adaptor->allocateSpace(alloc_mode, no_alloc_limit);
         }
 
+        if (resumed && !integrity.empty() && initial_len && !completed_ranges.empty())
+        {
+            std::istringstream fields{std::string(integrity)};
+            std::string size_field, algorithm, expected;
+            uint64_t length = 0;
+            if (fields >> size_field >> length >> algorithm && length)
+            {
+                segment::ByteRangeSet verified;
+                std::vector<std::byte> buffer(65536);
+                uint64_t offset = 0;
+                while (offset < initial_len && fields >> expected)
+                {
+                    auto count = std::min(length, initial_len - offset);
+                    if (completed_ranges.contains(offset, count))
+                    {
+                        auto hash = checksum::DigestEngine::create(algorithm);
+                        if (!hash)
+                            throw std::invalid_argument("Unknown Metalink digest");
+                        uint64_t done = 0;
+                        while (done < count && !stopping())
+                        {
+                            auto dest = std::span(buffer).first(
+                                std::min<uint64_t>(count - done, buffer.size()));
+                            auto got = co_await disk_adaptor->readAt(offset + done, dest);
+                            if (!got)
+                                break;
+                            hash->update(dest.first(got));
+                            done += got;
+                        }
+                        if (done == count && hash->finalizeHex() == expected)
+                            verified.add(offset, count);
+                    }
+                    offset += count;
+                }
+                completed_ranges = std::move(verified);
+            }
+        }
         const auto cache_bytes =
             static_cast<std::size_t>(std::max<std::int64_t>(0, opts.getInt64(PrefId::disk_cache)));
         storage::WriteDiskCache disk_cache(disk_adaptor, cache_bytes);
@@ -865,6 +990,8 @@ namespace aria2_next::core
             rec.total_length_ = total_len;
             rec.downloaded_bytes_ = ranges.completedBytes();
             rec.completed_ranges_ = ranges;
+            if (!identity.empty())
+                rec.proto_extensions_.push_back({"metalink", 1, {}, identity});
             for (const auto& u : effective_uris)
             {
                 rec.sources_.push_back({u, probe.etag_, probe.last_modified_});
@@ -1046,6 +1173,90 @@ namespace aria2_next::core
             }
         }
 
+        if (declared && *declared != result.downloaded_bytes_)
+            throw std::runtime_error("Metalink download size mismatch");
+        uint64_t piece_length;
+        std::string algorithm;
+        if (metadata >> piece_length >> algorithm)
+        {
+            if (!piece_length || !checksum::DigestEngine::isSupported(algorithm))
+                throw std::invalid_argument("Invalid Metalink piece information");
+            storage::SingleFileDiskAdaptor file(final_path, *blocking_pool_);
+            co_await file.openOrCreate(result.downloaded_bytes_, false);
+            std::vector<std::byte> buffer(65536);
+            std::string expected;
+            uint64_t offset = 0;
+            while (metadata >> expected)
+            {
+                if (offset >= result.downloaded_bytes_)
+                    throw std::invalid_argument("Excess Metalink piece hashes");
+                auto count = std::min(piece_length, result.downloaded_bytes_ - offset);
+                auto hash = checksum::DigestEngine::create(algorithm);
+                for (uint64_t done = 0; done < count;)
+                {
+                    auto dest =
+                        std::span(buffer).first(std::min<uint64_t>(count - done, buffer.size()));
+                    auto n = co_await file.readAt(offset + done, dest);
+                    if (!n)
+                        throw std::runtime_error("Short Metalink verification read");
+                    hash->update(dest.first(n));
+                    done += n;
+                }
+                bool valid = hash->finalizeHex() == expected;
+                auto limit = opts.getInt64(PrefId::max_tries);
+                for (size_t attempt = 0;
+                     !valid && (limit == 0 || attempt < static_cast<size_t>(limit)); ++attempt)
+                {
+                    if (stopping())
+                    {
+                        result.exit_code_ = ExitCode::in_progress;
+                        co_return result;
+                    }
+                    auto& url = effective_uris[(attempt + 1) % effective_uris.size()];
+                    std::vector<std::string> mirror{url};
+                    segment::UriSelector one(mirror, stats, "inorder", 1);
+                    MultiProtocolRangeSource source(http_client, ftp_client, sftp_client, mirror, 0,
+                                                    {}, ftp_via_http_get, one, runtime_,
+                                                    probe.total_length_);
+                    try
+                    {
+                        if (!(co_await source.openRange(offset, offset + count - 1)) && offset)
+                            throw std::runtime_error("Mirror cannot repair a partial range");
+                        hash = checksum::DigestEngine::create(algorithm);
+                        for (uint64_t done = 0; done < count;)
+                        {
+                            auto dest = std::span(buffer).first(
+                                std::min<uint64_t>(count - done, buffer.size()));
+                            auto n = co_await source.readChunk(dest);
+                            if (!n)
+                                throw std::runtime_error("Short Metalink repair read");
+                            co_await rate_limiter_->acquireDownload(source.protocolBucket(),
+                                                                    task_bucket, n);
+                            hash->update(dest.first(n));
+                            co_await file.writeAt(offset + done, dest.first(n));
+                            done += n;
+                        }
+                        valid = hash->finalizeHex() == expected;
+                    }
+                    catch (const std::exception&)
+                    {
+                        if (stopping())
+                            throw;
+                    }
+                    source.close();
+                }
+                if (!valid)
+                {
+                    result.exit_code_ = ExitCode::checksum_error;
+                    result.error_message_ = "Metalink piece verification failed";
+                    co_return result;
+                }
+                offset += count;
+            }
+            co_await file.flushAndClose();
+            if (offset != result.downloaded_bytes_)
+                throw std::invalid_argument("Missing Metalink piece hashes");
+        }
         // 6. Apply --remote-time if enabled and timestamp was provided by server.
         if (opts.getBool(PrefId::remote_time) && probe.remote_mtime_.has_value())
         {

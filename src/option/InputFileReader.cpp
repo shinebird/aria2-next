@@ -173,7 +173,16 @@ namespace aria2_next::option
                     {
                         if (req.uris_.empty())
                             throw std::invalid_argument("Input option precedes first URI");
-                        if (auto error = parseKeyValueStream(value, req.options_, perm::initial))
+                        // This private session field preserves manifest constraints across
+                        // restarts.
+                        if (value.starts_with("metalink-integrity="))
+                        {
+                            req.options_.put(PrefId::metalink_integrity,
+                                             std::string(value.substr(
+                                                 std::string_view("metalink-integrity=").size())));
+                        }
+                        else if (auto error =
+                                     parseKeyValueStream(value, req.options_, perm::initial))
                             throw std::invalid_argument(*error);
                     }
                     else

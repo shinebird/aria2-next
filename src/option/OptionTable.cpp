@@ -59,6 +59,10 @@ namespace aria2_next::option
                                                                       "implicit"};
 
         constexpr std::array option_specs = std::to_array<OptionSpec>({
+            {.id_ = PrefId::metalink_integrity,
+             .name_ = "metalink-integrity",
+             .validator_ = ValidatorKind::string_any,
+             .flags_ = perm::hidden | perm::initial},
             // CLI meta
             {
              .id_ = PrefId::version,

@@ -10,6 +10,7 @@ namespace aria2_next::core
     {
             option::DownloadRequest request_;
             std::string gid_;
+            std::vector<std::string> followed_by_;
             DownloadRuntime runtime_;
             DownloadState state_ = DownloadState::waiting;
             StreamDownloadResult result_;

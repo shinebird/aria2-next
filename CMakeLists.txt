@@ -50,6 +50,7 @@ add_library(
     src/core/SessionFile.cpp
     src/app/ConsoleProgress.cpp
     src/core/DownloadIoPool.cpp
+    src/metalink/Metalink.cpp
     src/rpc/Dispatcher.cpp
     src/rpc/Server.cpp
     src/rpc/Xml.cpp
@@ -215,6 +216,7 @@ if(BUILD_TESTING)
 
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME aria2_next_metalink_tests COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/MetalinkTest.py" $<TARGET_FILE:aria2-next>)
         add_test(NAME aria2_next_rpc_tests COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/RpcTest.py" $<TARGET_FILE:aria2-next>)
         add_executable(aria2_next_hook_recorder tests/HookRecorder.cpp)
         target_link_libraries(aria2_next_hook_recorder PRIVATE aria2next_core)
