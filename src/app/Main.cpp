@@ -1,4 +1,5 @@
 #include "core/BlockingPool.hpp"
+#include "core/DownloadEngine.hpp"
 #include "core/ExitCode.hpp"
 #include "core/RateLimiter.hpp"
 #include "core/StreamDownloadTask.hpp"
@@ -39,6 +40,8 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
     using aria2_next::option::PrefId;
     using aria2_next::storage::ResumeDatabase;
 
+    // The signal watcher drains workers and persists the session before shutdown.
+    co_await boost::asio::this_coro::reset_cancellation_state(boost::asio::disable_cancellation());
     aria2_next::pal::initializeConsole();
     auto utf8_args = aria2_next::pal::collectUtf8Arguments(argc, argv);
 
@@ -68,7 +71,8 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
         .console_to_stderr_ = opts.getBool(PrefId::stderr_redirect),
     });
 
-    if (outcome.positional_uris_.empty() && !opts.getBool(PrefId::enable_rpc))
+    if (outcome.positional_uris_.empty() && opts.isBlank(PrefId::input_file) &&
+        !opts.getBool(PrefId::enable_rpc))
     {
         A2_LOG_NOTICE("No URI specified.");
         aria2_next::log::shutdown();
@@ -77,7 +81,7 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
 
     std::atomic<bool> stop_flag{false};
     boost::cobalt::io::signal_set signals{SIGINT, SIGTERM};
-    auto signal_watcher = [&]() -> boost::cobalt::task<void>
+    auto signal_watcher = [&]() -> boost::cobalt::promise<void>
     {
         const auto [ec, sig_num] = co_await boost::cobalt::as_tuple(signals.wait());
         if (!ec)
@@ -86,9 +90,19 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
             stop_flag.store(true, std::memory_order_relaxed);
         }
     };
-    boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), signal_watcher(),
-                         [](std::exception_ptr) -> void {});
-
+    auto signal_task = signal_watcher();
+    boost::asio::steady_timer stop_timer(boost::cobalt::this_thread::get_executor());
+    auto deadline = [&]() -> boost::cobalt::promise<void>
+    {
+        auto seconds = opts.getInt64(PrefId::stop);
+        if (seconds <= 0)
+            co_return;
+        stop_timer.expires_after(std::chrono::seconds(seconds));
+        auto [ec] = co_await boost::cobalt::as_tuple(stop_timer.async_wait(boost::cobalt::use_op));
+        if (!ec)
+            stop_flag = true;
+    };
+    auto stop_task = deadline();
     ExitCode final_code = ExitCode::finished;
 
     try
@@ -112,16 +126,11 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
             ProtocolBucket::bt, static_cast<std::uint64_t>(std::max<std::int64_t>(
                                     0, opts.getInt64(PrefId::max_bt_download_limit))));
 
-        if (!outcome.positional_uris_.empty())
+        if (!outcome.positional_uris_.empty() || !opts.isBlank(PrefId::input_file))
         {
-            StreamDownloadTask task(outcome.positional_uris_, opts, blocking_pool, resume_db,
-                                    rate_limiter, stop_flag);
-            const auto res = co_await task.asyncRun();
-            final_code = res.exit_code_;
-            if (!res.error_message_.empty())
-            {
-                A2_LOG_ERROR("{}", res.error_message_);
-            }
+            aria2_next::core::DownloadEngine engine(opts, blocking_pool, resume_db, rate_limiter,
+                                                    stop_flag);
+            final_code = co_await engine.asyncRun(std::move(outcome.positional_uris_));
         }
         else if (opts.getBool(PrefId::enable_rpc))
         {
@@ -137,13 +146,21 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
 
         co_await resume_db.asyncClose();
     }
+    catch (const std::invalid_argument& ex)
+    {
+        A2_LOG_ERROR("Invalid option: {}", ex.what());
+        final_code = ExitCode::option_error;
+    }
     catch (const std::exception& ex)
     {
         A2_LOG_ERROR("Download failed: {}", ex.what());
         final_code = ExitCode::unknown_error;
     }
 
+    stop_timer.cancel();
     signals.cancel();
+    co_await stop_task;
+    co_await signal_task;
     aria2_next::log::shutdown();
     co_return static_cast<int>(final_code);
 }

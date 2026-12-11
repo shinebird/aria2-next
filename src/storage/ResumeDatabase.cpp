@@ -476,6 +476,16 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                     throw std::runtime_error("ResumeDatabase is not open");
                 }
                 TxGuard tx(state->db_);
+                if (rec.task_id_ > 0)
+                {
+                    StmtGuard rebind(state->db_,
+                                     "UPDATE tasks SET gid=? WHERE task_id=? AND gid<>?");
+                    bindText(rebind.raw(), 1, rec.gid_);
+                    sqlite3_bind_int64(rebind.raw(), 2, rec.task_id_);
+                    bindText(rebind.raw(), 3, rec.gid_);
+                    if (sqlite3_step(rebind.raw()) != SQLITE_DONE)
+                        throw std::runtime_error(sqlite3_errmsg(state->db_));
+                }
                 const auto now = unixNowSeconds();
 
                 {

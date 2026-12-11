@@ -45,6 +45,12 @@ add_library(
     aria2next_core STATIC
     src/util/StringUtil.cpp
     src/util/Log.cpp
+    src/segment/UriSelector.cpp
+    src/core/SessionFile.cpp
+    src/app/ConsoleProgress.cpp
+    src/core/DownloadEngine.cpp
+    src/option/InputFileReader.cpp
+    src/pal/HookProcess.cpp
     src/util/AsyncFile.cpp
     src/util/Netrc.cpp
     src/util/TimeParse.cpp
@@ -201,6 +207,13 @@ if(BUILD_TESTING)
         endif()
     endfunction()
 
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_executable(aria2_next_hook_recorder tests/HookRecorder.cpp)
+        target_link_libraries(aria2_next_hook_recorder PRIVATE aria2next_core)
+        add_test(NAME aria2_next_queue_cli_tests COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/QueueCliTest.py" $<TARGET_FILE:aria2-next> $<TARGET_FILE:aria2_next_hook_recorder>)
+    endif()
     aria2_next_add_test(aria2_next_option_tests tests/OptionParserTest.cpp)
     aria2_next_add_test(aria2_next_storage_tests tests/StorageAndResumeTest.cpp)
     aria2_next_add_test(aria2_next_net_tests tests/NetAndTlsSplitTest.cpp)

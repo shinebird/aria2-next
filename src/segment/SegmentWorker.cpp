@@ -86,8 +86,8 @@ namespace aria2_next::segment
                         seg_end = ctx.scheduler_->reportProgress(seg_id, write_len);
                         if (ctx.live_bytes_counter_ != nullptr)
                         {
-                            ctx.live_bytes_counter_->fetch_add(write_len,
-                                                               std::memory_order_relaxed);
+                            ctx.live_bytes_counter_->store(ctx.scheduler_->completedBytes(),
+                                                           std::memory_order_relaxed);
                         }
                     }
 

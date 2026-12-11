@@ -5,9 +5,11 @@
 #include "util/Compiler.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -28,13 +30,39 @@
 #include <proxy/proxy.h>
 
 #ifdef _WIN32
+    #include <io.h>
     #include <windows.h>
+#else
+    #include <unistd.h>
 #endif
 
 namespace aria2_next::storage
 {
     namespace
     {
+#if !defined(BOOST_ASIO_HAS_FILE)
+        void syncStream(std::fstream& stream, const std::filesystem::path& path)
+        {
+            stream.flush();
+            if (!stream)
+                throw std::runtime_error("Cannot flush output file");
+    #ifdef _WIN32
+            auto* raw = _wfopen(path.c_str(), L"r+b");
+    #else
+            auto* raw = std::fopen(path.c_str(), "r+b");
+    #endif
+            if (!raw)
+                throw std::system_error(errno, std::generic_category(), "Open file for sync");
+            std::unique_ptr<std::FILE, decltype(&std::fclose)> guard(raw, &std::fclose);
+    #ifdef _WIN32
+            int rc = _commit(_fileno(raw));
+    #else
+            int rc = ::fsync(fileno(raw));
+    #endif
+            if (rc != 0)
+                throw std::system_error(errno, std::generic_category(), "Sync output file");
+        }
+#endif
         constexpr std::size_t prealloc_zero_chunk = 1024U * 1024U;
 
         auto pathToUtf8String(const std::filesystem::path& path) -> std::string
@@ -250,6 +278,27 @@ namespace aria2_next::storage
 #endif
     }
 
+    auto SingleFileDiskAdaptor::syncData() -> boost::cobalt::promise<void>
+    {
+#if defined(BOOST_ASIO_HAS_FILE)
+        auto handle = impl_->async_file_->native_handle();
+        co_await impl_->pool_->asyncRun(
+            [handle]
+            {
+    #ifdef _WIN32
+                if (!FlushFileBuffers(handle))
+                    throw std::system_error(static_cast<int>(GetLastError()),
+                                            std::system_category());
+    #else
+                if (::fsync(handle) != 0)
+                    throw std::system_error(errno, std::generic_category());
+    #endif
+            });
+#else
+        co_await impl_->pool_->asyncRunSerial(*impl_->queue_, [&]
+                                              { syncStream(impl_->stream_, impl_->file_path_); });
+#endif
+    }
     auto SingleFileDiskAdaptor::flushAndClose() -> boost::cobalt::promise<void>
     {
 #if defined(BOOST_ASIO_HAS_FILE)
@@ -268,6 +317,7 @@ namespace aria2_next::storage
             co_await impl_->pool_->asyncRunSerial(*impl_->queue_, [&]
                                                   {
                                                       impl_->stream_.clear();
+                                                      syncStream(impl_->stream_, impl_->file_path_);
                                                       impl_->stream_.close();
                                                       if (!impl_->stream_)
                                                           throw std::runtime_error(

@@ -34,6 +34,7 @@ namespace aria2_next::protocol::http
             std::size_t tls_split_size_ = 0U;
             net::TlsSplitMode tls_split_mode_ = net::TlsSplitMode::record;
             net::ProxyConfig http_proxy_;
+            std::optional<net::ProxyConfig> ftp_get_proxy_;
             net::ProxyConfig https_proxy_;
             std::string no_proxy_;
             std::uint32_t max_redirects_ = 10U;
@@ -68,6 +69,7 @@ namespace aria2_next::protocol::http
             [[nodiscard]] auto statusCode() const noexcept -> std::uint32_t;
             [[nodiscard]] auto isPartialContent() const noexcept -> bool;
             [[nodiscard]] auto contentLength() const noexcept -> std::optional<std::uint64_t>;
+            [[nodiscard]] auto rangeTotal() const noexcept -> std::optional<std::uint64_t>;
             [[nodiscard]] auto etag() const noexcept -> std::string_view;
             [[nodiscard]] auto lastModified() const noexcept -> std::string_view;
 

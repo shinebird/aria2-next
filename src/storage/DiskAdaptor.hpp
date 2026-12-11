@@ -43,6 +43,7 @@ namespace aria2_next::storage
     PRO_DEF_MEM_DISPATCH(MemAllocateSpace, allocateSpace);
     PRO_DEF_MEM_DISPATCH(MemWriteAt, writeAt);
     PRO_DEF_MEM_DISPATCH(MemReadAt, readAt);
+    PRO_DEF_MEM_DISPATCH(MemSyncData, syncData);
     PRO_DEF_MEM_DISPATCH(MemFlushAndClose, flushAndClose);
     PRO_DEF_MEM_DISPATCH(MemApplyRemoteTime, applyRemoteTime);
 
@@ -55,10 +56,12 @@ namespace aria2_next::storage
                                                  ->boost::cobalt::promise<void>>::
                       add_convention<MemReadAt, auto(std::uint64_t, std::span<std::byte>)
                                                     ->boost::cobalt::promise<std::size_t>>::
-                          add_convention<MemFlushAndClose, auto()->boost::cobalt::promise<void>>::
-                              add_convention<
-                                  MemApplyRemoteTime,
-                                  auto(std::chrono::system_clock::time_point)->void>::build
+                          add_convention<MemSyncData, auto()->boost::cobalt::promise<void>>::
+                              add_convention<MemFlushAndClose,
+                                             auto()->boost::cobalt::promise<void>>::
+                                  add_convention<
+                                      MemApplyRemoteTime,
+                                      auto(std::chrono::system_clock::time_point)->void>::build
     {
     };
 } // namespace aria2_next::storage

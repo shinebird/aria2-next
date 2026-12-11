@@ -4,10 +4,15 @@
 #include "core/ExitCode.hpp"
 #include "core/RateLimiter.hpp"
 #include "option/OptionStore.hpp"
+#include "protocol/http/CookieStore.hpp"
+#include "segment/UriSelector.hpp"
 #include "storage/ResumeDatabase.hpp"
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -15,6 +20,19 @@
 
 namespace aria2_next::core
 {
+    struct DownloadRuntime
+    {
+            std::atomic<bool>* stop_ = nullptr;
+            segment::ServerStat* stats_ = nullptr;
+            std::set<std::filesystem::path>* active_paths_ = nullptr;
+            protocol::http::CookieStore* cookies_ = nullptr;
+            std::uint64_t received_ = 0;
+            std::atomic<std::uint64_t> bytes_{0};
+            std::optional<std::uint64_t> total_;
+            std::string output_path_;
+    };
+    auto generateGid() -> std::string;
+
     struct StreamDownloadResult
     {
             ExitCode exit_code_ = ExitCode::finished;
@@ -29,11 +47,13 @@ namespace aria2_next::core
         public:
             StreamDownloadTask(std::vector<std::string> uris, const option::OptionStore& options,
                                BlockingPool& blocking_pool, storage::ResumeDatabase& resume_db,
-                               RateLimiter& rate_limiter, std::atomic<bool>& stop_flag);
+                               RateLimiter& rate_limiter, std::atomic<bool>& stop_flag,
+                               DownloadRuntime* runtime = nullptr);
 
             [[nodiscard]] auto asyncRun() -> boost::cobalt::promise<StreamDownloadResult>;
 
         private:
+            DownloadRuntime* runtime_;
             std::vector<std::string> uris_;
             const option::OptionStore* options_ = nullptr;
             BlockingPool* blocking_pool_ = nullptr;

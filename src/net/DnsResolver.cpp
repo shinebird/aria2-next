@@ -110,8 +110,14 @@ namespace aria2_next::net
             const auto exec = ctx->resume_exec_;
             auto shared_ctx = std::shared_ptr<AresResolveContext>(std::move(ctx));
             boost::asio::post(
-                exec, [shared_ctx = std::move(shared_ctx), out = std::move(out)]() mutable -> void
-                { shared_ctx->complete_(std::move(out)); });
+                exec,
+                [shared_ctx = std::move(shared_ctx), out = std::move(out)]() mutable -> void
+                {
+                    auto slot = shared_ctx->complete_.get_cancellation_slot();
+                    if (slot.is_connected())
+                        slot.clear();
+                    shared_ctx->complete_(std::move(out));
+                });
         }
 
         struct AresResolveOp final : boost::cobalt::op<AresResolveResult>
@@ -134,6 +140,15 @@ namespace aria2_next::net
                 {
                     auto ctx = std::make_unique<AresResolveContext>(resume_exec_,
                                                                     std::move(complete), port_);
+
+                    auto slot = ctx->complete_.get_cancellation_slot();
+                    if (slot.is_connected())
+                        slot.assign(
+                            [channel = channel_](boost::asio::cancellation_type type)
+                            {
+                                if (type != boost::asio::cancellation_type::none)
+                                    ares_cancel(channel);
+                            });
 
                     ares_addrinfo_hints hints{};
                     hints.ai_family = disable_ipv6_ ? AF_INET : AF_UNSPEC;
@@ -164,6 +179,14 @@ namespace aria2_next::net
                                                       std::vector<boost::asio::ip::tcp::endpoint>>
                         complete) -> void override
                 {
+                    auto slot = complete.get_cancellation_slot();
+                    if (slot.is_connected())
+                        slot.assign(
+                            [this](boost::asio::cancellation_type type)
+                            {
+                                if (type != boost::asio::cancellation_type::none)
+                                    resolver_.cancel();
+                            });
                     const bool skip_v6 = disable_ipv6_;
                     resolver_.async_resolve(
                         host_, port_str_,
@@ -184,6 +207,9 @@ namespace aria2_next::net
                                     out.push_back(entry.endpoint());
                                 }
                             }
+                            auto slot = complete.get_cancellation_slot();
+                            if (slot.is_connected())
+                                slot.clear();
                             complete(ec, std::move(out));
                         });
                 }
@@ -261,6 +287,8 @@ namespace aria2_next::net
             auto res = co_await AresResolveOp{impl_->channel_, std::string(clean_host), port,
                                               impl_->config_.disable_ipv6_,
                                               boost::cobalt::this_thread::get_executor()};
+            if (res.status_ == ARES_ECANCELLED)
+                throw boost::system::system_error(boost::asio::error::operation_aborted);
             if (res.status_ == ARES_SUCCESS && !res.endpoints_.empty())
             {
                 co_return std::move(res.endpoints_);

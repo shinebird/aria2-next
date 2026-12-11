@@ -36,6 +36,7 @@ namespace aria2_next::storage
                 -> boost::cobalt::promise<void>;
             auto readAt(std::uint64_t offset, std::span<std::byte> buffer)
                 -> boost::cobalt::promise<std::size_t>;
+            auto syncData() -> boost::cobalt::promise<void>;
             auto flushAndClose() -> boost::cobalt::promise<void>;
             auto applyRemoteTime(std::chrono::system_clock::time_point mtime) -> void;
 

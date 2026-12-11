@@ -131,6 +131,7 @@ namespace aria2_next::protocol::http
         struct ParsedHttpUri
         {
                 bool is_https_ = false;
+                bool is_ftp_ = false;
                 std::string host_;
                 std::uint16_t port_ = 80U;
                 std::string target_;
@@ -153,6 +154,7 @@ namespace aria2_next::protocol::http
             }
 
             ParsedHttpUri out;
+            out.is_ftp_ = scheme == "ftp";
             out.is_https_ = (scheme == "https");
             out.host_ = std::string(res->host_address());
             if (out.host_.empty())
@@ -231,6 +233,8 @@ namespace aria2_next::protocol::http
                 return {};
             }
             net::ProxyConfig proxy = parsed.is_https_ ? cfg.https_proxy_ : cfg.http_proxy_;
+            if (parsed.is_ftp_ && cfg.ftp_get_proxy_)
+                proxy = *cfg.ftp_get_proxy_;
             if (proxy.kind_ == net::ProxyKind::http && parsed.is_https_)
             {
                 proxy.use_connect_tunnel_ = true;
@@ -344,6 +348,7 @@ namespace aria2_next::protocol::http
             boost::beast::flat_buffer read_buf_;
             std::unique_ptr<boost::beast::http::response_parser<boost::beast::http::buffer_body>>
                 parser_;
+            std::optional<std::uint64_t> range_total_;
             std::uint32_t status_code_ = 0U;
             std::optional<std::uint64_t> content_length_;
             std::string etag_;
@@ -377,6 +382,10 @@ namespace aria2_next::protocol::http
         return impl_ ? impl_->content_length_ : std::nullopt;
     }
 
+    auto HttpRangeStream::rangeTotal() const noexcept -> std::optional<std::uint64_t>
+    {
+        return impl_ ? impl_->range_total_ : std::nullopt;
+    }
     auto HttpRangeStream::etag() const noexcept -> std::string_view
     {
         return impl_ ? std::string_view(impl_->etag_) : std::string_view{};
@@ -666,6 +675,24 @@ namespace aria2_next::protocol::http
                 throw std::runtime_error(err);
             }
 
+            if (want_range && status == 206U)
+            {
+                const auto header = std::string_view(msg[boost::beast::http::field::content_range]);
+                const auto dash = header.find('-'), slash = header.find('/');
+                if (!header.starts_with("bytes ") || dash == header.npos || slash == header.npos ||
+                    dash < 6 || slash <= dash)
+                    throw std::runtime_error("Invalid HTTP Content-Range");
+                auto begin = util::parseInt64(header.substr(6, dash - 6));
+                auto end = util::parseInt64(header.substr(dash + 1, slash - dash - 1));
+                if (!begin || !end || *begin < 0 || *end < *begin ||
+                    static_cast<std::uint64_t>(*begin) != range_start ||
+                    (range_end_inclusive &&
+                     static_cast<std::uint64_t>(*end) != *range_end_inclusive))
+                    throw std::runtime_error("HTTP Content-Range does not match requested segment");
+            }
+            if (status == 206U)
+                impl->range_total_ =
+                    parseContentRangeTotal(msg[boost::beast::http::field::content_range]);
             impl->status_code_ = status;
             impl->etag_ = std::string(msg[boost::beast::http::field::etag]);
             impl->last_modified_ = std::string(msg[boost::beast::http::field::last_modified]);
