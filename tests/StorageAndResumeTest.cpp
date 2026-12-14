@@ -8,17 +8,27 @@
 #include "storage/ResumeDatabase.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
 #include "storage/WriteDiskCache.hpp"
+#include "util/AsyncFile.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <span>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
+#include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/run.hpp>
 #include <boost/cobalt/task.hpp>
+#include <boost/scope/scope_exit.hpp>
 #include <boost/test/unit_test.hpp>
+#include <boost/uuid/random_generator.hpp>
+#include <boost/uuid/uuid_io.hpp>
+
+#include <proxy/proxy.h>
 
 namespace
 {
@@ -34,6 +44,182 @@ namespace
     {
         appendU32Be(out, static_cast<std::uint32_t>((val >> 32U) & 0xFFFFFFFFULL));
         appendU32Be(out, static_cast<std::uint32_t>(val & 0xFFFFFFFFULL));
+    }
+
+    class FailOnceDisk final : public aria2_next::storage::SingleFileDiskAdaptor
+    {
+        public:
+            using SingleFileDiskAdaptor::SingleFileDiskAdaptor;
+
+            // Proxy dispatch intentionally intercepts the first write on the concrete test type.
+            // NOLINTNEXTLINE(bugprone-derived-method-shadowing-base-method)
+            auto writeAt(std::uint64_t offset, std::span<const std::byte> data)
+                -> boost::cobalt::promise<void>
+            {
+                if (++attempts_ == 1U)
+                {
+                    throw std::runtime_error("Simulated disk write failure");
+                }
+                co_await SingleFileDiskAdaptor::writeAt(offset, data);
+            }
+
+            [[nodiscard]] auto attempts() const noexcept -> std::size_t { return attempts_; }
+
+        private:
+            std::size_t attempts_ = 0U;
+    };
+
+    auto exerciseCache(std::filesystem::path path) -> boost::cobalt::task<void>
+    {
+        using namespace aria2_next;
+        constexpr std::size_t block = 1024UZ * 1024UZ;
+        constexpr std::size_t cache_size = 16U * block;
+        constexpr std::size_t tail = 13U;
+        constexpr std::size_t first_gap = 17U;
+        constexpr std::size_t second_gap = 31U;
+        constexpr std::size_t pattern_length = 251U;
+        core::BlockingPool pool(2U);
+        auto disk = storage::SingleFileDiskAdaptor::makeProxy(path, pool);
+        storage::WriteDiskCache cache(disk, cache_size);
+
+        std::vector<std::byte> expected((2U * block) + tail);
+        std::size_t index = 0U;
+        for (auto& value : expected)
+        {
+            value = static_cast<std::byte>(index++ % pattern_length);
+        }
+        const auto input = std::span<const std::byte>(expected);
+        co_await disk->openOrCreate(input.size(), true);
+        // The last segment must remain dirty while the first two blocks are written.
+        co_await cache.write(2U * block, input.last(tail));
+        co_await cache.write(0U, input.first(block - first_gap));
+        auto first = cache.write(block - first_gap, input.subspan(block - first_gap, first_gap));
+        co_await cache.write(block, input.subspan(block, block - second_gap));
+        co_await first;
+        BOOST_CHECK_EQUAL(cache.committedRanges().completedBytes(), block);
+        BOOST_CHECK_EQUAL(cache.cachedBytes(), block - second_gap + tail);
+        co_await cache.write((2U * block) - second_gap, input.last(second_gap + tail));
+        BOOST_CHECK_EQUAL(cache.committedRanges().completedBytes(), 2U * block);
+        BOOST_CHECK_EQUAL(cache.cachedBytes(), tail);
+        co_await cache.flush();
+        BOOST_CHECK(cache.committedRanges().isComplete(input.size()));
+        BOOST_CHECK_EQUAL(cache.cachedBytes(), 0U);
+        co_await disk->flushAndClose();
+        const auto result = co_await util::asyncReadFile(pool, path);
+        BOOST_REQUIRE(result.has_value());
+        BOOST_CHECK(*result == expected);
+    }
+
+    auto exerciseRetry(std::filesystem::path path) -> boost::cobalt::task<void>
+    {
+        using namespace aria2_next;
+        core::BlockingPool pool(2U);
+        FailOnceDisk file(path, pool);
+        pro::proxy<storage::DiskAdaptorFacade> disk = &file;
+        constexpr std::size_t block = 16U;
+        constexpr std::size_t retry_at = block - 4U;
+        constexpr std::size_t tail = 2U * block;
+        constexpr std::size_t direct_at = tail + 3U;
+        constexpr auto payload = std::byte{0x21};
+        constexpr auto retry_value = std::byte{0x44};
+        constexpr auto overwrite_value = std::byte{0x55};
+        storage::WriteDiskCache cache(disk, block);
+        std::vector<std::byte> expected(direct_at + 2U, payload);
+        const auto input = std::span<const std::byte>(expected);
+        co_await disk->openOrCreate(input.size(), true);
+        co_await cache.write(0U, input.first(retry_at));
+        bool failed = false;
+        try
+        {
+            co_await cache.write(retry_at, input.subspan(retry_at, block - retry_at));
+        }
+        catch (const std::runtime_error&)
+        {
+            failed = true;
+        }
+        BOOST_REQUIRE(failed);
+        BOOST_CHECK(cache.committedRanges().empty());
+        BOOST_CHECK_EQUAL(cache.cachedBytes(), block);
+
+        // Retry only the read that failed. Earlier buffered bytes must survive.
+        expected.at(retry_at) = retry_value;
+        co_await cache.write(retry_at, input.subspan(retry_at, block - retry_at));
+        BOOST_CHECK(cache.committedRanges().isComplete(block));
+        co_await cache.write(block, input.subspan(block, block));
+        // A single-slot cache must evict a disjoint extent without dropping it.
+        co_await cache.write(tail + 2U, input.subspan(tail + 2U, 1U));
+        co_await cache.write(tail, input.subspan(tail, 2U));
+        BOOST_CHECK(cache.committedRanges().contains(tail + 2U, 1U));
+        expected.at(tail + 1U) = overwrite_value;
+        co_await cache.write(tail + 1U, input.subspan(tail + 1U, 1U));
+        BOOST_CHECK_EQUAL(cache.cachedBytes(), 2U);
+        co_await cache.flush();
+
+        storage::WriteDiskCache direct(disk, 0U);
+        direct.seedCommittedRanges(cache.committedRanges());
+        co_await direct.write(direct_at, {});
+        co_await direct.write(direct_at, input.last(2U));
+        BOOST_CHECK_EQUAL(direct.cachedBytes(), 0U);
+        BOOST_CHECK(direct.committedRanges().isComplete(input.size()));
+        BOOST_CHECK_EQUAL(file.attempts(), 6U);
+        co_await disk->flushAndClose();
+        const auto result = co_await util::asyncReadFile(pool, path);
+        BOOST_REQUIRE(result.has_value());
+        BOOST_CHECK(*result == expected);
+    }
+
+    auto exercisePreallocation(std::filesystem::path path) -> boost::cobalt::task<void>
+    {
+        using namespace aria2_next;
+        constexpr std::size_t target = (5UZ * 1024UZ * 1024UZ) + 73UZ;
+        constexpr std::size_t prefix = 4097U;
+        constexpr auto payload = std::byte{0x57};
+        core::BlockingPool pool(2U);
+        std::vector<std::byte> expected(prefix, payload);
+        auto disk = storage::SingleFileDiskAdaptor::makeProxy(path, pool);
+        co_await disk->openOrCreate(target, true);
+        co_await disk->allocateSpace(storage::FileAllocMode::prealloc, target + 1U);
+        BOOST_CHECK_EQUAL(std::filesystem::file_size(path), 0U);
+        co_await disk->writeAt(0U, expected);
+        co_await disk->flushAndClose();
+
+        co_await disk->openOrCreate(target, false);
+        co_await disk->allocateSpace(storage::FileAllocMode::prealloc, target);
+        co_await disk->flushAndClose();
+        BOOST_CHECK_EQUAL(std::filesystem::file_size(path), target);
+        co_await disk->openOrCreate(target - 1U, false);
+        co_await disk->allocateSpace(storage::FileAllocMode::prealloc, 0U);
+        co_await disk->flushAndClose();
+
+        expected.resize(target);
+        const auto result = co_await util::asyncReadFile(pool, path);
+        BOOST_REQUIRE(result.has_value());
+        BOOST_CHECK(*result == expected);
+    }
+
+    auto runWithTempOutput(boost::cobalt::task<void> (*exercise)(std::filesystem::path)) -> void
+    {
+        const auto path = std::filesystem::temp_directory_path() /
+                          boost::uuids::to_string(boost::uuids::random_generator()());
+        const boost::scope::scope_exit cleanup(
+            [&]() noexcept -> void
+            {
+                std::error_code error;
+                std::filesystem::remove(path, error);
+            });
+        boost::cobalt::run(exercise(path));
+    }
+
+    BOOST_AUTO_TEST_CASE(IndependentWriteBackBlocksTest) { runWithTempOutput(exerciseCache); }
+
+    BOOST_AUTO_TEST_CASE(RetryFailedWriteBackAndBypassCacheTest)
+    {
+        runWithTempOutput(exerciseRetry);
+    }
+
+    BOOST_AUTO_TEST_CASE(PreallocatePreservesPrefixAndZeroExtendsTest)
+    {
+        runWithTempOutput(exercisePreallocation);
     }
 } // namespace
 

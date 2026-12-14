@@ -1,10 +1,12 @@
 #include "option/OptionStore.hpp"
 #include "option/OptionSpec.hpp"
+#include "option/OptionValidator.hpp"
 #include "util/StringUtil.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -37,10 +39,21 @@ namespace aria2_next::option
     auto OptionStore::put(PrefId id, std::string value) -> void
     {
         const auto idx = toIndex(id);
-        if (idx < values_.size())
+        if (idx >= toIndex(PrefId::count))
         {
-            values_.at(idx) = std::move(value);
+            return;
         }
+        if (values_.empty())
+        {
+            // Keep the chosen representation even if setParent() changes the parent.
+            if (parent_ || !overrides_.empty())
+            {
+                overrides_.insert_or_assign(id, std::move(value));
+                return;
+            }
+            values_.resize(toIndex(PrefId::count));
+        }
+        values_.at(idx) = std::move(value);
     }
 
     auto OptionStore::appendLine(PrefId id, std::string_view line) -> void
@@ -54,16 +67,30 @@ namespace aria2_next::option
     auto OptionStore::remove(PrefId id) noexcept -> void
     {
         const auto idx = toIndex(id);
-        if (idx < values_.size())
+        if (values_.empty())
+        {
+            overrides_.erase(id);
+        }
+        else if (idx < values_.size())
         {
             values_.at(idx).reset();
         }
     }
 
+    auto OptionStore::localValue(PrefId pref) const noexcept -> const std::string*
+    {
+        if (values_.empty())
+        {
+            const auto found = overrides_.find(pref);
+            return found == overrides_.end() ? nullptr : &found->second;
+        }
+        const auto idx = toIndex(pref);
+        return idx < values_.size() && values_.at(idx) ? &*values_.at(idx) : nullptr;
+    }
+
     auto OptionStore::isDefinedLocal(PrefId id) const noexcept -> bool
     {
-        const auto idx = toIndex(id);
-        return idx < values_.size() && values_.at(idx).has_value();
+        return localValue(id) != nullptr;
     }
 
     auto OptionStore::isDefined(PrefId id) const noexcept -> bool
@@ -79,10 +106,9 @@ namespace aria2_next::option
 
     auto OptionStore::getView(PrefId id) const noexcept -> std::string_view
     {
-        const auto idx = toIndex(id);
-        if (idx < values_.size() && values_.at(idx).has_value())
+        if (const auto* value = localValue(id))
         {
-            return *values_.at(idx);
+            return *value;
         }
         if (parent_ != nullptr)
         {
@@ -108,7 +134,19 @@ namespace aria2_next::option
         for (const auto& spec : allOptionSpecs())
         {
             auto resolved = resolveDefaultValue(spec);
-            if (!resolved.empty())
+            if (resolved.empty())
+            {
+                continue;
+            }
+            // Store byte counts just as the CLI, config file and RPC paths do.
+            if (spec.validator_ == ValidatorKind::unit_number)
+            {
+                if (auto error = validateAndStoreOption(spec, resolved, store))
+                {
+                    throw std::logic_error(*error);
+                }
+            }
+            else
             {
                 store.put(spec.id_, std::move(resolved));
             }

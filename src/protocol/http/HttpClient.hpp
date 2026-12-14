@@ -3,6 +3,7 @@
 #include "net/DnsResolver.hpp"
 #include "net/HandshakeSplit.hpp"
 #include "net/ProxyTunnel.hpp"
+#include "net/TlsContextFactory.hpp"
 #include "protocol/http/CookieStore.hpp"
 #include "util/Netrc.hpp"
 
@@ -16,7 +17,6 @@
 #include <utility>
 #include <vector>
 
-#include <boost/asio/ssl/context.hpp>
 #include <boost/cobalt/promise.hpp>
 
 namespace aria2_next::protocol::http
@@ -90,8 +90,10 @@ namespace aria2_next::protocol::http
     class HttpClient
     {
         public:
-            HttpClient(net::DnsResolver& resolver, boost::asio::ssl::context& ssl_ctx,
+            HttpClient(net::DnsResolver& resolver, net::ClientTlsContext& tls_context,
                        CookieStore& cookie_store, HttpClientConfig config);
+
+            [[nodiscard]] auto usesFtpGetProxy(std::string_view host) const -> bool;
 
             [[nodiscard]] auto asyncProbe(std::string uri)
                 -> boost::cobalt::promise<HttpProbeResult>;
@@ -103,7 +105,7 @@ namespace aria2_next::protocol::http
 
         private:
             net::DnsResolver* resolver_ = nullptr;
-            boost::asio::ssl::context* ssl_ctx_ = nullptr;
+            net::ClientTlsContext* tls_context_ = nullptr;
             CookieStore* cookie_store_ = nullptr;
             HttpClientConfig config_;
     };

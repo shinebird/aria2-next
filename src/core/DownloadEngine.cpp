@@ -17,6 +17,7 @@
 #include <iomanip>
 #include <iostream>
 #include <list>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -37,6 +38,21 @@ namespace aria2_next::core
         using Clock = std::chrono::steady_clock;
         using State = DownloadState;
         using Item = DownloadItem;
+
+        auto releaseFinishedJob(Item& item) -> void
+        {
+            // The job must have returned before we can destroy its promise.
+            if (item.state_ != State::finished || !item.job_ || !item.job_->ready())
+            {
+                return;
+            }
+            item.job_->get();
+            item.job_.reset();
+            item.executor_.reset();
+            item.runtime_.stopping_.reset();
+            std::string{}.swap(item.result_.manifest_body_);
+        }
+
         auto hook(Item& item, PrefId event, BlockingPool& pool) -> boost::cobalt::promise<void>
         {
             const auto& opts = item.request_.options_;
@@ -139,6 +155,18 @@ namespace aria2_next::core
     {
         return gid.empty() ? impl_->opts : impl_->find(gid).request_.options_;
     }
+    auto DownloadEngine::rpcDefaults() -> std::shared_ptr<const option::OptionStore>
+    {
+        // Existing tasks keep their original snapshot across changeGlobalOption.
+        if (!rpc_defaults_)
+        {
+            auto defaults = std::make_shared<option::OptionStore>(impl_->opts);
+            defaults->remove(PrefId::gid);
+            defaults->remove(PrefId::out);
+            rpc_defaults_ = std::move(defaults);
+        }
+        return rpc_defaults_;
+    }
     std::vector<std::string> DownloadEngine::sources(std::string_view gid) const
     {
         return impl_->find(gid).request_.uris_;
@@ -162,6 +190,7 @@ namespace aria2_next::core
                 if (changed(id))
                     impl_->limiter.setProtocolDownloadLimit(proto, opts.getInt64(id));
             impl_->opts = std::move(opts);
+            rpc_defaults_.reset();
         }
         else
         {
@@ -536,6 +565,7 @@ namespace aria2_next::core
         {
             for (auto it = items.begin(); it != items.end();)
             {
+                releaseFinishedJob(*it);
                 if (!it->hidden_)
                 {
                     ++it;

@@ -21,7 +21,7 @@ namespace aria2_next::storage
             WriteDiskCache(pro::proxy<DiskAdaptorFacade>& disk,
                            std::size_t max_cache_bytes) noexcept;
 
-            // Buffers or writes directly depending on max_cache_bytes_.
+            // A zero cache budget bypasses buffering.
             // Any ranges flushed to the underlying DiskAdaptor are merged into committed_ranges_.
             auto write(std::uint64_t offset, std::span<const std::byte> data)
                 -> boost::cobalt::promise<void>;
@@ -34,10 +34,19 @@ namespace aria2_next::storage
             auto seedCommittedRanges(segment::ByteRangeSet existing) noexcept -> void;
 
         private:
+            using BlockMap = std::map<std::uint64_t, std::vector<std::byte>>;
+
+            auto writeBlock(std::uint64_t offset, std::span<const std::byte> data)
+                -> boost::cobalt::promise<void>;
+            auto flushBlock(BlockMap::iterator entry) -> boost::cobalt::promise<void>;
+
             pro::proxy<DiskAdaptorFacade>* disk_ = nullptr;
-            std::size_t max_cache_bytes_ = 0U;
+            std::size_t block_limit_ = 0U;
+            // Both dirty blocks and outstanding writes occupy a slot.
+            std::size_t free_slots_ = 0U;
             std::size_t cached_bytes_ = 0U;
-            std::map<std::uint64_t, std::vector<std::byte>> dirty_blocks_;
+            BlockMap dirty_blocks_;
+            std::vector<std::byte> spare_;
             segment::ByteRangeSet committed_ranges_;
     };
 } // namespace aria2_next::storage

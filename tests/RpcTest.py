@@ -21,7 +21,39 @@ RESUME_OFFSETS = []
 
 
 class Origin(http.server.BaseHTTPRequestHandler):
+    def chunked(self, body):
+        self.protocol_version = "HTTP/1.1"
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if not body:
+            return
+        try:
+            if self.path == "/chunked-truncated":
+                self.wfile.write(b"8\r\nshort")
+                return
+            if self.path == "/chunked-invalid":
+                self.wfile.write(b"invalid\r\n")
+                return
+            if self.path != "/chunked-empty":
+                for chunk in (DATA[:7], DATA[7:131072], DATA[131072:131079]):
+                    self.wfile.write(f"{len(chunk):x};part=test\r\n".encode())
+                    time.sleep(.005)  # Give the parser a chunk header without body bytes.
+                    self.wfile.write(chunk + b"\r\n")
+            self.wfile.write(b"0\r\nX-Test: done\r\n\r\n")
+        except (ConnectionError, ssl.SSLError):
+            pass  # The probe can close immediately after the response headers.
+
     def serve(self, body):
+        if self.path == "/to-https":
+            self.send_response(302)
+            self.send_header("Location", self.server.https_target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path.startswith("/chunked"):
+            return self.chunked(body)
         start, end = 0, len(DATA) - 1
         partial = self.headers.get("Range")
         if partial:
@@ -61,7 +93,7 @@ def until(f):
     raise AssertionError("Timed out waiting for " + str(f))
 
 
-def exercise(root, port, origin, tls):
+def exercise(root, port, origin, tls, redirect):
     def post(request):
         c = (http.client.HTTPSConnection("127.0.0.1", port, timeout=5, context=tls) if tls
              else http.client.HTTPConnection("127.0.0.1", port, timeout=5))
@@ -135,6 +167,50 @@ def exercise(root, port, origin, tls):
     until(lambda: status(peer)["status"] == "complete")
     assert (root/"peer").read_bytes() == DATA
     assert max(RESUME_OFFSETS) > 0
+
+    # Changing global defaults must not rewrite the options of existing tasks.
+    original = call("getOption", fast)
+    assert original["out"] == "fast" and original["gid"] == fast
+    assert call("changeGlobalOption", {"user-agent": "new-default"}) == "OK"
+    first = call("addUri", [origin + "/fast"], {"out": "first", "pause": "true"})
+    second = call("addUri", [origin + "/fast"], {"out": "second", "pause": "true"})
+    assert call("changeOption", first, {"user-agent": "local"}) == "OK"
+    assert call("changeGlobalOption", {"user-agent": "next-default"}) == "OK"
+    assert call("getOption", first)["user-agent"] == "local"
+    assert call("getOption", second)["user-agent"] == "new-default"
+    assert call("getOption", fast) == original
+    for queued in (first, second):
+        call("remove", queued)
+        call("removeDownloadResult", queued)
+    assert any(row["gid"] == fast for row in call("tellStopped", 0, 100))
+    assert Path(call("getFiles", fast)[0]["path"]).name == "fast"
+    assert call("getUris", fast)[0]["uri"] == origin + "/fast"
+    if redirect:
+        # A new task must re-read its custom CA even after a successful handshake.
+        ca = root / "ca.pem"
+        trusted = ca.read_bytes()
+        for name, pem, expected in (("via-http", trusted, "complete"),
+                                    ("bad-ca", b"invalid PEM", "error"),
+                                    ("restored-ca", trusted, "complete")):
+            ca.write_bytes(pem)
+            gid = call("addUri", [redirect], {"out": name, "max-tries": "1"})
+            until(lambda: status(gid)["status"] in ("complete", "error"))
+            assert status(gid)["status"] == expected, (name, call("tellStatus", gid))
+            if expected == "complete":
+                assert (root / name).read_bytes() == DATA
+            call("removeDownloadResult", gid)
+    for name, expected in (("chunked", DATA[:131079]), ("chunked-empty", b""),
+                           ("chunked-truncated", None), ("chunked-invalid", None)):
+        gid = call("addUri", [origin + "/" + name], {"out": name, "max-tries": "1"})
+        until(lambda: status(gid)["status"] in ("complete", "error"))
+        result = status(gid)
+        if expected is None:
+            assert result["status"] == "error", (name, result)
+        else:
+            assert result["status"] == "complete", (name, result)
+            assert int(result["completedLength"]) == len(expected), (name, result)
+            assert (root / name).read_bytes() == expected
+        call("removeDownloadResult", gid)
     paused = call("addUri", [origin+"/unused"], {"pause":"true"})
     assert call("saveSession") == "OK"
     session = (root/"session.txt").read_text()
@@ -143,10 +219,13 @@ def exercise(root, port, origin, tls):
     assert status(paused)["status"] == "removed"
     call("removeDownloadResult",paused)
     assert "error" in post(request("aria2.tellStatus","token:test",paused))
+    assert call("purgeDownloadResult") == "OK"
+    until(lambda: call("getGlobalStat")["numStopped"] == "0")
+    assert "error" in post(request("aria2.getOption", "token:test", fast))
     assert call("shutdown") == "OK"
 
 
-def run(root, origin, tls=None, extra=()):
+def run(root, origin, tls=None, extra=(), redirect=None):
     RESUME_OFFSETS.clear()
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -156,7 +235,7 @@ def run(root, origin, tls=None, extra=()):
         "--io-threads=2", "--disk-cache=0", "--file-allocation=none", "--save-session=session.txt",
         "--quiet", *extra], cwd=root)
     try:
-        exercise(root, port, origin, tls)
+        exercise(root, port, origin, tls, redirect)
         assert proc.wait(8) in (0, 7)
     finally:
         if proc.poll() is None:
@@ -168,7 +247,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     try:
-        run(Path(tmp), origin)
+        # A missing TLS-only file must not prevent a plain HTTP download.
+        run(Path(tmp), origin, extra=["--ca-certificate=missing-ca.pem"])
         openssl = shutil.which("openssl")
         if openssl:
             secure = Path(tmp)/"secure"
@@ -178,7 +258,20 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
                 "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
                 "-keyout", str(key), "-out", str(cert)], check=True, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, env={**os.environ, "OPENSSL_CONF": os.devnull})
-            run(secure, origin, ssl.create_default_context(cafile=str(cert)),
-                ["--rpc-secure", f"--rpc-certificate={cert}", f"--rpc-private-key={key}"])
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
+            with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin) as https:
+                https.socket = context.wrap_socket(https.socket, server_side=True)
+                threading.Thread(target=https.serve_forever, daemon=True).start()
+                try:
+                    server.https_target = f"https://127.0.0.1:{https.server_port}/fast"
+                    ca = secure / "ca.pem"
+                    shutil.copyfile(cert, ca)
+                    run(secure, f"https://127.0.0.1:{https.server_port}",
+                        ssl.create_default_context(cafile=str(cert)),
+                        ["--rpc-secure", f"--rpc-certificate={cert}", f"--rpc-private-key={key}",
+                         f"--ca-certificate={ca}"], redirect=origin + "/to-https")
+                finally:
+                    https.shutdown()
     finally:
         server.shutdown()

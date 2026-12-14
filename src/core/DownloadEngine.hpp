@@ -3,6 +3,7 @@
 #include "option/InputFileReader.hpp"
 
 #include <functional>
+#include <memory>
 
 namespace aria2_next::core
 {
@@ -49,6 +50,7 @@ namespace aria2_next::core
             void setListener(Listener listener);
             std::string control(std::string_view gid, TaskAction action);
             const option::OptionStore& options(std::string_view gid = {}) const;
+            auto rpcDefaults() -> std::shared_ptr<const option::OptionStore>;
             std::vector<std::string> sources(std::string_view gid) const;
             void setOptions(std::string_view gid, option::OptionStore options);
             std::size_t move(std::string_view gid, std::int64_t position, std::string_view how);
@@ -59,5 +61,6 @@ namespace aria2_next::core
         private:
             struct Impl;
             std::unique_ptr<Impl> impl_;
+            std::shared_ptr<const option::OptionStore> rpc_defaults_;
     };
 } // namespace aria2_next::core

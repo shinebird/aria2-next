@@ -63,7 +63,34 @@ namespace aria2_next::storage
                 throw std::system_error(errno, std::generic_category(), "Sync output file");
         }
 #endif
-        constexpr std::size_t prealloc_zero_chunk = 1024U * 1024U;
+        constexpr std::size_t prealloc_zero_chunk = 1024UZ * 1024UZ;
+
+#if defined(_WIN32) && defined(BOOST_ASIO_HAS_FILE)
+        auto reserveFileSpace(HANDLE handle, std::uint64_t size) -> bool
+        {
+            if (!std::in_range<LONGLONG>(size))
+            {
+                throw std::length_error("File size exceeds the Windows file offset limit");
+            }
+
+            FILE_ALLOCATION_INFO info{};
+            info.AllocationSize.QuadPart = static_cast<LONGLONG>(size);
+            if (::SetFileInformationByHandle(handle, FileAllocationInfo, &info, sizeof(info)) != 0)
+            {
+                return true;
+            }
+
+            const auto error = ::GetLastError();
+            if (error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_FUNCTION ||
+                error == ERROR_INVALID_PARAMETER || error == ERROR_CALL_NOT_IMPLEMENTED)
+            {
+                return false;
+            }
+
+            throw std::system_error(static_cast<int>(error), std::system_category(),
+                                    "Reserve output file space");
+        }
+#endif
 
         auto pathToUtf8String(const std::filesystem::path& path) -> std::string
         {
@@ -163,14 +190,32 @@ namespace aria2_next::storage
             co_return;
         }
         std::uint64_t offset = 0;
-        co_await impl_->pool_->asyncRun([&] { offset = impl_->async_file_->size().value(); });
+        co_await impl_->pool_->asyncRun(
+            [&]() -> void
+            {
+                auto& file = *impl_->async_file_;
+                offset = file.size().value();
+    #ifdef _WIN32
+                // Reservation changes allocation size only. Extend EOF without touching
+                // the existing prefix or marking unwritten bytes as valid data.
+                if (offset < target_size && reserveFileSpace(file.native_handle(), target_size))
+                {
+                    file.resize(target_size).value();
+                    offset = target_size;
+                }
+    #endif
+            });
+        if (offset >= target_size)
+        {
+            co_return;
+        }
         std::vector<std::byte> zeros(prealloc_zero_chunk);
         while (offset < target_size)
         {
-            const auto n = static_cast<std::size_t>(
+            const auto count = static_cast<std::size_t>(
                 std::min<std::uint64_t>(zeros.size(), target_size - offset));
-            co_await writeAt(offset, std::span(zeros).first(n));
-            offset += n;
+            co_await writeAt(offset, std::span(zeros).first(count));
+            offset += count;
         }
 #else
         std::uint64_t current = 0;

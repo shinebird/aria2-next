@@ -1,6 +1,8 @@
 #define BOOST_TEST_MODULE AsyncFileIoTests
 
 #include "checksum/DigestEngine.hpp"
+#include "core/DownloadIoPool.hpp"
+#include "pal/Platform.hpp"
 #include "protocol/http/CookieStore.hpp"
 #include "storage/LegacyAria2ControlReader.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
@@ -9,13 +11,20 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <future>
 #include <span>
+#include <utility>
 
+#include <boost/asio/post.hpp>
 #include <boost/cobalt/run.hpp>
 #include <boost/cobalt/task.hpp>
 #include <boost/test/unit_test.hpp>
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
+
+#ifdef _OPENMP
+    #include <omp.h>
+#endif
 
 #include <sqlite3.h>
 
@@ -110,7 +119,28 @@ namespace
                                         std::filesystem::directory_iterator()),
                           1);
     }
+#ifdef _OPENMP
+    BOOST_AUTO_TEST_CASE(DownloadThreadOpenMpDefaults)
+    {
+        const int previous = omp_get_max_threads();
+        const int expected = aria2_next::pal::getEnvUtf8("OMP_NUM_THREADS") ? previous : 1;
+        {
+            aria2_next::core::DownloadIoPool pool(2, 2);
+            BOOST_CHECK_EQUAL(omp_get_max_threads(), expected);
+            BOOST_REQUIRE_EQUAL(pool.acquire(), 0U);
+            const auto worker = pool.acquire();
+            BOOST_REQUIRE_EQUAL(worker, 1U);
+            std::promise<int> observed;
+            auto value = observed.get_future();
+            boost::asio::post(pool.executor(worker), [result = std::move(observed)]() mutable
+                              { result.set_value(omp_get_max_threads()); });
+            BOOST_CHECK_EQUAL(value.get(), expected);
+        }
+        BOOST_CHECK_EQUAL(omp_get_max_threads(), previous);
+    }
+#endif
 } // namespace
+
 BOOST_AUTO_TEST_CASE(asyncFileRoundTrip)
 {
     auto root = std::filesystem::temp_directory_path() /

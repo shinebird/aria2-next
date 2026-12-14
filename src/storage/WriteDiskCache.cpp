@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <map>
+#include <iterator>
 #include <span>
 #include <utility>
 #include <vector>
@@ -16,10 +16,45 @@
 
 namespace aria2_next::storage
 {
+    namespace
+    {
+        constexpr std::size_t write_block_size = 1024UZ * 1024UZ;
+    } // namespace
+
     WriteDiskCache::WriteDiskCache(pro::proxy<DiskAdaptorFacade>& disk,
                                    std::size_t max_cache_bytes) noexcept
-        : disk_(&disk), max_cache_bytes_(max_cache_bytes)
+        : disk_(&disk), block_limit_(std::min(max_cache_bytes, write_block_size)),
+          free_slots_(block_limit_ == 0U ? 0U : max_cache_bytes / block_limit_)
     {
+    }
+
+    auto WriteDiskCache::writeBlock(std::uint64_t offset, std::span<const std::byte> data)
+        -> boost::cobalt::promise<void>
+    {
+        co_await (*disk_)->writeAt(offset, data);
+        committed_ranges_.add(offset, data.size());
+    }
+
+    auto WriteDiskCache::flushBlock(BlockMap::iterator entry) -> boost::cobalt::promise<void>
+    {
+        // A different segment can enter write() while the I/O is outstanding.
+        auto pending = dirty_blocks_.extract(entry);
+        auto& block = pending.mapped();
+        cached_bytes_ -= block.size();
+        try
+        {
+            co_await writeBlock(pending.key(), block);
+        }
+        catch (...)
+        {
+            // Earlier reads in this block have already advanced the segment cursor.
+            cached_bytes_ += block.size();
+            dirty_blocks_.insert(std::move(pending));
+            throw;
+        }
+        ++free_slots_;
+        block.clear();
+        spare_.swap(block);
     }
 
     auto WriteDiskCache::write(std::uint64_t offset, std::span<const std::byte> data)
@@ -29,71 +64,75 @@ namespace aria2_next::storage
         {
             co_return;
         }
-
-        if (max_cache_bytes_ == 0U)
+        if (block_limit_ == 0U)
         {
-            co_await (*disk_)->writeAt(offset, data);
-            committed_ranges_.add(offset, data.size());
+            co_await writeBlock(offset, data);
             co_return;
         }
 
-        // Fast coalesce with an immediately preceding dirty block if contiguous
-        auto next_it = dirty_blocks_.upper_bound(offset);
-        if (next_it != dirty_blocks_.begin())
+        while (!data.empty())
         {
-            auto prev_it = std::prev(next_it);
-            if (prev_it->first + prev_it->second.size() == offset)
+            const auto next = dirty_blocks_.upper_bound(offset);
+            auto entry = next == dirty_blocks_.begin() ? dirty_blocks_.end() : std::prev(next);
+            if (entry != dirty_blocks_.end() && offset - entry->first > entry->second.size())
             {
-                prev_it->second.insert(prev_it->second.end(), data.begin(), data.end());
-                cached_bytes_ += data.size();
-                if (cached_bytes_ >= max_cache_bytes_)
+                entry = dirty_blocks_.end();
+            }
+
+            // Stop at the next extent. Retries can overwrite part of a dirty block.
+            auto chunk = data;
+            if (next != dirty_blocks_.end() && next->first - offset < chunk.size())
+            {
+                chunk = chunk.first(static_cast<std::size_t>(next->first - offset));
+            }
+
+            if (entry == dirty_blocks_.end())
+            {
+                if (chunk.size() >= block_limit_ || (free_slots_ == 0U && dirty_blocks_.empty()))
                 {
-                    co_await flush();
+                    // Borrow the caller's buffer for complete blocks or a busy cache.
+                    chunk = chunk.first(std::min(chunk.size(), write_block_size));
+                    co_await writeBlock(offset, chunk);
+                    offset += chunk.size();
+                    data = data.subspan(chunk.size());
+                    continue;
                 }
-                co_return;
+                if (free_slots_ == 0U)
+                {
+                    co_await flushBlock(dirty_blocks_.begin());
+                    continue;
+                }
+                spare_.reserve(block_limit_);
+                entry = dirty_blocks_.try_emplace(next, offset);
+                entry->second.swap(spare_);
+                --free_slots_;
             }
-        }
 
-        auto [it, inserted] =
-            dirty_blocks_.emplace(offset, std::vector<std::byte>(data.begin(), data.end()));
-        if (inserted)
-        {
-            cached_bytes_ += data.size();
-        }
-        else
-        {
-            if (data.size() > it->second.size())
+            auto& block = entry->second;
+            const auto pos = static_cast<std::size_t>(offset - entry->first);
+            const auto count = std::min(chunk.size(), block_limit_ - pos);
+            const auto overwrite = std::min(count, block.size() - pos);
+            if (overwrite != 0U)
             {
-                cached_bytes_ += (data.size() - it->second.size());
-                it->second.assign(data.begin(), data.end());
+                std::ranges::copy(chunk.first(overwrite), std::span(block).subspan(pos).begin());
             }
-            else
+            const auto tail = chunk.subspan(overwrite, count - overwrite);
+            block.insert(block.end(), tail.begin(), tail.end());
+            cached_bytes_ += tail.size();
+            offset += count;
+            data = data.subspan(count);
+            if (block.size() == block_limit_)
             {
-                std::ranges::copy(data, it->second.begin());
+                co_await flushBlock(entry);
             }
-        }
-
-        if (cached_bytes_ >= max_cache_bytes_)
-        {
-            co_await flush();
         }
     }
 
     auto WriteDiskCache::flush() -> boost::cobalt::promise<void>
     {
-        if (dirty_blocks_.empty())
+        while (!dirty_blocks_.empty())
         {
-            co_return;
-        }
-
-        auto pending = std::move(dirty_blocks_);
-        dirty_blocks_.clear();
-        cached_bytes_ = 0U;
-
-        for (const auto& [offset, block] : pending)
-        {
-            co_await (*disk_)->writeAt(offset, block);
-            committed_ranges_.add(offset, block.size());
+            co_await flushBlock(dirty_blocks_.begin());
         }
     }
 

@@ -1,4 +1,5 @@
 #define BOOST_TEST_MODULE Aria2NextNetTests
+#include "core/BlockingPool.hpp"
 #include "core/RateLimiter.hpp"
 #include "net/AnyStream.hpp"
 #include "net/DnsResolver.hpp"
@@ -87,6 +88,24 @@ namespace
         BOOST_REQUIRE_EQUAL(SSL_CTX_use_certificate(ctx.native_handle(), x509.get()), 1);
         BOOST_REQUIRE_EQUAL(SSL_CTX_use_PrivateKey(ctx.native_handle(), pkey.get()), 1);
         return ctx;
+    }
+
+    auto runLazyTlsContexts() -> boost::cobalt::task<void>
+    {
+        aria2_next::core::BlockingPool pool(2);
+        aria2_next::net::ClientTlsContext verified(pool, {});
+        auto [first, second] =
+            co_await boost::cobalt::join(verified.asyncGet(), verified.asyncGet());
+        auto* reused = co_await verified.asyncGet();
+        BOOST_REQUIRE(first == second);
+        BOOST_REQUIRE(reused == first);
+        TlsContextOptions options;
+        options.check_certificate_ = false;
+        aria2_next::net::ClientTlsContext other(pool, std::move(options));
+        auto* independent = co_await other.asyncGet();
+        BOOST_REQUIRE(independent != first);
+        BOOST_CHECK_EQUAL(SSL_CTX_get_verify_mode(first->native_handle()), SSL_VERIFY_PEER);
+        BOOST_CHECK_EQUAL(SSL_CTX_get_verify_mode(independent->native_handle()), SSL_VERIFY_NONE);
     }
 
     auto runTlsSplitRoundtrip(TlsSplitMode mode, std::size_t split_size)
@@ -268,6 +287,8 @@ namespace
                                       .count();
         BOOST_CHECK_GE(throttled_ms, 40);
     }
+
+    BOOST_AUTO_TEST_CASE(LazyTlsContextsAreTaskLocal) { boost::cobalt::run(runLazyTlsContexts()); }
 } // namespace
 
 BOOST_AUTO_TEST_CASE(reframeTlsClientHelloRecordsTest)

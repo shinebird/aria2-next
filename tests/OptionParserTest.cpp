@@ -25,6 +25,64 @@ namespace
     {
         return aria2_next::option::processCommandLine(args, /*standalone=*/true, captured);
     }
+
+    BOOST_AUTO_TEST_CASE(TaskOverridesPreserveInheritanceAndCopies)
+    {
+        auto base = std::make_shared<OptionStore>();
+        base->put(PrefId::out, "inherited");
+        base->put(PrefId::header, "A: one\n");
+        OptionStore task(base);
+        BOOST_CHECK(!task.isDefinedLocal(PrefId::out));
+        task.put(PrefId::out, "");
+        BOOST_CHECK(task.isDefinedLocal(PrefId::out));
+        BOOST_CHECK(task.isBlank(PrefId::out));
+        task.appendLine(PrefId::header, "B: two");
+        auto copy = task;
+        task.remove(PrefId::out);
+        task.put(PrefId::header, "changed");
+        BOOST_CHECK_EQUAL(task.getView(PrefId::out), "inherited");
+        BOOST_CHECK(copy.isBlank(PrefId::out));
+        BOOST_CHECK_EQUAL(copy.getView(PrefId::header), "A: one\nB: two\n");
+        BOOST_CHECK_EQUAL(base->getView(PrefId::header), "A: one\n");
+        task.setParent(nullptr);
+        task.put(PrefId::out, "local");
+        BOOST_CHECK_EQUAL(task.getView(PrefId::header), "changed");
+        task.put(PrefId::count, "invalid");
+        BOOST_CHECK(!task.isDefined(PrefId::count));
+        OptionStore local;
+        local.put(PrefId::out, "before");
+        local.setParent(base);
+        BOOST_CHECK_EQUAL(local.getView(PrefId::out), "before");
+        local.remove(PrefId::out);
+        BOOST_CHECK_EQUAL(local.getView(PrefId::out), "inherited");
+    }
+
+    BOOST_AUTO_TEST_CASE(UnitDefaultsMatchExplicitValues)
+    {
+        OptionStore defaults;
+        aria2_next::option::applyDefaultValues(defaults);
+        BOOST_CHECK_EQUAL(defaults.getInt64(PrefId::disk_cache), 16 * 1024 * 1024);
+        BOOST_CHECK_EQUAL(defaults.getInt64(PrefId::min_split_size), 20 * 1024 * 1024);
+        BOOST_CHECK_EQUAL(defaults.getInt64(PrefId::no_file_allocation_limit), 5 * 1024 * 1024);
+        BOOST_CHECK_EQUAL(defaults.getInt64(PrefId::rpc_max_request_size), 2 * 1024 * 1024);
+        BOOST_CHECK_EQUAL(defaults.getInt64(PrefId::piece_length), 1024 * 1024);
+        BOOST_CHECK_EQUAL(defaults.getInt64(PrefId::bt_request_peer_speed_limit), 50 * 1024);
+        BOOST_CHECK(defaults.getBool(PrefId::auto_file_renaming));
+
+        std::vector<std::string> args{
+            "aria2-next",
+            "--no-conf",
+            "--disk-cache=0",
+            "--min-split-size=20M",
+            "https://example.com/file",
+        };
+        std::ostringstream out;
+        const auto outcome = runCli(args, out);
+        BOOST_REQUIRE(outcome.exit_code_ == ExitCode::finished);
+        BOOST_CHECK_EQUAL(outcome.options_.getInt64(PrefId::disk_cache), 0);
+        BOOST_CHECK_EQUAL(outcome.options_.getView(PrefId::min_split_size),
+                          defaults.getView(PrefId::min_split_size));
+    }
 } // namespace
 
 BOOST_AUTO_TEST_CASE(optionalBooleanAndLastWinsTest)

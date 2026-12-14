@@ -223,10 +223,7 @@ namespace aria2_next::rpc
             co_return options(engine_.options(stringAt(p, 0)));
         if (m == "addUri" || m == "addMetalink")
         {
-            auto global = std::make_shared<option::OptionStore>(engine_.options());
-            global->remove(PrefId::gid);
-            global->remove(PrefId::out);
-            option::OptionStore opts(global);
+            option::OptionStore opts(engine_.rpcDefaults());
             if (p.size() > 1)
                 apply(opts, p[1].as_object(), option::perm::initial);
             opts.put(PrefId::force_sequential, "false");

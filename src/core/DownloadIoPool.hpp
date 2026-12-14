@@ -22,5 +22,6 @@ namespace aria2_next::core
             std::vector<std::unique_ptr<Worker>> workers_;
             std::vector<std::size_t> active_{0};
             std::size_t limit_;
+            int previous_omp_threads_ = 0;
     };
 } // namespace aria2_next::core

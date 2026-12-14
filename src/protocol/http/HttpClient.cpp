@@ -321,7 +321,7 @@ namespace aria2_next::protocol::http
             return req;
         }
 
-        auto openTransportStream(net::DnsResolver& resolver, boost::asio::ssl::context& ssl_ctx,
+        auto openTransportStream(net::DnsResolver& resolver, net::ClientTlsContext& tls_context,
                                  const HttpClientConfig& cfg, const ParsedHttpUri& parsed,
                                  const net::ProxyConfig& proxy)
             -> boost::cobalt::promise<net::AnyStream>
@@ -333,12 +333,13 @@ namespace aria2_next::protocol::http
                 co_return net::wrapTcpSocket(std::move(tcp_sock));
             }
 
+            auto* ssl_ctx = co_await tls_context.asyncGet();
             net::TlsHandshakeOptions hs_opts;
             hs_opts.sni_host_ = parsed.host_;
             hs_opts.verify_peer_ = cfg.check_certificate_;
             hs_opts.split_client_hello_size_ = cfg.tls_split_size_;
             hs_opts.split_mode_ = cfg.tls_split_mode_;
-            co_return co_await net::upgradeToTlsStream(std::move(tcp_sock), ssl_ctx, hs_opts);
+            co_return co_await net::upgradeToTlsStream(std::move(tcp_sock), *ssl_ctx, hs_opts);
         }
     } // namespace
 
@@ -458,31 +459,31 @@ namespace aria2_next::protocol::http
             co_return take;
         }
 
-        if (impl_->parser_->is_done())
-        {
-            co_return 0U;
-        }
-
         auto& body = impl_->parser_->get().body();
-        body.data = out.data();
-        body.size = out.size();
-
         PrivateBeastStreamBridge bridge{impl_->stream_};
-        try
+        while (!impl_->parser_->is_done())
         {
-            co_await boost::beast::http::async_read_some(bridge, impl_->read_buf_, *impl_->parser_,
-                                                         boost::cobalt::use_op);
-        }
-        catch (const boost::system::system_error& se)
-        {
-            if (se.code() != boost::beast::http::error::need_buffer &&
-                se.code() != boost::beast::http::error::end_of_stream)
+            body.data = out.data();
+            body.size = out.size();
+            try
             {
-                throw;
+                co_await boost::beast::http::async_read_some(
+                    bridge, impl_->read_buf_, *impl_->parser_, boost::cobalt::use_op);
+            }
+            catch (const boost::system::system_error& se)
+            {
+                if (se.code() != boost::beast::http::error::need_buffer || body.size == out.size())
+                {
+                    throw;
+                }
+            }
+            // Beast can consume just the chunk header. Only a complete message signals EOF.
+            if (body.size != out.size())
+            {
+                co_return out.size() - body.size;
             }
         }
-
-        co_return out.size() - body.size;
+        co_return 0U;
     }
 
     auto HttpRangeStream::close() noexcept -> void
@@ -493,11 +494,16 @@ namespace aria2_next::protocol::http
         }
     }
 
-    HttpClient::HttpClient(net::DnsResolver& resolver, boost::asio::ssl::context& ssl_ctx,
+    HttpClient::HttpClient(net::DnsResolver& resolver, net::ClientTlsContext& tls_context,
                            CookieStore& cookie_store, HttpClientConfig config)
-        : resolver_(&resolver), ssl_ctx_(&ssl_ctx), cookie_store_(&cookie_store),
+        : resolver_(&resolver), tls_context_(&tls_context), cookie_store_(&cookie_store),
           config_(std::move(config))
     {
+    }
+
+    auto HttpClient::usesFtpGetProxy(std::string_view host) const -> bool
+    {
+        return config_.ftp_get_proxy_.has_value() && !net::matchesNoProxy(host, config_.no_proxy_);
     }
 
     auto HttpClient::asyncProbe(std::string uri) -> boost::cobalt::promise<HttpProbeResult>
@@ -510,7 +516,7 @@ namespace aria2_next::protocol::http
             const auto parsed = parseHttpUri(current_uri);
             const auto proxy = selectProxy(config_, parsed);
             auto stream =
-                co_await openTransportStream(*resolver_, *ssl_ctx_, config_, parsed, proxy);
+                co_await openTransportStream(*resolver_, *tls_context_, config_, parsed, proxy);
 
             const auto verb =
                 use_get_probe ? boost::beast::http::verb::get : boost::beast::http::verb::head;
@@ -629,7 +635,7 @@ namespace aria2_next::protocol::http
             const auto proxy = selectProxy(config_, parsed);
             auto impl = std::make_unique<HttpRangeStream::Impl>();
             impl->stream_ =
-                co_await openTransportStream(*resolver_, *ssl_ctx_, config_, parsed, proxy);
+                co_await openTransportStream(*resolver_, *tls_context_, config_, parsed, proxy);
 
             const auto range_opt =
                 want_range ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
@@ -710,6 +716,14 @@ namespace aria2_next::protocol::http
                 impl->gzip_decoder_ = std::make_unique<GzipDecoder>();
             }
 
+            // Beast sizes reads from flat_buffer capacity. Short headers otherwise
+            // leave the body on 512-byte reads. TLS and the inflater consume 16 KiB.
+            constexpr std::uint64_t plain_read_size = 64ULL * 1024ULL;
+            constexpr std::uint64_t record_read_size = 16ULL * 1024ULL;
+            const auto capacity =
+                parsed.is_https_ || impl->gzip_encoded_ ? record_read_size : plain_read_size;
+            impl->read_buf_.reserve(static_cast<std::size_t>(
+                std::min(capacity, impl->content_length_.value_or(capacity))));
             co_return HttpRangeStream(std::move(impl));
         }
 

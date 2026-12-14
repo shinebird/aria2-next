@@ -1300,6 +1300,8 @@ namespace
             applyDefaultValues(opts);
             opts.put(PrefId::dir, tmp_dir.string());
             opts.put(PrefId::out, "ftp_multi.bin");
+            // Plain FTP must not open unrelated TLS credentials.
+            opts.put(PrefId::ca_certificate, (tmp_dir / "absent-ca.pem").string());
             opts.put(PrefId::split, "4");
             opts.put(PrefId::max_connection_per_server, "4");
             opts.put(PrefId::min_split_size, "32768");
@@ -1312,6 +1314,26 @@ namespace
                 pool, resume_db, limiter, stop_flag);
             const auto res = co_await task.asyncRun();
             BOOST_REQUIRE(res.exit_code_ == ExitCode::finished);
+            BOOST_CHECK_EQUAL(res.downloaded_bytes_, payload.size());
+        }
+
+        // A bypassed HTTP GET proxy must leave both the probe and the transfer on native FTP.
+        {
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, "ftp_bypass.bin");
+            opts.put(PrefId::all_proxy, "http://127.0.0.1:1/");
+            opts.put(PrefId::proxy_method, "get");
+            opts.put(PrefId::no_proxy, "example.org,127.0.0.1");
+            opts.put(PrefId::async_dns, "false");
+            opts.put(PrefId::max_tries, "1");
+            opts.put(PrefId::checksum, "sha-256=" + expected_sha);
+            StreamDownloadTask task(
+                {"ftp://127.0.0.1:" + std::to_string(plain_srv.port()) + "/pub/payload.bin"}, opts,
+                pool, resume_db, limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_CHECK(res.exit_code_ == ExitCode::finished);
             BOOST_CHECK_EQUAL(res.downloaded_bytes_, payload.size());
         }
 

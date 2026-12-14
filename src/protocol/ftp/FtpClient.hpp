@@ -3,6 +3,7 @@
 #include "net/DnsResolver.hpp"
 #include "net/HandshakeSplit.hpp"
 #include "net/ProxyTunnel.hpp"
+#include "net/TlsContextFactory.hpp"
 #include "protocol/ftp/FtpReply.hpp"
 #include "util/Netrc.hpp"
 
@@ -14,7 +15,6 @@
 #include <span>
 #include <string>
 
-#include <boost/asio/ssl/context.hpp>
 #include <boost/cobalt/promise.hpp>
 
 namespace aria2_next::protocol::ftp
@@ -72,7 +72,7 @@ namespace aria2_next::protocol::ftp
     class FtpClient
     {
         public:
-            FtpClient(net::DnsResolver& resolver, boost::asio::ssl::context& ssl_ctx,
+            FtpClient(net::DnsResolver& resolver, net::ClientTlsContext& tls_context,
                       FtpClientConfig config);
             ~FtpClient();
 

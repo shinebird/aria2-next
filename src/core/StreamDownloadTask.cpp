@@ -75,7 +75,14 @@ namespace aria2_next::core
             sftp = 4,
         };
 
-        auto detectUriProtocol(std::string_view uri) -> UriProtocol
+        struct UriRoute
+        {
+                UriProtocol protocol_;
+                bool use_http_;
+        };
+
+        auto selectUriRoute(std::string_view uri, const protocol::http::HttpClient& http)
+            -> UriRoute
         {
             const auto parsed = boost::urls::parse_uri(uri);
             if (!parsed)
@@ -85,23 +92,24 @@ namespace aria2_next::core
             const auto scheme = util::toLowerAscii(parsed->scheme());
             if (scheme == "http")
             {
-                return UriProtocol::http;
+                return {UriProtocol::http, true};
             }
             if (scheme == "https")
             {
-                return UriProtocol::https;
+                return {UriProtocol::https, true};
             }
             if (scheme == "ftp")
             {
-                return UriProtocol::ftp;
+                // The probe and each selected mirror can have different proxy exclusions.
+                return {UriProtocol::ftp, http.usesFtpGetProxy(parsed->host_address())};
             }
             if (scheme == "ftps" || scheme == "ftpes")
             {
-                return UriProtocol::ftps;
+                return {UriProtocol::ftps, false};
             }
             if (scheme == "sftp")
             {
-                return UriProtocol::sftp;
+                return {UriProtocol::sftp, false};
             }
             throw std::invalid_argument(std::format("Unsupported URI scheme: '{}'", scheme));
         }
@@ -230,13 +238,13 @@ namespace aria2_next::core
                                          protocol::ftp::FtpClient& ftp_client,
                                          protocol::sftp::SftpClient& sftp_client,
                                          std::vector<std::string> uris, std::size_t initial_uri_idx,
-                                         std::string if_range, bool ftp_via_http_get,
-                                         segment::UriSelector& selector, DownloadRuntime* runtime,
+                                         std::string if_range, segment::UriSelector& selector,
+                                         DownloadRuntime* runtime,
                                          std::optional<std::uint64_t> expected_length)
                     : http_client_(&http_client), ftp_client_(&ftp_client),
                       sftp_client_(&sftp_client), uris_(std::move(uris)), uri_idx_(initial_uri_idx),
-                      if_range_(std::move(if_range)), ftp_via_http_get_(ftp_via_http_get),
-                      selector_(&selector), runtime_(runtime), expected_length_(expected_length)
+                      if_range_(std::move(if_range)), selector_(&selector), runtime_(runtime),
+                      expected_length_(expected_length)
                 {
                 }
 
@@ -251,10 +259,9 @@ namespace aria2_next::core
                     const auto& uri = uris_.at(*selected_);
                     try
                     {
-                        const UriProtocol proto = detectUriProtocol(uri);
+                        const auto [proto, use_http] = selectUriRoute(uri, *http_client_);
 
-                        if (proto == UriProtocol::http || proto == UriProtocol::https ||
-                            (proto == UriProtocol::ftp && ftp_via_http_get_))
+                        if (use_http)
                         {
                             active_bucket_ = (proto == UriProtocol::ftp) ? ProtocolBucket::ftp
                                                                          : ProtocolBucket::http;
@@ -393,7 +400,6 @@ namespace aria2_next::core
                 std::vector<std::string> uris_;
                 std::size_t uri_idx_ = 0U;
                 std::string if_range_;
-                bool ftp_via_http_get_ = false;
                 segment::UriSelector* selector_;
                 DownloadRuntime* runtime_;
                 std::optional<std::uint64_t> expected_length_;
@@ -475,7 +481,6 @@ namespace aria2_next::core
         tls_opts.ca_certificate_path_ = std::string(opts.getView(PrefId::ca_certificate));
         tls_opts.client_certificate_path_ = std::string(opts.getView(PrefId::certificate));
         tls_opts.client_private_key_path_ = std::string(opts.getView(PrefId::private_key));
-        auto ssl_ctx = net::createClientTlsContext(tls_opts);
 
         protocol::http::CookieStore local_cookies;
         auto& cookie_store = runtime_ && runtime_->cookies_ ? *runtime_->cookies_ : local_cookies;
@@ -573,8 +578,9 @@ namespace aria2_next::core
         sftp_cfg.proxy_ = ftp_proxy;
         sftp_cfg.no_proxy_ = no_proxy;
 
-        protocol::http::HttpClient http_client(dns_resolver, ssl_ctx, cookie_store, http_cfg);
-        protocol::ftp::FtpClient ftp_client(dns_resolver, ssl_ctx, ftp_cfg);
+        net::ClientTlsContext tls_context(*blocking_pool_, std::move(tls_opts));
+        protocol::http::HttpClient http_client(dns_resolver, tls_context, cookie_store, http_cfg);
+        protocol::ftp::FtpClient ftp_client(dns_resolver, tls_context, ftp_cfg);
         protocol::sftp::SftpClient sftp_client(dns_resolver, sftp_cfg);
 
         // 2. Probe primary URI according to its protocol.
@@ -605,13 +611,14 @@ namespace aria2_next::core
             probe = {};
             try
             {
-                probe.protocol_ = detectUriProtocol(uris_[primary]);
-                probe.final_uri_ = uris_[primary];
+                const auto& uri = uris_.at(primary);
+                const auto route = selectUriRoute(uri, http_client);
+                probe.protocol_ = route.protocol_;
+                probe.final_uri_ = uri;
 
-                if (probe.protocol_ == UriProtocol::http || probe.protocol_ == UriProtocol::https ||
-                    (probe.protocol_ == UriProtocol::ftp && ftp_via_http_get))
+                if (route.use_http_)
                 {
-                    const auto hp = co_await http_client.asyncProbe(uris_[primary]);
+                    const auto hp = co_await http_client.asyncProbe(uri);
                     if (hp.status_code_ == 404U)
                     {
                         probe_selector.probeFailed((preferred + primary) % uris_.size());
@@ -646,7 +653,7 @@ namespace aria2_next::core
                 else if (probe.protocol_ == UriProtocol::ftp ||
                          probe.protocol_ == UriProtocol::ftps)
                 {
-                    const auto fp = co_await ftp_client.asyncProbe(uris_[primary]);
+                    const auto fp = co_await ftp_client.asyncProbe(uri);
                     if (fp.is_ftps_)
                     {
                         probe.protocol_ = UriProtocol::ftps;
@@ -658,7 +665,7 @@ namespace aria2_next::core
                 }
                 else
                 {
-                    const auto sp = co_await sftp_client.asyncProbe(uris_[primary]);
+                    const auto sp = co_await sftp_client.asyncProbe(uri);
                     probe.total_length_ = sp.total_length_;
                     probe.accept_ranges_ = sp.accept_ranges_;
                     probe.remote_mtime_ = sp.remote_mtime_;
@@ -700,8 +707,8 @@ namespace aria2_next::core
             if (follow == "mem")
             {
                 MultiProtocolRangeSource source(http_client, ftp_client, sftp_client,
-                                                effective_uris, 0, std::string{}, ftp_via_http_get,
-                                                selector, runtime_, probe.total_length_);
+                                                effective_uris, 0, std::string{}, selector,
+                                                runtime_, probe.total_length_);
                 co_await source.openRange(0, std::nullopt);
                 std::vector<std::byte> buffer(65536);
                 auto bucket = rate_limiter_->createTaskDownloadBucket(
@@ -742,9 +749,10 @@ namespace aria2_next::core
         // 3. Check ResumeDatabase or read-only legacy .aria2 migration.
         const bool continue_opt = opts.getBool(PrefId::continue_download);
         std::filesystem::path candidate_path;
+        std::string normalized_primary;
         bool candidate_exists = false;
         co_await blocking_pool_->asyncRun(
-            [&]
+            [&]() -> void
             {
                 candidate_path = resolveOutputPath(opts, probe.suggested_filename_, true);
                 if (!integrity.empty())
@@ -758,8 +766,12 @@ namespace aria2_next::core
                         throw std::invalid_argument("Metalink output outside download directory");
                 }
                 candidate_exists = std::filesystem::exists(candidate_path);
+                // Match the path stored in ResumeRecord even when a new process assigns a new GID.
+                const auto resume_path = runtime_ != nullptr
+                                             ? std::filesystem::absolute(candidate_path)
+                                             : candidate_path;
+                normalized_primary = fromFsPath(resume_path.lexically_normal());
             });
-        const std::string normalized_primary = fromFsPath(candidate_path.lexically_normal());
 
         segment::ByteRangeSet completed_ranges;
         std::string gid = std::string(opts.getView(PrefId::gid));
@@ -1076,8 +1088,8 @@ namespace aria2_next::core
             for (std::size_t i = 0U; i < worker_count; ++i)
             {
                 auto source = pro::make_proxy<segment::RangeSourceFacade, MultiProtocolRangeSource>(
-                    http_client, ftp_client, sftp_client, effective_uris, i, probe.etag_,
-                    ftp_via_http_get, selector, runtime_, probe.total_length_);
+                    http_client, ftp_client, sftp_client, effective_uris, i, probe.etag_, selector,
+                    runtime_, probe.total_length_);
                 tasks.push_back(segment::runSegmentWorker(std::move(source), worker_ctx));
             }
 
@@ -1128,8 +1140,8 @@ namespace aria2_next::core
         {
             // Single-stream fallback (unknown length, gzipped transfer, or server without Range).
             auto source = pro::make_proxy<segment::RangeSourceFacade, MultiProtocolRangeSource>(
-                http_client, ftp_client, sftp_client, effective_uris, 0U, std::string{},
-                ftp_via_http_get, selector, runtime_, probe.total_length_);
+                http_client, ftp_client, sftp_client, effective_uris, 0U, std::string{}, selector,
+                runtime_, probe.total_length_);
             (void)co_await source->openRange(0U, std::nullopt);
 
             std::vector<std::byte> buf(65536U);
@@ -1216,8 +1228,7 @@ namespace aria2_next::core
                     std::vector<std::string> mirror{url};
                     segment::UriSelector one(mirror, stats, "inorder", 1);
                     MultiProtocolRangeSource source(http_client, ftp_client, sftp_client, mirror, 0,
-                                                    {}, ftp_via_http_get, one, runtime_,
-                                                    probe.total_length_);
+                                                    {}, one, runtime_, probe.total_length_);
                     try
                     {
                         if (!(co_await source.openRange(offset, offset + count - 1)) && offset)

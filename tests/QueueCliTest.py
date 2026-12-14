@@ -71,10 +71,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def exercise(root, base):
-    def cli(*args, expected=0, **kwargs):
+    def cli(*args, expected=0, directory=".", **kwargs):
         proc = subprocess.run(
             [str(EXE), "--no-conf", "--no-proxy=127.0.0.1,localhost", "--resume-db=resume.db",
-             "--dir=.", "--file-allocation=none", "--max-tries=1", *args],
+             f"--dir={directory}", "--file-allocation=none", "--max-tries=1", *args],
             cwd=root, capture_output=True, timeout=12, **kwargs)
         assert proc.returncode == expected, (proc.returncode, proc.stdout, proc.stderr)
 
@@ -129,6 +129,36 @@ def exercise(root, base):
         assert row and 0 < row[0] < len(DATA), row
     cli("-i", "resume.txt")
     assert (root / "partial.bin").read_bytes() == DATA and max(PARTIAL_RANGES) > 0
+
+    # Restart with fresh GIDs, without a session file. All paths name the same
+    # output on both launches, including when the directory spelling changes.
+    cases = [("relative.bin", ".", "."),
+             ("to-relative.bin", root / "nested", "./nested"),
+             ("to-absolute.bin", "nested/.", root / "nested")]
+    jobs = "".join(f"{base}/partial\n  dir={directory}\n  out={name}\n"
+                   for name, directory, _ in cases)
+    SLOW.clear()
+    try:
+        cli("-j3", "-i-", "--stop=2", expected=7, input=jobs.encode())
+    finally:
+        SLOW.set()
+    for name, directory, restart_dir in cases:
+        target = root / directory / name
+        with contextlib.closing(sqlite3.connect(root / "resume.db")) as db:
+            row = db.execute("SELECT downloaded_bytes FROM tasks WHERE primary_path=?",
+                             (str(target),)).fetchone()
+        assert row and 0 < row[0] < len(DATA), (target, row)
+        if name == "relative.bin":
+            # An unrelated URL of the same length must still get a new file.
+            partial = target.read_bytes()
+            cli("--continue=true", "--out=" + name, base + "/unrelated")
+            renamed = root / (name + ".1")
+            assert target.read_bytes() == partial and renamed.read_bytes() == DATA
+            renamed.unlink()
+        PARTIAL_RANGES.clear()
+        cli("--continue=true", "--out=" + name, base + "/partial", directory=restart_dir)
+        assert PARTIAL_RANGES == [row[0]], (target, row, PARTIAL_RANGES)
+        assert target.read_bytes() == DATA and not (target.parent / (name + ".1")).exists()
 
     stamp = int(time.time())
     (root / "profile").write_text(f"host=localhost, protocol=http, dl_speed=9999, last_updated={stamp}, counter=2, status=OK\n")

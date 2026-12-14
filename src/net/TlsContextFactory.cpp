@@ -1,9 +1,17 @@
 #include "net/TlsContextFactory.hpp"
+#include "core/BlockingPool.hpp"
 #include "util/StringUtil.hpp"
 
+#include <cstddef>
 #include <format>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/verify_mode.hpp>
@@ -22,32 +30,72 @@ namespace aria2_next::net
 {
     namespace
     {
+#ifdef _WIN32
+        struct CachedRoot
+        {
+                std::unique_ptr<X509, decltype(&X509_free)> certificate_;
+                std::size_t generation_;
+        };
+
+        // Cache parsing only. A new store gets exactly the certificates enumerated
+        // this time, even if a previously trusted root has been removed.
+        auto addWindowsRoots(X509_STORE* target) -> void
+        {
+            const auto close = [](HCERTSTORE store) { CertCloseStore(store, 0U); };
+            std::unique_ptr<void, decltype(close)> store(CertOpenSystemStoreW(0U, L"ROOT"), close);
+            if (!store)
+            {
+                return;
+            }
+
+            static std::mutex mutex;
+            static std::map<std::string, CachedRoot, std::less<>> roots;
+            static std::size_t generation = 0;
+            const std::lock_guard lock(mutex);
+            ++generation;
+            std::unique_ptr<const CERT_CONTEXT, decltype(&CertFreeCertificateContext)> current(
+                nullptr, &CertFreeCertificateContext);
+            for (;;)
+            {
+                // CertEnumCertificatesInStore consumes the previous context.
+                current.reset(CertEnumCertificatesInStore(store.get(), current.release()));
+                if (!current)
+                {
+                    break;
+                }
+                const unsigned char* encoded = current->pbCertEncoded;
+                // The Wincrypt context owns exactly cbCertEncoded bytes until the next enumeration.
+                const auto* bytes = reinterpret_cast<const char*>(
+                    encoded); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                const std::string_view der(bytes, current->cbCertEncoded);
+                auto entry = roots.find(der);
+                if (entry == roots.end())
+                {
+                    std::unique_ptr<X509, decltype(&X509_free)> parsed(
+                        d2i_X509(nullptr, &encoded, static_cast<long>(der.size())), &X509_free);
+                    if (!parsed)
+                    {
+                        continue;
+                    }
+                    entry = roots.emplace(der, CachedRoot{std::move(parsed), generation}).first;
+                }
+                entry->second.generation_ = generation;
+                // OpenSSL takes its own reference for this task's store.
+                X509_STORE_add_cert(target, entry->second.certificate_.get());
+            }
+            std::erase_if(roots,
+                          [](const auto& entry) { return entry.second.generation_ != generation; });
+        }
+#endif
+
         auto loadSystemRootCertificates(boost::asio::ssl::context& ctx) -> void
         {
             ctx.set_default_verify_paths();
 #ifdef _WIN32
-            HCERTSTORE store = CertOpenSystemStoreW(0U, L"ROOT");
-            if (store == nullptr)
+            if (auto* store = SSL_CTX_get_cert_store(ctx.native_handle()))
             {
-                return;
+                addWindowsRoots(store);
             }
-            X509_STORE* x509_store = SSL_CTX_get_cert_store(ctx.native_handle());
-            if (x509_store != nullptr)
-            {
-                const CERT_CONTEXT* cert_ctx = nullptr;
-                while ((cert_ctx = CertEnumCertificatesInStore(store, cert_ctx)) != nullptr)
-                {
-                    const unsigned char* encoded = cert_ctx->pbCertEncoded;
-                    X509* x509 =
-                        d2i_X509(nullptr, &encoded, static_cast<long>(cert_ctx->cbCertEncoded));
-                    if (x509 != nullptr)
-                    {
-                        X509_STORE_add_cert(x509_store, x509);
-                        X509_free(x509);
-                    }
-                }
-            }
-            CertCloseStore(store, 0U);
 #endif
         }
 
@@ -74,6 +122,28 @@ namespace aria2_next::net
                 std::format("Unsupported min TLS version: '{}'", version_str));
         }
     } // namespace
+
+    ClientTlsContext::ClientTlsContext(core::BlockingPool& pool, TlsContextOptions options)
+        : pool_(&pool), options_(std::move(options))
+    {
+    }
+
+    auto ClientTlsContext::asyncGet() -> boost::cobalt::promise<boost::asio::ssl::context*>
+    {
+        // Only the task executor accesses ready_. Concurrent first requests may
+        // reach different blocking workers before the first completion returns.
+        if (!ready_)
+        {
+            co_await pool_->asyncRun(
+                [this]
+                {
+                    std::call_once(once_,
+                                   [this] { context_.emplace(createClientTlsContext(options_)); });
+                });
+            ready_ = true;
+        }
+        co_return &context_.value();
+    }
 
     auto createClientTlsContext(const TlsContextOptions& options) -> boost::asio::ssl::context
     {

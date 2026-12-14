@@ -279,7 +279,7 @@ namespace aria2_next::protocol::ftp
     struct FtpClient::Impl
     {
             net::DnsResolver* resolver_ = nullptr;
-            boost::asio::ssl::context* ssl_ctx_ = nullptr;
+            net::ClientTlsContext* tls_context_ = nullptr;
             FtpClientConfig config_;
             std::vector<std::unique_ptr<FtpControlSession>> idle_sessions_;
 
@@ -315,6 +315,9 @@ namespace aria2_next::protocol::ftp
                 const auto [user, pass] = resolveCredentials(uri, config_);
                 const auto proxy = selectProxy(config_, uri.host_);
 
+                auto* ssl_ctx = uri.security_ == FtpSecurityMode::none
+                                    ? nullptr
+                                    : co_await tls_context_->asyncGet();
                 auto tcp_sock =
                     co_await net::connectThroughProxy(*resolver_, proxy, uri.host_, uri.port_);
 
@@ -347,8 +350,8 @@ namespace aria2_next::protocol::ftp
 
                 if (uri.security_ == FtpSecurityMode::implicit_tls)
                 {
-                    sess->control_ = co_await net::upgradeToTlsStream(
-                        std::move(tcp_sock), *ssl_ctx_, makeControlTlsOpts());
+                    sess->control_ = co_await net::upgradeToTlsStream(std::move(tcp_sock), *ssl_ctx,
+                                                                      makeControlTlsOpts());
                     const auto greet = co_await sess->readReply();
                     if (greet.code_ != 220U)
                     {
@@ -395,8 +398,8 @@ namespace aria2_next::protocol::ftp
                         }
                     }
 
-                    sess->control_ = co_await net::upgradeToTlsStream(
-                        std::move(tcp_sock), *ssl_ctx_, makeControlTlsOpts());
+                    sess->control_ = co_await net::upgradeToTlsStream(std::move(tcp_sock), *ssl_ctx,
+                                                                      makeControlTlsOpts());
                 }
                 else
                 {
@@ -630,12 +633,12 @@ namespace aria2_next::protocol::ftp
         impl_->finalized_ = true;
     }
 
-    FtpClient::FtpClient(net::DnsResolver& resolver, boost::asio::ssl::context& ssl_ctx,
+    FtpClient::FtpClient(net::DnsResolver& resolver, net::ClientTlsContext& tls_context,
                          FtpClientConfig config)
         : impl_(std::make_shared<Impl>())
     {
         impl_->resolver_ = &resolver;
-        impl_->ssl_ctx_ = &ssl_ctx;
+        impl_->tls_context_ = &tls_context;
         impl_->config_ = std::move(config);
     }
 
@@ -894,8 +897,8 @@ namespace aria2_next::protocol::ftp
             data_hs.split_mode_ = impl_->config_.tls_split_mode_;
             data_hs.session_slot_ = &sess->tls_session_slot_;
             data_hs.reuse_control_session_ = true;
-            data_stream =
-                co_await net::upgradeToTlsStream(std::move(data_tcp), *impl_->ssl_ctx_, data_hs);
+            auto* ssl_ctx = co_await impl_->tls_context_->asyncGet();
+            data_stream = co_await net::upgradeToTlsStream(std::move(data_tcp), *ssl_ctx, data_hs);
         }
         else
         {

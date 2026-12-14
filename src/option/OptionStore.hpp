@@ -2,13 +2,14 @@
 
 #include "option/PrefId.hpp"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace aria2_next::option
 {
@@ -35,8 +36,12 @@ namespace aria2_next::option
             [[nodiscard]] auto getDouble(PrefId id) const noexcept -> double;
 
         private:
+            [[nodiscard]] auto localValue(PrefId pref) const noexcept -> const std::string*;
+
             std::shared_ptr<const OptionStore> parent_;
-            std::array<std::optional<std::string>, static_cast<std::size_t>(PrefId::count)> values_;
+            // Defaults fill most slots. Child stores usually override just a few of them.
+            std::vector<std::optional<std::string>> values_;
+            std::map<PrefId, std::string> overrides_;
     };
 
     auto applyDefaultValues(OptionStore& store) -> void;
