@@ -1,4 +1,5 @@
 #include "segment/SegmentWorker.hpp"
+#include "segment/HttpSegmentGate.hpp"
 #include "util/Compiler.hpp"
 #include "util/Log.hpp"
 
@@ -16,6 +17,7 @@
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/this_thread.hpp>
+#include <boost/scope/scope_exit.hpp>
 
 namespace aria2_next::segment
 {
@@ -28,7 +30,16 @@ namespace aria2_next::segment
     auto runSegmentWorker(pro::proxy<RangeSourceFacade> source, WorkerContext ctx)
         -> boost::cobalt::promise<void>
     {
-        std::vector<std::byte> io_buf(io_buffer_size);
+        auto* gate = ctx.gate_;
+        if (gate && !(co_await gate->enter(ctx.slot_)))
+            co_return;
+        const boost::scope::scope_exit leave(
+            [gate, slot = ctx.slot_]() noexcept
+            {
+                if (gate)
+                    gate->leave(slot);
+            });
+        std::vector<std::byte> io_buf;
         std::uint32_t consecutive_errors = 0U;
 
         auto stopping = [&]
@@ -47,6 +58,7 @@ namespace aria2_next::segment
             const std::uint64_t seg_id = seg_opt->id_;
             std::uint64_t cursor = seg_opt->start_;
             std::uint64_t seg_end = seg_opt->end_;
+            storage::WriteDiskCache::Lane lane;
             bool succeeded = false;
             bool need_retry_wait = false;
 
@@ -60,15 +72,31 @@ namespace aria2_next::segment
                         "Server did not honor HTTP Range request (expected 206)");
                 }
 
+                const bool direct = ctx.direct_read_ && *ctx.direct_read_;
+                if (gate)
+                {
+                    if (!direct)
+                        gate->bypass();
+                    gate->begin();
+                }
+                const bool borrowed = direct && lane.borrow(*ctx.disk_cache_, cursor);
+                if (!borrowed && io_buf.empty())
+                    io_buf.resize(io_buffer_size);
+                const auto cap = borrowed ? 256UZ * 1024 : io_buffer_size;
                 auto speed_window_start = std::chrono::steady_clock::now();
                 std::uint64_t speed_window_bytes = 0U;
 
                 while (cursor < seg_end && !stopping())
                 {
-                    const std::size_t want = static_cast<std::size_t>(
-                        std::min<std::uint64_t>(io_buf.size(), seg_end - cursor));
-                    const std::size_t got =
-                        co_await source->readChunk(std::span<std::byte>(io_buf.data(), want));
+                    const std::size_t want =
+                        static_cast<std::size_t>(std::min<std::uint64_t>(cap, seg_end - cursor));
+                    auto dest = borrowed ? lane.writable(want) : std::span(io_buf).first(want);
+                    const bool measure = gate && gate->measuring();
+                    const auto before = measure ? HttpSegmentGate::Clock::now()
+                                                : HttpSegmentGate::Clock::time_point{};
+                    const std::size_t got = co_await source->readChunk(dest);
+                    if (measure && got)
+                        gate->recordRead(ctx.slot_, HttpSegmentGate::Clock::now() - before, got);
                     if (got == 0U)
                     {
                         break;
@@ -84,11 +112,15 @@ namespace aria2_next::segment
                                 source->protocolBucket(), ctx.task_download_bucket_, write_len);
                         }
 
-                        co_await ctx.disk_cache_->write(
-                            cursor, std::span<const std::byte>(io_buf.data(), write_len));
+                        if (borrowed)
+                            co_await lane.commit(cursor, write_len);
+                        else
+                            co_await ctx.disk_cache_->write(cursor, dest.first(write_len));
 
                         cursor += write_len;
                         seg_end = ctx.scheduler_->reportProgress(seg_id, write_len);
+                        if (measure)
+                            gate->progress(ctx.scheduler_->completedBytes());
                         if (ctx.live_bytes_counter_ != nullptr)
                         {
                             ctx.live_bytes_counter_->store(ctx.scheduler_->completedBytes(),
@@ -121,6 +153,7 @@ namespace aria2_next::segment
                     }
                 }
 
+                lane.release();
                 source->close();
                 if (cursor >= seg_end)
                 {
@@ -131,6 +164,7 @@ namespace aria2_next::segment
             }
             catch (const std::exception& ex)
             {
+                lane.release();
                 source->close();
                 ctx.scheduler_->releaseSegment(seg_id);
                 ++consecutive_errors;

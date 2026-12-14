@@ -14,6 +14,7 @@
 #include "protocol/http/HttpClient.hpp"
 #include "protocol/sftp/SftpClient.hpp"
 #include "segment/ByteRangeSet.hpp"
+#include "segment/HttpSegmentGate.hpp"
 #include "segment/RangeSourceFacade.hpp"
 #include "segment/SegmentScheduler.hpp"
 #include "segment/SegmentWorker.hpp"
@@ -29,6 +30,7 @@
 #include "util/TimeParse.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -240,11 +242,12 @@ namespace aria2_next::core
                                          std::vector<std::string> uris, std::size_t initial_uri_idx,
                                          std::string if_range, segment::UriSelector& selector,
                                          DownloadRuntime* runtime,
-                                         std::optional<std::uint64_t> expected_length)
+                                         std::optional<std::uint64_t> expected_length,
+                                         bool* direct_read = nullptr)
                     : http_client_(&http_client), ftp_client_(&ftp_client),
                       sftp_client_(&sftp_client), uris_(std::move(uris)), uri_idx_(initial_uri_idx),
                       if_range_(std::move(if_range)), selector_(&selector), runtime_(runtime),
-                      expected_length_(expected_length)
+                      expected_length_(expected_length), direct_read_(direct_read)
                 {
                 }
 
@@ -270,7 +273,8 @@ namespace aria2_next::core
                                 (*selected_ == 0 &&
                                  (proto == UriProtocol::http || proto == UriProtocol::https))
                                     ? if_range_
-                                    : std::string_view{});
+                                    : std::string_view{},
+                                direct_read_ != nullptr);
                             if (expected_length_ && stream.rangeTotal() &&
                                 expected_length_ != stream.rangeTotal())
                                 throw std::runtime_error("Mirror size changed");
@@ -281,6 +285,8 @@ namespace aria2_next::core
                                   stream.etag() != if_range_)))
                                 throw std::runtime_error(
                                     "Mirror returned incompatible range or validator");
+                            if (direct_read_)
+                                *direct_read_ = stream.usesDirectRead();
                             active_stream_.emplace<protocol::http::HttpRangeStream>(
                                 std::move(stream));
                             co_return partial;
@@ -403,6 +409,7 @@ namespace aria2_next::core
                 segment::UriSelector* selector_;
                 DownloadRuntime* runtime_;
                 std::optional<std::uint64_t> expected_length_;
+                bool* direct_read_;
                 std::set<std::size_t> verified_;
                 std::optional<std::size_t> selected_;
                 std::chrono::steady_clock::time_point started_;
@@ -584,6 +591,9 @@ namespace aria2_next::core
         protocol::sftp::SftpClient sftp_client(dns_resolver, sftp_cfg);
 
         // 2. Probe primary URI according to its protocol.
+        const bool single_http = uris_.size() == 1 && http_client.isDirectHttp(uris_.front());
+        segment::HttpTransferTicket ticket(single_http);
+        bool identity_encoding = false;
         UnifiedProbeResult probe;
         segment::ServerStat local_stats;
         auto& stats = runtime_ && runtime_->stats_ ? *runtime_->stats_ : local_stats;
@@ -648,6 +658,7 @@ namespace aria2_next::core
                     probe.remote_mtime_ = util::parseHttpDate(hp.last_modified_);
                     probe.suggested_filename_ = hp.suggested_filename_;
                     const auto lower_ce = util::toLowerAscii(util::trim(hp.content_encoding_));
+                    identity_encoding = lower_ce.empty() || lower_ce == "identity";
                     probe.is_compressed_transfer_ = (lower_ce == "gzip" || lower_ce == "deflate");
                 }
                 else if (probe.protocol_ == UriProtocol::ftp ||
@@ -1035,7 +1046,22 @@ namespace aria2_next::core
             const std::size_t worker_count =
                 std::min({split_opt, selector.capacity(), max_possible_splits});
 
+            constexpr std::size_t mib = 1024UZ * 1024;
+            const bool direct = single_http && !resumed && identity_encoding &&
+                                probe.final_uri_ == uris_.front() && cache_bytes == 16 * mib &&
+                                min_split >= mib && worker_count > 0 &&
+                                worker_count <= segment::HttpSegmentGate::max_workers;
+            if (!direct)
+                ticket.release();
+            std::optional<segment::HttpSegmentGate> gate;
+            if (direct && worker_count > 1 && ticket.concurrent())
+            {
+                gate.emplace(worker_count, total_len, min_split,
+                             boost::cobalt::this_thread::get_executor());
+            }
+            std::array<bool, segment::HttpSegmentGate::max_workers> direct_reads{};
             segment::WorkerContext worker_ctx;
+            worker_ctx.gate_ = gate ? &*gate : nullptr;
             worker_ctx.scheduler_ = &scheduler;
             worker_ctx.disk_cache_ = &disk_cache;
             worker_ctx.rate_limiter_ = rate_limiter_;
@@ -1087,15 +1113,21 @@ namespace aria2_next::core
             tasks.reserve(worker_count);
             for (std::size_t i = 0U; i < worker_count; ++i)
             {
+                bool* direct_read = direct ? &direct_reads[i] : nullptr;
+                worker_ctx.slot_ = i;
+                worker_ctx.direct_read_ = direct_read;
                 auto source = pro::make_proxy<segment::RangeSourceFacade, MultiProtocolRangeSource>(
                     http_client, ftp_client, sftp_client, effective_uris, i, probe.etag_, selector,
-                    runtime_, probe.total_length_);
+                    runtime_, probe.total_length_, direct_read);
                 tasks.push_back(segment::runSegmentWorker(std::move(source), worker_ctx));
             }
 
             auto autosave_task = auto_saver();
             auto outcomes = co_await boost::cobalt::gather(std::move(tasks));
             co_await boost::asio::this_coro::reset_cancellation_state();
+            if (gate)
+                gate->close();
+            ticket.release();
             workers_done.store(true, std::memory_order_relaxed);
             autosave_timer.cancel();
             co_await autosave_task;
@@ -1138,6 +1170,7 @@ namespace aria2_next::core
         }
         else
         {
+            ticket.release();
             // Single-stream fallback (unknown length, gzipped transfer, or server without Range).
             auto source = pro::make_proxy<segment::RangeSourceFacade, MultiProtocolRangeSource>(
                 http_client, ftp_client, sftp_client, effective_uris, 0U, std::string{}, selector,

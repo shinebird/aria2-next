@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iterator>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -28,6 +29,85 @@ namespace aria2_next::storage
     {
     }
 
+    auto WriteDiskCache::Lane::borrow(WriteDiskCache& c, std::uint64_t offset) -> bool
+    {
+        if (owner_ || !c.free_slots_ || !c.block_limit_)
+            return false;
+        // Retries may start inside an extent that has not been flushed.
+        const auto next = c.dirty_blocks_.upper_bound(offset);
+        if (next != c.dirty_blocks_.begin())
+        {
+            const auto& previous = *std::prev(next);
+            if (offset - previous.first < previous.second.size())
+                return false;
+        }
+        BlockMap fresh;
+        auto entry = fresh.try_emplace(offset).first;
+        entry->second.swap(c.spare_);
+        entry->second.resize(c.block_limit_);
+        pending_ = fresh.extract(entry);
+        --c.free_slots_;
+        owner_ = &c;
+        return true;
+    }
+    auto WriteDiskCache::Lane::writable(std::size_t want) noexcept -> std::span<std::byte>
+    {
+        auto dest = std::span(pending_.mapped()).subspan(used_);
+        return dest.first(std::min(want, dest.size()));
+    }
+    auto WriteDiskCache::Lane::commit(std::uint64_t offset, std::size_t n)
+        -> boost::cobalt::promise<void>
+    {
+        auto& c = *owner_;
+        if (offset != pending_.key() + used_ || n > c.block_limit_ - used_)
+            throw std::logic_error("Noncontiguous cache write");
+        if (used_ + n == c.block_limit_)
+        {
+            // Do not advance the cursor until the write has succeeded. On failure,
+            // release() keeps only bytes reported by earlier calls.
+            co_await c.writeBlock(pending_.key(), pending_.mapped());
+            pending_.key() += c.block_limit_;
+            c.cached_bytes_ -= used_;
+            used_ = 0;
+            co_return;
+        }
+        used_ += n;
+        c.cached_bytes_ += n;
+    }
+    WriteDiskCache::Lane::~Lane() { release(); }
+    auto WriteDiskCache::Lane::release() noexcept -> void
+    {
+        if (!owner_)
+            return;
+        auto& c = *owner_;
+        owner_ = nullptr;
+        auto& block = pending_.mapped();
+        block.resize(used_);
+        if (used_)
+        {
+            auto result = c.dirty_blocks_.insert(std::move(pending_));
+            if (!result.inserted)
+            {
+                // Overwriting a dirty prefix must neither drop the suffix nor
+                // count the same bytes twice. Cleanup must not allocate.
+                auto& prior = result.position->second;
+                auto& returned = result.node.mapped();
+                c.cached_bytes_ -= std::min(prior.size(), returned.size());
+                if (returned.size() >= prior.size())
+                    prior.swap(returned);
+                else
+                    std::ranges::copy(returned, prior.begin());
+                ++c.free_slots_;
+            }
+        }
+        else
+        {
+            c.spare_.swap(block);
+            pending_ = {};
+            ++c.free_slots_;
+        }
+        used_ = 0;
+    }
     auto WriteDiskCache::writeBlock(std::uint64_t offset, std::span<const std::byte> data)
         -> boost::cobalt::promise<void>
     {

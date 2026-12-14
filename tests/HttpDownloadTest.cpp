@@ -4,15 +4,21 @@
 #include "core/ExitCode.hpp"
 #include "core/HttpDownloadTask.hpp"
 #include "core/RateLimiter.hpp"
+#include "net/DnsResolver.hpp"
+#include "net/ProxyTunnel.hpp"
+#include "net/TlsContextFactory.hpp"
 #include "option/OptionStore.hpp"
 #include "option/PrefId.hpp"
 #include "protocol/http/ContentDisposition.hpp"
 #include "protocol/http/CookieStore.hpp"
 #include "protocol/http/GzipDecoder.hpp"
+#include "protocol/http/HttpClient.hpp"
 #include "segment/ByteRangeSet.hpp"
+#include "segment/HttpSegmentGate.hpp"
 #include "storage/ResumeDatabase.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -197,7 +203,7 @@ namespace
                             res.prepare_payload();
                         }
                     }
-                    else if (target == "/payload.bin")
+                    else if (target == "/payload.bin" || target == "/chunked.bin")
                     {
                         res.set(boost::beast::http::field::accept_ranges, "bytes");
                         res.set(boost::beast::http::field::etag, "\"v1-test\"");
@@ -229,6 +235,8 @@ namespace
                                         "/" + std::to_string(payload_.size()));
                             res.body() = payload_.substr(static_cast<std::size_t>(start), len);
                             res.prepare_payload();
+                            if (target == "/chunked.bin")
+                                res.chunked(true);
                         }
                         else
                         {
@@ -276,6 +284,64 @@ namespace
                 acceptor_.close(ignored);
             }
     };
+
+    auto exerciseHttpGate() -> boost::cobalt::task<void>
+    {
+        using namespace aria2_next::segment;
+        constexpr std::size_t mib = 1024U * 1024U;
+        const auto executor = boost::cobalt::this_thread::get_executor();
+        HttpTransferTicket first(true);
+        HttpTransferTicket bypass(false);
+        BOOST_CHECK(!first.concurrent());
+        HttpTransferTicket second(true);
+        BOOST_CHECK(first.concurrent() && second.concurrent());
+        BOOST_CHECK(!bypass.concurrent());
+        for (int repeat = 0; repeat < 2; ++repeat)
+        {
+            HttpSegmentGate gate(8, 64 * mib, mib, executor);
+            BOOST_REQUIRE_EQUAL(gate.granted(), 2U);
+            const bool started = co_await gate.enter(0);
+            const bool joined = co_await gate.enter(1);
+            BOOST_REQUIRE(started && joined);
+            auto parked = gate.enter(2);
+            gate.begin();
+            for (std::size_t i = 1; i <= 4; ++i)
+            {
+                // A single fast worker prevents a low-speed decision for the pair.
+                gate.recordRead(0, std::chrono::milliseconds(40), mib);
+                gate.recordRead(1, std::chrono::milliseconds(i <= 2 ? 1 : 40), mib);
+                gate.progress(2 * i * mib);
+                if (i < 4)
+                    BOOST_CHECK_EQUAL(gate.granted(), 2U);
+            }
+            BOOST_REQUIRE_EQUAL(gate.granted(), 8U);
+            const bool expanded = co_await parked;
+            BOOST_CHECK(expanded);
+            gate.leave(0);
+            gate.leave(1);
+            gate.leave(2);
+            // Closing also returns the grants whose workers have not started yet.
+            HttpSegmentGate stopping(8, 64 * mib, mib, executor);
+            const bool live = co_await stopping.enter(0);
+            BOOST_REQUIRE(live);
+            auto waiting = stopping.enter(2);
+            stopping.leave(0);
+            const bool resumed = co_await waiting;
+            BOOST_CHECK(!resumed);
+        }
+        // Fourteen extra slots are shared. The first slot is always available.
+        std::vector<std::unique_ptr<HttpSegmentGate>> gates;
+        for (std::size_t i = 0; i < 15; ++i)
+        {
+            gates.push_back(std::make_unique<HttpSegmentGate>(2, 8 * mib, mib, executor));
+            BOOST_CHECK_EQUAL(gates.back()->granted(), i < 14 ? 2U : 1U);
+        }
+        gates.front()->close();
+        HttpSegmentGate reused(2, 8 * mib, mib, executor);
+        BOOST_CHECK_EQUAL(reused.granted(), 2U);
+        second.release();
+        BOOST_CHECK(!first.concurrent());
+    }
 
     auto runFullHttpIntegrationTest() -> boost::cobalt::task<void>
     {
@@ -418,10 +484,52 @@ namespace
         }
 
         co_await resume_db.asyncClose();
+        {
+            aria2_next::net::DnsResolver resolver;
+            aria2_next::net::ClientTlsContext tls(pool, {});
+            CookieStore cookies;
+            aria2_next::protocol::http::HttpClient client(resolver, tls, cookies, {});
+            BOOST_CHECK(client.isDirectHttp(base_url));
+            BOOST_CHECK(!client.isDirectHttp("https://localhost/"));
+            BOOST_CHECK(!client.isDirectHttp("ftp://localhost/"));
+            aria2_next::protocol::http::HttpClientConfig config;
+            config.http_proxy_.kind_ = aria2_next::net::ProxyKind::http;
+            config.no_proxy_ = "localhost";
+            aria2_next::protocol::http::HttpClient proxied(resolver, tls, cookies, config);
+            BOOST_CHECK(!proxied.isDirectHttp(base_url));
+            BOOST_CHECK(proxied.isDirectHttp("http://localhost/"));
+            constexpr std::size_t start = 13U;
+            constexpr std::size_t length = 131079U;
+            for (const bool enabled : {false, true})
+            {
+                for (const auto* target : {"/payload.bin", "/chunked.bin"})
+                {
+                    auto stream = co_await client.asyncOpenRange(base_url + target, start,
+                                                                 start + length - 1U, {}, enabled);
+                    BOOST_CHECK_EQUAL(stream.usesDirectRead(),
+                                      enabled && std::string_view(target) == "/payload.bin");
+                    std::string data(length + 1U, ' ');
+                    auto dest = std::as_writable_bytes(std::span(data));
+                    std::size_t count = 0U;
+                    while (count < data.size())
+                    {
+                        const auto got = co_await stream.asyncReadChunk(dest.subspan(count));
+                        if (!got)
+                            break;
+                        count += got;
+                    }
+                    BOOST_CHECK_EQUAL(count, length);
+                    BOOST_CHECK(data.substr(0, count) == payload.substr(start, length));
+                    stream.close();
+                }
+            }
+        }
         server.stop();
         std::filesystem::remove_all(tmp_dir);
     }
 } // namespace
+
+BOOST_AUTO_TEST_CASE(httpConcurrentGateReleaseTest) { boost::cobalt::run(exerciseHttpGate()); }
 
 BOOST_AUTO_TEST_CASE(httpHelpersUnitTest)
 {

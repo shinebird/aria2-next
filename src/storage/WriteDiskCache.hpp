@@ -17,7 +17,30 @@ namespace aria2_next::storage
 {
     class WriteDiskCache
     {
+            using BlockMap = std::map<std::uint64_t, std::vector<std::byte>>;
+
         public:
+            // One worker owns this slot across suspended reads and writes. Returning a
+            // partial block transfers it to the cache without allocating in cleanup.
+            class Lane
+            {
+                public:
+                    Lane() = default;
+                    Lane(const Lane&) = delete;
+                    Lane& operator=(const Lane&) = delete;
+                    ~Lane();
+                    [[nodiscard]] auto borrow(WriteDiskCache& cache, std::uint64_t offset) -> bool;
+                    [[nodiscard]] auto writable(std::size_t want) noexcept -> std::span<std::byte>;
+                    auto commit(std::uint64_t offset, std::size_t n)
+                        -> boost::cobalt::promise<void>;
+                    auto release() noexcept -> void;
+
+                private:
+                    WriteDiskCache* owner_ = nullptr;
+                    BlockMap::node_type pending_;
+                    std::size_t used_ = 0;
+            };
+
             WriteDiskCache(pro::proxy<DiskAdaptorFacade>& disk,
                            std::size_t max_cache_bytes) noexcept;
 
@@ -34,8 +57,6 @@ namespace aria2_next::storage
             auto seedCommittedRanges(segment::ByteRangeSet existing) noexcept -> void;
 
         private:
-            using BlockMap = std::map<std::uint64_t, std::vector<std::byte>>;
-
             auto writeBlock(std::uint64_t offset, std::span<const std::byte> data)
                 -> boost::cobalt::promise<void>;
             auto flushBlock(BlockMap::iterator entry) -> boost::cobalt::promise<void>;

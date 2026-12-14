@@ -350,6 +350,7 @@ namespace aria2_next::protocol::http
             std::unique_ptr<boost::beast::http::response_parser<boost::beast::http::buffer_body>>
                 parser_;
             std::optional<std::uint64_t> range_total_;
+            std::optional<std::uint64_t> direct_remaining_;
             std::uint32_t status_code_ = 0U;
             std::optional<std::uint64_t> content_length_;
             std::string etag_;
@@ -397,6 +398,11 @@ namespace aria2_next::protocol::http
         return impl_ ? std::string_view(impl_->last_modified_) : std::string_view{};
     }
 
+    auto HttpRangeStream::usesDirectRead() const noexcept -> bool
+    {
+        return impl_ && impl_->direct_remaining_.has_value();
+    }
+
     auto HttpRangeStream::asyncReadChunk(std::span<std::byte> out)
         -> boost::cobalt::promise<std::size_t>
     {
@@ -405,6 +411,41 @@ namespace aria2_next::protocol::http
             co_return 0U;
         }
 
+        // The header read can already contain body bytes. Consume these before
+        // reading from the stream and never request bytes past the response.
+        if (impl_->direct_remaining_)
+        {
+            auto& left = *impl_->direct_remaining_;
+            if (!left)
+                co_return 0U;
+            const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(left, out.size()));
+            auto buffer = boost::asio::buffer(out.data(), n);
+            std::size_t got = 0;
+            if (impl_->read_buf_.size())
+            {
+                got = boost::asio::buffer_copy(buffer, impl_->read_buf_.data());
+                impl_->read_buf_.consume(got);
+            }
+            else
+            {
+                PrivateBeastStreamBridge bridge{impl_->stream_};
+                try
+                {
+                    got = co_await bridge.async_read_some(buffer, boost::cobalt::use_op);
+                }
+                catch (const boost::system::system_error& err)
+                {
+                    if (err.code() == boost::asio::error::eof)
+                        throw boost::system::system_error(
+                            boost::beast::http::error::partial_message);
+                    throw;
+                }
+            }
+            if (!got || got > n)
+                throw boost::system::system_error(boost::beast::http::error::partial_message);
+            left -= got;
+            co_return got;
+        }
         if (impl_->gzip_encoded_)
         {
             while (impl_->decoded_offset_ >= impl_->decoded_buf_.size())
@@ -499,6 +540,16 @@ namespace aria2_next::protocol::http
         : resolver_(&resolver), tls_context_(&tls_context), cookie_store_(&cookie_store),
           config_(std::move(config))
     {
+    }
+
+    auto HttpClient::isDirectHttp(std::string_view uri) const -> bool
+    {
+        if (!util::iequalsAscii(uri.substr(0, 7), "http://"))
+            return false;
+        if (config_.http_proxy_.kind_ == net::ProxyKind::none)
+            return true;
+        const auto parsed = boost::urls::parse_uri(uri);
+        return parsed && net::matchesNoProxy(parsed->host_address(), config_.no_proxy_);
     }
 
     auto HttpClient::usesFtpGetProxy(std::string_view host) const -> bool
@@ -623,7 +674,7 @@ namespace aria2_next::protocol::http
 
     auto HttpClient::asyncOpenRange(std::string uri, std::uint64_t range_start,
                                     std::optional<std::uint64_t> range_end_inclusive,
-                                    std::string_view if_range)
+                                    std::string_view if_range, bool allow_direct_read)
         -> boost::cobalt::promise<HttpRangeStream>
     {
         std::string current_uri = std::move(uri);
@@ -714,6 +765,20 @@ namespace aria2_next::protocol::http
             {
                 impl->gzip_encoded_ = true;
                 impl->gzip_decoder_ = std::make_unique<GzipDecoder>();
+            }
+
+            // Only a validated, unencoded 206 has an exact body boundary here.
+            // Keep Beast in charge of redirects, chunk framing and all other responses.
+            if (allow_direct_read && hop == 0 && !parsed.is_https_ && !parsed.is_ftp_ &&
+                proxy.kind_ == net::ProxyKind::none && status == 206U && range_end_inclusive &&
+                *range_end_inclusive >= range_start && impl->content_length_ &&
+                *impl->content_length_ == *range_end_inclusive - range_start + 1 &&
+                !impl->parser_->chunked() && !impl->parser_->need_eof() &&
+                impl->parser_->content_length_remaining() == impl->content_length_ &&
+                (ce.empty() || ce == "identity"))
+            {
+                impl->direct_remaining_ = impl->content_length_;
+                co_return HttpRangeStream(std::move(impl));
             }
 
             // Beast sizes reads from flat_buffer capacity. Short headers otherwise

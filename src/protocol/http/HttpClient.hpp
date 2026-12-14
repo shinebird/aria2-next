@@ -74,6 +74,8 @@ namespace aria2_next::protocol::http
             [[nodiscard]] auto etag() const noexcept -> std::string_view;
             [[nodiscard]] auto lastModified() const noexcept -> std::string_view;
 
+            [[nodiscard]] auto usesDirectRead() const noexcept -> bool;
+
             // Returns 0 on clean EOF.
             [[nodiscard]] auto asyncReadChunk(std::span<std::byte> out)
                 -> boost::cobalt::promise<std::size_t>;
@@ -93,6 +95,7 @@ namespace aria2_next::protocol::http
             HttpClient(net::DnsResolver& resolver, net::ClientTlsContext& tls_context,
                        CookieStore& cookie_store, HttpClientConfig config);
 
+            [[nodiscard]] auto isDirectHttp(std::string_view uri) const -> bool;
             [[nodiscard]] auto usesFtpGetProxy(std::string_view host) const -> bool;
 
             [[nodiscard]] auto asyncProbe(std::string uri)
@@ -100,7 +103,8 @@ namespace aria2_next::protocol::http
 
             [[nodiscard]] auto asyncOpenRange(std::string uri, std::uint64_t range_start,
                                               std::optional<std::uint64_t> range_end_inclusive,
-                                              std::string_view if_range = {})
+                                              std::string_view if_range = {},
+                                              bool allow_direct_read = false)
                 -> boost::cobalt::promise<HttpRangeStream>;
 
         private:

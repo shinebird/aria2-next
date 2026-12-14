@@ -10,7 +10,7 @@
 #include "storage/WriteDiskCache.hpp"
 #include "util/AsyncFile.hpp"
 
-#include <array>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -104,6 +104,81 @@ namespace
         co_await cache.flush();
         BOOST_CHECK(cache.committedRanges().isComplete(input.size()));
         BOOST_CHECK_EQUAL(cache.cachedBytes(), 0U);
+        co_await disk->flushAndClose();
+        const auto result = co_await util::asyncReadFile(pool, path);
+        BOOST_REQUIRE(result.has_value());
+        BOOST_CHECK(*result == expected);
+    }
+
+    auto exerciseBorrowedBlock(std::filesystem::path path) -> boost::cobalt::task<void>
+    {
+        using namespace aria2_next;
+        constexpr std::size_t block = 8U;
+        constexpr std::size_t prefix = 5U;
+        core::BlockingPool pool(2U);
+        FailOnceDisk file(path, pool);
+        pro::proxy<storage::DiskAdaptorFacade> disk = &file;
+        storage::WriteDiskCache cache(disk, block);
+        std::vector<std::byte> expected(2 * block + 3U);
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            expected[i] = static_cast<std::byte>(i);
+        const auto input = std::span<const std::byte>(expected);
+        co_await disk->openOrCreate(input.size(), true);
+        storage::WriteDiskCache::Lane lane;
+        storage::WriteDiskCache::Lane other;
+        BOOST_REQUIRE(lane.borrow(cache, 0U));
+        BOOST_CHECK(!other.borrow(cache, block));
+        std::ranges::copy(input.first(prefix), lane.writable(prefix).begin());
+        co_await lane.commit(0U, prefix);
+        auto rest = lane.writable(block);
+        BOOST_REQUIRE_EQUAL(rest.size(), block - prefix);
+        std::ranges::fill(rest, std::byte{0xff});
+        bool failed = false;
+        try
+        {
+            co_await lane.commit(prefix, rest.size());
+        }
+        catch (const std::runtime_error&)
+        {
+            failed = true;
+        }
+        BOOST_REQUIRE(failed);
+        lane.release();
+        BOOST_CHECK_EQUAL(cache.cachedBytes(), prefix);
+        BOOST_CHECK(cache.committedRanges().empty());
+        // Only bytes before the failed write's cursor may survive the retry.
+        co_await cache.write(prefix, input.subspan(prefix, block - prefix));
+        BOOST_CHECK(cache.committedRanges().isComplete(block));
+        {
+            storage::WriteDiskCache::Lane retry;
+            BOOST_REQUIRE(retry.borrow(cache, block));
+            std::ranges::copy(input.subspan(block, block), retry.writable(block).begin());
+            co_await retry.commit(block, block);
+            BOOST_CHECK(cache.committedRanges().isComplete(2 * block));
+            std::ranges::copy(input.last(3U), retry.writable(3U).begin());
+            co_await retry.commit(2 * block, 3U);
+        }
+        BOOST_CHECK_EQUAL(cache.cachedBytes(), 3U);
+        co_await cache.flush();
+        BOOST_CHECK(cache.committedRanges().isComplete(input.size()));
+        BOOST_REQUIRE(other.borrow(cache, input.size()));
+        other.release();
+
+        // Returning a prefix must preserve any longer dirty extent at the same offset.
+        constexpr std::size_t two_slots = 2UZ * 1024UZ * 1024UZ;
+        storage::WriteDiskCache overlapping(disk, two_slots);
+        storage::WriteDiskCache::Lane overwrite;
+        BOOST_REQUIRE(overwrite.borrow(overlapping, 0U));
+        std::ranges::copy(input.first(prefix), overwrite.writable(prefix).begin());
+        co_await overwrite.commit(0U, prefix);
+        auto dirty = expected;
+        std::ranges::fill(std::span(dirty).first(prefix), std::byte{0xff});
+        co_await overlapping.write(0U, std::span(dirty).first(block));
+        BOOST_CHECK_EQUAL(overlapping.cachedBytes(), block + prefix);
+        overwrite.release();
+        BOOST_CHECK_EQUAL(overlapping.cachedBytes(), block);
+        co_await overlapping.flush();
+        BOOST_CHECK(overlapping.committedRanges().isComplete(block));
         co_await disk->flushAndClose();
         const auto result = co_await util::asyncReadFile(pool, path);
         BOOST_REQUIRE(result.has_value());
@@ -208,6 +283,11 @@ namespace
                 std::filesystem::remove(path, error);
             });
         boost::cobalt::run(exercise(path));
+    }
+
+    BOOST_AUTO_TEST_CASE(BorrowedBlockFailureAndTailTest)
+    {
+        runWithTempOutput(exerciseBorrowedBlock);
     }
 
     BOOST_AUTO_TEST_CASE(IndependentWriteBackBlocksTest) { runWithTempOutput(exerciseCache); }

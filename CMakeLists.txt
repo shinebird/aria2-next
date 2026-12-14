@@ -87,6 +87,7 @@ add_library(
     src/protocol/ftp/FtpReply.cpp
     src/protocol/ftp/FtpClient.cpp
     src/protocol/sftp/SftpClient.cpp
+    src/segment/HttpSegmentGate.cpp
     src/segment/SegmentScheduler.cpp
     src/segment/SegmentWorker.cpp
     src/core/StreamDownloadTask.cpp

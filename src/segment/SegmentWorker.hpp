@@ -6,6 +6,7 @@
 #include "storage/WriteDiskCache.hpp"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
@@ -15,6 +16,8 @@
 
 namespace aria2_next::segment
 {
+    class HttpSegmentGate;
+
     struct WorkerOptions
     {
             std::uint32_t max_tries_ = 5U;
@@ -33,6 +36,10 @@ namespace aria2_next::segment
             std::atomic<std::uint64_t>* live_bytes_counter_ = nullptr;
             const bool* task_stopping_ = nullptr;
             WorkerOptions options_;
+            HttpSegmentGate* gate_ = nullptr;
+            std::size_t slot_ = 0;
+            // Set by openRange for this worker, including on retries.
+            const bool* direct_read_ = nullptr;
     };
 
     // Shared non-template coroutine worker loop driven by any Proxy RangeSourceFacade.
