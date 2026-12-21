@@ -1,0 +1,199 @@
+#define BOOST_TEST_MODULE Aria2NextBtSwarmTests
+
+#include "core/BlockingPool.hpp"
+#include "protocol/bt/native/G2Scheduler.hpp"
+#include "protocol/bt/native/SwarmDownload.hpp"
+#include "protocol/bt/native/TrackerReply.hpp"
+#include "storage/SingleFileDiskAdaptor.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <boost/asio/error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/cobalt/op.hpp>
+#include <boost/cobalt/run.hpp>
+#include <boost/cobalt/task.hpp>
+#include <boost/cobalt/this_thread.hpp>
+#include <boost/system/system_error.hpp>
+#include <boost/test/unit_test.hpp>
+
+namespace
+{
+    using namespace aria2_next::bt::native;
+    using namespace std::chrono_literals;
+    namespace co = boost::cobalt;
+    namespace asio = boost::asio;
+    using aria2_next::core::BlockingPool;
+    using aria2_next::storage::SingleFileDiskAdaptor;
+
+    auto metadata(const std::string& path) -> SingleFileV1
+    {
+        std::ifstream stream(path, std::ios::binary | std::ios::ate);
+        const auto size = stream.tellg();
+        if (size <= 0 || size > 1024 * 1024)
+            throw std::runtime_error("Invalid fixture");
+        std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+        if (!stream.seekg(0).read(reinterpret_cast<char*>(bytes.data()), size))
+            throw std::runtime_error("Short fixture");
+        return parseSingleFileV1(bytes);
+    }
+
+    struct ObservedDisk : SingleFileDiskAdaptor
+    {
+            ObservedDisk(const std::string& prefix, BlockingPool& pool, std::string_view mode)
+                : SingleFileDiskAdaptor(std::filesystem::absolute(prefix + ".bin"), pool),
+                  prefix_(prefix), mode_(mode)
+            {
+            }
+            auto writeAt(std::uint64_t offset, std::span<const std::byte> bytes)
+                -> co::promise<void>
+            {
+                if (mode_ == "write" && offset)
+                    throw std::runtime_error("write failure");
+                co_await SingleFileDiskAdaptor::writeAt(offset, bytes);
+            }
+            auto flushAndClose() -> co::promise<void>
+            {
+                if (mode_ == "sync")
+                    throw std::runtime_error("sync failure");
+                co_await SingleFileDiskAdaptor::flushAndClose();
+                std::ofstream(prefix_ + ".flushed") << "done";
+            }
+            std::string prefix_;
+            std::string_view mode_;
+    };
+    auto cancelLater(asio::steady_timer& timer, SwarmDownload& op) -> co::promise<void>
+    {
+        const auto [ec] = co_await co::as_tuple(timer.async_wait(co::use_op));
+        if (!ec)
+        {
+            op.cancel();
+            op.cancel();
+        }
+    }
+    auto one(SessionBudget& budget, BlockingPool& pool, int index, std::string url,
+             std::string_view mode) -> co::promise<void>
+    {
+        const auto prefix = "task" + std::to_string(index);
+        SwarmDownload op(budget, pool);
+        SwarmOptions options;
+        options.tracker_ = std::move(url);
+        options.announce_port_ = static_cast<std::uint16_t>(42000 + index);
+        options.peer_id_.fill(std::byte(0x50 + index));
+        options.peer_timeout_ = mode == "cancel" ? 3000ms : 1200ms;
+        options.tracker_timeout_ = 900ms;
+        options.retry_delay_ = 50ms;
+        auto disk = pro::make_proxy<aria2_next::storage::DiskAdaptorFacade, ObservedDisk>(
+            prefix, pool, mode);
+        asio::steady_timer timer(co::this_thread::get_executor(), mode == "queued" ? 100ms : 450ms);
+        std::optional<co::promise<void>> cancel;
+        if (mode == "cancel" || mode == "queued")
+            cancel.emplace(cancelLater(timer, op));
+        try
+        {
+            auto result =
+                co_await op.run(metadata(prefix + ".torrent"), std::move(options), std::move(disk));
+            std::cout << "RESULT " << index << ' ' << result.written_ << ' ' << result.received_
+                      << ' ' << result.discoveries_ << ' ' << result.retries_ << ' '
+                      << result.peak_requests_ << ' ' << result.dropped_ << ' ' << result.reclaimed_
+                      << ' ' << result.completed_sent_ << ' ' << result.stopped_sent_;
+            for (auto value : result.blocks_by_slot_)
+                std::cout << ' ' << value;
+            std::cout << std::endl;
+        }
+        catch (const boost::system::system_error& e)
+        {
+            std::cout << "ERROR " << index << ' '
+                      << (e.code() == asio::error::operation_aborted ? "cancelled" : e.what())
+                      << std::endl;
+        }
+        catch (const std::exception& e)
+        {
+            std::cout << "ERROR " << index << ' ' << e.what() << std::endl;
+        }
+        timer.cancel();
+        if (cancel)
+            co_await *cancel;
+    }
+    auto exercise(int argc, char** argv) -> co::task<void>
+    {
+        BlockingPool pool(2);
+        const bool tight = std::string_view(argv[1]) == "tight";
+        const BudgetUsage limits =
+            tight ? BudgetUsage{2, 4, 8, 131072} : BudgetUsage{2, 8, 128, 8388608};
+        SessionBudget budget(limits);
+        std::vector<co::promise<void>> tasks;
+        tasks.reserve((argc - 2) / 2);
+        for (int i = 2; i < argc; i += 2)
+            tasks.emplace_back(one(budget, pool, (i - 2) / 2, argv[i], argv[i + 1]));
+        for (auto& t : tasks)
+            co_await t;
+        const auto peak = budget.peak();
+        BOOST_CHECK(budget.used() == BudgetUsage{});
+        BOOST_CHECK(peak.tasks_ <= limits.tasks_ && peak.peers_ <= limits.peers_ &&
+                    peak.requests_ <= limits.requests_ && peak.piece_bytes_ <= limits.piece_bytes_);
+        std::cout << "PEAK " << peak.tasks_ << ' ' << peak.peers_ << ' ' << peak.requests_ << ' '
+                  << peak.piece_bytes_ << std::endl;
+    }
+} // namespace
+
+BOOST_AUTO_TEST_CASE(g2Rebalances)
+{
+    G2Scheduler scheduler(64);
+    scheduler.enable(0, true);
+    scheduler.enable(1, true);
+    BOOST_CHECK_EQUAL(scheduler.quota(1), 8U);
+    auto sample = [&](int peer, int millis, int count)
+    {
+        G2Scheduler::Clock::time_point time{};
+        scheduler.begin(peer, time);
+        for (int i = 0; i < count; ++i)
+        {
+            time += std::chrono::milliseconds(millis);
+            scheduler.delivered(peer, time);
+        }
+    };
+    sample(0, 1, 8);
+    sample(1, 20, 8);
+    BOOST_CHECK_GT(scheduler.quota(0), scheduler.quota(1));
+    BOOST_CHECK_GE(scheduler.quota(1), 2U);
+    BOOST_CHECK_EQUAL(scheduler.quota(0) + scheduler.quota(1), 64U);
+    sample(0, 20, 64);
+    sample(1, 1, 64);
+    BOOST_CHECK_GT(scheduler.quota(1), scheduler.quota(0));
+    scheduler.enable(1, false);
+    BOOST_CHECK_EQUAL(scheduler.quota(0), 64U);
+    BOOST_CHECK_EQUAL(scheduler.quota(1), 0U);
+    scheduler.reset(0);
+    BOOST_CHECK_EQUAL(scheduler.quota(0), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(invalidInputs)
+{
+    BOOST_CHECK_THROW(static_cast<void>(SessionBudget({2, 1, 2, 1024})), std::invalid_argument);
+    BOOST_CHECK_THROW(static_cast<void>(decodeTrackerReply("d6:peers61:xe")), ProtocolError);
+    BOOST_CHECK_THROW(static_cast<void>(decodeTrackerReply("d5:peers2:xxe")), ProtocolError);
+    BOOST_CHECK_THROW(static_cast<void>(decodeTrackerReply("d14:failure reason3:bade")),
+                      ProtocolError);
+}
+
+BOOST_AUTO_TEST_CASE(localSwarm)
+{
+    auto& suite = boost::unit_test::framework::master_test_suite();
+    if (suite.argc == 1)
+        return;
+    BOOST_REQUIRE(suite.argc >= 4 && suite.argc <= 14 && suite.argc % 2 == 0);
+    co::run(exercise(suite.argc, suite.argv));
+}
