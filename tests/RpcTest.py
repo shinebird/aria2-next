@@ -265,6 +265,48 @@ def change_sources(call, origin, root, restore):
     return [partial, queued]
 
 
+def gid_prefixes(call, origin):
+    prefix = "0abcdef12345678"
+    first, second = prefix + "a", prefix + "b"
+    url = origin + "/fast"
+
+    def add(gid):
+        assert call("addUri", [url], {"gid": gid, "out": gid, "pause": "true"}) == gid
+
+    add(first)
+    for length in range(1, 17):
+        assert call("tellStatus", first[:length].upper(), ["gid"]) == {"gid": first}
+    for invalid in ("", "0x1", "abcg", first + "0"):
+        assert call("tellStatus", invalid, error=True)["message"] == "Invalid GID"
+    assert call("tellStatus", "f", error=True)["message"] == "GID not found"
+    for method in ("getFiles", "getOption", "getUris"):
+        call(method, "", error=True)
+    call("addUri", [url], {"gid": prefix, "pause": "true"}, error=True)
+    assert call("getFiles", "0Ab") == call("getFiles", first)
+    assert call("changeOption", "0Ab", {"user-agent": "local"}) == "OK"
+    assert call("changeGlobalOption", {"user-agent": "global"}) == "OK"
+    assert call("getOption", prefix)["user-agent"] == "local"
+    assert call("getGlobalOption")["user-agent"] == "global"
+
+    # A visible stopped result still shares the prefix with the paused task.
+    assert call("unpause", "0") == first
+    until(lambda: call("tellStatus", prefix, ["status"])["status"] == "complete")
+    add(second)
+    for method, args in (("tellStatus", []), ("changeUri", [1, [url], []]),
+                         ("removeDownloadResult", []), ("remove", [])):
+        assert call(method, prefix, *args, error=True)["message"] == "Ambiguous GID"
+    assert call("tellStatus", first, ["status"]) == {"status": "complete"}
+    assert call("tellStatus", second, ["status"]) == {"status": "paused"}
+    assert call("getUris", second) == [{"uri": url, "status": "waiting"}]
+    assert call("removeDownloadResult", first) == "OK"
+    assert call("tellStatus", prefix, ["gid"]) == {"gid": second}
+    assert call("changeUri", prefix, 1, [url], [origin + "/slow"]) == [1, 1]
+    assert call("getUris", second)[0]["uri"] == origin + "/slow"
+    assert call("remove", prefix) == second
+    assert call("removeDownloadResult", prefix) == "OK"
+    assert call("shutdown") == "OK"
+
+
 def stopped_order(call, origin):
     def stopped(offset, count):
         return [row["gid"] for row in call("tellStopped", offset, count, ["gid"])]
@@ -389,6 +431,8 @@ def exercise(root, port, origin, tls, redirect, exit_case):
         return cancel_during_setup(call, origin, root)
     if exit_case == "waiting":
         return waiting_order(call, origin, root)
+    if exit_case == "prefixes":
+        return gid_prefixes(call, origin)
     if exit_case == "order":
         return stopped_order(call, origin)
     if exit_case:
@@ -543,6 +587,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         run(sources, origin, extra=["-j1"], exit_case="sources", expected_exit=7)
         run(sources, origin, extra=["-j1", "-i", "session.txt"], exit_case="restore-sources")
         for case, expected, extra in (
+                ("prefixes", 0, []),
                 ("waiting", 7, ["-j1"]),
                 ("order", 0, ["--max-download-result=3"]),
                 ("retain", 3, []), ("drop", 1, []), ("purge", 0, []),

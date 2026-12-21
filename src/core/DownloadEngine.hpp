@@ -79,7 +79,8 @@ namespace aria2_next::core
             using Listener = std::function<void(std::string_view, std::string_view)>;
             void setListener(Listener listener);
             std::string control(std::string_view gid, TaskAction action);
-            const option::OptionStore& options(std::string_view gid = {}) const;
+            const option::OptionStore& options() const;
+            const option::OptionStore& options(std::string_view gid) const;
             auto rpcDefaults() -> std::shared_ptr<const option::OptionStore>;
             // Borrowed for synchronous serialization on the engine executor.
             DownloadSources sources(std::string_view gid) const;

@@ -428,7 +428,7 @@ namespace aria2_next::rpc
             auto gid = global ? std::string{} : util::toLowerAscii(stringAt(p, 0));
             if (!global && gid.empty())
                 throw std::invalid_argument("Expected GID");
-            auto opts = engine_.options(gid);
+            auto opts = global ? engine_.options() : engine_.options(gid);
             apply(opts, p.at(global ? 0 : 1).as_object(),
                   global
                       ? option::perm::change_global

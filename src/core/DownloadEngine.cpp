@@ -284,7 +284,9 @@ namespace aria2_next::core
 #endif
             Item& find(std::string_view gid)
             {
-                if (gid.empty() || gid.size() > 16 || !util::isValidHex(gid))
+                // GID prefixes can end on a single hex digit, unlike encoded byte strings.
+                if (gid.empty() || gid.size() > 16 ||
+                    gid.find_first_not_of("0123456789abcdefABCDEF") != std::string_view::npos)
                     throw std::invalid_argument("Invalid GID");
                 const auto prefix = util::toLowerAscii(gid);
                 Item* result = nullptr;
@@ -343,9 +345,10 @@ namespace aria2_next::core
     }
     std::size_t DownloadEngine::finishedCount() const noexcept { return impl_->results.total; }
     void DownloadEngine::setListener(Listener listener) { impl_->listener = std::move(listener); }
+    const option::OptionStore& DownloadEngine::options() const { return impl_->opts; }
     const option::OptionStore& DownloadEngine::options(std::string_view gid) const
     {
-        return gid.empty() ? impl_->opts : impl_->find(gid).request_.options_;
+        return impl_->find(gid).request_.options_;
     }
     auto DownloadEngine::rpcDefaults() -> std::shared_ptr<const option::OptionStore>
     {
