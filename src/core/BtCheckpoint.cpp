@@ -139,6 +139,12 @@ namespace aria2_next::core
                                     : util::parseInt64(prior->second).value_or(-1);
                 clean = saved.mtime_ns_ && stamp(path, size) == saved.mtime_ns_ && expected >= 0 &&
                         expected <= file.length_ && size == static_cast<std::uint64_t>(expected);
+                // Display the saved prefix while paused. The native transfer still
+                // rechecks each piece from the start before resuming.
+                if (clean && task->native_ && task->recheck_bytes_ == r.downloaded_bytes_ &&
+                    r.downloaded_bytes_ <= size)
+                    st.completed_ = file.completed_ =
+                        static_cast<std::int64_t>(r.downloaded_bytes_);
             }
         }
         if (clean && !task->native_)
@@ -216,7 +222,7 @@ namespace aria2_next::core
                     f.abs_path_ = utf8(path);
                     f.length_ = file.length_;
                     f.selected_ = file.selected_;
-                    if (data && state == State::paused)
+                    if (state == State::paused && (data || (t.native_ && r.downloaded_bytes_ != 0)))
                     {
                         std::uint64_t size{};
                         f.mtime_ns_ = stamp(path, size);

@@ -2,6 +2,7 @@
 import base64
 from contextlib import contextmanager
 import http.server
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import socket
@@ -223,12 +224,28 @@ def recovery(root):
             assert not row(folder, "SELECT 1 FROM task_proto_ext WHERE proto_ns='bt.resume'")
             assert call("getFiles", gid)[0]["completedLength"] == str(saved[1])
             assert job.events[-1][0] == "stopped"
+
+        job.seeds[0].requests.clear()
+        announces = len(job.events)
+
+        def check_paused(call, expected):
+            paused = wait(lambda: status(call, gid, "paused"))
+            assert paused["btBackend"] == "native" and paused["gid"] == gid, paused
+            assert int(paused["completedLength"]) == expected, paused
+            assert int(paused["files"][0]["completedLength"]) == expected, paused
+            assert int(call("getFiles", gid)[0]["completedLength"]) == expected
+            assert len(job.events) == announces and not job.seeds[0].requests
+
+        with engine(folder, *NATIVE, restore=(gid,)) as (call, _):
+            check_paused(call, saved[1])
+        stamp = target.stat()
         with target.open("r+b") as partial:
             partial.seek(job.size + 37)
             partial.write(b"changed")
-        job.seeds[0].requests.clear()
+        # Make the change visible even on filesystems with coarse timestamps.
+        os.utime(target, ns=(stamp.st_atime_ns, stamp.st_mtime_ns - 10_000_000_000))
         with engine(folder, *NATIVE, restore=(gid,)) as (call, _), notifications(call.port) as events:
-            assert wait(lambda: status(call, gid, "paused"))["btBackend"] == "native"
+            check_paused(call, 0)
             call("unpause", gid)
             end = wait(lambda: status(call, gid, "complete"))
             assert end["completedLength"] == str(len(job.data)) and end["btBackend"] == "native"
