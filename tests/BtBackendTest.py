@@ -134,14 +134,18 @@ def peer_rates(root):
             seed.commands.put("disconnect")
         wait(lambda: min(v4.connections, v6.connections) >= 2 and rates() == (0, 0), 8)
         v6.commands.put("block")
-        wait(lambda: (pair := rates()) and pair[1] > 0 and pair[0] == 0, 6)
+        wait(lambda: (pair := rates()) and pair[1] > 0 and pair[0] == 0 and task_speed() > 0, 6)
         call("pause", gid)
-        wait(lambda: status(call, gid, "paused"))
+        paused = wait(lambda: status(call, gid, "paused"))
+        assert paused["downloadSpeed"] == "0", paused
+        assert call("tellWaiting", 0, 1, ["gid", "downloadSpeed"]) == [
+            {"gid": gid, "downloadSpeed": "0"}]
         assert call("getPeers", gid) == []
         for seed in job.seeds:
             seed.commands.put("disconnect")
         call("unpause", gid)
         wait(lambda: min(v4.connections, v6.connections) >= 3 and rates() == (0, 0), 8)
+        assert task_speed() == 0
         for seed in job.seeds:
             seed.commands.put("finish")
         wait(lambda: status(call, gid, "complete"))

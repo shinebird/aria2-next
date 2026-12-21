@@ -1127,6 +1127,9 @@ namespace aria2_next::core
                 if (!item.request_.torrent_ && !item.runtime_.output_path_.empty())
                     item.request_.options_.put(PrefId::out, item.runtime_.output_path_);
                 item.pending_.reset();
+                // Keep bytes received since the last sample out of the next rate window.
+                item.rate_ = 0;
+                item.previous_wire_ = item.runtime_.received_.load(std::memory_order_relaxed);
                 item.state_ = State::paused;
                 impl_->emit("aria2.onDownloadPause", item);
                 if (item.requeue_)
