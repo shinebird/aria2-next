@@ -60,6 +60,18 @@ namespace aria2_next::core
         return bytes_per_sec_.load(std::memory_order_relaxed) == 0U;
     }
 
+    auto TokenBucket::availableIn(std::size_t bytes) const noexcept -> std::chrono::nanoseconds
+    {
+        if (unlimited())
+            return {};
+        const auto rate_d = static_cast<double>(rate());
+        const auto elapsed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - last_refill_).count();
+        const auto missing = static_cast<double>(bytes) - (tokens_ + elapsed * rate_d);
+        return std::chrono::ceil<std::chrono::nanoseconds>(
+            std::chrono::duration<double>(std::max(0.0, missing) / rate_d));
+    }
+
     auto TokenBucket::reserve(std::size_t bytes) noexcept -> std::chrono::nanoseconds
     {
         if (bytes_per_sec_ == 0U || bytes == 0U)

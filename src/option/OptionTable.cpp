@@ -50,6 +50,7 @@ namespace aria2_next::option
         constexpr std::array<std::string_view, 2> ftp_type_values{"binary", "ascii"};
         constexpr std::array<std::string_view, 2> proxy_method_values{"get", "tunnel"};
         constexpr std::array<std::string_view, 2> bt_crypto_values{"plain", "arc4"};
+        constexpr std::array<std::string_view, 2> bt_backend_values{"libtorrent", "native"};
         constexpr std::array<std::string_view, 3> follow_mode_values{"true", "mem", "false"};
         constexpr std::array<std::string_view, 4> metalink_proto_values{"http", "https", "ftp",
                                                                         "none"};
@@ -1734,6 +1735,16 @@ namespace aria2_next::option
              .flags_ = task_rw,
              .description_ = "Save fetched magnet metadata as <infohash>.torrent inside --dir.",
              },
+            {
+             .id_ = PrefId::bt_backend,
+             .name_ = "bt-backend",
+             .validator_ = ValidatorKind::enumeration,
+             .default_value_ = "libtorrent",
+             .allowed_values_ = bt_backend_values,
+             .help_tags_ = tag::bittorrent,
+             .flags_ = task_rw,
+             .description_ = "Prefer native for eligible HTTP-tracked single-file v1 downloads "
+                                "without seeding or peer discovery. Otherwise use libtorrent.", },
             {
              .id_ = PrefId::bt_stop_timeout,
              .name_ = "bt-stop-timeout",

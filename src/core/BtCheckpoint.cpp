@@ -1,10 +1,13 @@
 #include "core/BtCheckpoint.hpp"
 #include "core/DownloadItem.hpp"
+#include "core/NativeBt.hpp"
 #include "util/StringUtil.hpp"
 
 #include <filesystem>
 #include <span>
 #include <utility>
+
+#include <boost/endian/conversion.hpp>
 
 namespace aria2_next::core
 {
@@ -68,6 +71,7 @@ namespace aria2_next::core
             opts.put(PrefId::select_file, r.options_.at("select-file"));
             opts.put(PrefId::index_out, r.options_.at("index-out"));
             task = bt::load(opts, origin, bytes, seeds);
+            prepareNative(*task, opts);
         }
         auto& st = task->status_;
         requireMatch(r.primary_path_ == btKey(st, opts) && r.base_dir_ == utf8(base(opts)) &&
@@ -75,6 +79,35 @@ namespace aria2_next::core
                      r.options_.at("index-out") == opts.getView(PrefId::index_out) &&
                      r.files_.size() == st.files_.size());
         st.restored_ = r.options_.at("planned") == "1";
+        // A planned legacy task may have no usable resume blob after an unclean stop.
+        // Never reinterpret libtorrent state as a verified native prefix.
+        if (task->native_)
+        {
+            bool legacy = false, marker = false;
+            for (const auto& ext : r.proto_extensions_)
+            {
+                if (ext.proto_ns_ == "bt.resume")
+                    legacy = true;
+                if (ext.proto_ns_ != "bt.cobalt" || ext.ext_version_ != 1 ||
+                    ext.payload_blob_.size() != 8)
+                    continue;
+                const auto hint = boost::endian::load_big_u64(
+                    reinterpret_cast<const unsigned char*>(ext.payload_blob_.data()));
+                if (hint <= static_cast<std::uint64_t>(st.total_) &&
+                    (hint == static_cast<std::uint64_t>(st.total_) || hint % st.piece_length_ == 0))
+                {
+                    marker = true;
+                    // An active row can predate the last write after process loss.
+                    task->recheck_bytes_ =
+                        r.state_ == State::active ? static_cast<std::uint64_t>(st.total_) : hint;
+                }
+            }
+            if (legacy || (st.restored_ && !marker))
+            {
+                task->native_ = false;
+                task->native_file_.reset();
+            }
+        }
         bool clean =
             st.restored_ && r.state_ == State::paused && !opts.getBool(PrefId::check_integrity);
         auto root = fs::u8path(r.base_dir_);
@@ -108,7 +141,7 @@ namespace aria2_next::core
                         expected <= file.length_ && size == static_cast<std::uint64_t>(expected);
             }
         }
-        if (clean)
+        if (clean && !task->native_)
             for (auto& ext : r.proto_extensions_)
                 if (ext.proto_ns_ == "bt.resume" && ext.ext_version_ == 1 &&
                     !ext.payload_blob_.empty() && bt::restoreResume(*task, ext.payload_blob_))
@@ -136,6 +169,15 @@ namespace aria2_next::core
         r.total_length_ = st.total_;
         r.downloaded_bytes_ = st.completed_;
         r.uploaded_bytes_ = st.uploaded_;
+        if (t.native_)
+        {
+            auto& marker = r.proto_extensions_.emplace_back();
+            marker.proto_ns_ = "bt.cobalt";
+            marker.ext_version_ = 1;
+            marker.payload_blob_.resize(8);
+            boost::endian::store_big_u64(
+                reinterpret_cast<unsigned char*>(marker.payload_blob_.data()), r.downloaded_bytes_);
+        }
         auto duration = t.seedDuration().count();
         r.seed_seconds_ = duration / 1000;
         r.options_["seed-ms"] = std::to_string(duration % 1000);
@@ -162,7 +204,7 @@ namespace aria2_next::core
                     ext.proto_ns_ = "bt.torrent";
                     ext.payload_blob_.assign(bytes.begin(), bytes.end());
                 }
-                if (data)
+                if (data && !t.native_)
                     r.proto_extensions_.push_back({"bt.resume", 1, bt::encodeResume(*data), {}});
                 r.files_.reserve(st.files_.size());
                 for (auto& file : st.files_)

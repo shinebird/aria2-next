@@ -305,6 +305,8 @@ namespace aria2_next::bt
         st.trackers_ = p.trackers;
         task->web_seeds_ = web_seeds;
         p.url_seeds.insert(p.url_seeds.end(), web_seeds.begin(), web_seeds.end());
+        task->has_web_seeds_ =
+            !p.url_seeds.empty() || !p.http_seeds.empty() || (p.ti && !p.ti->web_seeds().empty());
         if (!opts.getBool(PrefId::enable_peer_exchange))
             p.flags |= lt::torrent_flags::disable_pex;
         if (!opts.getBool(PrefId::enable_dht) && !opts.getBool(PrefId::enable_dht6))

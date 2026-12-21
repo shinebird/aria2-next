@@ -14,6 +14,10 @@
 #include "util/Log.hpp"
 #include "util/StringUtil.hpp"
 
+#if defined(ARIA2_NEXT_ENABLE_BT)
+    #include "core/NativeBt.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -62,6 +66,7 @@ namespace aria2_next::core
                 if (task->release_)
                     std::exchange(task->release_, {})();
                 task->source_.reset();
+                task->native_file_.reset();
                 std::string{}.swap(task->metadata_);
                 std::string{}.swap(task->torrent_);
                 task->checkpoint_.reset();
@@ -132,12 +137,16 @@ namespace aria2_next::core
             struct Demand
             {
                     std::size_t direct{}, torrents{};
+#if defined(ARIA2_NEXT_ENABLE_BT)
+                    std::size_t native_count{};
+                    NativeResources native{};
+#endif
                     double direct_rate{}, bt_rate{};
                     unsigned samples{};
                     std::int64_t share{};
             } demand;
 #if defined(ARIA2_NEXT_ENABLE_BT)
-            void allocateRates(bt::Session& session, bool sample = false)
+            void allocateRates(bt::Session* session, bool sample = false)
             {
                 auto cap = [](std::int64_t a, std::int64_t b)
                 { return a && b ? std::min(a, b) : std::max(a, b); };
@@ -179,7 +188,15 @@ namespace aria2_next::core
                 d.direct_rate = d.bt_rate = 0;
                 d.samples = 0;
                 limiter.setGlobalDownloadLimit(direct);
-                session.setLimits(bt, upload);
+                auto native = bt;
+                if (bt && d.native_count && d.torrents > d.native_count)
+                {
+                    native = std::max<std::int64_t>(1, bt / 2);
+                    bt = std::max<std::int64_t>(1, bt - native);
+                }
+                d.native.shared_rate_.setRate(native);
+                if (session)
+                    session->setLimits(bt, upload);
             }
 #endif
             Item& find(std::string_view gid)
@@ -285,8 +302,8 @@ namespace aria2_next::core
                     impl_->limiter.setProtocolDownloadLimit(proto, opts.getInt64(id));
             impl_->opts = std::move(opts);
 #if defined(ARIA2_NEXT_ENABLE_BT)
-            if (bt_session_)
-                impl_->allocateRates(*bt_session_);
+            if (bt_session_ || impl_->demand.torrents)
+                impl_->allocateRates(bt_session_.get());
 #endif
             rpc_defaults_.reset();
         }
@@ -301,13 +318,17 @@ namespace aria2_next::core
                      {PrefId::dir, PrefId::index_out, PrefId::select_file, PrefId::all_proxy,
                       PrefId::http_proxy, PrefId::https_proxy, PrefId::bt_udp_socks_proxy,
                       PrefId::bt_tracker, PrefId::bt_exclude_tracker, PrefId::bt_require_crypto,
-                      PrefId::bt_force_encryption, PrefId::bt_min_crypto_level})
+                      PrefId::bt_force_encryption, PrefId::bt_min_crypto_level, PrefId::bt_backend})
                 {
                     if (opts.getView(key) != item.request_.options_.getView(key))
                         throw std::invalid_argument(
                             "Re-add the torrent to change paths or network policy");
                 }
             }
+#if defined(ARIA2_NEXT_ENABLE_BT)
+            if (item.request_.torrent_ && item.request_.torrent_->native_ && !nativePolicy(opts))
+                throw std::invalid_argument("Re-add the torrent to change native backend policy");
+#endif
             if (item.state_ == State::active)
             {
                 control(gid, TaskAction::pause);
@@ -505,6 +526,7 @@ namespace aria2_next::core
                     digest = hash->finalizeHex();
                 }
                 task = bt::load(opts, origin, bytes, web_seeds);
+                prepareNative(*task, opts);
                 if (upload)
                     origin = bt::saveMetadata(opts, digest, bytes);
             });
@@ -592,7 +614,8 @@ namespace aria2_next::core
     {
 #if defined(ARIA2_NEXT_ENABLE_BT)
         const auto& item = impl_->find(gid);
-        if (bt_session_ && item.request_.torrent_ && item.state_ == State::active)
+        if (bt_session_ && item.request_.torrent_ && !item.request_.torrent_->native_ &&
+            item.state_ == State::active)
             bt_session_->query(*item.request_.torrent_, peers);
 #endif
     }
@@ -768,6 +791,8 @@ namespace aria2_next::core
                 [&]
                 {
                     names = reserveTorrent(st, options, *active_paths, resume);
+                    if (task->native_)
+                        return;
                     try
                     {
                         std::call_once(init,
@@ -792,7 +817,7 @@ namespace aria2_next::core
                 co_await saveBt(*task, options, storage::PersistedTaskState::active, pool, db);
             else
                 co_await db.asyncMarkActive(task->db_id_);
-            if (!bt_session_)
+            if (!task->native_ && !bt_session_)
             {
                 bt_session_ = std::move(startup);
                 auto exec = boost::cobalt::this_thread::get_executor();
@@ -807,7 +832,7 @@ namespace aria2_next::core
                                           });
                     });
                 bt_session_->poll();
-                impl_->allocateRates(*bt_session_);
+                impl_->allocateRates(bt_session_.get());
             }
             if (cancelled())
             {
@@ -821,6 +846,29 @@ namespace aria2_next::core
                 if (selected == st.files_.end())
                     throw bt::Error(ExitCode::option_error, "No torrent files selected");
                 runtime.output_path_ = selected->path_;
+            }
+            if (options.getView(PrefId::bt_backend) == "native")
+                A2_LOG_INFO("[{}] BT backend {}", item.gid_,
+                            task->native_ ? "native" : "libtorrent");
+            if (task->native_)
+            {
+                co_await runNative(item, options, demand.native, pool, db, stop,
+                                   resume || st.restored_);
+                if (!cancelled() && item.result_.exit_code_ == ExitCode::finished &&
+                    !task->notified_)
+                {
+                    task->notified_ = true;
+                    if (!task->local_completion_ ||
+                        options.getBool(PrefId::bt_enable_hook_after_hash_check))
+                    {
+                        impl_->emit("aria2.onBtDownloadComplete", item);
+                        co_await hook(item, PrefId::on_bt_download_complete, pool);
+                    }
+                    if (options.getBool(PrefId::force_save))
+                        co_await saveBt(*task, options, storage::PersistedTaskState::paused, pool,
+                                        db);
+                }
+                co_return;
             }
             boost::asio::steady_timer event(boost::cobalt::this_thread::get_executor());
             task->wake_ = [&] { event.cancel(); };
@@ -887,8 +935,8 @@ namespace aria2_next::core
                     if (consuming)
                     {
                         consuming = false;
-                        if (--demand.torrents == 0)
-                            impl_->allocateRates(*bt_session_);
+                        if (--demand.torrents == 0 || demand.native_count)
+                            impl_->allocateRates(bt_session_.get());
                     }
                     if (!task->notified_)
                     {
@@ -979,8 +1027,11 @@ namespace aria2_next::core
 #if defined(ARIA2_NEXT_ENABLE_BT)
             bool consuming = true;
             auto& count = item.request_.torrent_ ? demand.torrents : demand.direct;
-            if (++count == 1 && bt_session_)
-                impl_->allocateRates(*bt_session_);
+            const bool is_native = item.request_.torrent_ && item.request_.torrent_->native_;
+            if (is_native)
+                ++demand.native_count;
+            if (++count == 1 || demand.native_count)
+                impl_->allocateRates(bt_session_.get());
 #endif
             try
             {
@@ -1051,8 +1102,10 @@ namespace aria2_next::core
             }
             item.finishing_ = true;
 #if defined(ARIA2_NEXT_ENABLE_BT)
-            if (consuming && --count == 0 && bt_session_)
-                impl_->allocateRates(*bt_session_);
+            if (is_native)
+                --demand.native_count;
+            if (consuming && (--count == 0 || is_native || demand.native_count))
+                impl_->allocateRates(bt_session_.get());
 #endif
             if (auto& task = item.request_.torrent_; task)
             {
@@ -1249,14 +1302,14 @@ namespace aria2_next::core
                                      std::chrono::duration<double>(now - last_display).count();
                         item.previous_wire_ = received;
 #if defined(ARIA2_NEXT_ENABLE_BT)
-                        if (bt_session_ && item.state_ == State::active)
+                        if (demand.torrents && item.state_ == State::active)
                             (item.request_.torrent_ ? demand.bt_rate : demand.direct_rate) +=
                                 item.rate_;
 #endif
                     }
 #if defined(ARIA2_NEXT_ENABLE_BT)
-                    if (bt_session_)
-                        impl_->allocateRates(*bt_session_, true);
+                    if (demand.torrents)
+                        impl_->allocateRates(bt_session_.get(), true);
 #endif
                     auto speed = static_cast<double>(bytes - previous_bytes) /
                                  std::chrono::duration<double>(now - last_display).count();

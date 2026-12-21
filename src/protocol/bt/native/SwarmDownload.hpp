@@ -1,13 +1,16 @@
 #pragma once
 
 #include "core/BlockingPool.hpp"
+#include "core/RateLimiter.hpp"
 #include "protocol/bt/native/SingleFileV1.hpp"
 #include "storage/DiskAdaptor.hpp"
 
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <boost/cobalt/promise.hpp>
@@ -39,6 +42,13 @@ namespace aria2_next::bt::native
             std::unique_ptr<Impl> impl_;
     };
 
+    struct SwarmPeer
+    {
+            std::string address_;
+            PeerId id_{};
+            std::uint16_t port_{};
+            bool choked_{true}, seed_{};
+    };
     struct SwarmOptions
     {
             std::string tracker_;
@@ -46,7 +56,13 @@ namespace aria2_next::bt::native
             std::uint16_t announce_port_{};
             std::chrono::milliseconds tracker_timeout_{5000}, peer_timeout_{10000},
                 retry_delay_{250};
-            std::uint32_t max_discoveries_{3};
+            std::uint32_t max_discoveries_{3}, max_peers_{4};
+            // Presence means resume, including an empty or missing partial file.
+            std::optional<std::uint64_t> recheck_bytes_;
+            core::TokenBucket* shared_rate_{};
+            std::uint64_t task_rate_{};
+            std::function<void(std::uint64_t, std::uint64_t)> progress_;
+            std::function<void(std::uint8_t, const SwarmPeer*)> peer_changed_;
     };
 
     struct SwarmResult
@@ -57,7 +73,7 @@ namespace aria2_next::bt::native
             bool completed_sent_{}, stopped_sent_{};
     };
 
-    // One fresh, caller-reserved output. Keep the budget, pool and operation
+    // One caller-reserved output. Keep the budget, pool, callbacks and operation
     // alive until run settles. Cancel on the same executor. No implicit fallback.
     class SwarmDownload
     {
@@ -66,6 +82,9 @@ namespace aria2_next::bt::native
             ~SwarmDownload();
             auto run(SingleFileV1 file, SwarmOptions options,
                      pro::proxy<storage::DiskAdaptorFacade> disk)
+                -> boost::cobalt::promise<SwarmResult>;
+            auto runShared(std::shared_ptr<const SingleFileV1> file, SwarmOptions options,
+                           pro::proxy<storage::DiskAdaptorFacade> disk)
                 -> boost::cobalt::promise<SwarmResult>;
             void cancel() noexcept;
 

@@ -17,7 +17,7 @@ namespace aria2_next::bt::native
         public:
             explicit PieceWindow(const SingleFileV1& file, std::uint64_t budget);
             [[nodiscard]] auto bytes() const -> std::uint64_t;
-            void allocate();
+            void allocate(std::uint32_t first = 0);
             auto pick(std::uint8_t peer, std::span<const std::byte> available)
                 -> std::optional<BlockRequest>;
             auto accept(std::uint8_t peer, const MessageView& message) -> std::size_t;

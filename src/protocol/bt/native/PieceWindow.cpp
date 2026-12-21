@@ -23,10 +23,11 @@ namespace aria2_next::bt::native
             throw std::length_error("Piece exceeds task budget");
     }
     auto PieceWindow::bytes() const -> std::uint64_t { return std::uint64_t(count_) * size_; }
-    void PieceWindow::allocate()
+    void PieceWindow::allocate(std::uint32_t first)
     {
+        head_ = first;
         slots_.resize(count_);
-        for (std::uint32_t i = 0; i < count_; ++i)
+        for (auto i = head_; i < head_ + count_ && i < file_.piece_hashes_.size(); ++i)
             reset(i);
     }
     void PieceWindow::reset(std::uint32_t index)

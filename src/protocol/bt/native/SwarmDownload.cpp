@@ -9,6 +9,7 @@
 #include "protocol/bt/native/SingleFileDownload.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <exception>
 #include <optional>
@@ -51,6 +52,9 @@ namespace aria2_next::bt::native
                 asio::steady_timer wake_{co::this_thread::get_executor()};
                 Clock::time_point progress_ = Clock::now();
                 std::uint32_t pending_{};
+                SwarmPeer state_;
+                std::size_t available_{};
+                bool pacing_{};
                 bool alive_{true}, choked_{true}, announced_{}, waiting_{};
                 std::optional<co::promise<void>> reader_, writer_;
         };
@@ -61,13 +65,13 @@ namespace aria2_next::bt::native
                 Transfer(SessionBudget& session, core::BlockingPool& pool, const SingleFileV1& file,
                          const SwarmOptions& options, Disk& disk)
                     : pool_(pool), file_(file), options_(options), disk_(disk), slot_(session),
-                      pieces_(file, slot_.limits().piece_bytes_),
+                      task_rate_(options.task_rate_), pieces_(file, slot_.limits().piece_bytes_),
                       scheduler_(slot_.limits().requests_),
                       tracker_(options.tracker_, file.info_hash_, options.peer_id_,
                                options.announce_port_)
                 {
-                    if (!disk || !options.max_discoveries_ || options.max_discoveries_ > 16 ||
-                        options.peer_timeout_.count() <= 0 ||
+                    if (!disk || !options.max_peers_ || !options.max_discoveries_ ||
+                        options.max_discoveries_ > 16 || options.peer_timeout_.count() <= 0 ||
                         options.tracker_timeout_.count() <= 0 || options.retry_delay_.count() < 0 ||
                         options.retry_delay_ > std::chrono::hours(1) ||
                         options.peer_timeout_ > std::chrono::hours(1) ||
@@ -90,15 +94,31 @@ namespace aria2_next::bt::native
                 {
                     co_await slot_.acquire(pieces_.bytes(), cancelled_);
                     check();
-                    pieces_.allocate();
+                    bool opened = false;
                     std::exception_ptr failure;
                     try
                     {
-                        co_await discover();
-                        check();
-                        co_await disk_->openOrCreate(file_.length_, true);
-                        check();
-                        co_await collect();
+                        if (options_.recheck_bytes_)
+                        {
+                            co_await disk_->openOrCreate(file_.length_, false);
+                            opened = true;
+                            check();
+                            co_await recheck(*options_.recheck_bytes_);
+                        }
+                        if (result_.written_ < file_.length_)
+                        {
+                            pieces_.allocate(
+                                static_cast<std::uint32_t>(result_.written_ / file_.piece_size_));
+                            co_await discover();
+                            check();
+                            if (!opened)
+                            {
+                                co_await disk_->openOrCreate(file_.length_, true);
+                                opened = true;
+                                check();
+                            }
+                            co_await collect();
+                        }
                     }
                     catch (...)
                     {
@@ -107,19 +127,19 @@ namespace aria2_next::bt::native
 
                     // No worker or borrowed write buffer may outlive the transfer.
                     co_await drain();
-                    if (!failure && !cancelled_)
+                    if (opened && ((!failure && !cancelled_) || options_.progress_))
                     {
                         try
                         {
                             co_await disk_->flushAndClose();
-                            committed_ = !cancelled_;
+                            committed_ = !failure && !cancelled_;
                         }
                         catch (...)
                         {
                             failure = std::current_exception();
                         }
                     }
-                    if (committed_)
+                    if (committed_ && started_)
                         result_.completed_sent_ = co_await report("completed");
                     if (started_)
                         result_.stopped_sent_ = co_await report("stopped");
@@ -134,6 +154,60 @@ namespace aria2_next::bt::native
                 {
                     if (cancelled_)
                         throw boost::system::system_error(asio::error::operation_aborted);
+                }
+
+                void progress()
+                {
+                    if (options_.progress_)
+                        options_.progress_(result_.written_, result_.received_);
+                }
+
+                auto matches(std::uint32_t index, std::span<const std::byte> bytes)
+                    -> co::promise<bool>
+                {
+                    bool valid = false;
+                    co_await pool_.asyncRun(
+                        [&]
+                        {
+                            auto hash = checksum::DigestEngine::create("sha-1");
+                            if (!hash)
+                                throw std::runtime_error("Missing v1 piece digest");
+                            hash->update(bytes);
+                            valid = std::ranges::equal(hash->finalizeBytes(),
+                                                       file_.piece_hashes_[index]);
+                        });
+                    check();
+                    co_return valid;
+                }
+
+                auto recheck(std::uint64_t limit) -> co::promise<void>
+                {
+                    // Charge the scratch piece to the same slot, before allocating the ring.
+                    std::vector<std::byte> scratch(static_cast<std::size_t>(
+                        std::min<std::uint64_t>(file_.piece_size_, file_.length_)));
+                    std::uint32_t index = 0;
+                    while (result_.written_ < file_.length_)
+                    {
+                        const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(
+                            scratch.size(), file_.length_ - result_.written_));
+                        if (result_.written_ + length > limit)
+                            break;
+                        auto data = std::span(scratch).first(length);
+                        std::size_t offset = 0;
+                        while (offset < length)
+                        {
+                            auto count = co_await disk_->readAt(result_.written_ + offset,
+                                                                data.subspan(offset));
+                            check();
+                            if (!count)
+                                co_return;
+                            offset += count;
+                        }
+                        if (!(co_await matches(index++, data)))
+                            break;
+                        result_.written_ += length;
+                        progress();
+                    }
                 }
 
                 auto report(std::string_view event) -> co::promise<bool>
@@ -209,6 +283,8 @@ namespace aria2_next::bt::native
                 {
                     if (!peer.pending_)
                         return;
+                    if (std::exchange(peer.pacing_, false))
+                        peer.wake_.cancel();
                     const auto count = pieces_.reclaim(peer.slot_);
                     assert(count == peer.pending_);
                     result_.reclaimed_ += count;
@@ -223,6 +299,8 @@ namespace aria2_next::bt::native
                     if (failed)
                         ++result_.dropped_;
                     --live_;
+                    if (options_.peer_changed_ && !peer.state_.address_.empty())
+                        options_.peer_changed_(peer.slot_, nullptr);
                     if (peer.wire_)
                         peer.wire_->cancel();
                     else
@@ -259,6 +337,37 @@ namespace aria2_next::bt::native
                     }
                 }
 
+                auto pace(Peer& peer, std::uint32_t bytes) -> co::promise<bool>
+                {
+                    // Reserve only once both buckets have credit. A dropped or choked
+                    // peer must not leave seconds of debt for the next download.
+                    peer.pacing_ = true;
+                    while (peer.pacing_)
+                    {
+                        auto wait = task_rate_.availableIn(bytes);
+                        if (options_.shared_rate_)
+                            wait = std::max(wait, options_.shared_rate_->availableIn(bytes));
+                        if (wait.count() == 0)
+                        {
+                            static_cast<void>(task_rate_.reserve(bytes));
+                            if (options_.shared_rate_)
+                                static_cast<void>(options_.shared_rate_->reserve(bytes));
+                            peer.pacing_ = false;
+                            peer.wake_.expires_at(Clock::time_point::max());
+                            if (peer.pending_ == 1)
+                                peer.progress_ = Clock::now();
+                            event_.cancel();
+                            co_return true;
+                        }
+                        // Re-evaluate dynamic limits, including limits lifted during a wait.
+                        peer.wake_.expires_after(
+                            std::min(wait, std::chrono::nanoseconds(250000000)));
+                        static_cast<void>(co_await co::as_tuple(peer.wake_.async_wait(co::use_op)));
+                    }
+                    peer.wake_.expires_at(Clock::time_point::max());
+                    co_return false;
+                }
+
                 auto send(Peer& peer) -> co::promise<void>
                 {
                     try
@@ -280,6 +389,11 @@ namespace aria2_next::bt::native
                                 }
                                 result_.peak_requests_ =
                                     std::max(result_.peak_requests_, slot_.pending());
+                                if ((!task_rate_.unlimited() ||
+                                     (options_.shared_rate_ &&
+                                      !options_.shared_rate_->unlimited())) &&
+                                    !(co_await pace(peer, block->length_)))
+                                    continue;
                                 co_await peer.wire_->writeRequest(*block);
                             }
                             if (!peer.alive_)
@@ -301,6 +415,8 @@ namespace aria2_next::bt::native
                     if (message.keepAlive())
                         return;
                     const auto count = file_.piece_hashes_.size();
+                    auto& state = peer.state_;
+                    const bool seed = state.seed_, choked = state.choked_;
                     switch (*message.id_)
                     {
                     case MessageId::bitfield:
@@ -309,6 +425,9 @@ namespace aria2_next::bt::native
                                            (0xffU >> (count % 8)))))
                             throw ProtocolError("Invalid peer bitfield");
                         std::ranges::copy(message.payload_, peer.bits_.begin());
+                        if (options_.peer_changed_)
+                            for (auto b : peer.bits_)
+                                peer.available_ += std::popcount(std::to_integer<unsigned>(b));
                         peer.announced_ = true;
                         break;
                     case MessageId::have:
@@ -316,7 +435,10 @@ namespace aria2_next::bt::native
                         auto index = message.haveIndex();
                         if (index >= count)
                             throw ProtocolError("Invalid peer piece");
-                        peer.bits_[index / 8] |= std::byte(0x80U >> (index % 8));
+                        const auto mask = std::byte(0x80U >> (index % 8));
+                        if ((peer.bits_[index / 8] & mask) == std::byte{})
+                            ++peer.available_;
+                        peer.bits_[index / 8] |= mask;
                         peer.announced_ = true;
                         break;
                     }
@@ -329,6 +451,10 @@ namespace aria2_next::bt::native
                     default:
                         return;
                     }
+                    state.seed_ = peer.available_ == count;
+                    state.choked_ = peer.choked_;
+                    if (options_.peer_changed_ && (seed != state.seed_ || choked != state.choked_))
+                        options_.peer_changed_(peer.slot_, &state);
                     scheduler_.enable(peer.slot_, peer.announced_ && !peer.choked_);
                     wakeSenders();
                 }
@@ -347,8 +473,17 @@ namespace aria2_next::bt::native
                         hello.info_hash_ = file_.info_hash_;
                         hello.peer_id_ = options_.peer_id_;
                         co_await wire.writeHandshake(hello);
-                        validateHandshake(co_await wire.readHandshake(), hello.info_hash_,
-                                          hello.peer_id_);
+                        auto remote = co_await wire.readHandshake();
+                        validateHandshake(remote, hello.info_hash_, hello.peer_id_);
+                        if (!peer.alive_)
+                            co_return;
+                        if (options_.peer_changed_)
+                        {
+                            peer.state_.id_ = remote.peer_id_;
+                            peer.state_.address_ = endpoint.address().to_string();
+                            peer.state_.port_ = endpoint.port();
+                            options_.peer_changed_(peer.slot_, &peer.state_);
+                        }
                         co_await wire.writeControl(MessageId::interested);
                         if (!peer.alive_)
                             co_return;
@@ -369,6 +504,7 @@ namespace aria2_next::bt::native
                             slot_.release(1);
                             --peer.pending_;
                             result_.received_ += bytes;
+                            progress();
                             ++result_.blocks_by_slot_[peer.slot_];
                             last_data_ = peer.progress_ = Clock::now();
                             scheduler_.delivered(peer.slot_, last_data_);
@@ -396,7 +532,9 @@ namespace aria2_next::bt::native
                     check();
                     last_data_ = Clock::now();
                     for (std::uint8_t i = 0;
-                         i < slot_.limits().peers_ && cursor_ < candidates_.size(); ++i)
+                         i < std::min(slot_.limits().peers_, options_.max_peers_) &&
+                         cursor_ < candidates_.size();
+                         ++i)
                     {
                         auto& p = peers_[i];
                         p = std::make_unique<Peer>(i, file_.piece_hashes_.size());
@@ -416,19 +554,7 @@ namespace aria2_next::bt::native
                         if (!bytes.empty())
                         {
                             const auto index = pieces_.index();
-                            bool valid = false;
-                            co_await pool_.asyncRun(
-                                [&]
-                                {
-                                    auto hash = checksum::DigestEngine::create("sha-1");
-                                    if (!hash)
-                                        throw std::runtime_error("Missing v1 piece digest");
-                                    hash->update(bytes);
-                                    valid = std::ranges::equal(hash->finalizeBytes(),
-                                                               file_.piece_hashes_[index]);
-                                });
-                            check();
-                            if (!valid)
+                            if (!(co_await matches(index, bytes)))
                             {
                                 if (attempt++ >= SingleFileDownload::max_retries)
                                     throw ProtocolError("Piece verification retry limit reached");
@@ -440,6 +566,7 @@ namespace aria2_next::bt::native
                                 co_await disk_->writeAt(result_.written_, bytes);
                                 check();
                                 result_.written_ += bytes.size();
+                                progress();
                                 pieces_.advance();
                                 attempt = 0;
                             }
@@ -456,11 +583,16 @@ namespace aria2_next::bt::native
                         // Only time out owners of outstanding work or incomplete handshakes.
                         // Other peers may simply be waiting for those blocks to be reclaimed.
                         auto deadline = Clock::time_point::max();
-                        bool dropped = false;
+                        bool dropped = false, pacing = false;
                         for (auto& p : peers_)
                         {
                             if (!p || !p->alive_ || (!p->pending_ && p->announced_ && !p->choked_))
                                 continue;
+                            if (p->pacing_ && p->pending_ == 1)
+                            {
+                                pacing = true;
+                                continue;
+                            }
                             const auto due = p->progress_ + options_.peer_timeout_;
                             if (now >= due)
                             {
@@ -476,7 +608,7 @@ namespace aria2_next::bt::native
                             continue;
                         }
                         // No pending work anywhere: the available pieces may not cover the file.
-                        if (deadline == Clock::time_point::max())
+                        if (!pacing && deadline == Clock::time_point::max())
                         {
                             deadline = last_data_ + options_.peer_timeout_;
                             if (now >= deadline)
@@ -496,6 +628,7 @@ namespace aria2_next::bt::native
                 const SwarmOptions& options_;
                 Disk& disk_;
                 BudgetSlot slot_;
+                core::TokenBucket task_rate_;
                 PieceWindow pieces_;
                 G2Scheduler scheduler_;
                 HttpTracker tracker_;
@@ -531,11 +664,19 @@ namespace aria2_next::bt::native
     auto SwarmDownload::run(SingleFileV1 file, SwarmOptions options, Disk disk)
         -> co::promise<SwarmResult>
     {
+        return runShared(std::make_shared<const SingleFileV1>(std::move(file)), std::move(options),
+                         std::move(disk));
+    }
+    auto SwarmDownload::runShared(std::shared_ptr<const SingleFileV1> file, SwarmOptions options,
+                                  Disk disk) -> co::promise<SwarmResult>
+    {
+        if (!file)
+            throw std::invalid_argument("Missing torrent metadata");
         if (std::exchange(impl_->started_, true))
             throw std::logic_error("Swarm already started");
         if (impl_->cancelled_)
             throw boost::system::system_error(asio::error::operation_aborted);
-        Transfer transfer(impl_->session_, impl_->pool_, file, options, disk);
+        Transfer transfer(impl_->session_, impl_->pool_, *file, options, disk);
         impl_->active_ = &transfer;
         struct Reset
         {

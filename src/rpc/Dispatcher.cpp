@@ -179,6 +179,7 @@ namespace aria2_next::rpc
             {
                 auto& st = s.torrent_->status_;
                 o["infoHash"] = st.hash_;
+                o["btBackend"] = s.torrent_->native_ ? "native" : "libtorrent";
                 o["uploadLength"] = std::to_string(st.uploaded_);
                 o["uploadSpeed"] = std::to_string(st.upload_speed_);
                 o["connections"] = std::to_string(st.connections_);

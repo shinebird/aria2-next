@@ -257,6 +257,7 @@ namespace aria2_next::option
         metalink_integrity,
         io_threads,
         blocking_threads,
+        bt_backend,
         count
     };
 } // namespace aria2_next::option

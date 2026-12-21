@@ -1,0 +1,358 @@
+"""Engine integration using loopback trackers, independent peers and the real RPC client."""
+import base64
+from contextlib import contextmanager
+import http.server
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import BtResumeTest as resume
+from BitTorrentTransferTest import BODY, COMMON, EXE, Tracker, free_port, notifications, seeder, torrent, wait
+from BtResumeTest import engine, row, status, verify
+from BtSingleFileTest import BLOCK, metadata
+from BtSwarmTest import Job, tracker
+
+# Leave the reference seeder's IPv4 interface flags intact.
+FLAGS = [arg for arg in COMMON if not arg.startswith(("--disable-ipv6", "--interface"))]
+resume.COMMON = FLAGS
+NATIVE = ["--seed-time=0", "--bt-backend=native"]
+
+
+class Download(Job):
+    def announce(self, values, server):
+        assert values["info_hash"][0].encode("latin1") == self.digest
+        self.peer_id = values["peer_id"][0].encode("latin1")
+        assert len(self.peer_id) == 20 and values["compact"] == ["1"]
+        event = values.get("event", ["update"])[0]
+        self.events.append((event, int(values["downloaded"][0]), int(values["left"][0])))
+        return {b"interval": 1,
+                b"peers": b"".join(s.address for s in self.seeds if s.family == socket.AF_INET),
+                b"peers6": b"".join(s.address for s in self.seeds if s.family == socket.AF_INET6)}
+
+    def add(self, call, **options):
+        raw = self.prefix.with_suffix(".torrent").read_bytes()
+        return call("addTorrent", base64.b64encode(raw).decode(), [], options)
+
+
+@contextmanager
+def source(root, case="plain", ipv6=False):
+    root.mkdir()
+    with tracker(ipv6) as (server, base):
+        job = Download(root, 0, case, base, False)
+        server.jobs.append(job)
+        try:
+            yield job
+        finally:
+            job.close()
+
+
+def cli(root):
+    folder = root / "cli"
+    with source(folder, "dual", True) as job:
+        args = [EXE, *FLAGS, "--resume-db=state.db", f"--listen-port={free_port()}",
+                "-T", job.prefix.with_suffix(".torrent")]
+        bad = subprocess.run([*args, "--bt-backend=unknown"], cwd=folder, capture_output=True, timeout=10)
+        assert bad.returncode != 0 and not job.events
+        result = subprocess.run([*args, *NATIVE], cwd=folder, capture_output=True, timeout=20)
+        assert result.returncode == 0, (result, job.events)
+        assert [e[0] for e in job.events] == ["started", "completed", "stopped"], job.events
+        assert all(seed.requests for seed in job.seeds)
+        verify(folder / "source.bin", job.data)
+        print("CLI IPv6 tracker and split IPv4/IPv6 content passed", flush=True)
+
+
+def failed_transfer(root):
+    folder = root / "failed"
+    with source(folder, "empty") as job:
+        target = folder / "source.bin"
+        target.write_bytes(b"existing contents")
+        args = [EXE, *FLAGS, *NATIVE, "--resume-db=state.db", f"--listen-port={free_port()}",
+                "--allow-overwrite=true", "-T", job.prefix.with_suffix(".torrent")]
+        result = subprocess.run(args, cwd=folder, capture_output=True, timeout=14)
+        assert result.returncode and b"Tracker discovery exhausted" in result.stdout + result.stderr, result
+        assert [e[0] for e in job.events] == ["started", "update", "update", "stopped"], job.events
+        assert target.read_bytes() == b"existing contents"
+        assert checkpoint(folder)[1] == 0
+        print("exhausted discovery retained native ownership and existing contents", flush=True)
+
+
+def fallback(root):
+    folder = root / "fallback"
+    with source(folder) as job, engine(folder, "--seed-time=0") as (call, _):
+        # Distinct info hashes let all the selection decisions be inspected before startup.
+        for i, options in enumerate([{}, {"seed-time": "1"}, {"enable-peer-exchange": "true"},
+                                     {"bt-tracker": job.url + "x"}, {"bt-seed-unverified": "true"},
+                                     {}, {}, {}, {}]):
+            raw, _ = torrent(f"test{i}", BODY if i == 6 else job.data,
+                             job.url if i != 5 else "https://[::1]/announce", multi=i == 6)
+            links = [job.url] if i == 7 else []
+            if i:
+                options["bt-backend"] = "native"
+            options["pause"] = "true"
+            key = call("addTorrent", base64.b64encode(raw).decode(), links, options)
+            selected = call("tellStatus", key, ["btBackend"])
+            assert selected == {"btBackend": "native" if i == 8 else "libtorrent"}, (i, selected)
+            call("remove", key)
+        assert not job.events
+        print("default, seed policy, PEX, trackers, layout and web seed fallback passed", flush=True)
+
+
+def checkpoint(folder):
+    return row(folder, "SELECT gid,downloaded_bytes,payload_blob FROM tasks JOIN task_proto_ext "
+               "USING(task_id) WHERE proto_ns='bt.cobalt' AND ext_version=1")
+
+
+def recovery(root):
+    folder = root / "recovery"
+    with source(folder) as job:
+        target = folder / "source.bin"
+        with engine(folder, *NATIVE) as (call, _):
+            gid = job.add(call, **{"max-download-limit": "384K"})
+            wait(lambda: int(call("tellStatus", gid)["completedLength"]) >= 2 * job.size)
+            live = status(call, gid)
+            assert live["btBackend"] == "native" and live["connections"] == "1", live
+            assert len(call("getPeers", gid)) == 1
+            call("pause", gid)
+            paused = wait(lambda: status(call, gid, "paused"))
+            saved = checkpoint(folder)
+            assert saved[0] == gid and saved[1] == int(paused["completedLength"])
+            assert saved[1] == int.from_bytes(saved[2], "big") < len(job.data)
+            assert not row(folder, "SELECT 1 FROM task_proto_ext WHERE proto_ns='bt.resume'")
+            assert call("getFiles", gid)[0]["completedLength"] == str(saved[1])
+            assert job.events[-1][0] == "stopped"
+        with target.open("r+b") as partial:
+            partial.seek(job.size + 37)
+            partial.write(b"changed")
+        job.seeds[0].requests.clear()
+        with engine(folder, *NATIVE, restore=True) as (call, _), notifications(call.port) as events:
+            assert wait(lambda: status(call, gid, "paused"))["btBackend"] == "native"
+            call("unpause", gid)
+            end = wait(lambda: status(call, gid, "complete"))
+            assert end["completedLength"] == str(len(job.data)) and end["btBackend"] == "native"
+            seen = events(gid)
+            assert seen.count("aria2.onBtDownloadComplete") == 1 and seen[-2:] == [
+                "aria2.onBtDownloadComplete", "aria2.onDownloadComplete"], seen
+            assert min(i for i, _ in job.seeds[0].requests) == 1, job.seeds[0].requests
+            assert job.events[-3] == ("started", 0, len(job.data) - job.size), job.events
+        verify(target, job.data)
+        assert not checkpoint(folder)
+        print("same GID across restart, changed second piece, notifications and cleanup passed", flush=True)
+
+
+def cancel(root):
+    folder = root / "cancel"
+    with source(folder) as job:
+        existing = folder / "source.bin"
+        existing.write_bytes(b"keep")
+        with engine(folder, *NATIVE, "--max-bt-download-limit=1") as (call, _):
+            gid = job.add(call)
+            wait(lambda: job.seeds[0].requests)
+            assert Path(call("getFiles", gid)[0]["path"]).name != existing.name
+            start = time.monotonic()
+            call("pause", gid)
+            wait(lambda: status(call, gid, "paused"), 3)
+            call("unpause", gid)
+            wait(lambda: len([e for e in job.events if e[0] == "started"]) == 2, 3)
+            call("remove", gid)
+            wait(lambda: status(call, gid, "removed"), 3)
+            assert time.monotonic() - start < 6 and not any(e[0] == "completed" for e in job.events)
+        assert not checkpoint(folder) and existing.read_bytes() == b"keep"
+        print("collision suffix, pause and removal while waiting for credit passed", flush=True)
+
+
+def restart(root):
+    folder = root / "restart"
+    with source(folder) as job:
+        with engine(folder, *NATIVE, "--max-bt-download-limit=256K") as (call, proc):
+            gid = job.add(call)
+            wait(lambda: (saved := checkpoint(folder)) and saved[1] >= job.size)
+            call("saveSession")
+            proc.kill()
+            proc.wait(8)
+        job.seeds[0].requests.clear()
+        with engine(folder, *NATIVE, restore=True) as (call, _):
+            assert wait(lambda: status(call, gid, "complete"))["btBackend"] == "native"
+            assert min(i for i, _ in job.seeds[0].requests) >= 1
+        verify(folder / "source.bin", job.data)
+        print("active checkpoint after forced process exit passed", flush=True)
+
+
+def ownership(root):
+    folder = root / "ownership"
+    with source(folder) as job:
+        with engine(folder, *NATIVE, "--max-bt-download-limit=1") as (call, _):
+            gid = job.add(call)
+            wait(lambda: job.seeds[0].requests)
+            call("pause", gid)
+            wait(lambda: status(call, gid, "paused"))
+        # A legacy namespace wins even when its payload cannot be decoded.
+        row(folder, "INSERT INTO task_proto_ext SELECT task_id,'bt.resume',1,X'00','' "
+                    "FROM tasks WHERE gid=?", gid)
+        with engine(folder, *NATIVE, restore=True) as (call, _):
+            assert wait(lambda: status(call, gid, "paused"))["btBackend"] == "libtorrent"
+            call("remove", gid)
+        print("legacy checkpoint ownership passed", flush=True)
+
+
+def unlimit(root):
+    folder = root / "unlimit"
+    with source(folder) as job, engine(folder, *NATIVE, "--max-overall-download-limit=1") as (call, _):
+        gid = job.add(call)
+        wait(lambda: job.seeds[0].requests)
+        assert len(job.seeds[0].requests) == 1
+        call("changeGlobalOption", {"max-overall-download-limit": "0"})
+        wait(lambda: status(call, gid, "complete"), 4)
+        verify(folder / "source.bin", job.data)
+        print("dynamic global limit release passed", flush=True)
+
+
+def limits(root):
+    for key in ("max-bt-download-limit", "max-overall-download-limit", "max-download-limit"):
+        folder = root / key
+        with source(folder) as job, engine(folder, *NATIVE, f"--{key}=384K") as (call, _):
+            start = time.monotonic()
+            gid = job.add(call)
+            wait(lambda: status(call, gid, "complete"), 15)
+            elapsed = time.monotonic() - start
+            assert 2.2 < elapsed < 12, (key, elapsed)
+            verify(folder / "source.bin", job.data)
+            print(key, round(elapsed, 3), "s", flush=True)
+
+
+def local_check(root):
+    folder = root / "local"
+    with source(folder) as job:
+        target = folder / "source.bin"
+        target.write_bytes(job.data)
+        with engine(folder, *NATIVE, "--check-integrity=true") as (call, _):
+            gid = job.add(call)
+            final = wait(lambda: status(call, gid, "complete"))
+            assert final["btBackend"] == "native" and final["completedLength"] == str(len(job.data))
+            assert not job.events and not job.seeds[0].requests
+        verify(target, job.data)
+        print("fully verified existing output completed without a tracker request", flush=True)
+
+
+def same_process(root):
+    folder = root / "same"
+    with source(folder) as job, engine(folder, *NATIVE, "--max-bt-download-limit=384K") as (call, _):
+        gid = job.add(call)
+        wait(lambda: int(call("tellStatus", gid)["completedLength"]) >= job.size)
+        call("pause", gid)
+        paused = wait(lambda: status(call, gid, "paused"))
+        saved = int(paused["completedLength"])
+        call("changeOption", gid, {"seed-time": "1"}, error=True)
+        job.seeds[0].requests.clear()
+        call("unpause", gid)
+        wait(lambda: status(call, gid, "complete"))
+        assert min(i for i, _ in job.seeds[0].requests) * job.size == saved
+        verify(folder / "source.bin", job.data)
+        print("same-process pause and resume at byte", saved, flush=True)
+
+
+def direct(root):
+    folder = root / "direct"
+    with source(folder) as job, http.server.ThreadingHTTPServer(("127.0.0.1", 0), resume.Origin) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with engine(folder, *NATIVE, "--max-overall-download-limit=512K") as (call, _):
+                other = call("addUri", [f"http://127.0.0.1:{server.server_port}/bulk"], {"split": "1"})
+                wait(lambda: int(call("tellStatus", other)["completedLength"]) >= 524288)
+                before = int(call("tellStatus", other)["completedLength"])
+                start = time.monotonic()
+                gid = job.add(call)
+                wait(lambda: status(call, gid, "complete"), 14)
+                elapsed = time.monotonic() - start
+                gained = int(status(call, other)["completedLength"]) - before
+                combined = (len(job.data) + gained) / elapsed / 1024
+                print("HTTP + native KiB/s", round(combined, 1), "HTTP bytes", gained, flush=True)
+                assert 3.2 < elapsed < 12 and 370 < combined < 635 and gained > 524288
+                call("changeGlobalOption", {"max-overall-download-limit": "0"})
+                wait(lambda: status(call, other, "complete"), 12)
+                verify(folder / "source.bin", job.data)
+                verify(folder / "bulk", resume.HTTP_DATA)
+        finally:
+            server.shutdown()
+
+
+def mixed(root):
+    folder = root / "mixed"
+    with source(folder) as job, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Tracker) as server:
+        src = folder / "seed"
+        src.mkdir()
+        # Sample several libtorrent update periods. The two clients expose progress
+        # at different granularities, so a single status pair is a noisy estimate.
+        job.data *= 3
+        job.count = (len(job.data) + job.size - 1) // job.size
+        job.digest = metadata(folder, job.data, job.size, job.url)
+        (folder / "test.torrent").replace(job.prefix.with_suffix(".torrent"))
+        data = job.data * 2
+        (src / "other.bin").write_bytes(data)
+        raw, _ = torrent("other.bin", data, f"http://127.0.0.1:{server.server_port}/announce")
+        path = src / "other.torrent"
+        path.write_bytes(raw)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with seeder(src, path, server), engine(folder, *NATIVE, "--max-overall-download-limit=512K",
+                                                   "--max-bt-download-limit=384K") as (call, _):
+                other = call("addTorrent", base64.b64encode(raw).decode(), [], {"bt-backend": "libtorrent"})
+                wait(lambda: int(call("tellStatus", other)["completedLength"]) >= 786432)
+                start = time.monotonic()
+                gid = job.add(call)
+                samples = []
+                while time.monotonic() - start < 35:
+                    active = call("tellStatus", gid)
+                    legacy = status(call, other)
+                    assert legacy and legacy["btBackend"] == "libtorrent", legacy
+                    assert active["btBackend"] == "native" and active["status"] != "error", active
+                    now = time.monotonic() - start
+                    if active["status"] == "complete":
+                        break
+                    if now >= 2:
+                        # Count actual native request bytes until the short final block.
+                        samples.append((now, int(legacy["completedLength"]),
+                                        min(len(job.data), len(job.seeds[0].requests) * BLOCK)))
+                    time.sleep(.25)
+                else:
+                    raise AssertionError(samples)
+                # Do not count repeated reads of a stale libtorrent snapshot as
+                # independent measurements. Use the same timestamps for both sides.
+                updates = [s for prev, s in zip(samples, samples[1:]) if prev[1] != s[1]]
+                print("overlap samples (s, libtorrent bytes, requested native bytes)",
+                      [(round(t, 3), a, b) for t, a, b in samples], flush=True)
+                assert len(updates) >= 5 and updates[-1][0] - updates[0][0] >= 8, samples
+                mean = sum(s[0] for s in updates) / len(updates)
+                variance = sum((s[0] - mean) ** 2 for s in updates)
+                rates = [sum((s[0] - mean) * s[i] for s in updates) / variance / 1024
+                         for i in (1, 2)]
+                print("libtorrent + native KiB/s", *(round(x, 2) for x in rates),
+                      "total", round(sum(rates), 2), "over", len(updates), "updates", flush=True)
+                assert min(rates) > 140 and 320 < sum(rates) < 430, samples
+                assert 14 < now < 30
+                before = int(legacy["completedLength"])
+                time.sleep(3.5)
+                after = int(status(call, other)["completedLength"])
+                reclaimed = (after - before) / (time.monotonic() - start - now) / 1024
+                print("libtorrent after native finished KiB/s", round(reclaimed, 2), flush=True)
+                assert reclaimed > 245, reclaimed
+                call("changeGlobalOption", {"max-overall-download-limit": "0", "max-bt-download-limit": "0"})
+                wait(lambda: status(call, other, "complete"), 12)
+                verify(folder / "source.bin", job.data)
+                verify(folder / "other.bin", data)
+        finally:
+            server.shutdown()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        cases = [cli, failed_transfer, fallback, recovery, restart, ownership, cancel, unlimit, limits,
+                 local_check, same_process, direct]
+        if sys.argv[2] != "local":
+            cases.append(mixed)
+        for case in cases:
+            if not sys.argv[3:] or case.__name__ in sys.argv[3:]:
+                case(Path(tmp))

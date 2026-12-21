@@ -27,6 +27,10 @@ namespace aria2_next::core
             [[nodiscard]] auto rate() const noexcept -> std::uint64_t;
             [[nodiscard]] auto unlimited() const noexcept -> bool;
 
+            // Check the delay without borrowing future tokens. Like reserve(), this
+            // must run on the owning executor or under the reservation lock.
+            [[nodiscard]] auto availableIn(std::size_t bytes) const noexcept
+                -> std::chrono::nanoseconds;
             [[nodiscard]] auto reserve(std::size_t bytes) noexcept -> std::chrono::nanoseconds;
 
         private:

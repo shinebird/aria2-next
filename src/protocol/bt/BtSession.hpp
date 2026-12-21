@@ -47,10 +47,17 @@ namespace aria2_next::bt
             bool metadata_{}, multi_{}, private_{}, restored_{}, seeding_{};
     };
     struct Source;
+    namespace native
+    {
+        struct SingleFileV1;
+    }
     struct Resume;
     struct Task
     {
             std::shared_ptr<Source> source_;
+            std::shared_ptr<const native::SingleFileV1> native_file_;
+            bool native_{}, has_web_seeds_{};
+            std::uint64_t recheck_bytes_{};
             Status status_;
             std::shared_ptr<Resume> checkpoint_;
             std::string torrent_, checkpoint_error_;
