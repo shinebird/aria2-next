@@ -1,0 +1,374 @@
+#define BOOST_TEST_MODULE Aria2NextBtPeerWireTests
+#include "protocol/bt/native/PeerWire.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <span>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <boost/asio/buffer.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/read.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/cobalt/join.hpp>
+#include <boost/cobalt/op.hpp>
+#include <boost/cobalt/run.hpp>
+#include <boost/cobalt/task.hpp>
+#include <boost/cobalt/this_thread.hpp>
+#include <boost/system/system_error.hpp>
+#include <boost/test/unit_test.hpp>
+
+namespace
+{
+    namespace co = boost::cobalt;
+    namespace asio = boost::asio;
+    using aria2_next::net::CobaltTcpSocket;
+    using aria2_next::net::wrapTcpSocket;
+    using asio::ip::tcp;
+    using namespace aria2_next::bt::native;
+
+    using Bytes = std::vector<std::byte>;
+    using View = std::span<const std::byte>;
+
+    auto raw(std::initializer_list<unsigned char> bytes) -> Bytes
+    {
+        const auto view = std::as_bytes(std::span(bytes));
+        return {view.begin(), view.end()};
+    }
+
+    auto hello(std::byte id) -> Handshake
+    {
+        Handshake h;
+        h.info_hash_.fill(std::byte{0xab});
+        h.peer_id_.fill(id);
+        return h;
+    }
+
+    // Independent wire image. The raw peer never uses the production codec.
+    auto rawHello(std::byte id) -> Bytes
+    {
+        constexpr std::string_view protocol = "BitTorrent protocol";
+        auto bytes = raw({19});
+        bytes.append_range(std::as_bytes(std::span(protocol)));
+        bytes.resize(28);
+        bytes.resize(48, std::byte{0xab});
+        bytes.resize(68, id);
+        return bytes;
+    }
+
+    constexpr auto clientId = std::byte{0x21};
+    constexpr auto seedId = std::byte{0xff};
+} // namespace
+
+BOOST_AUTO_TEST_CASE(handshakeAndIdentity)
+{
+    auto local = hello(clientId);
+    auto remote = hello(seedId);
+    remote.reserved_[5] = std::byte{0x10};
+    auto wire = encodeHandshake(remote);
+    auto expected = rawHello(seedId);
+    expected[25] = std::byte{0x10};
+    BOOST_CHECK(std::ranges::equal(wire, expected));
+    const auto decoded = decodeHandshake(wire);
+    BOOST_CHECK(decoded.reserved_ == remote.reserved_);
+    validateHandshake(decoded, local.info_hash_, local.peer_id_);
+    BOOST_CHECK_THROW(validateHandshake(decoded, local.info_hash_, remote.peer_id_), ProtocolError);
+    local.info_hash_[0] = std::byte{};
+    BOOST_CHECK_THROW(validateHandshake(decoded, local.info_hash_, local.peer_id_), ProtocolError);
+    wire[0] = std::byte{18};
+    BOOST_CHECK_THROW(decodeHandshake(wire), ProtocolError);
+    wire[0] = std::byte{19};
+    wire[10] = std::byte{};
+    BOOST_CHECK_THROW(decodeHandshake(wire), ProtocolError);
+}
+
+BOOST_AUTO_TEST_CASE(requestFieldsAndFragments)
+{
+    const BlockRequest request{0x81234567U, 16384, 8191};
+    auto packet = raw({0, 0, 0, 13, 6, 0x81, 0x23, 0x45, 0x67, 0, 0, 64, 0, 0, 0, 31, 255});
+    BOOST_CHECK(std::ranges::equal(encodeRequest(MessageId::request, request), packet));
+    for (std::size_t n = 0; n < packet.size(); ++n)
+    {
+        auto partial = decodeMessage(View(packet).first(n));
+        BOOST_REQUIRE(std::holds_alternative<std::size_t>(partial));
+        BOOST_CHECK_GT(std::get<std::size_t>(partial), n);
+    }
+    auto decoded = std::get<MessageView>(decodeMessage(packet));
+    BOOST_CHECK(decoded.id_ == MessageId::request);
+    BOOST_CHECK(decoded.request() == request);
+    packet[4] = std::byte{8};
+    BOOST_CHECK(std::ranges::equal(encodeRequest(MessageId::cancel, request), packet));
+    decoded = std::get<MessageView>(decodeMessage(packet));
+    BOOST_CHECK(decoded.id_ == MessageId::cancel);
+    BOOST_CHECK(decoded.request() == request);
+    BOOST_CHECK(validRequest(request, 24575));
+    BOOST_CHECK(!validRequest(request, 24574));
+    BOOST_CHECK(!validRequest({0, 0, 0}, block_size));
+    BOOST_CHECK(!validRequest({0, 0, block_size + 1}, 2 * block_size));
+    BOOST_CHECK(!validRequest({0, 0xffffffffU, 2}, 0xffffffffU));
+    BOOST_CHECK(!validRequest({0, 16, 1}, 15));
+}
+
+BOOST_AUTO_TEST_CASE(rejectMalformedFrames)
+{
+    const Bytes invalid[] = {raw({0xff, 0xff, 0xff, 0xff}), // over the global limit
+                             raw({0, 16, 0, 2, 5}),         // bitfield over the cap
+                             raw({0, 0, 0, 1, 5}),
+                             raw({0, 0, 0, 1, 9}),
+                             raw({0, 0, 0, 2, 0}),
+                             raw({0, 0, 0, 4, 4}),
+                             raw({0, 0, 0, 12, 6}),
+                             raw({0, 0, 0, 14, 8}),
+                             raw({0, 0, 0, 9, 7}),
+                             raw({0, 0, 64, 10, 7}),
+                             raw({0, 0, 0, 13, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}),
+                             raw({0, 0, 0, 13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 1}),
+                             raw({0, 0, 0, 13, 6, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 2})};
+    for (const auto& bytes : invalid)
+        BOOST_CHECK_THROW(decodeMessage(bytes), ProtocolError);
+    BOOST_CHECK_THROW(encodeControl(MessageId::request), ProtocolError);
+    BOOST_CHECK_THROW(encodeRequest(MessageId::piece, {1, 0, 2}), ProtocolError);
+    BOOST_CHECK_THROW(encodeBitfieldHeader(max_bitfield_bytes + 1), ProtocolError);
+    BOOST_CHECK_THROW(encodePieceHeader({0, 0, 4}, 3), ProtocolError);
+
+    const auto data = raw({0, 0, 0, 10, 7, 0, 0, 0, 2, 0, 0, 0, 4, 0x80});
+    const auto piece = std::get<MessageView>(decodeMessage(data));
+    BOOST_CHECK(piece.pieceData({2, 4, 1}).data() == data.data() + 13);
+    BOOST_CHECK_THROW((void)piece.pieceData({3, 4, 1}), ProtocolError);
+    BOOST_CHECK_THROW((void)piece.pieceData({2, 3, 1}), ProtocolError);
+    BOOST_CHECK_THROW((void)piece.pieceData({2, 4, 2}), ProtocolError);
+    BOOST_CHECK_THROW((void)piece.request(), ProtocolError);
+    BOOST_CHECK_THROW((void)piece.haveIndex(), ProtocolError);
+}
+
+namespace
+{
+    struct Loopback
+    {
+            CobaltTcpSocket client{co::this_thread::get_executor()};
+            CobaltTcpSocket server{co::this_thread::get_executor()};
+
+            auto connect() -> co::promise<void>
+            {
+                tcp::acceptor listener(co::this_thread::get_executor(),
+                                       {asio::ip::address_v4::loopback(), 0});
+                co_await client.async_connect(listener.local_endpoint(), co::use_op);
+                co_await listener.async_accept(server, co::use_op);
+            }
+    };
+
+    auto sendBytes(CobaltTcpSocket& socket, View bytes) -> co::promise<void>
+    {
+        co_await asio::async_write(socket, asio::buffer(bytes.data(), bytes.size()), co::use_op);
+    }
+
+    auto expectBytes(CobaltTcpSocket& socket, View expected) -> co::promise<void>
+    {
+        Bytes received(expected.size());
+        co_await asio::async_read(socket, asio::buffer(received), co::use_op);
+        BOOST_REQUIRE(std::ranges::equal(received, expected));
+    }
+
+    auto downloadBlock() -> co::task<void>
+    {
+        Loopback link;
+        co_await link.connect();
+        PeerWire client(wrapTcpSocket(std::move(link.client)));
+        auto& seed = link.server;
+        const auto local = hello(clientId);
+        co_await client.writeHandshake(local);
+        co_await expectBytes(seed, rawHello(clientId));
+
+        auto reply = rawHello(seedId);
+        reply.append_range(raw({0, 0, 0, 0, 0, 0, 0, 2, 5, 0xc0, 0, 0, 0, 5, 4, 0, 0, 0, 1}));
+        auto pending = client.readHandshake();
+        co_await sendBytes(seed, View(reply).first(15));
+        co_await sendBytes(seed, View(reply).subspan(15));
+        const auto remote = co_await pending;
+        validateHandshake(remote, local.info_hash_, local.peer_id_);
+        const auto ping = co_await client.readMessage();
+        BOOST_CHECK(ping.keepAlive());
+        const auto bits = co_await client.readMessage();
+        BOOST_REQUIRE(bits.id_ == MessageId::bitfield);
+        BOOST_REQUIRE_EQUAL(bits.payload_.size(), 1U);
+        BOOST_CHECK(bits.payload_[0] == std::byte{0xc0});
+        const auto have = co_await client.readMessage();
+        BOOST_CHECK_EQUAL(have.haveIndex(), 1U);
+
+        co_await client.writeControl(MessageId::interested);
+        co_await expectBytes(seed, raw({0, 0, 0, 1, 2}));
+        co_await sendBytes(seed, raw({0, 0, 0, 1, 1}));
+        const auto ready = co_await client.readMessage();
+        BOOST_REQUIRE(ready.id_ == MessageId::unchoke);
+
+        constexpr BlockRequest request{1, 16384, block_size};
+        co_await client.writeRequest(request);
+        co_await expectBytes(seed, raw({0, 0, 0, 13, 6, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 64, 0}));
+        Bytes data(block_size);
+        for (std::size_t i = 0; i < data.size(); ++i)
+            data[i] = static_cast<std::byte>(i);
+        auto piece = client.readMessage();
+        co_await sendBytes(seed, raw({0, 0, 64}));
+        co_await sendBytes(seed, raw({9, 7, 0, 0, 0, 1, 0, 0, 64, 0}));
+        co_await sendBytes(seed, View(data).first(17));
+        co_await sendBytes(seed, View(data).subspan(17));
+        const auto block = co_await piece;
+        BOOST_CHECK(std::ranges::equal(block.pieceData(request), data));
+
+        co_await client.writeCancel(request);
+        co_await client.writeControl(MessageId::not_interested);
+        co_await expectBytes(
+            seed, raw({0, 0, 0, 13, 8, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 64, 0, 0, 0, 0, 1, 3}));
+    }
+
+    auto uploadTail() -> co::task<void>
+    {
+        Loopback link;
+        co_await link.connect();
+        PeerWire seed(wrapTcpSocket(std::move(link.server)));
+        auto& client = link.client;
+        const auto local = hello(seedId);
+        co_await sendBytes(client, rawHello(clientId));
+        const auto peer = co_await seed.readHandshake();
+        validateHandshake(peer, local.info_hash_, local.peer_id_);
+        co_await seed.writeHandshake(local);
+        co_await expectBytes(client, rawHello(seedId));
+        const auto bits = raw({0xe0});
+        co_await seed.writeBitfield(bits);
+        co_await seed.writeHave(2);
+        co_await expectBytes(client, raw({0, 0, 0, 2, 5, 0xe0, 0, 0, 0, 5, 4, 0, 0, 0, 2}));
+        co_await sendBytes(client, raw({0, 0, 0, 1, 2}));
+        const auto interested = co_await seed.readMessage();
+        BOOST_REQUIRE(interested.id_ == MessageId::interested);
+        co_await seed.writeControl(MessageId::unchoke);
+        co_await expectBytes(client, raw({0, 0, 0, 1, 1}));
+
+        co_await sendBytes(client, raw({0, 0, 0, 13, 6, 0, 0, 0, 2, 0, 0, 64, 0, 0, 0, 0, 3}));
+        const auto frame = co_await seed.readMessage();
+        BOOST_REQUIRE(frame.id_ == MessageId::request);
+        const auto request = frame.request();
+        BOOST_REQUIRE_EQUAL(request.piece_, 2U);
+        BOOST_REQUIRE(validRequest(request, 16387));
+        const auto tail = raw({0x80, 0, 0xff});
+        co_await seed.writePiece(request, tail);
+        co_await seed.writeControl(MessageId::choke);
+        co_await expectBytes(
+            client, raw({0, 0, 0, 12, 7, 0, 0, 0, 2, 0, 0, 64, 0, 0x80, 0, 0xff, 0, 0, 0, 1, 0}));
+    }
+
+    auto fullDuplex() -> co::task<void>
+    {
+        Loopback link;
+        co_await link.connect();
+        PeerWire first(wrapTcpSocket(std::move(link.client)));
+        PeerWire second(wrapTcpSocket(std::move(link.server)));
+
+        // Keep a read outstanding on both ends, then write on both connections.
+        auto read1 = first.readMessage();
+        auto read2 = second.readMessage();
+        BOOST_CHECK_THROW(co_await first.readMessage(), std::logic_error);
+        auto write1 = first.writeKeepAlive();
+        const Bytes bits(max_bitfield_bytes, std::byte{0xa5});
+        auto write2 = second.writeBitfield(bits);
+        BOOST_CHECK_THROW(co_await second.writeControl(MessageId::choke), std::logic_error);
+        co_await co::join(std::move(write1), std::move(write2));
+        const auto bitfield = co_await read1;
+        const auto ping = co_await read2;
+        BOOST_REQUIRE(bitfield.id_ == MessageId::bitfield);
+        BOOST_CHECK(std::ranges::equal(bitfield.payload_, bits));
+        BOOST_CHECK(ping.keepAlive());
+
+        // Five back-to-back blocks exercise compaction across the initial 64 KiB buffer.
+        const Bytes data(block_size, std::byte{0x47});
+        auto writeBlocks = [&]() -> co::promise<void>
+        {
+            for (std::uint32_t i = 0; i != 5; ++i)
+                co_await first.writePiece({i, 0, block_size}, data);
+        };
+        auto sending = writeBlocks();
+        for (std::uint32_t i = 0; i != 5; ++i)
+        {
+            const auto frame = co_await second.readMessage();
+            BOOST_CHECK(std::ranges::equal(frame.pieceData({i, 0, block_size}), data));
+        }
+        co_await sending;
+    }
+
+    auto independentUploads() -> co::task<void>
+    {
+        Loopback slow;
+        Loopback fast;
+        co_await slow.connect();
+        co_await fast.connect();
+        PeerWire first(wrapTcpSocket(std::move(slow.server)));
+        PeerWire second(wrapTcpSocket(std::move(fast.server)));
+
+        // The first peer leaves a request incomplete while another finishes a block.
+        auto pending = first.readMessage();
+        co_await sendBytes(slow.client, raw({0, 0, 0, 13, 6, 0, 0}));
+        co_await sendBytes(fast.client, raw({0, 0, 0, 13, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0}));
+        const auto message = co_await second.readMessage();
+        const auto request = message.request();
+        BOOST_REQUIRE(message.id_ == MessageId::request);
+        BOOST_REQUIRE(validRequest(request, block_size));
+        const Bytes block(block_size, std::byte{0x72});
+        co_await second.writePiece(request, block);
+        co_await expectBytes(fast.client, raw({0, 0, 64, 9, 7, 0, 0, 0, 0, 0, 0, 0, 0}));
+        co_await expectBytes(fast.client, block);
+
+        first.cancel();
+        BOOST_CHECK_THROW(co_await pending, boost::system::system_error);
+        co_await second.writeKeepAlive();
+        co_await expectBytes(fast.client, raw({0, 0, 0, 0}));
+    }
+
+    auto errors() -> co::task<void>
+    {
+        {
+            Loopback link;
+            co_await link.connect();
+            PeerWire peer(wrapTcpSocket(std::move(link.server)));
+            co_await sendBytes(link.client, raw({0, 0, 1, 0, 1}));
+            BOOST_CHECK_THROW(co_await peer.readMessage(), ProtocolError);
+            BOOST_CHECK_THROW(co_await peer.writeKeepAlive(), boost::system::system_error);
+        }
+        {
+            Loopback link;
+            co_await link.connect();
+            PeerWire peer(wrapTcpSocket(std::move(link.server)));
+            auto frame = peer.readMessage();
+            co_await sendBytes(link.client, raw({0, 0, 0, 5, 4, 0}));
+            link.client.shutdown(tcp::socket::shutdown_send);
+            BOOST_CHECK_THROW(co_await frame, boost::system::system_error);
+        }
+        {
+            Loopback link;
+            co_await link.connect();
+            PeerWire peer(wrapTcpSocket(std::move(link.server)));
+            auto hs = peer.readHandshake();
+            peer.cancel();
+            BOOST_CHECK_THROW(co_await hs, boost::system::system_error);
+            BOOST_CHECK_THROW(co_await peer.readMessage(), boost::system::system_error);
+            peer.close();
+        }
+        {
+            Loopback link;
+            co_await link.connect();
+            PeerWire peer(wrapTcpSocket(std::move(link.server)));
+            auto pending = peer.readMessage();
+            peer.close();
+            BOOST_CHECK_THROW(co_await pending, boost::system::system_error);
+        }
+    }
+} // namespace
+
+BOOST_AUTO_TEST_CASE(downloadFromRawSeed) { co::run(downloadBlock()); }
+BOOST_AUTO_TEST_CASE(uploadToRawPeer) { co::run(uploadTail()); }
+BOOST_AUTO_TEST_CASE(concurrentReadAndWrite) { co::run(fullDuplex()); }
+BOOST_AUTO_TEST_CASE(slowPeerAndCancelDoNotBlockAnotherUpload) { co::run(independentUploads()); }
+BOOST_AUTO_TEST_CASE(invalidFrameEofAndCancellation) { co::run(errors()); }

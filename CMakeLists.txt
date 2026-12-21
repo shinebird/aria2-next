@@ -126,6 +126,8 @@ if(ARIA2_NEXT_ENABLE_BT)
     target_link_libraries(aria2next_core PRIVATE aria2next_bt)
     target_sources(aria2next_core PRIVATE
         src/core/BtCheckpoint.cpp
+        src/protocol/bt/native/PeerProtocol.cpp
+        src/protocol/bt/native/PeerWire.cpp
     )
     set_property(SOURCE src/app/Main.cpp src/option/OptionParser.cpp src/core/DownloadEngine.cpp
                  src/core/StreamDownloadTask.cpp src/rpc/Dispatcher.cpp APPEND
@@ -242,6 +244,8 @@ if(BUILD_TESTING)
     endfunction()
 
     if(ARIA2_NEXT_ENABLE_BT)
+        aria2_next_add_test(aria2_next_bt_peer_wire_tests tests/BtPeerWireTest.cpp)
+        set_tests_properties(aria2_next_bt_peer_wire_tests PROPERTIES TIMEOUT 30)
         # Exercise the allocator boundary with the same build flags as the BT target.
         aria2_next_add_test(aria2_next_bt_disk_buffer_tests tests/BtDiskBufferTest.cpp
                             LibtorrentRasterbar::torrent-rasterbar)
