@@ -815,7 +815,7 @@ namespace aria2_next::core
             }
             if (!st.restored_ && !resume)
                 co_await saveBt(*task, options, storage::PersistedTaskState::active, pool, db);
-            else
+            else if (!task->native_)
                 co_await db.asyncMarkActive(task->db_id_);
             if (!task->native_ && !bt_session_)
             {

@@ -104,6 +104,11 @@ namespace aria2_next::bt::native
                             opened = true;
                             check();
                             co_await recheck(*options_.recheck_bytes_);
+                            if (options_.rechecked_)
+                            {
+                                co_await options_.rechecked_(result_.written_);
+                                check();
+                            }
                         }
                         if (result_.written_ < file_.length_)
                         {

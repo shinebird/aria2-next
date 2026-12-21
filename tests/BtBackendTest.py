@@ -1,6 +1,6 @@
 """Engine integration using loopback trackers, independent peers and the real RPC client."""
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import http.server
 import os
 from pathlib import Path
@@ -371,6 +371,67 @@ def same_process(root):
         print("same-process pause and resume at byte", saved, flush=True)
 
 
+def queued_resume(root):
+    folder = root / "queued-resume"
+    folder.mkdir()
+
+    def checkpoint_for(gid):
+        return row(folder, "SELECT state,downloaded_bytes,payload_blob,mtime_ns FROM tasks "
+                   "JOIN task_proto_ext USING(task_id) JOIN task_files USING(task_id) "
+                   "WHERE gid=? AND proto_ns='bt.cobalt' AND ext_version=1", gid)
+
+    with tracker(False) as (server, base), ExitStack() as stack:
+        for index in range(5):
+            job = Download(folder, index, "plain", base, False)
+            server.jobs.append(job)
+            stack.callback(job.close)
+        job, *others = server.jobs
+        with engine(folder, *NATIVE, "-j5") as (call, _):
+            gid = job.add(call, **{"max-download-limit": "384K"})
+            wait(lambda: int(call("tellStatus", gid)["completedLength"]) >= 2 * job.size)
+            call("pause", gid)
+            saved_bytes = int(wait(lambda: status(call, gid, "paused"))["completedLength"])
+            saved = checkpoint_for(gid)
+            assert saved_bytes == saved[1] == int.from_bytes(saved[2], "big") < len(job.data)
+            job.seeds[0].requests.clear()
+            announces = len(job.events)
+
+            # Occupy all four native slots while the engine admits a fifth task.
+            blockers = [other.add(call, **{"max-download-limit": "1"}) for other in others]
+            wait(lambda: all(other.seeds[0].requests for other in others))
+            call("unpause", gid)
+            wait(lambda: status(call, gid))
+
+            # Observe two actual autosaves on a running sibling, regardless of
+            # where its first save falls relative to the queued resume.
+            def saved_at():
+                return row(folder, "SELECT updated_at FROM tasks WHERE gid=?", blockers[0])[0]
+
+            for _ in range(2):
+                previous = saved_at()
+                wait(lambda: saved_at() > previous)
+            assert checkpoint_for(gid) == saved
+            assert int(status(call, gid)["completedLength"]) == saved_bytes
+            call("pause", gid)
+            paused = wait(lambda: status(call, gid, "paused"))
+            assert int(paused["completedLength"]) == saved_bytes
+            assert int(call("getFiles", gid)[0]["completedLength"]) == saved_bytes
+            assert checkpoint_for(gid) == saved
+            assert len(job.events) == announces and not job.seeds[0].requests
+            for key in blockers:
+                call("remove", key)
+            wait(lambda: not call("tellActive"))
+
+        with engine(folder, *NATIVE, restore=(gid,)) as (call, _):
+            paused = wait(lambda: status(call, gid, "paused"))
+            assert paused["btBackend"] == "native" and int(paused["completedLength"]) == saved_bytes
+            call("unpause", gid)
+            wait(lambda: status(call, gid, "complete"))
+            assert min(i for i, _ in job.seeds[0].requests) * job.size == saved_bytes
+            verify(folder / "source.bin", job.data)
+            print("queued resume preserved prefix across autosave, pause and restart", saved_bytes, flush=True)
+
+
 def direct(root):
     folder = root / "direct"
     with source(folder) as job, http.server.ThreadingHTTPServer(("127.0.0.1", 0), resume.Origin) as server:
@@ -503,7 +564,7 @@ def mixed(root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         cases = [cli, peer_rates, failed_transfer, fallback, recovery, restart, ownership, cancel, unlimit, limits,
-                 local_check, same_process, direct]
+                 local_check, same_process, queued_resume, direct]
         if sys.argv[2] != "local":
             cases.append(mixed)
         for case in cases:

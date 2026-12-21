@@ -61,6 +61,8 @@ namespace aria2_next::bt::native
             std::uint32_t max_discoveries_{3}, max_peers_{4};
             // Presence means resume, including an empty or missing partial file.
             std::optional<std::uint64_t> recheck_bytes_;
+            // Awaited once after the local scan, before discovery or new writes.
+            std::function<boost::cobalt::promise<void>(std::uint64_t)> rechecked_;
             core::TokenBucket* shared_rate_{};
             std::uint64_t task_rate_{};
             std::function<void(std::uint64_t, std::uint64_t)> progress_;

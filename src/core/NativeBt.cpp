@@ -213,17 +213,32 @@ namespace aria2_next::core
         }
         const auto baseline = rt.received_.load();
         auto last = Clock::now();
-        rt.bytes_ = 0;
-        st.received_ = st.completed_ = file.completed_ = 0;
+        // A queued or interrupted scan must not shorten the previous checkpoint.
+        const auto saved = static_cast<std::uint64_t>(st.completed_);
+        bool checking = resume;
+        auto setCompleted = [&](std::uint64_t written)
+        {
+            rt.bytes_ = written;
+            st.completed_ = file.completed_ = static_cast<std::int64_t>(written);
+        };
+        st.received_ = 0;
         NativePeerStats peers(st);
         task.local_completion_ = false;
         swarm.shared_rate_ = &shared.shared_rate_;
+        if (resume)
+        {
+            swarm.rechecked_ = [&](std::uint64_t verified) -> co::promise<void>
+            {
+                co_await db.asyncMarkActive(task.db_id_);
+                setCompleted(verified);
+                checking = false;
+            };
+        }
         swarm.progress_ = [&](std::uint64_t written, std::uint64_t received)
         {
             rt.received_ = baseline + received;
             st.received_ = static_cast<std::int64_t>(received);
-            rt.bytes_ = written;
-            st.completed_ = file.completed_ = static_cast<std::int64_t>(written);
+            setCompleted(written);
             last = Clock::now();
         };
         swarm.peer_changed_ = [&](std::uint8_t index, const native::SwarmPeer* peer)
@@ -280,7 +295,8 @@ namespace aria2_next::core
             {
                 try
                 {
-                    co_await saveBt(task, opts, Saved::active, pool, db);
+                    if (!checking)
+                        co_await saveBt(task, opts, Saved::active, pool, db);
                 }
                 catch (const std::exception& ex)
                 {
@@ -297,12 +313,16 @@ namespace aria2_next::core
         co_await job;
         task.sample_peers_ = {};
         task.wake_ = {};
-        task.recheck_bytes_ = static_cast<std::uint64_t>(st.completed_);
+        if (checking)
+            setCompleted(saved);
+        else
+            task.recheck_bytes_ = static_cast<std::uint64_t>(st.completed_);
         auto& result = item.result_;
         result.total_bytes_ = st.total_;
         result.downloaded_bytes_ = st.completed_;
         result.output_path_ = rt.output_path_;
-        if (item.pending_ != TaskAction::remove && (cancelled() || failure || timed_out))
+        if (!checking && item.pending_ != TaskAction::remove &&
+            (cancelled() || failure || timed_out))
             co_await saveBt(task, opts, Saved::paused, pool, db);
         if (cancelled())
             result.exit_code_ = ExitCode::in_progress;
