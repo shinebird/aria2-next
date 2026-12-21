@@ -39,7 +39,7 @@ class Origin(Tracker):
 
 
 @contextmanager
-def engine(folder, *extra, restore=False, listen=None, exe=EXE):
+def engine(folder, *extra, restore=(), listen=None, exe=EXE):
     folder.mkdir(exist_ok=True)
     port = free_port()
     args = [exe, *COMMON, "--enable-rpc", "--rpc-secret=local", f"--rpc-listen-port={port}",
@@ -49,13 +49,17 @@ def engine(folder, *extra, restore=False, listen=None, exe=EXE):
     with (folder / "log").open("ab") as out:
         proc = subprocess.Popen(args, cwd=folder, stdout=out, stderr=out)
 
-        def call(method, *params, error=False):
+        def call(method, *params, error=False, probing=False):
             con = http.client.HTTPConnection("127.0.0.1", port, timeout=0.1 if method == "getVersion" else 5)
             try:
                 con.request("POST", "/jsonrpc", json.dumps({"jsonrpc": "2.0", "id": 1,
                             "method": "aria2." + method, "params": ["token:local", *params]}))
                 obj = json.loads(con.getresponse().read())
+                if probing and obj.get("error") == {"code": 1, "message": "GID not found"}:
+                    return None
                 assert ("error" in obj) == error, (method, obj)
+                if probing:
+                    assert isinstance(obj.get("result"), dict), (method, obj)
                 return obj.get("result")
             finally:
                 con.close()
@@ -63,9 +67,18 @@ def engine(folder, *extra, restore=False, listen=None, exe=EXE):
         def ready():
             assert proc.poll() is None, proc.returncode
             try:
-                return call("getVersion")
+                if not call("getVersion"):
+                    return False
             except OSError:
                 return None
+            # The RPC listener starts before the asynchronous session import.
+            # Check every expected GID within the same startup wait.
+            for gid in restore:
+                s = call("tellStatus", gid, ["gid"], probing=True)
+                if s is None:
+                    return False
+                assert s["gid"] == gid, s
+            return True
 
         try:
             wait(ready)
@@ -154,7 +167,7 @@ def recovery(root, server, url):
     bad = subprocess.run([EXE, *COMMON, "--resume-db=state.db", "-i", "mismatch", "--stop=4"],
                          cwd=folder, timeout=10, capture_output=True)
     assert bad.returncode != 0 and b"mismatched" in bad.stdout + bad.stderr, bad
-    with engine(folder, restore=True) as (call, _):
+    with engine(folder, restore=(gid, meta)) as (call, _):
         wait(lambda: status(call, meta))
         s = wait(lambda: status(call, gid, "paused"))
         assert s["infoHash"] == digest
@@ -196,7 +209,7 @@ def resume_download(root, server, src, path):
     saved = snapshot(folder)
     assert saved[0] == gid and MIB <= saved[1] < len(PAYLOAD) and saved[2]
     target = folder / "bulk.bin"
-    with engine(folder, restore=True) as (call, _):
+    with engine(folder, restore=(gid,)) as (call, _):
         paused = wait(lambda: status(call, gid, "paused"))
         completed = int(paused["completedLength"])
         entry = call("getFiles", gid)[0]
@@ -205,14 +218,14 @@ def resume_download(root, server, src, path):
         assert MIB <= completed < len(PAYLOAD) and int(entry["completedLength"]) == completed
     with target.open("r+b") as f:
         f.write(b"bad data")
-    with seeder(src, path, server), engine(folder, "--max-bt-download-limit=1M", restore=True) as (call, proc):
+    with seeder(src, path, server), engine(folder, "--max-bt-download-limit=1M", restore=(gid,)) as (call, proc):
         call("unpause", gid)
         wait(lambda: status(call, gid))
         wait(lambda: (s := snapshot(folder)) and s[1] > saved[1])
         call("saveSession")
         proc.kill()
         proc.wait(8)
-    with seeder(src, path, server), engine(folder, "--seed-time=0", restore=True) as (call, _):
+    with seeder(src, path, server), engine(folder, "--seed-time=0", restore=(gid,)) as (call, _):
         wait(lambda: status(call, gid, "complete"), 35)
     verify(target)
     assert len(list(folder.glob("bulk*.bin"))) == 1
@@ -235,7 +248,7 @@ def clean_pause(root, server, url):
         call("pause", gid)
         wait(lambda: status(call, gid, "paused"))
     assert snapshot(folder)[1] == len(BODY)
-    with engine(folder, restore=True) as (call, _):
+    with engine(folder, restore=(gid,)) as (call, _):
         s = wait(lambda: status(call, gid, "paused"))
         assert int(s["completedLength"]) == len(BODY), s
         filename = "data." + digest[:10] + ".bin"
@@ -285,7 +298,7 @@ def seed_only(root, server, path, url):
     server.ready = threading.Event()
     server.seed_port = free_port()
     with engine(folder, "-j1", "--bt-detach-seed-only=true", "--max-overall-upload-limit=2M",
-                "--max-bt-upload-limit=1M", restore=True, listen=server.seed_port) as (call, _):
+                "--max-bt-upload-limit=1M", restore=(gid, queued), listen=server.seed_port) as (call, _):
         wait(lambda: seeding(call, gid))
         wait(lambda: status(call, queued, "complete"))
         assert server.ready.wait(10)
@@ -299,7 +312,7 @@ def seed_only(root, server, path, url):
         wait(lambda: int(call("tellStatus", gid)["uploadLength"]) >= len(PAYLOAD))
         call("pause", gid)
         wait(lambda: status(call, gid, "paused"))
-    with engine(folder, restore=True) as (call, _):
+    with engine(folder, restore=(gid,)) as (call, _):
         s = wait(lambda: status(call, gid, "paused"))
         assert int(s["uploadLength"]) >= len(PAYLOAD)
         call("changeOption", gid, {"seed-ratio": "0.5"})

@@ -227,7 +227,7 @@ def recovery(root):
             partial.seek(job.size + 37)
             partial.write(b"changed")
         job.seeds[0].requests.clear()
-        with engine(folder, *NATIVE, restore=True) as (call, _), notifications(call.port) as events:
+        with engine(folder, *NATIVE, restore=(gid,)) as (call, _), notifications(call.port) as events:
             assert wait(lambda: status(call, gid, "paused"))["btBackend"] == "native"
             call("unpause", gid)
             end = wait(lambda: status(call, gid, "complete"))
@@ -274,7 +274,7 @@ def restart(root):
             proc.kill()
             proc.wait(8)
         job.seeds[0].requests.clear()
-        with engine(folder, *NATIVE, restore=True) as (call, _):
+        with engine(folder, *NATIVE, restore=(gid,)) as (call, _):
             assert wait(lambda: status(call, gid, "complete"))["btBackend"] == "native"
             assert min(i for i, _ in job.seeds[0].requests) >= 1
         verify(folder / "source.bin", job.data)
@@ -292,7 +292,7 @@ def ownership(root):
         # A legacy namespace wins even when its payload cannot be decoded.
         row(folder, "INSERT INTO task_proto_ext SELECT task_id,'bt.resume',1,X'00','' "
                     "FROM tasks WHERE gid=?", gid)
-        with engine(folder, *NATIVE, restore=True) as (call, _):
+        with engine(folder, *NATIVE, restore=(gid,)) as (call, _):
             assert wait(lambda: status(call, gid, "paused"))["btBackend"] == "libtorrent"
             call("remove", gid)
         print("legacy checkpoint ownership passed", flush=True)
