@@ -2,7 +2,7 @@
 
 #include "core/BlockingPool.hpp"
 #include "protocol/bt/native/PeerWire.hpp"
-#include "protocol/bt/native/SingleFileV1.hpp"
+#include "protocol/bt/native/V1Payload.hpp"
 #include "storage/DiskAdaptor.hpp"
 
 #include <cstdint>
@@ -35,7 +35,7 @@ namespace aria2_next::bt::native
             auto operator=(const SingleFileDownload&) -> SingleFileDownload& = delete;
 
             // Takes ownership of the disk. Only a successful final flush and close yields a result.
-            auto run(SingleFileV1 file, PeerId local, pro::proxy<storage::DiskAdaptorFacade> disk)
+            auto run(V1Payload file, PeerId local, pro::proxy<storage::DiskAdaptorFacade> disk)
                 -> boost::cobalt::promise<FileTransferResult>;
             void cancel() noexcept;
 

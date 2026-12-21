@@ -1743,8 +1743,9 @@ namespace aria2_next::option
              .allowed_values_ = bt_backend_values,
              .help_tags_ = tag::bittorrent,
              .flags_ = task_rw,
-             .description_ = "Prefer native for eligible HTTP-tracked single-file v1 downloads "
-                                "without seeding or peer discovery. Otherwise use libtorrent.", },
+             .description_ =
+                    "Prefer native for eligible HTTP-tracked, fully selected v1 downloads "
+                    "without seeding or peer discovery. Otherwise use libtorrent.", },
             {
              .id_ = PrefId::bt_stop_timeout,
              .name_ = "bt-stop-timeout",

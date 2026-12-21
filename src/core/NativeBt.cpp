@@ -1,6 +1,7 @@
 #include "core/NativeBt.hpp"
 #include "core/BtCheckpoint.hpp"
 #include "protocol/bt/native/HttpTracker.hpp"
+#include "protocol/bt/native/MultiFileDisk.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
 #include "util/Log.hpp"
 #include "util/StringUtil.hpp"
@@ -55,17 +56,16 @@ namespace aria2_next::core
     void prepareNative(bt::Task& task, const OptionStore& opts)
     {
         const auto& st = task.status_;
-        if (!nativePolicy(opts) || st.metadata_ || st.multi_ || !st.hash_v2_.empty() ||
-            st.files_.size() != 1 || !st.files_.front().selected_ || task.has_web_seeds_ ||
-            st.trackers_.size() != 1 || task.location_.starts_with("magnet:"))
+        if (!nativePolicy(opts) || st.metadata_ || !st.hash_v2_.empty() || st.files_.empty() ||
+            task.has_web_seeds_ || st.trackers_.size() != 1 ||
+            task.location_.starts_with("magnet:"))
             return;
         try
         {
             // Use the transfer's URL parser and geometry limits before committing
             // to an output owner. Runtime failures never switch the writer.
             native::HttpTracker check(st.trackers_.front(), {}, {}, 1);
-            auto file = native::parseSingleFileV1(std::as_bytes(std::span(task.torrent_)));
-            task.native_file_ = std::make_shared<const native::SingleFileV1>(std::move(file));
+            task.native_file_ = std::make_shared<const native::V1Payload>(bt::nativePayload(task));
             task.native_ = true;
         }
         catch (const native::ProtocolError&)
@@ -178,6 +178,31 @@ namespace aria2_next::core
         }
     }
 
+    void NativeProgress::set(std::uint64_t bytes)
+    {
+        const auto next = static_cast<std::int64_t>(bytes);
+        if (next == status_.completed_)
+            return;
+        if (next < status_.completed_)
+        {
+            // Rechecking a saved or interrupted download may move the prefix back.
+            for (auto& file : status_.files_)
+                file.completed_ = 0;
+            index_ = 0;
+            begin_ = 0;
+        }
+        status_.completed_ = next;
+        while (index_ < status_.files_.size())
+        {
+            auto& file = status_.files_[index_];
+            file.completed_ = std::min(next - begin_, file.length_);
+            if (file.completed_ < file.length_)
+                break;
+            begin_ += file.length_;
+            ++index_;
+        }
+    }
+
     auto runNative(DownloadItem& item, const OptionStore& opts, NativeResources& shared,
                    BlockingPool& pool, storage::ResumeDatabase& db, const std::atomic<bool>& stop,
                    bool resume) -> co::task<void>
@@ -185,10 +210,10 @@ namespace aria2_next::core
         auto& task = *item.request_.torrent_;
         auto& st = task.status_;
         auto& rt = item.runtime_;
-        auto& file = st.files_.front();
+        NativeProgress progress(st);
         auto cancelled = [&] { return item.pending_.has_value() || stop.load(); };
         const auto dir = opts.getView(PrefId::dir);
-        const auto path = fs::u8path(dir.empty() ? "." : dir) / fs::u8path(file.path_);
+        const auto root = fs::u8path(dir.empty() ? "." : dir);
         auto swarm = swarmOptions(task, opts);
         if (resume || opts.getBool(PrefId::check_integrity))
         {
@@ -196,12 +221,21 @@ namespace aria2_next::core
             co_await pool.asyncRun(
                 [&]
                 {
-                    if (fs::exists(path))
-                        length = fs::file_size(path);
+                    bool contiguous = true;
+                    for (const auto& file : st.files_)
+                    {
+                        const auto path = root / fs::u8path(file.path_);
+                        const auto size = fs::exists(path) ? fs::file_size(path) : 0;
+                        const auto expected = static_cast<std::uint64_t>(file.length_);
+                        if (size > expected)
+                            throw bt::Error(ExitCode::cannot_resume,
+                                            "Native torrent output exceeds expected length");
+                        if (contiguous)
+                            length += size;
+                        if (size < expected)
+                            contiguous = false;
+                    }
                 });
-            if (length > task.native_file_->length_)
-                throw bt::Error(ExitCode::cannot_resume,
-                                "Native torrent output exceeds expected length");
             swarm.recheck_bytes_ = opts.getBool(PrefId::check_integrity)
                                        ? length
                                        : std::min(length, task.recheck_bytes_);
@@ -219,7 +253,7 @@ namespace aria2_next::core
         auto setCompleted = [&](std::uint64_t written)
         {
             rt.bytes_ = written;
-            st.completed_ = file.completed_ = static_cast<std::int64_t>(written);
+            progress.set(written);
         };
         st.received_ = 0;
         NativePeerStats peers(st);
@@ -267,9 +301,14 @@ namespace aria2_next::core
         {
             try
             {
+                auto disk =
+                    st.files_.size() == 1
+                        ? storage::SingleFileDiskAdaptor::makeProxy(
+                              root / fs::u8path(st.files_.front().path_), pool)
+                        : pro::make_proxy<storage::DiskAdaptorFacade, native::MultiFileDisk>(
+                              root, st.files_, pool, cancelled);
                 const auto result =
-                    co_await op.runShared(task.native_file_, std::move(swarm),
-                                          storage::SingleFileDiskAdaptor::makeProxy(path, pool));
+                    co_await op.runShared(task.native_file_, std::move(swarm), std::move(disk));
                 task.local_completion_ = result.received_ == 0;
             }
             catch (...)

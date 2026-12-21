@@ -151,7 +151,7 @@ namespace aria2_next::bt::native
         peer_.cancel();
     }
 
-    auto SingleFileDownload::run(SingleFileV1 file, PeerId local,
+    auto SingleFileDownload::run(V1Payload file, PeerId local,
                                  pro::proxy<storage::DiskAdaptorFacade> disk)
         -> boost::cobalt::promise<FileTransferResult>
     {

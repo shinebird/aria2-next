@@ -1,6 +1,7 @@
 """Engine integration using loopback trackers, independent peers and the real RPC client."""
 import base64
 from contextlib import ExitStack, contextmanager
+import hashlib
 import http.server
 import os
 from pathlib import Path
@@ -13,10 +14,12 @@ import threading
 import time
 
 import BtResumeTest as resume
-from BitTorrentTransferTest import BODY, COMMON, EXE, Tracker, free_port, notifications, seeder, torrent, wait
+from BitTorrentTransferTest import (BODY, COMMON, DATA, EXE, TAIL, Tracker, free_port, notifications,
+                                    seeder, torrent, wait)
 from BtResumeTest import engine, row, status, verify
 from BtSingleFileTest import BLOCK, metadata
 from BtSwarmTest import Job, Seed, tracker
+from TorrentTest import encode
 
 # Leave the reference seeder's IPv4 interface flags intact.
 FLAGS = [arg for arg in COMMON if not arg.startswith(("--disable-ipv6", "--interface"))]
@@ -220,7 +223,7 @@ def fallback(root):
         # Distinct info hashes let all the selection decisions be inspected before startup.
         for i, options in enumerate([{}, {"seed-time": "1"}, {"enable-peer-exchange": "true"},
                                      {"bt-tracker": job.url + "x"}, {"bt-seed-unverified": "true"},
-                                     {}, {}, {}, {}]):
+                                     {}, {"select-file": "2"}, {}, {}]):
             raw, _ = torrent(f"test{i}", BODY if i == 6 else job.data,
                              job.url if i != 5 else "https://[::1]/announce", multi=i == 6)
             links = [job.url] if i == 7 else []
@@ -238,6 +241,166 @@ def fallback(root):
 def checkpoint(folder):
     return row(folder, "SELECT gid,downloaded_bytes,payload_blob FROM tasks JOIN task_proto_ext "
                "USING(task_id) WHERE proto_ns='bt.cobalt' AND ext_version=1")
+
+
+def multi_source(job, name="bundle", data=BODY):
+    raw, digest = torrent(name, data, job.url, multi=True)
+    job.prefix.with_suffix(".torrent").write_bytes(raw)
+    job.digest = bytes.fromhex(digest)
+    job.data, job.size = data, BLOCK
+    job.count = (len(data) + BLOCK - 1) // BLOCK
+
+
+def multi_resume(root):
+    # The first 16 KiB piece straddles the 15,005-byte first file and the nested tail.
+    folder = root / "multi-resume"
+    with source(folder, "empty") as job:
+        multi_source(job)
+        seed = MeteredSeed(job, "127.0.0.1", "plain")
+        job.seeds.append(seed)
+
+        def check(call, state, done):
+            current = wait(lambda: status(call, gid, state))
+            assert current["btBackend"] == "native" and current["gid"] == gid, current
+            assert int(current["completedLength"]) == done
+            files = call("getFiles", gid)
+            assert current["files"] == files
+            assert [int(f["completedLength"]) for f in files] == [
+                min(len(DATA), done), max(0, done - len(DATA))], files
+
+        with engine(folder, *NATIVE) as (call, _):
+            gid = job.add(call, pause="true")
+            check(call, "paused", 0)
+            seed.commands.put("block")
+            call("unpause", gid)
+            wait(lambda: len(seed.requests) > 1 and int(status(call, gid)["completedLength"]) == BLOCK)
+            call("pause", gid)
+            check(call, "paused", BLOCK)
+            seed.commands.put("disconnect")
+            saved = checkpoint(folder)
+            assert saved[:2] == (gid, BLOCK) and int.from_bytes(saved[2], "big") == BLOCK
+        verify(folder / "bundle/first.dat", DATA)
+        tail = folder / "bundle/sub/tail.dat"
+        verify(tail, TAIL[:BLOCK - len(DATA)])
+        seed.requests.clear()
+        count = len(job.events)
+        with engine(folder, *NATIVE, restore=(gid,)) as (call, _):
+            check(call, "paused", BLOCK)
+            assert not seed.requests and len(job.events) == count
+            call("unpause", gid)
+            wait(lambda: seed.requests)
+            assert seed.requests[0] == (1, 0), seed.requests
+            call("pause", gid)
+            check(call, "paused", BLOCK)
+            seed.commands.put("disconnect")
+        seed.requests.clear()
+
+        # Corrupt just the part of piece zero which lives in the second file.
+        stamp = tail.stat()
+        with tail.open("r+b") as f:
+            f.write(b"!")
+        os.utime(tail, ns=(stamp.st_atime_ns, stamp.st_mtime_ns - 10_000_000_000))
+        with engine(folder, *NATIVE, restore=(gid,)) as (call, _):
+            check(call, "paused", 0)
+            seed.commands.put("finish")
+            call("unpause", gid)
+            check(call, "complete", len(BODY))
+            assert min(i for i, _ in seed.requests) == 0
+            assert job.events[-3] == ("started", 0, len(BODY)), job.events
+        verify(folder / "bundle/first.dat", DATA)
+        verify(tail, TAIL)
+        assert not checkpoint(folder)
+        print("native multi-file checkpoint and cross-file piece repair passed", flush=True)
+
+
+def multi_layout(root):
+    folder = root / "multi-layout"
+    with source(folder) as job:
+        # Empty members, three non-empty files in a piece, exact boundary and short last piece.
+        parts = [b"", b"abc", b"", b"de", b"f" * (BLOCK - 5), b"tail", b""]
+        job.data = b"".join(parts)
+        job.size, job.count = BLOCK, 2
+        info = {b"name": b"many", b"piece length": BLOCK,
+                b"pieces": b"".join(hashlib.sha1(job.data[i:i+BLOCK]).digest()
+                                    for i in range(0, len(job.data), BLOCK)),
+                b"files": [{b"path": [str(i).encode()], b"length": len(data)}
+                           for i, data in enumerate(parts)]}
+        job.digest = hashlib.sha1(encode(info)).digest()
+        path = job.prefix.with_suffix(".torrent")
+        path.write_bytes(encode({b"announce": job.url.encode(), b"info": info}))
+        args = [EXE, *FLAGS, *NATIVE, "--resume-db=state.db", f"--listen-port={free_port()}",
+                "-T", path]
+        result = subprocess.run(args, cwd=folder, capture_output=True, timeout=20)
+        assert result.returncode == 0, result
+        assert [e[0] for e in job.events] == ["started", "completed", "stopped"], job.events
+        for i, part in enumerate(parts):
+            verify(folder / "many" / str(i), part)
+        job.events.clear()
+        with engine(folder, *NATIVE, "--check-integrity=true") as (call, _):
+            gid = job.add(call)
+            final = wait(lambda: status(call, gid, "complete"))
+            assert final["btBackend"] == "native" and not job.events
+            assert [int(f["completedLength"]) for f in final["files"]] == list(map(len, parts))
+            info[b"files"][1][b"attr"] = b"p"
+            path.write_bytes(encode({b"announce": job.url.encode(), b"info": info}))
+            pad = job.add(call, pause="true")
+            assert status(call, pad, "paused")["btBackend"] == "libtorrent"
+            call("remove", pad)
+        print("native multi-file CLI, empty files, local recheck and pad fallback passed", flush=True)
+
+
+def multi_collision(root):
+    folder = root / "multi-collision"
+    folder.mkdir()
+    with tracker(False) as (server, base), ExitStack() as stack:
+        for index, data in enumerate((BODY, b"z" * len(BODY))):
+            job = Download(folder, index, "empty", base, False)
+            stack.callback(job.close)
+            multi_source(job, data=data)
+            server.jobs.append(job)
+            job.seeds.append(MeteredSeed(job, "127.0.0.1", "plain"))
+        first, second = server.jobs
+        with engine(folder, *NATIVE, "-j2") as (call, _):
+            one = first.add(call)
+            wait(lambda: first.seeds[0].requests)
+            two = second.add(call)
+            wait(lambda: second.seeds[0].requests)
+            assert one != two
+            for job in server.jobs:
+                job.seeds[0].commands.put("finish")
+            for job, gid, name in ((first, one, "bundle"),
+                                   (second, two, "bundle." + second.digest.hex()[:10])):
+                final = wait(lambda: status(call, gid, "complete"))
+                assert final["btBackend"] == "native"
+                paths = [Path(f["path"]) for f in final["files"]]
+                assert paths == [Path(name) / "first.dat", Path(name) / "sub/tail.dat"]
+                verify(folder / paths[0], job.data[:len(DATA)])
+                verify(folder / paths[1], job.data[len(DATA):])
+        print("concurrent native multi-file tasks reserved distinct roots", flush=True)
+
+
+def multi_reference(root):
+    folder = root / "multi-reference"
+    src = folder / "seed"
+    (src / "bundle/sub").mkdir(parents=True)
+    (src / "bundle/first.dat").write_bytes(DATA)
+    (src / "bundle/sub/tail.dat").write_bytes(TAIL)
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Tracker) as server:
+        url = f"http://127.0.0.1:{server.server_port}/announce"
+        raw, _ = torrent("bundle", BODY, url, multi=True)
+        path = src / "test.torrent"
+        path.write_bytes(raw)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with seeder(src, path, server), engine(folder, *NATIVE) as (call, _):
+                gid = call("addTorrent", base64.b64encode(raw).decode(), [], {})
+                final = wait(lambda: status(call, gid, "complete"))
+                assert final["btBackend"] == "native" and final["bittorrent"]["mode"] == "multi"
+                verify(folder / "bundle/first.dat", DATA)
+                verify(folder / "bundle/sub/tail.dat", TAIL)
+        finally:
+            server.shutdown()
+        print("aria2c to native multi-file transfer passed", flush=True)
 
 
 def recovery(root):
@@ -598,10 +761,11 @@ def mixed(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        cases = [cli, peer_rates, stopped_rates, failed_transfer, fallback, recovery, restart, ownership,
+        cases = [cli, multi_resume, multi_layout, multi_collision, peer_rates, stopped_rates,
+                 failed_transfer, fallback, recovery, restart, ownership,
                  cancel, unlimit, limits, local_check, same_process, queued_resume, direct]
         if sys.argv[2] != "local":
-            cases.append(mixed)
+            cases.extend([multi_reference, mixed])
         for case in cases:
             if not sys.argv[3:] or case.__name__ in sys.argv[3:]:
                 case(Path(tmp))

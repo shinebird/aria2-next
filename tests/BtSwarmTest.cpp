@@ -3,10 +3,12 @@
 #include "core/BlockingPool.hpp"
 #include "core/NativeBt.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
+#include "protocol/bt/native/MultiFileDisk.hpp"
 #include "protocol/bt/native/SwarmDownload.hpp"
 #include "protocol/bt/native/TrackerReply.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -40,7 +42,7 @@ namespace
     using aria2_next::core::BlockingPool;
     using aria2_next::storage::SingleFileDiskAdaptor;
 
-    auto metadata(const std::string& path) -> SingleFileV1
+    auto metadata(const std::string& path) -> V1Payload
     {
         std::ifstream stream(path, std::ios::binary | std::ios::ate);
         const auto size = stream.tellg();
@@ -140,6 +142,58 @@ namespace
         if (cancel)
             co_await *cancel;
     }
+    auto multiFileIo(std::filesystem::path root) -> co::task<void>
+    {
+        BlockingPool pool(2);
+        const std::vector<aria2_next::bt::File> files{
+            {0,     "a", 3},
+            {1, "empty", 0},
+            {2, "sub/b", 4},
+            {3,     "c", 1}
+        };
+        MultiFileDisk disk(root, files, pool, [] { return false; });
+        co_await disk.openOrCreate(8, true);
+        constexpr std::string_view data = "abcdefgh";
+        co_await disk.writeAt(0, std::as_bytes(std::span(data)));
+        // Out-of-order reads must not truncate a reopened file or skip a short member.
+        std::array<std::byte, 8> bytes{};
+        for (const auto offset : {6U, 1U, 3U, 7U, 0U})
+        {
+            const auto n = co_await disk.readAt(offset, bytes);
+            BOOST_REQUIRE_EQUAL(n, data.size() - offset);
+            BOOST_CHECK_EQUAL(std::string_view(reinterpret_cast<const char*>(bytes.data()), n),
+                              data.substr(offset));
+        }
+        co_await disk.flushAndClose();
+        BOOST_CHECK_EQUAL(std::filesystem::file_size(root / "empty"), 0U);
+        std::filesystem::resize_file(root / "sub/b", 2);
+        co_await disk.openOrCreate(8, false);
+        const auto prefix = co_await disk.readAt(0, bytes);
+        BOOST_CHECK_EQUAL(prefix, 5U);
+        co_await disk.flushAndClose();
+
+        // Cancel at the switch, after closing the first member but before opening the next.
+        std::size_t checks = 0;
+        const std::vector<aria2_next::bt::File> pair{
+            {0,  "first", 3},
+            {1, "second", 5}
+        };
+        MultiFileDisk interrupted(root, pair, pool, [&] { return ++checks == 2; });
+        co_await interrupted.openOrCreate(8, true);
+        try
+        {
+            co_await interrupted.writeAt(0, std::as_bytes(std::span(data)));
+            BOOST_FAIL("Cross-file write ignored cancellation");
+        }
+        catch (const boost::system::system_error& error)
+        {
+            BOOST_CHECK(error.code() == asio::error::operation_aborted);
+        }
+        co_await interrupted.flushAndClose();
+        BOOST_CHECK_EQUAL(std::filesystem::file_size(root / "first"), 3U);
+        BOOST_CHECK(!std::filesystem::exists(root / "second"));
+    }
+
     auto exercise(int argc, char** argv) -> co::task<void>
     {
         BlockingPool pool(2);
@@ -161,6 +215,46 @@ namespace
                   << peak.piece_bytes_ << std::endl;
     }
 } // namespace
+
+BOOST_AUTO_TEST_CASE(multiFileBoundaries)
+{
+    namespace fs = std::filesystem;
+    auto root = fs::temp_directory_path() /
+                ("aria2-bt-layout-" +
+                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    BOOST_REQUIRE(fs::create_directory(root));
+    struct Cleanup
+    {
+            fs::path path;
+            ~Cleanup()
+            {
+                std::error_code ec;
+                fs::remove_all(path, ec);
+            }
+    } cleanup{root};
+    co::run(multiFileIo(root));
+}
+
+BOOST_AUTO_TEST_CASE(nativeProgressRecheck)
+{
+    aria2_next::bt::Status st;
+    st.files_ = {
+        {0,     "a", 3},
+        {1, "empty", 0},
+        {2,     "b", 4},
+        {3,     "c", 1}
+    };
+    aria2_next::core::NativeProgress progress(st);
+    for (const auto n : {3, 7, 8, 1, 1, 4, 0, 8})
+    {
+        progress.set(n);
+        BOOST_CHECK_EQUAL(st.completed_, n);
+        BOOST_CHECK_EQUAL(st.files_[0].completed_, std::min(n, 3));
+        BOOST_CHECK_EQUAL(st.files_[1].completed_, 0);
+        BOOST_CHECK_EQUAL(st.files_[2].completed_, std::clamp(n - 3, 0, 4));
+        BOOST_CHECK_EQUAL(st.files_[3].completed_, n == 8 ? 1 : 0);
+    }
+}
 
 BOOST_AUTO_TEST_CASE(nativePeerRates)
 {

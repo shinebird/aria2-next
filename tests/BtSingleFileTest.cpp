@@ -46,7 +46,7 @@ namespace
         PeerWire seed(wrapTcpSocket(std::move(server)));
         BlockingPool pool(1);
         SingleFileDownload op(wire, pool);
-        SingleFileV1 file{{}, 1, block_size, {InfoHash{}}};
+        V1Payload file{{}, 1, block_size, {InfoHash{}}};
         auto result = op.run(std::move(file), {}, SingleFileDiskAdaptor::makeProxy({}, pool));
         static_cast<void>(co_await seed.readHandshake());
         op.cancel();
@@ -89,7 +89,7 @@ namespace
             std::string_view mode_;
     };
 
-    auto transfer(SingleFileV1 file, unsigned short port, std::string_view mode) -> co::task<void>
+    auto transfer(V1Payload file, unsigned short port, std::string_view mode) -> co::task<void>
     {
         BlockingPool pool(1);
         CobaltTcpSocket socket(co::this_thread::get_executor());
@@ -111,7 +111,7 @@ namespace
                   << result.peak_requests_ << std::endl;
     }
 
-    auto metadata() -> SingleFileV1
+    auto metadata() -> V1Payload
     {
         std::ifstream input("test.torrent", std::ios::binary | std::ios::ate);
         const auto size = input.tellg();
@@ -126,7 +126,7 @@ namespace
 
 BOOST_AUTO_TEST_CASE(singleFileLimits)
 {
-    SingleFileV1 file{};
+    V1Payload file{};
     BOOST_CHECK(!file.valid());
     file.piece_size_ = block_size;
     file.length_ = block_size + 3;
@@ -134,7 +134,7 @@ BOOST_AUTO_TEST_CASE(singleFileLimits)
     BOOST_CHECK(!file.valid());
     file.piece_hashes_.resize(2);
     BOOST_CHECK(file.valid());
-    file.piece_size_ = SingleFileV1::max_piece_size + 1;
+    file.piece_size_ = V1Payload::max_piece_size + 1;
     file.piece_hashes_.resize(1);
     BOOST_CHECK(!file.valid());
     BOOST_CHECK_THROW(static_cast<void>(parseSingleFileV1({})), ProtocolError);

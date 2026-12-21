@@ -62,7 +62,7 @@ namespace aria2_next::bt::native
         class Transfer
         {
             public:
-                Transfer(SessionBudget& session, core::BlockingPool& pool, const SingleFileV1& file,
+                Transfer(SessionBudget& session, core::BlockingPool& pool, const V1Payload& file,
                          const SwarmOptions& options, Disk& disk)
                     : pool_(pool), file_(file), options_(options), disk_(disk), slot_(session),
                       task_rate_(options.task_rate_), pieces_(file, slot_.limits().piece_bytes_),
@@ -630,7 +630,7 @@ namespace aria2_next::bt::native
                 }
 
                 core::BlockingPool& pool_;
-                const SingleFileV1& file_;
+                const V1Payload& file_;
                 const SwarmOptions& options_;
                 Disk& disk_;
                 BudgetSlot slot_;
@@ -667,13 +667,13 @@ namespace aria2_next::bt::native
         if (impl_->active_)
             impl_->active_->cancel();
     }
-    auto SwarmDownload::run(SingleFileV1 file, SwarmOptions options, Disk disk)
+    auto SwarmDownload::run(V1Payload file, SwarmOptions options, Disk disk)
         -> co::promise<SwarmResult>
     {
-        return runShared(std::make_shared<const SingleFileV1>(std::move(file)), std::move(options),
+        return runShared(std::make_shared<const V1Payload>(std::move(file)), std::move(options),
                          std::move(disk));
     }
-    auto SwarmDownload::runShared(std::shared_ptr<const SingleFileV1> file, SwarmOptions options,
+    auto SwarmDownload::runShared(std::shared_ptr<const V1Payload> file, SwarmOptions options,
                                   Disk disk) -> co::promise<SwarmResult>
     {
         if (!file)

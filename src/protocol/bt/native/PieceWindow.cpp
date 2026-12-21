@@ -12,10 +12,10 @@ namespace aria2_next::bt::native
         constexpr std::uint8_t missing = 255, complete = 254;
     }
 
-    PieceWindow::PieceWindow(const SingleFileV1& file, std::uint64_t budget) : file_(file)
+    PieceWindow::PieceWindow(const V1Payload& file, std::uint64_t budget) : file_(file)
     {
         if (!file.valid())
-            throw std::invalid_argument("Invalid single-file torrent");
+            throw std::invalid_argument("Invalid v1 piece layout");
         size_ = static_cast<std::uint32_t>(std::min<std::uint64_t>(file.piece_size_, file.length_));
         count_ = static_cast<std::uint32_t>(
             std::min<std::uint64_t>({budget / size_, 8, file.piece_hashes_.size()}));

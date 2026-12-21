@@ -120,7 +120,6 @@ if(ARIA2_NEXT_ENABLE_BT)
     find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)
     # Keep libtorrent's Asio and OpenSSL definitions out of the download engine.
     add_library(aria2next_bt STATIC src/protocol/bt/TorrentMetadata.cpp src/protocol/bt/BtSession.cpp)
-    target_sources(aria2next_bt PRIVATE src/protocol/bt/native/SingleFileV1.cpp)
     target_include_directories(aria2next_bt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(aria2next_bt PRIVATE LibtorrentRasterbar::torrent-rasterbar)
     # Static WebTorrent builds embed Boost.JSON. Resolve them before Boost::json.
@@ -137,6 +136,7 @@ if(ARIA2_NEXT_ENABLE_BT)
     target_link_libraries(aria2next_tracker_reply PRIVATE LibtorrentRasterbar::torrent-rasterbar)
     target_sources(aria2next_core PRIVATE
         src/core/NativeBt.cpp
+        src/protocol/bt/native/MultiFileDisk.cpp
         src/protocol/bt/native/BudgetSlot.cpp
         src/protocol/bt/native/G2Scheduler.cpp
         src/protocol/bt/native/HttpTracker.cpp

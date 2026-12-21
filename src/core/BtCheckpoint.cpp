@@ -3,6 +3,7 @@
 #include "core/NativeBt.hpp"
 #include "util/StringUtil.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <span>
 #include <utility>
@@ -118,6 +119,7 @@ namespace aria2_next::core
                    utf8(torrentPath(st, st.files_.front(), attempt)) != r.files_.front().rel_path_)
                 ++attempt;
         requireMatch(attempt < 1000);
+        auto remaining = r.downloaded_bytes_;
         for (std::size_t i = 0; i < st.files_.size(); ++i)
         {
             auto& file = st.files_[i];
@@ -130,7 +132,10 @@ namespace aria2_next::core
                 !saved.rel_path_.empty() &&
                 (!st.restored_ || utf8(torrentPath(st, file, attempt)) == saved.rel_path_));
             file.path_ = saved.rel_path_;
-            if (clean && (file.selected_ || saved.mtime_ns_))
+            // A sequential writer may not have opened later files yet.
+            const auto covered = std::min(remaining, saved.length_);
+            remaining -= covered;
+            if (clean && (task->native_ ? covered != 0 : (file.selected_ || saved.mtime_ns_)))
             {
                 std::uint64_t size{};
                 auto prior = r.options_.find("partial-size." + std::to_string(file.slot_));
@@ -139,14 +144,13 @@ namespace aria2_next::core
                                     : util::parseInt64(prior->second).value_or(-1);
                 clean = saved.mtime_ns_ && stamp(path, size) == saved.mtime_ns_ && expected >= 0 &&
                         expected <= file.length_ && size == static_cast<std::uint64_t>(expected);
-                // Display the saved prefix while paused. The native transfer still
-                // rechecks each piece from the start before resuming.
-                if (clean && task->native_ && task->recheck_bytes_ == r.downloaded_bytes_ &&
-                    r.downloaded_bytes_ <= size)
-                    st.completed_ = file.completed_ =
-                        static_cast<std::int64_t>(r.downloaded_bytes_);
+                if (task->native_ && size < covered)
+                    clean = false;
             }
         }
+        // Publish only after checking every covered file. Resuming still rechecks all pieces.
+        if (clean && task->native_ && !remaining && task->recheck_bytes_ == r.downloaded_bytes_)
+            NativeProgress(st).set(r.downloaded_bytes_);
         if (clean && !task->native_)
             for (auto& ext : r.proto_extensions_)
                 if (ext.proto_ns_ == "bt.resume" && ext.ext_version_ == 1 &&

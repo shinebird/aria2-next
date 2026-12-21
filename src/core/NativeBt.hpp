@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 
 #include <boost/cobalt/task.hpp>
@@ -37,6 +38,19 @@ namespace aria2_next::core
             };
             std::array<Slot, 4> slots_{};
             bt::Status& status_;
+    };
+
+    // A verified prefix only touches newly covered files as it advances.
+    class NativeProgress
+    {
+        public:
+            explicit NativeProgress(bt::Status& status) : status_(status) {}
+            void set(std::uint64_t bytes);
+
+        private:
+            bt::Status& status_;
+            std::size_t index_{};
+            std::int64_t begin_{};
     };
 
     auto nativePolicy(const option::OptionStore&) -> bool;

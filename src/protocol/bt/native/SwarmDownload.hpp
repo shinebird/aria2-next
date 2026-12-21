@@ -2,7 +2,7 @@
 
 #include "core/BlockingPool.hpp"
 #include "core/RateLimiter.hpp"
-#include "protocol/bt/native/SingleFileV1.hpp"
+#include "protocol/bt/native/V1Payload.hpp"
 #include "storage/DiskAdaptor.hpp"
 
 #include <array>
@@ -84,10 +84,10 @@ namespace aria2_next::bt::native
         public:
             SwarmDownload(SessionBudget&, core::BlockingPool&);
             ~SwarmDownload();
-            auto run(SingleFileV1 file, SwarmOptions options,
+            auto run(V1Payload file, SwarmOptions options,
                      pro::proxy<storage::DiskAdaptorFacade> disk)
                 -> boost::cobalt::promise<SwarmResult>;
-            auto runShared(std::shared_ptr<const SingleFileV1> file, SwarmOptions options,
+            auto runShared(std::shared_ptr<const V1Payload> file, SwarmOptions options,
                            pro::proxy<storage::DiskAdaptorFacade> disk)
                 -> boost::cobalt::promise<SwarmResult>;
             void cancel() noexcept;

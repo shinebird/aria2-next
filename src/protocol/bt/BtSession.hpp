@@ -51,13 +51,13 @@ namespace aria2_next::bt
     struct Source;
     namespace native
     {
-        struct SingleFileV1;
+        struct V1Payload;
     }
     struct Resume;
     struct Task
     {
             std::shared_ptr<Source> source_;
-            std::shared_ptr<const native::SingleFileV1> native_file_;
+            std::shared_ptr<const native::V1Payload> native_file_;
             bool native_{}, has_web_seeds_{};
             std::uint64_t recheck_bytes_{};
             Status status_;
@@ -91,6 +91,7 @@ namespace aria2_next::bt
     // Worker operations. Native libtorrent types never cross this boundary.
     auto load(const option::OptionStore& opts, std::string location, const std::string& bytes,
               const std::vector<std::string>& web_seeds = {}) -> std::shared_ptr<Task>;
+    auto nativePayload(const Task& task) -> native::V1Payload;
     auto encodeResume(const Resume&) -> std::vector<std::byte>;
     auto restoreResume(Task&, const std::vector<std::byte>&) -> bool;
     void exportMetadata(Task& task);

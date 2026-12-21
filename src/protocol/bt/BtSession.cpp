@@ -1,7 +1,9 @@
 #include "protocol/bt/BtSession.hpp"
+#include "protocol/bt/native/V1Payload.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -41,6 +43,30 @@ namespace aria2_next::bt
     };
     namespace
     {
+        auto pieces(const lt::torrent_info& info) -> native::V1Payload
+        {
+            using native::ProtocolError;
+            using native::V1Payload;
+            const auto hashes = info.info_hashes();
+            if (!hashes.has_v1() || hashes.has_v2() || info.total_size() <= 0 ||
+                info.piece_length() <= 0 || info.num_pieces() <= 0 ||
+                static_cast<std::size_t>(info.num_pieces()) > V1Payload::max_pieces)
+                throw ProtocolError("Expected a non-empty v1 torrent");
+
+            V1Payload file;
+            std::memcpy(file.info_hash_.data(), hashes.v1.data(), file.info_hash_.size());
+            file.length_ = static_cast<std::uint64_t>(info.total_size());
+            file.piece_size_ = static_cast<std::uint32_t>(info.piece_length());
+            file.piece_hashes_.resize(static_cast<std::size_t>(info.num_pieces()));
+            if (!file.valid())
+                throw ProtocolError("Unsupported piece geometry");
+            for (auto index : info.piece_range())
+            {
+                auto& hash = file.piece_hashes_[static_cast<std::size_t>(static_cast<int>(index))];
+                std::memcpy(hash.data(), info.hash_for_piece_ptr(index), hash.size());
+            }
+            return file;
+        }
         auto directory(const OptionStore& opts) -> fs::path
         {
             auto dir = opts.getView(PrefId::dir);
@@ -316,6 +342,45 @@ namespace aria2_next::bt
         p.flags &= ~lt::torrent_flags::auto_managed;
         p.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
         return task;
+    }
+    auto nativePayload(const Task& task) -> native::V1Payload
+    {
+        const auto& info = *task.source_->params.ti;
+        const auto& layout = info.layout();
+        const auto& st = task.status_;
+        // selectFiles omits pad files. Require every original slot, including empty members.
+        if (st.files_.size() != static_cast<std::size_t>(info.num_files()) ||
+            st.total_ != info.total_size())
+            throw native::ProtocolError("Expected an unpadded v1 layout");
+        for (auto idx : layout.file_range())
+        {
+            const auto slot = static_cast<int>(idx);
+            const auto& file = st.files_[slot];
+            if (!file.selected_ || file.slot_ != slot || file.length_ != layout.file_size(idx))
+                throw native::ProtocolError("Expected all v1 files in order");
+        }
+        return pieces(info);
+    }
+    auto native::parseSingleFileV1(std::span<const std::byte> torrent) -> V1Payload
+    {
+        const lt::load_torrent_limits limits;
+        if (torrent.empty() || torrent.size() > static_cast<std::size_t>(limits.max_buffer_size))
+            throw ProtocolError("Invalid torrent size");
+        lt::error_code ec;
+        const lt::span<const char> bytes{reinterpret_cast<const char*>(torrent.data()),
+                                         static_cast<std::ptrdiff_t>(torrent.size())};
+        const auto params = lt::load_torrent_buffer(bytes, ec, limits);
+        if (ec || !params.ti)
+            throw ProtocolError("Invalid torrent metadata");
+
+        const auto& info = *params.ti;
+        // A multi-file torrent may contain just one directory entry.
+        const auto dict = lt::bdecode(info.info_section(), ec);
+        if (ec || info.num_files() != 1 || dict.dict_find("files") ||
+            dict.dict_find_int_value("length", -1) != info.total_size())
+            throw ProtocolError("Expected a single-file layout");
+
+        return pieces(info);
     }
     auto encodeResume(const Resume& data) -> std::vector<std::byte>
     {

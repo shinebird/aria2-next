@@ -1,6 +1,6 @@
 #pragma once
 
-#include "protocol/bt/native/SingleFileV1.hpp"
+#include "protocol/bt/native/V1Payload.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -15,7 +15,7 @@ namespace aria2_next::bt::native
     class PieceWindow
     {
         public:
-            explicit PieceWindow(const SingleFileV1& file, std::uint64_t budget);
+            explicit PieceWindow(const V1Payload& file, std::uint64_t budget);
             [[nodiscard]] auto bytes() const -> std::uint64_t;
             void allocate(std::uint32_t first = 0);
             auto pick(std::uint8_t peer, std::span<const std::byte> available)
@@ -36,7 +36,7 @@ namespace aria2_next::bt::native
                     auto request(std::uint32_t index, std::uint32_t block) const -> BlockRequest;
             };
             void reset(std::uint32_t index);
-            const SingleFileV1& file_;
+            const V1Payload& file_;
             std::uint32_t size_, count_, head_{};
             std::vector<Piece> slots_;
     };

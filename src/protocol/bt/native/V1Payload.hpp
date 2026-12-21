@@ -9,7 +9,8 @@
 
 namespace aria2_next::bt::native
 {
-    struct SingleFileV1
+    // The v1 piece stream is contiguous even when a piece spans several files.
+    struct V1Payload
     {
             InfoHash info_hash_{};
             std::uint64_t length_{};
@@ -29,5 +30,5 @@ namespace aria2_next::bt::native
     };
 
     // BlockingPool or startup only. No file path from a torrent is used for output.
-    [[nodiscard]] auto parseSingleFileV1(std::span<const std::byte> torrent) -> SingleFileV1;
+    [[nodiscard]] auto parseSingleFileV1(std::span<const std::byte> torrent) -> V1Payload;
 } // namespace aria2_next::bt::native
