@@ -120,6 +120,7 @@ if(ARIA2_NEXT_ENABLE_BT)
     find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)
     # Keep libtorrent's Asio and OpenSSL definitions out of the download engine.
     add_library(aria2next_bt STATIC src/protocol/bt/TorrentMetadata.cpp src/protocol/bt/BtSession.cpp)
+    target_sources(aria2next_bt PRIVATE src/protocol/bt/native/SingleFileV1.cpp)
     target_include_directories(aria2next_bt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(aria2next_bt PRIVATE LibtorrentRasterbar::torrent-rasterbar)
     # Static WebTorrent builds embed Boost.JSON. Resolve them before Boost::json.
@@ -128,6 +129,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/core/BtCheckpoint.cpp
         src/protocol/bt/native/PeerProtocol.cpp
         src/protocol/bt/native/PeerWire.cpp
+        src/protocol/bt/native/SingleFileDownload.cpp
     )
     set_property(SOURCE src/app/Main.cpp src/option/OptionParser.cpp src/core/DownloadEngine.cpp
                  src/core/StreamDownloadTask.cpp src/rpc/Dispatcher.cpp APPEND
@@ -246,6 +248,8 @@ if(BUILD_TESTING)
     if(ARIA2_NEXT_ENABLE_BT)
         aria2_next_add_test(aria2_next_bt_peer_wire_tests tests/BtPeerWireTest.cpp)
         set_tests_properties(aria2_next_bt_peer_wire_tests PROPERTIES TIMEOUT 30)
+        aria2_next_add_test(aria2_next_bt_single_file_tests tests/BtSingleFileTest.cpp)
+        set_tests_properties(aria2_next_bt_single_file_tests PROPERTIES TIMEOUT 30)
         # Exercise the allocator boundary with the same build flags as the BT target.
         aria2_next_add_test(aria2_next_bt_disk_buffer_tests tests/BtDiskBufferTest.cpp
                             LibtorrentRasterbar::torrent-rasterbar)
@@ -257,8 +261,16 @@ if(BUILD_TESTING)
                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/TorrentTest.py" $<TARGET_FILE:aria2-next>
                  $<BOOL:${ARIA2_NEXT_ENABLE_BT}>)
         if(ARIA2_NEXT_ENABLE_BT)
+            add_test(NAME aria2_next_bt_single_file_peer_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSingleFileTest.py"
+                     $<TARGET_FILE:aria2_next_bt_single_file_tests> local)
+            set_tests_properties(aria2_next_bt_single_file_peer_tests PROPERTIES TIMEOUT 120)
             find_program(ARIA2_NEXT_REFERENCE_ARIA2 NAMES aria2c)
             if(ARIA2_NEXT_REFERENCE_ARIA2)
+                add_test(NAME aria2_next_bt_single_file_aria2_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSingleFileTest.py"
+                         $<TARGET_FILE:aria2_next_bt_single_file_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")
+                set_tests_properties(aria2_next_bt_single_file_aria2_tests PROPERTIES TIMEOUT 90)
                 add_test(NAME aria2_next_bt_transfer_tests COMMAND Python3::Interpreter -B
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/BitTorrentTransferTest.py"
                          $<TARGET_FILE:aria2-next> "${ARIA2_NEXT_REFERENCE_ARIA2}" both)
