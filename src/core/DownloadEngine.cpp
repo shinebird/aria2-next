@@ -273,28 +273,26 @@ namespace aria2_next::core
     auto DownloadEngine::snapshot() const -> std::vector<DownloadSnapshot>
     {
         std::vector<DownloadSnapshot> result;
-        for (const auto& item : impl_->items)
+        result.reserve(impl_->items.size());
+        auto append = [&](const Item& item)
         {
             if (item.hidden_)
-                continue;
+                return;
             std::lock_guard lock(item.runtime_.metadata_mutex_);
             result.push_back({item.gid_, item.state_, item.runtime_.total_,
                               item.runtime_.bytes_.load(), item.rate_, item.runtime_.output_path_,
                               item.result_.exit_code_, item.followed_by_, item.following_,
                               item.request_.torrent_, item.result_.error_message_});
-        }
-        // Match RPC queue order even after a position change.
-        std::vector<DownloadSnapshot> ordered;
-        std::map<std::string_view, std::size_t> positions;
-        for (std::size_t i = 0; i < result.size(); ++i)
-            if (result[i].state_ == State::waiting)
-                positions.emplace(result[i].gid_, i);
-        for (auto* item : impl_->waiting)
-            ordered.push_back(result.at(positions.at(item->gid_)));
-        for (auto& entry : result)
-            if (entry.state_ != State::waiting)
-                ordered.push_back(std::move(entry));
-        return ordered;
+        };
+        // Queue positions and completion order can both differ from submission order.
+        for (const auto* item : impl_->waiting)
+            append(*item);
+        for (const auto& item : impl_->items)
+            if (item.state_ == State::active || item.state_ == State::paused)
+                append(item);
+        for (const auto* item : impl_->results.history)
+            append(*item);
+        return result;
     }
     std::size_t DownloadEngine::finishedCount() const noexcept { return impl_->results.total; }
     void DownloadEngine::setListener(Listener listener) { impl_->listener = std::move(listener); }

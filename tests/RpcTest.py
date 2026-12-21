@@ -111,6 +111,43 @@ def saved_gids(root):
     return [line.strip().removeprefix("gid=") for line in lines if line.strip().startswith("gid=")]
 
 
+def stopped_order(call, origin):
+    def stopped(offset, count):
+        return [row["gid"] for row in call("tellStopped", offset, count, ["gid"])]
+
+    def finish(gid):
+        def complete():
+            result = call("tellStatus", gid, ["status", "errorCode"])
+            assert result["status"] != "error", (gid, result)
+            return result["status"] == "complete"
+
+        assert call("unpause", gid) == gid
+        until(complete)
+
+    # Release one task at a time so completion order is independent of network timing.
+    a, b, c, d = [call("addUri", [origin + "/fast"], {"pause": "true", "out": name})
+                  for name in ("a", "b", "c", "d")]
+    for gid in (c, a, d):
+        finish(gid)
+    visible = stopped(0, 10)
+    assert visible == [c, a, d], (visible, [c, a, d])
+
+    # The fourth completion evicts C. Both pagination directions use the same history.
+    finish(b)
+    assert stopped(0, 10) == [a, d, b]
+    assert stopped(-1, 2) == [b, d]
+    assert stopped(1, 2) == [d, b]
+    assert stopped(-2, 3) == [d, a]
+    assert stopped(3, 1) == stopped(-4, 1) == stopped(0, 0) == []
+    assert call("removeDownloadResult", d) == "OK"
+    assert stopped(0, 10) == [a, b]
+    assert call("purgeDownloadResult") == "OK"
+    assert stopped(-1, 1) == []
+    stat = call("getGlobalStat")
+    assert (stat["numStopped"], stat["numStoppedTotal"]) == ("0", "4"), stat
+    assert call("shutdown") == "OK"
+
+
 def shutdown_after_errors(call, origin, case, root):
     def failed(gid, code):
         until(lambda: call("tellStatus", gid, ["status"])["status"] in ("complete", "error"))
@@ -192,6 +229,8 @@ def exercise(root, port, origin, tls, redirect, exit_case):
             return False
 
     until(ready)
+    if exit_case == "order":
+        return stopped_order(call, origin)
     if exit_case:
         return shutdown_after_errors(call, origin, exit_case, root)
     assert "error" in post(request("aria2.getVersion"))
@@ -329,6 +368,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     origin = f"http://127.0.0.1:{server.server_port}"
     try:
         for case, expected, extra in (
+                ("order", 0, ["--max-download-result=3"]),
                 ("retain", 3, []), ("drop", 1, []), ("purge", 0, []),
                 ("evict", 1, ["--max-download-result=1", "--keep-unfinished-download-result=false"]),
                 ("archive", 1, ["--max-download-result=1"]),
