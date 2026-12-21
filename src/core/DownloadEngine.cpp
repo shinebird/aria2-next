@@ -131,7 +131,43 @@ namespace aria2_next::core
             protocol::http::CookieStore cookies;
             boost::asio::steady_timer wake{boost::cobalt::this_thread::get_executor()};
             Listener listener;
-            std::size_t finished_count = 0;
+            struct Results
+            {
+                    std::size_t total = 0;
+                    std::deque<Item*> history;
+                    std::string archive;
+                    std::size_t error_order = 0;
+                    ExitCode error = ExitCode::finished;
+
+                    // An explicit purge forgets visible errors, but not evicted ones.
+                    void rememberError(const Item& item)
+                    {
+                        if (item.error_order_ > error_order)
+                        {
+                            error_order = item.error_order_;
+                            error = item.result_.exit_code_;
+                        }
+                    }
+            } results;
+            void recordResult(Item& item, bool failed)
+            {
+                ++results.total;
+                if (failed)
+                    item.error_order_ = results.total;
+                results.history.push_back(&item);
+                const auto limit =
+                    static_cast<std::size_t>(opts.getInt64(PrefId::max_download_result));
+                while (results.history.size() > limit)
+                {
+                    auto& old = *results.history.front();
+                    results.history.pop_front();
+                    results.rememberError(old);
+                    if (opts.getBool(PrefId::keep_unfinished_download_result))
+                        old.archived_ = appendSessionItem(results.archive, old);
+                    // Hide immediately. The completing job may still be on the stack.
+                    old.hidden_ = true;
+                }
+            }
             std::vector<std::int64_t> deleted;
             std::set<std::string> adding;
             struct Demand
@@ -260,7 +296,7 @@ namespace aria2_next::core
                 ordered.push_back(std::move(entry));
         return ordered;
     }
-    std::size_t DownloadEngine::finishedCount() const noexcept { return impl_->finished_count; }
+    std::size_t DownloadEngine::finishedCount() const noexcept { return impl_->results.total; }
     void DownloadEngine::setListener(Listener listener) { impl_->listener = std::move(listener); }
     const option::OptionStore& DownloadEngine::options(std::string_view gid) const
     {
@@ -360,26 +396,29 @@ namespace aria2_next::core
     }
     void DownloadEngine::clearResults(std::string_view gid)
     {
-        auto hide = [](Item& item)
+        auto& history = impl_->results.history;
+        if (!gid.empty())
         {
+            auto& item = impl_->find(gid);
             if (item.state_ != State::finished)
                 throw std::invalid_argument("Task is not stopped");
+            std::erase(history, &item);
             item.hidden_ = true;
-        };
-        impl_->wake.cancel();
-        if (!gid.empty())
-            hide(impl_->find(gid));
+        }
         else
-            for (auto& item : impl_->items)
-                if (item.state_ == State::finished)
-                    hide(item);
+        {
+            for (auto* item : history)
+                item->hidden_ = true;
+            history.clear();
+        }
+        impl_->wake.cancel();
     }
     boost::cobalt::promise<void> DownloadEngine::persist()
     {
         auto path = impl_->opts.getView(PrefId::save_session);
         if (path.empty())
             throw std::invalid_argument("No session file configured");
-        co_await saveSession(impl_->items, impl_->pool, std::string(path));
+        co_await saveSession(impl_->items, impl_->results.archive, impl_->pool, std::string(path));
     }
     std::string DownloadEngine::control(std::string_view gid, TaskAction action)
     {
@@ -420,11 +459,11 @@ namespace aria2_next::core
             item.state_ = action == TaskAction::pause ? State::paused : State::finished;
             if (action == TaskAction::remove)
             {
-                ++impl_->finished_count;
                 if (auto& task = item.request_.torrent_; task && task->db_id_)
                     impl_->deleted.push_back(task->db_id_);
                 releaseTorrent(item);
                 item.result_.exit_code_ = ExitCode::removed;
+                impl_->recordResult(item, false);
             }
             impl_->emit(action == TaskAction::pause ? "aria2.onDownloadPause"
                                                     : "aria2.onDownloadStop",
@@ -438,7 +477,7 @@ namespace aria2_next::core
     auto DownloadEngine::enqueue(option::DownloadRequest req) -> std::string
     {
         auto& [opts, pool, db, limiter, stop, items, waiting, gids, active_paths, stats, cookies,
-               wake, listener, finished_count, deleted, adding, demand] = *impl_;
+               wake, listener, results, deleted, adding, demand] = *impl_;
         std::string first_gid;
         auto add = [&](std::vector<std::string> sources)
         {
@@ -455,7 +494,6 @@ namespace aria2_next::core
                 !gids.insert(gid).second)
                 throw std::invalid_argument("Invalid or duplicate download GID");
             auto& item = items.emplace_back();
-            item.self_ = std::prev(items.end());
             item.request_ = {std::move(sources), req.options_, req.torrent_};
             item.gid_ = gid;
             item.request_.options_.put(PrefId::gid, gid);
@@ -635,7 +673,7 @@ namespace aria2_next::core
     auto DownloadEngine::asyncRun(std::vector<std::string> uris) -> boost::cobalt::promise<ExitCode>
     {
         auto& [opts, pool, db, limiter, stop, items, waiting, gids, active_paths, stats, cookies,
-               wake, listener, finished_count, deleted, adding, demand] = *impl_;
+               wake, listener, results, deleted, adding, demand] = *impl_;
         if (!opts.isBlank(PrefId::server_stat_if))
         {
             auto data = co_await util::asyncReadFile(
@@ -754,11 +792,7 @@ namespace aria2_next::core
             while (reader && (!stop || (!opts.isBlank(PrefId::save_session) &&
                                         opts.getView(PrefId::input_file) != "-")))
                 co_await loadOne();
-        std::deque<std::list<Item>::iterator> history;
-        std::deque<std::list<Item>::iterator> discard;
         std::uint64_t retired_bytes = 0;
-        const auto max_history =
-            static_cast<std::size_t>(opts.getInt64(PrefId::max_download_result));
         std::size_t active = 0;
         std::size_t detached = 0;
         ExitCode last_error = ExitCode::finished;
@@ -1172,25 +1206,12 @@ namespace aria2_next::core
                           pool);
             item.rate_ = 0;
             item.state_ = State::finished;
-            ++finished_count;
-            if (failed)
-                item.error_order_ = finished_count;
+            impl_->recordResult(item, failed);
             impl_->emit(code == ExitCode::finished ? "aria2.onDownloadComplete"
                         : code == ExitCode::removed || code == ExitCode::in_progress
                             ? "aria2.onDownloadStop"
                             : "aria2.onDownloadError",
                         item);
-            if ((code == ExitCode::finished &&
-                 !item.request_.options_.getBool(PrefId::force_save)) ||
-                !opts.getBool(PrefId::keep_unfinished_download_result))
-            {
-                history.push_back(item.self_);
-                while (history.size() > max_history)
-                {
-                    discard.push_back(history.front());
-                    history.pop_front();
-                }
-            }
             if (!item.request_.torrent_)
                 io_pool.release(thread_index);
             --active;
@@ -1200,42 +1221,20 @@ namespace aria2_next::core
         auto save_interval = std::chrono::seconds(opts.getInt64(PrefId::save_session_interval));
         auto session = std::string(opts.getView(PrefId::save_session));
         bool cancelled = false;
-        // RPC can clear individual results. Only automatic eviction preserves a
-        // discarded error, and the remaining items are in submission order.
-        std::size_t rpc_error_order = 0;
-        ExitCode rpc_error = ExitCode::finished;
-        auto rememberError = [&](const Item& item)
-        {
-            if (!item.hidden_ && item.error_order_ > rpc_error_order)
-            {
-                rpc_error_order = item.error_order_;
-                rpc_error = item.result_.exit_code_;
-            }
-        };
         auto prune = [&]
         {
             for (auto it = items.begin(); it != items.end();)
             {
                 releaseFinishedJob(*it);
-                if (!it->hidden_)
+                if (!it->hidden_ || it->job_)
                 {
                     ++it;
                     continue;
                 }
-                std::erase(history, it);
-                std::erase(discard, it);
                 retired_bytes += it->runtime_.received_;
-                gids.erase(it->gid_);
+                if (!it->archived_)
+                    gids.erase(it->gid_);
                 it = items.erase(it);
-            }
-            while (!discard.empty())
-            {
-                auto it = discard.front();
-                discard.pop_front();
-                rememberError(*it);
-                retired_bytes += it->runtime_.received_;
-                gids.erase(it->gid_);
-                items.erase(it);
             }
         };
         std::exception_ptr failure;
@@ -1365,7 +1364,7 @@ namespace aria2_next::core
                 if (!session.empty() && save_interval.count() > 0 &&
                     now - last_save >= save_interval)
                 {
-                    co_await saveSession(items, pool, session);
+                    co_await saveSession(items, results.archive, pool, session);
                     last_save = now;
                 }
             }
@@ -1386,7 +1385,7 @@ namespace aria2_next::core
         {
             co_await cleanup();
             if (!failure)
-                co_await saveSession(items, pool, session);
+                co_await saveSession(items, results.archive, pool, session);
         }
         catch (...)
         {
@@ -1447,10 +1446,10 @@ namespace aria2_next::core
                                            { return item.state_ == State::paused; });
         if (opts.getBool(PrefId::enable_rpc) && stop)
         {
-            for (const auto& item : items)
-                rememberError(item);
-            if (rpc_error != ExitCode::finished)
-                co_return rpc_error;
+            for (const auto* item : results.history)
+                results.rememberError(*item);
+            if (results.error != ExitCode::finished)
+                co_return results.error;
             co_return interrupted ? ExitCode::in_progress : ExitCode::finished;
         }
         co_return last_error != ExitCode::finished ? last_error

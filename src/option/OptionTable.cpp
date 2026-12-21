@@ -414,8 +414,8 @@ namespace aria2_next::option
              .default_value_ = "true",
              .help_tags_ = tag::advanced,
              .flags_ = perm::change_global,
-             .description_ = "Retain unfinished task outcomes in the bounded result history.",
-             },
+             .description_ =
+                    "Keep unfinished downloads for session saving after result eviction.", },
             {
              .id_ = PrefId::log,
              .name_ = "log",
@@ -478,7 +478,7 @@ namespace aria2_next::option
              .help_tags_ = tag::advanced,
              .flags_ = perm::change_global,
              .description_ =
-                    "Maximum number of completed/stopped download results retained in memory.", },
+                    "Maximum number of stopped results visible in RPC and download reports.", },
             {
              .id_ = PrefId::max_mmap_limit,
              .name_ = "max-mmap-limit",

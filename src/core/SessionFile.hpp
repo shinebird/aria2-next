@@ -2,8 +2,12 @@
 
 #include "core/DownloadItem.hpp"
 
+#include <list>
+#include <string>
+
 namespace aria2_next::core
 {
-    auto saveSession(const std::list<DownloadItem>& items, BlockingPool& pool, std::string path)
-        -> boost::cobalt::promise<void>;
-}
+    bool appendSessionItem(std::string& text, const DownloadItem& item);
+    auto saveSession(const std::list<DownloadItem>& items, const std::string& archive,
+                     BlockingPool& pool, std::string path) -> boost::cobalt::promise<void>;
+} // namespace aria2_next::core

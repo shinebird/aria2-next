@@ -6,7 +6,6 @@
 
 #include <cstddef>
 #include <filesystem>
-#include <list>
 
 namespace aria2_next::core
 {
@@ -28,9 +27,9 @@ namespace aria2_next::core
             bool requeue_ = false;
             bool finishing_ = false;
             bool hidden_ = false;
+            bool archived_ = false; // Its GID remains reserved for the saved session.
             std::optional<boost::cobalt::executor> executor_;
             double rate_ = 0;
-            std::list<DownloadItem>::iterator self_;
             std::optional<boost::cobalt::promise<void>> job_;
     };
 } // namespace aria2_next::core

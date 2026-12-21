@@ -106,27 +106,65 @@ def until(f):
     raise AssertionError("Timed out waiting for " + str(f))
 
 
-def shutdown_after_errors(call, origin, case):
+def saved_gids(root):
+    lines = (root / "session.txt").read_text().splitlines()
+    return [line.strip().removeprefix("gid=") for line in lines if line.strip().startswith("gid=")]
+
+
+def shutdown_after_errors(call, origin, case, root):
     def failed(gid, code):
         until(lambda: call("tellStatus", gid, ["status"])["status"] in ("complete", "error"))
         result = call("tellStatus", gid, ["status", "errorCode"])
         assert result == {"status": "error", "errorCode": str(code)}, result
 
-    # Fail in reverse submission order, independently of request timing.
     options = {"max-tries": "1", "split": "1"}
+    if case == "zero":
+        failed_gid = call("addUri", [origin + "/short"], options)
+        until(lambda: call("getGlobalStat")["numStoppedTotal"] == "1")
+        assert call("tellStopped", 0, 10) == []
+        assert call("saveSession") == "OK"
+        assert saved_gids(root) == [failed_gid]
+        # The archived task cannot be queried, but its GID must stay unique on reload.
+        assert call("tellStatus", failed_gid, error=True)["message"] == "GID not found"
+        duplicate = call("addUri", [origin + "/unused"], {"gid": failed_gid}, error=True)
+        assert "duplicate" in duplicate["message"].lower(), duplicate
+
+        # Removing a paused task finishes it synchronously, without a download job.
+        assert call("changeGlobalOption", {"max-download-result": "1"}) == "OK"
+        for _ in range(2):
+            removed = call("addUri", [origin + "/unused"], {"pause": "true"})
+            assert call("remove", removed) == removed
+            assert call("tellStopped", 0, 10, ["gid"]) == [{"gid": removed}]
+        stat = call("getGlobalStat")
+        assert (stat["numStopped"], stat["numStoppedTotal"]) == ("1", "3"), stat
+        assert call("removeDownloadResult", removed) == "OK"
+        assert call("tellStopped", 0, 10) == []
+        assert call("shutdown") == "OK"
+        return [failed_gid]
+
+    # Fail in reverse submission order, independently of request timing.
     first = call("addUri", [origin + "/missing"], {**options, "pause": "true"})
     second = call("addUri", [origin + "/short"], options)
     failed(second, 1)
     assert call("unpause", first) == first
     failed(first, 3)
+    expected = None
     if case == "drop":
         assert call("removeDownloadResult", first) == "OK"
-    elif case in ("purge", "evict"):
-        if case == "evict":
+    elif case in ("purge", "evict", "archive"):
+        if case != "purge":
             # Purge only the result still present after automatic eviction.
-            until(lambda: call("tellStopped", 0, 2, ["gid"]) == [{"gid": first}])
+            visible = call("tellStopped", 0, 2, ["gid"])
+            assert visible == [{"gid": first}], (case, visible)
+            stat = call("getGlobalStat")
+            assert (stat["numStopped"], stat["numStoppedTotal"]) == ("1", "2"), stat
         assert call("purgeDownloadResult") == "OK"
+        assert call("tellStopped", 0, 2) == []
+        expected = [second] if case == "archive" else []
+        assert call("saveSession") == "OK"
+        assert saved_gids(root) == expected
     assert call("forceShutdown" if case == "drop" else "shutdown") == "OK"
+    return expected
 
 
 def exercise(root, port, origin, tls, redirect, exit_case):
@@ -142,8 +180,10 @@ def exercise(root, port, origin, tls, redirect, exit_case):
     def request(method, *params):
         return {"jsonrpc":"2.0", "id":"test", "method":method, "params":list(params)}
 
-    def call(name, *params):
-        return post(request("aria2." + name, "token:test", *params))["result"]
+    def call(name, *params, error=False):
+        reply = post(request("aria2." + name, "token:test", *params))
+        assert ("error" in reply) == error, (name, reply)
+        return reply["error" if error else "result"]
 
     def ready():
         try:
@@ -153,7 +193,7 @@ def exercise(root, port, origin, tls, redirect, exit_case):
 
     until(ready)
     if exit_case:
-        return shutdown_after_errors(call, origin, exit_case)
+        return shutdown_after_errors(call, origin, exit_case, root)
     assert "error" in post(request("aria2.getVersion"))
     batch = post([request("system.listMethods"), request("aria2.getSessionInfo","token:test")])
     assert "aria2.addUri" in batch[0]["result"] and batch[1]["result"]["sessionId"]
@@ -273,9 +313,11 @@ def run(root, origin, tls=None, extra=(), redirect=None, exit_case=None, expecte
         "--io-threads=2", "--disk-cache=0", "--file-allocation=none", "--save-session=session.txt",
         "--quiet", *extra], cwd=root)
     try:
-        exercise(root, port, origin, tls, redirect, exit_case)
+        session = exercise(root, port, origin, tls, redirect, exit_case)
         code = proc.wait(8)
         assert code == expected_exit, (exit_case, code, expected_exit)
+        if session is not None:
+            assert saved_gids(root) == session, (exit_case, saved_gids(root), session)
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -286,10 +328,13 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     try:
-        for case, expected in (("retain", 3), ("drop", 1), ("purge", 0), ("evict", 1)):
+        for case, expected, extra in (
+                ("retain", 3, []), ("drop", 1, []), ("purge", 0, []),
+                ("evict", 1, ["--max-download-result=1", "--keep-unfinished-download-result=false"]),
+                ("archive", 1, ["--max-download-result=1"]),
+                ("zero", 1, ["--max-download-result=0"])):
             folder = Path(tmp) / case
             folder.mkdir()
-            extra = ["--max-download-result=1", "--keep-unfinished-download-result=false"] if case == "evict" else []
             run(folder, origin, extra=extra, exit_case=case, expected_exit=expected)
         # A missing TLS-only file must not prevent a plain HTTP download.
         run(Path(tmp), origin, extra=["--ca-certificate=missing-ca.pem"])
