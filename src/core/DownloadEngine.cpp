@@ -1154,9 +1154,11 @@ namespace aria2_next::core
                 deleted.push_back(task->db_id_);
             releaseTorrent(item);
             auto code = item.result_.exit_code_;
+            const bool failed = code != ExitCode::finished && code != ExitCode::removed &&
+                                code != ExitCode::in_progress;
             if (code == ExitCode::in_progress)
                 interrupted = true;
-            else if (code != ExitCode::finished && code != ExitCode::removed)
+            else if (failed)
             {
                 last_error = code;
                 A2_LOG_ERROR("[{}] {}", item.gid_, item.result_.error_message_);
@@ -1171,6 +1173,8 @@ namespace aria2_next::core
             item.rate_ = 0;
             item.state_ = State::finished;
             ++finished_count;
+            if (failed)
+                item.error_order_ = finished_count;
             impl_->emit(code == ExitCode::finished ? "aria2.onDownloadComplete"
                         : code == ExitCode::removed || code == ExitCode::in_progress
                             ? "aria2.onDownloadStop"
@@ -1196,6 +1200,18 @@ namespace aria2_next::core
         auto save_interval = std::chrono::seconds(opts.getInt64(PrefId::save_session_interval));
         auto session = std::string(opts.getView(PrefId::save_session));
         bool cancelled = false;
+        // RPC can clear individual results. Only automatic eviction preserves a
+        // discarded error, and the remaining items are in submission order.
+        std::size_t rpc_error_order = 0;
+        ExitCode rpc_error = ExitCode::finished;
+        auto rememberError = [&](const Item& item)
+        {
+            if (!item.hidden_ && item.error_order_ > rpc_error_order)
+            {
+                rpc_error_order = item.error_order_;
+                rpc_error = item.result_.exit_code_;
+            }
+        };
         auto prune = [&]
         {
             for (auto it = items.begin(); it != items.end();)
@@ -1216,6 +1232,7 @@ namespace aria2_next::core
             {
                 auto it = discard.front();
                 discard.pop_front();
+                rememberError(*it);
                 retired_bytes += it->runtime_.received_;
                 gids.erase(it->gid_);
                 items.erase(it);
@@ -1428,8 +1445,14 @@ namespace aria2_next::core
         }
         interrupted |= std::ranges::any_of(items, [](const Item& item)
                                            { return item.state_ == State::paused; });
-        if (opts.getBool(PrefId::enable_rpc) && stop && !interrupted)
-            co_return ExitCode::finished;
+        if (opts.getBool(PrefId::enable_rpc) && stop)
+        {
+            for (const auto& item : items)
+                rememberError(item);
+            if (rpc_error != ExitCode::finished)
+                co_return rpc_error;
+            co_return interrupted ? ExitCode::in_progress : ExitCode::finished;
+        }
         co_return last_error != ExitCode::finished ? last_error
         : interrupted || stop                      ? ExitCode::in_progress
                                                    : ExitCode::finished;

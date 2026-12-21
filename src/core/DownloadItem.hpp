@@ -4,6 +4,7 @@
 #include "core/StreamDownloadTask.hpp"
 #include "protocol/bt/BtSession.hpp"
 
+#include <cstddef>
 #include <filesystem>
 #include <list>
 
@@ -22,6 +23,7 @@ namespace aria2_next::core
             DownloadState state_ = DownloadState::waiting;
             StreamDownloadResult result_;
             std::uint64_t previous_wire_ = 0;
+            std::size_t error_order_ = 0;
             std::optional<TaskAction> pending_;
             bool requeue_ = false;
             bool finishing_ = false;

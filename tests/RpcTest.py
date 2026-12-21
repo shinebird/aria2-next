@@ -46,6 +46,19 @@ class Origin(http.server.BaseHTTPRequestHandler):
             pass  # The probe can close immediately after the response headers.
 
     def serve(self, body):
+        if self.path == "/missing":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path == "/short":
+            self.send_response(200)
+            self.send_header("Content-Length", "8192")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if body:
+                self.wfile.write(DATA[:4096])
+            return
         if self.path == "/to-https":
             self.send_response(302)
             self.send_header("Location", self.server.https_target)
@@ -93,7 +106,30 @@ def until(f):
     raise AssertionError("Timed out waiting for " + str(f))
 
 
-def exercise(root, port, origin, tls, redirect):
+def shutdown_after_errors(call, origin, case):
+    def failed(gid, code):
+        until(lambda: call("tellStatus", gid, ["status"])["status"] in ("complete", "error"))
+        result = call("tellStatus", gid, ["status", "errorCode"])
+        assert result == {"status": "error", "errorCode": str(code)}, result
+
+    # Fail in reverse submission order, independently of request timing.
+    options = {"max-tries": "1", "split": "1"}
+    first = call("addUri", [origin + "/missing"], {**options, "pause": "true"})
+    second = call("addUri", [origin + "/short"], options)
+    failed(second, 1)
+    assert call("unpause", first) == first
+    failed(first, 3)
+    if case == "drop":
+        assert call("removeDownloadResult", first) == "OK"
+    elif case in ("purge", "evict"):
+        if case == "evict":
+            # Purge only the result still present after automatic eviction.
+            until(lambda: call("tellStopped", 0, 2, ["gid"]) == [{"gid": first}])
+        assert call("purgeDownloadResult") == "OK"
+    assert call("forceShutdown" if case == "drop" else "shutdown") == "OK"
+
+
+def exercise(root, port, origin, tls, redirect, exit_case):
     def post(request):
         c = (http.client.HTTPSConnection("127.0.0.1", port, timeout=5, context=tls) if tls
              else http.client.HTTPConnection("127.0.0.1", port, timeout=5))
@@ -116,6 +152,8 @@ def exercise(root, port, origin, tls, redirect):
             return False
 
     until(ready)
+    if exit_case:
+        return shutdown_after_errors(call, origin, exit_case)
     assert "error" in post(request("aria2.getVersion"))
     batch = post([request("system.listMethods"), request("aria2.getSessionInfo","token:test")])
     assert "aria2.addUri" in batch[0]["result"] and batch[1]["result"]["sessionId"]
@@ -225,7 +263,7 @@ def exercise(root, port, origin, tls, redirect):
     assert call("shutdown") == "OK"
 
 
-def run(root, origin, tls=None, extra=(), redirect=None):
+def run(root, origin, tls=None, extra=(), redirect=None, exit_case=None, expected_exit=0):
     RESUME_OFFSETS.clear()
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -235,8 +273,9 @@ def run(root, origin, tls=None, extra=(), redirect=None):
         "--io-threads=2", "--disk-cache=0", "--file-allocation=none", "--save-session=session.txt",
         "--quiet", *extra], cwd=root)
     try:
-        exercise(root, port, origin, tls, redirect)
-        assert proc.wait(8) in (0, 7)
+        exercise(root, port, origin, tls, redirect, exit_case)
+        code = proc.wait(8)
+        assert code == expected_exit, (exit_case, code, expected_exit)
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -247,6 +286,11 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     try:
+        for case, expected in (("retain", 3), ("drop", 1), ("purge", 0), ("evict", 1)):
+            folder = Path(tmp) / case
+            folder.mkdir()
+            extra = ["--max-download-result=1", "--keep-unfinished-download-result=false"] if case == "evict" else []
+            run(folder, origin, extra=extra, exit_case=case, expected_exit=expected)
         # A missing TLS-only file must not prevent a plain HTTP download.
         run(Path(tmp), origin, extra=["--ca-certificate=missing-ca.pem"])
         openssl = shutil.which("openssl")

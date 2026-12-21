@@ -191,7 +191,9 @@ def rpc(root, exe, base, data, digest, seed, *, conflicts=False):
                 call("remove", gid)
                 wait(lambda: reached(gid, "removed"))
             call("shutdown")
-            assert proc.wait(12) == 0
+            # Removing the other tasks leaves the path conflict in the results.
+            code = proc.wait(12)
+            assert code == 11, code
             return
         encoded = base64.b64encode(data).decode()
         call("addTorrent", "%%bad", error=True)
