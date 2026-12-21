@@ -4,7 +4,7 @@ import hashlib
 import http.client
 import http.server
 import json
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 import random
 import sqlite3
@@ -46,11 +46,16 @@ def engine(folder, *extra, restore=(), listen=None, exe=EXE):
             f"--listen-port={listen or free_port()}", *(["--resume-db=state.db"] if exe == EXE else []), "--save-session=state",
             "--rpc-save-upload-metadata=false", "--auto-save-interval=1", "--seed-ratio=0",
             *(["-i", "state"] if restore else []), *extra]
-    with (folder / "log").open("ab") as out:
+    rpc = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    with (folder / "log").open("ab") as out, closing(rpc):
         proc = subprocess.Popen(args, cwd=folder, stdout=out, stderr=out)
 
         def call(method, *params, error=False, probing=False):
-            con = http.client.HTTPConnection("127.0.0.1", port, timeout=0.1 if method == "getVersion" else 5)
+            # Keep short startup probes and the reference client on separate connections.
+            con = rpc
+            if method == "getVersion" or exe != EXE:
+                timeout = 0.1 if method == "getVersion" else 5
+                con = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
             try:
                 con.request("POST", "/jsonrpc", json.dumps({"jsonrpc": "2.0", "id": 1,
                             "method": "aria2." + method, "params": ["token:local", *params]}))
@@ -62,7 +67,8 @@ def engine(folder, *extra, restore=(), listen=None, exe=EXE):
                     assert isinstance(obj.get("result"), dict), (method, obj)
                 return obj.get("result")
             finally:
-                con.close()
+                if con is not rpc:
+                    con.close()
 
         def ready():
             assert proc.poll() is None, proc.returncode
