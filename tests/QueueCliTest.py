@@ -2,7 +2,9 @@
 import contextlib
 import gzip
 import hashlib
+import http.client
 import http.server
+import json
 from pathlib import Path
 import os
 import re
@@ -18,6 +20,7 @@ import threading
 
 EXE = Path(sys.argv[1]).resolve()
 DATA = bytes(range(256)) * 4096
+PARTIAL_BYTES = 256 * 1024
 THIRD = threading.Event()
 SLOW = threading.Event()
 PARTIAL_RANGES = []
@@ -53,9 +56,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.path == "/partial":
                 PARTIAL_RANGES.append(start)
                 if not SLOW.is_set():
-                    self.wfile.write(DATA[start:start + 262144])
+                    self.wfile.write(DATA[start:start + PARTIAL_BYTES])
                     self.wfile.flush()
-                    SLOW.wait(12)
+                    SLOW.wait()  # Released by interrupt_partial even if the client fails.
                     return
             self.wfile.write(DATA[start:end + 1])
 
@@ -70,12 +73,94 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def command(*args, directory="."):
+    return [str(EXE), "--no-conf", "--no-proxy=127.0.0.1,localhost", "--resume-db=resume.db",
+            f"--dir={directory}", "--file-allocation=none", "--max-tries=1", *args]
+
+
+def checkpoint(root, target):
+    uri = (root / "resume.db").as_uri() + "?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db:
+        rows = db.execute("SELECT downloaded_bytes FROM tasks WHERE primary_path=?",
+                          (str(target),)).fetchall()
+    assert len(rows) <= 1, (target, rows)
+    return rows[0][0] if rows else None
+
+
+def stop_after_progress(proc, con, root, targets, session):
+    expected = {path: PARTIAL_BYTES for path in targets}
+    deadline = time.monotonic() + 12
+    progress = {}
+    saved = None
+
+    def rpc(method, *params):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "aria2." + method,
+                   "params": ["token:local", *params]}
+        con.request("POST", "/jsonrpc", json.dumps(request))
+        reply = json.loads(con.getresponse().read())
+        assert "error" not in reply, (method, reply)
+        return reply["result"]
+
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise AssertionError(("Early exit", proc.returncode, progress))
+        if con.sock is None:
+            # Only retry connection setup. A failed RPC must fail the test.
+            try:
+                con.connect()
+            except (ConnectionRefusedError, TimeoutError):
+                time.sleep(.05)
+                continue
+            con.sock.settimeout(2)
+        active = rpc("tellActive", ["files", "completedLength"])
+        progress = {Path(s["files"][0]["path"]): int(s["completedLength"]) for s in active}
+        if progress == expected:
+            # With the default cache, these bytes may only reach disk on shutdown.
+            if not session:
+                break
+            # The uncached case also exercises periodic persistence before shutdown.
+            saved = checkpoint(root, targets[0])
+            done = rpc("tellStopped", 0, 1, ["status", "files"])
+            if (saved == PARTIAL_BYTES and done and done[0]["status"] == "complete"
+                    and Path(done[0]["files"][0]["path"]) == root / "small.bin"):
+                break
+        time.sleep(.05)
+    else:
+        raise AssertionError(("Timed out waiting for partial downloads", expected, progress, saved))
+
+    result = rpc("shutdown")
+    assert result == "OK", result
+    code = proc.wait(timeout=8)
+    assert code == 7, code
+
+
+def interrupt_partial(root, jobs, targets, *args, session=False):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    cmd = command("-i-", "--enable-rpc", "--rpc-listen-all=false", "--rpc-secret=local",
+                  f"--rpc-listen-port={port}", *args)
+    PARTIAL_RANGES.clear()
+    SLOW.clear()
+    try:
+        with subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE) as proc:
+            try:
+                with proc.stdin:
+                    proc.stdin.write(jobs.encode())
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=0.1)) as con:
+                    stop_after_progress(proc, con, root, targets, session)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+    finally:
+        SLOW.set()
+
+
 def exercise(root, base):
     def cli(*args, expected=0, directory=".", **kwargs):
-        proc = subprocess.run(
-            [str(EXE), "--no-conf", "--no-proxy=127.0.0.1,localhost", "--resume-db=resume.db",
-             f"--dir={directory}", "--file-allocation=none", "--max-tries=1", *args],
-            cwd=root, capture_output=True, timeout=12, **kwargs)
+        proc = subprocess.run(command(*args, directory=directory), cwd=root,
+                              capture_output=True, timeout=12, **kwargs)
         assert proc.returncode == expected, (proc.returncode, proc.stdout, proc.stderr)
 
     checksum = hashlib.sha256(DATA).hexdigest()
@@ -121,14 +206,16 @@ def exercise(root, base):
     saved = (root / "interrupted").read_text()
     assert "/stall" in saved and "/waiting" in saved and saved.count("gid=") == 2
 
-    cli("--blocking-threads=1", "--io-threads=2", "-i-", "-j2", "--stop=2", "--disk-cache=0", "--auto-save-interval=1",
-        "--save-session=resume.txt", expected=7, input=(entry("small") + entry("partial")).encode())
-    SLOW.set()
-    with contextlib.closing(sqlite3.connect(root / "resume.db")) as db:
-        row = db.execute("SELECT downloaded_bytes FROM tasks WHERE primary_path LIKE '%partial.bin'").fetchone()
-        assert row and 0 < row[0] < len(DATA), row
+    target = root / "partial.bin"
+    interrupt_partial(root, entry("small") + entry("partial"), [target], "--blocking-threads=1",
+                      "--io-threads=2", "-j2", "--disk-cache=0", "--auto-save-interval=1",
+                      "--save-session=resume.txt", session=True)
+    assert (root / "small.bin").read_bytes() == DATA
+    offset = checkpoint(root, target)
+    assert offset == PARTIAL_BYTES and target.read_bytes() == DATA[:offset], (target, offset)
+    PARTIAL_RANGES.clear()
     cli("-i", "resume.txt")
-    assert (root / "partial.bin").read_bytes() == DATA and max(PARTIAL_RANGES) > 0
+    assert PARTIAL_RANGES == [offset] and target.read_bytes() == DATA, PARTIAL_RANGES
 
     # Restart with fresh GIDs, without a session file. All paths name the same
     # output on both launches, including when the directory spelling changes.
@@ -137,17 +224,11 @@ def exercise(root, base):
              ("to-absolute.bin", "nested/.", root / "nested")]
     jobs = "".join(f"{base}/partial\n  dir={directory}\n  out={name}\n"
                    for name, directory, _ in cases)
-    SLOW.clear()
-    try:
-        cli("-j3", "-i-", "--stop=2", expected=7, input=jobs.encode())
-    finally:
-        SLOW.set()
+    interrupt_partial(root, jobs, [root / directory / name for name, directory, _ in cases], "-j3")
     for name, directory, restart_dir in cases:
         target = root / directory / name
-        with contextlib.closing(sqlite3.connect(root / "resume.db")) as db:
-            row = db.execute("SELECT downloaded_bytes FROM tasks WHERE primary_path=?",
-                             (str(target),)).fetchone()
-        assert row and 0 < row[0] < len(DATA), (target, row)
+        offset = checkpoint(root, target)
+        assert offset == PARTIAL_BYTES and target.read_bytes() == DATA[:offset], (target, offset)
         if name == "relative.bin":
             # An unrelated URL of the same length must still get a new file.
             partial = target.read_bytes()
@@ -157,7 +238,7 @@ def exercise(root, base):
             renamed.unlink()
         PARTIAL_RANGES.clear()
         cli("--continue=true", "--out=" + name, base + "/partial", directory=restart_dir)
-        assert PARTIAL_RANGES == [row[0]], (target, row, PARTIAL_RANGES)
+        assert PARTIAL_RANGES == [offset], (target, offset, PARTIAL_RANGES)
         assert target.read_bytes() == DATA and not (target.parent / (name + ".1")).exists()
 
     stamp = int(time.time())
