@@ -50,7 +50,7 @@ def engine(folder, *extra, restore=False, listen=None, exe=EXE):
         proc = subprocess.Popen(args, cwd=folder, stdout=out, stderr=out)
 
         def call(method, *params, error=False):
-            con = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            con = http.client.HTTPConnection("127.0.0.1", port, timeout=0.1 if method == "getVersion" else 5)
             try:
                 con.request("POST", "/jsonrpc", json.dumps({"jsonrpc": "2.0", "id": 1,
                             "method": "aria2." + method, "params": ["token:local", *params]}))
