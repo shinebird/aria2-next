@@ -379,6 +379,48 @@ def direct(root):
             server.shutdown()
 
 
+def slope(samples, column):
+    mean = sum(s[0] for s in samples) / len(samples)
+    variance = sum((s[0] - mean) ** 2 for s in samples)
+    return sum((s[0] - mean) * s[column] for s in samples) / variance
+
+
+def check_reclaimed(call, other, finished, before):
+    # Keep the old 3.5 s reading for comparison. A poll can fall just before
+    # a batched libtorrent update, so only end the measurement on a change.
+    updates = []
+    previous = before
+    short = None
+    elapsed = time.monotonic() - finished
+    while elapsed < 9:
+        boundary = 3.5 if short is None else 9
+        time.sleep(max(0, min(.25, boundary - elapsed)))
+        legacy = status(call, other)
+        elapsed = time.monotonic() - finished
+        assert legacy and legacy["btBackend"] == "libtorrent", legacy
+        size = int(legacy["completedLength"])
+        assert size >= previous, (before, updates, size)
+        if short is None and elapsed >= 3.5:
+            short = (size - before) / elapsed / 1024
+        if size == previous:
+            continue
+        updates.append((elapsed, size))
+        previous = size
+        if len(updates) >= 4 and 5 <= elapsed <= 9 and elapsed - updates[0][0] >= 4:
+            break
+    else:
+        raise AssertionError(("Insufficient recovery updates", before, updates))
+
+    # Include any initial stall in the overall rate, and exclude the possibly
+    # stale baseline from the slope. Never extend a slow window to get a pass.
+    overall = (size - before) / elapsed / 1024
+    steady = slope(updates, 1) / 1024
+    print("recovery baseline and updates (s, bytes)", before, updates, flush=True)
+    print("libtorrent after native finished KiB/s (3.5s, overall, slope)",
+          round(short, 2), round(overall, 2), round(steady, 2), flush=True)
+    assert min(overall, steady) > 245, (overall, steady, updates)
+
+
 def mixed(root):
     folder = root / "mixed"
     with source(folder) as job, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Tracker) as server:
@@ -390,7 +432,8 @@ def mixed(root):
         job.count = (len(job.data) + job.size - 1) // job.size
         job.digest = metadata(folder, job.data, job.size, job.url)
         (folder / "test.torrent").replace(job.prefix.with_suffix(".torrent"))
-        data = job.data * 2
+        # Leave enough data for the recovery window and the final unlimit check.
+        data = job.data * 3
         (src / "other.bin").write_bytes(data)
         raw, _ = torrent("other.bin", data, f"http://127.0.0.1:{server.server_port}/announce")
         path = src / "other.torrent"
@@ -409,7 +452,8 @@ def mixed(root):
                     legacy = status(call, other)
                     assert legacy and legacy["btBackend"] == "libtorrent", legacy
                     assert active["btBackend"] == "native" and active["status"] != "error", active
-                    now = time.monotonic() - start
+                    observed = time.monotonic()
+                    now = observed - start
                     if active["status"] == "complete":
                         break
                     if now >= 2:
@@ -425,20 +469,12 @@ def mixed(root):
                 print("overlap samples (s, libtorrent bytes, requested native bytes)",
                       [(round(t, 3), a, b) for t, a, b in samples], flush=True)
                 assert len(updates) >= 5 and updates[-1][0] - updates[0][0] >= 8, samples
-                mean = sum(s[0] for s in updates) / len(updates)
-                variance = sum((s[0] - mean) ** 2 for s in updates)
-                rates = [sum((s[0] - mean) * s[i] for s in updates) / variance / 1024
-                         for i in (1, 2)]
+                rates = [slope(updates, i) / 1024 for i in (1, 2)]
                 print("libtorrent + native KiB/s", *(round(x, 2) for x in rates),
                       "total", round(sum(rates), 2), "over", len(updates), "updates", flush=True)
                 assert min(rates) > 140 and 320 < sum(rates) < 430, samples
                 assert 14 < now < 30
-                before = int(legacy["completedLength"])
-                time.sleep(3.5)
-                after = int(status(call, other)["completedLength"])
-                reclaimed = (after - before) / (time.monotonic() - start - now) / 1024
-                print("libtorrent after native finished KiB/s", round(reclaimed, 2), flush=True)
-                assert reclaimed > 245, reclaimed
+                check_reclaimed(call, other, observed, int(legacy["completedLength"]))
                 call("changeGlobalOption", {"max-overall-download-limit": "0", "max-bt-download-limit": "0"})
                 wait(lambda: status(call, other, "complete"), 12)
                 verify(folder / "source.bin", job.data)
