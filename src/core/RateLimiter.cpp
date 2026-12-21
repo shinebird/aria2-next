@@ -37,12 +37,20 @@ namespace aria2_next::core
 
     auto TokenBucket::setRate(std::uint64_t bytes_per_sec) noexcept -> void
     {
-        bytes_per_sec_ = bytes_per_sec;
+        const auto previous = rate();
+        if (previous == bytes_per_sec)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed = std::chrono::duration<double>(now - last_refill_).count();
+        const auto balance =
+            std::min(burst_cap_, tokens_ + elapsed * static_cast<double>(previous));
         const auto rate_d = static_cast<double>(bytes_per_sec);
         burst_cap_ =
             bytes_per_sec == 0U ? 0.0 : std::max(min_burst_bytes, rate_d * burst_window_seconds);
-        tokens_ = burst_cap_;
-        last_refill_ = std::chrono::steady_clock::now();
+        // Changing the split must neither mint a fresh burst nor forgive outstanding debt.
+        tokens_ = previous && bytes_per_sec ? std::min(balance, burst_cap_) : burst_cap_;
+        last_refill_ = now;
+        bytes_per_sec_ = bytes_per_sec;
     }
 
     auto TokenBucket::rate() const noexcept -> std::uint64_t { return bytes_per_sec_; }

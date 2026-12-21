@@ -434,8 +434,11 @@ namespace aria2_next::option
         out_stream << "aria2-next version 0.1.0\n"
                    << "Copyright (C) 2026 aria2-next contributors\n"
                    << "SPDX-License-Identifier: MIT\n\n"
-                   << "Enabled Features: AsyncDNS, BitTorrent, Cookie, FTPS, GZip, HTTPS, "
-                   << "LibTorrent, Metalink, RPC, ResumeDB(SQLite3), SFTP, SOCKS5, "
+                   << "Enabled Features: AsyncDNS, "
+#if defined(ARIA2_NEXT_ENABLE_BT)
+                   << "BitTorrent, "
+#endif
+                   << "Cookie, FTPS, GZip, HTTPS, Metalink, RPC, ResumeDB(SQLite3), SFTP, SOCKS5, "
                    << "TLS-ClientHello-Split, WebSocket\n";
     }
 

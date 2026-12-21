@@ -1,10 +1,15 @@
 #include "core/DownloadEngine.hpp"
 #include "app/ConsoleProgress.hpp"
+#include "checksum/DigestEngine.hpp"
+#include "core/BtCheckpoint.hpp"
 #include "core/DownloadIoPool.hpp"
+#include "core/DownloadItem.hpp"
 #include "core/SessionFile.hpp"
+#include "core/StreamDownloadTask.hpp"
 #include "metalink/Metalink.hpp"
 #include "option/InputFileReader.hpp"
 #include "pal/HookProcess.hpp"
+#include "protocol/bt/BtSession.hpp"
 #include "util/AsyncFile.hpp"
 #include "util/Log.hpp"
 #include "util/StringUtil.hpp"
@@ -14,16 +19,18 @@
 #include <chrono>
 #include <cmath>
 #include <deque>
-#include <iomanip>
 #include <iostream>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <set>
-#include <sstream>
+#include <span>
 #include <stdexcept>
+#include <utility>
 
 #include <boost/asio/bind_allocator.hpp>
 #include <boost/asio/bind_executor.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/result.hpp>
@@ -38,6 +45,36 @@ namespace aria2_next::core
         using Clock = std::chrono::steady_clock;
         using State = DownloadState;
         using Item = DownloadItem;
+        void interrupt(Item& item)
+        {
+            if (auto& task = item.request_.torrent_)
+            {
+                if (task->wake_)
+                    task->wake_();
+            }
+            else if (item.job_)
+                item.job_->cancel();
+        }
+        void releaseTorrent(Item& item)
+        {
+            if (auto& task = item.request_.torrent_)
+            {
+                if (task->release_)
+                    std::exchange(task->release_, {})();
+                task->source_.reset();
+                std::string{}.swap(task->metadata_);
+                std::string{}.swap(task->torrent_);
+                task->checkpoint_.reset();
+                task->status_.peers_.clear();
+                task->status_.connections_ = task->status_.upload_speed_ = 0;
+            }
+        }
+        bool torrentUri(std::string_view url)
+        {
+            return url.starts_with("magnet:") ||
+                   (!url.contains("://") && url.size() >= 8 &&
+                    util::iequalsAscii(url.substr(url.size() - 8), ".torrent"));
+        }
 
         auto releaseFinishedJob(Item& item) -> void
         {
@@ -83,12 +120,68 @@ namespace aria2_next::core
             std::list<Item> items;
             std::deque<Item*> waiting;
             std::set<std::string> gids;
-            OutputReservations active_paths;
+            std::shared_ptr<OutputReservations> active_paths =
+                std::make_shared<OutputReservations>();
             segment::ServerStat stats;
             protocol::http::CookieStore cookies;
             boost::asio::steady_timer wake{boost::cobalt::this_thread::get_executor()};
             Listener listener;
             std::size_t finished_count = 0;
+            std::vector<std::int64_t> deleted;
+            std::set<std::string> adding;
+            struct Demand
+            {
+                    std::size_t direct{}, torrents{};
+                    double direct_rate{}, bt_rate{};
+                    unsigned samples{};
+                    std::int64_t share{};
+            } demand;
+#if defined(ARIA2_NEXT_ENABLE_BT)
+            void allocateRates(bt::Session& session, bool sample = false)
+            {
+                auto cap = [](std::int64_t a, std::int64_t b)
+                { return a && b ? std::min(a, b) : std::max(a, b); };
+                const auto total = opts.getInt64(PrefId::max_overall_download_limit);
+                const auto upload = cap(opts.getInt64(PrefId::max_overall_upload_limit),
+                                        opts.getInt64(PrefId::max_bt_upload_limit));
+                auto bt = cap(total, opts.getInt64(PrefId::max_bt_download_limit));
+                auto direct = total;
+                auto& d = demand;
+                if (total && d.direct && d.torrents)
+                {
+                    // Zero means unlimited in both APIs. Keep a positive allowance
+                    // so a stalled peer can recover and signal renewed demand.
+                    const auto half = std::max<std::int64_t>(1, total / 2);
+                    if (!sample)
+                        d.share = half;
+                    else if (++d.samples < 3)
+                        return;
+                    else
+                    {
+                        const auto used = static_cast<double>(std::min(bt, d.share));
+                        const auto remaining = static_cast<double>(total) - used;
+                        const auto floor = std::max<std::int64_t>(1, total / 8);
+                        const auto bt_mean = d.bt_rate / d.samples;
+                        const auto direct_mean = d.direct_rate / d.samples;
+                        if (bt_mean < 0.7 * used && direct_mean >= 0.8 * remaining)
+                            d.share = std::max(floor, static_cast<std::int64_t>(used / 2));
+                        else if (direct_mean < 0.7 * remaining && bt_mean >= 0.8 * used)
+                            d.share =
+                                total - std::max(floor, static_cast<std::int64_t>(remaining / 2));
+                        else
+                            d.share = half;
+                    }
+                    bt = std::max<std::int64_t>(1, std::min(bt, d.share));
+                    direct = std::max<std::int64_t>(1, total - bt);
+                }
+                else if (sample)
+                    return;
+                d.direct_rate = d.bt_rate = 0;
+                d.samples = 0;
+                limiter.setGlobalDownloadLimit(direct);
+                session.setLimits(bt, upload);
+            }
+#endif
             Item& find(std::string_view gid)
             {
                 if (gid.empty() || gid.size() > 16 || !util::isValidHex(gid))
@@ -134,7 +227,8 @@ namespace aria2_next::core
             std::lock_guard lock(item.runtime_.metadata_mutex_);
             result.push_back({item.gid_, item.state_, item.runtime_.total_,
                               item.runtime_.bytes_.load(), item.rate_, item.runtime_.output_path_,
-                              item.result_.exit_code_, item.followed_by_});
+                              item.result_.exit_code_, item.followed_by_, item.following_,
+                              item.request_.torrent_, item.result_.error_message_});
         }
         // Match RPC queue order even after a position change.
         std::vector<DownloadSnapshot> ordered;
@@ -176,7 +270,7 @@ namespace aria2_next::core
         if (gid.empty())
         {
             auto changed = [&](PrefId id) { return opts.getInt64(id) != impl_->opts.getInt64(id); };
-            if (changed(PrefId::max_overall_download_limit))
+            if (!bt_session_ && changed(PrefId::max_overall_download_limit))
                 impl_->limiter.setGlobalDownloadLimit(
                     opts.getInt64(PrefId::max_overall_download_limit));
             if (changed(PrefId::max_overall_upload_limit))
@@ -190,6 +284,10 @@ namespace aria2_next::core
                 if (changed(id))
                     impl_->limiter.setProtocolDownloadLimit(proto, opts.getInt64(id));
             impl_->opts = std::move(opts);
+#if defined(ARIA2_NEXT_ENABLE_BT)
+            if (bt_session_)
+                impl_->allocateRates(*bt_session_);
+#endif
             rpc_defaults_.reset();
         }
         else
@@ -197,6 +295,19 @@ namespace aria2_next::core
             auto& item = impl_->find(gid);
             if (item.state_ == State::finished)
                 throw std::invalid_argument("Task has finished");
+            if (item.request_.torrent_)
+            {
+                for (auto key :
+                     {PrefId::dir, PrefId::index_out, PrefId::select_file, PrefId::all_proxy,
+                      PrefId::http_proxy, PrefId::https_proxy, PrefId::bt_udp_socks_proxy,
+                      PrefId::bt_tracker, PrefId::bt_exclude_tracker, PrefId::bt_require_crypto,
+                      PrefId::bt_force_encryption, PrefId::bt_min_crypto_level})
+                {
+                    if (opts.getView(key) != item.request_.options_.getView(key))
+                        throw std::invalid_argument(
+                            "Re-add the torrent to change paths or network policy");
+                }
+            }
             if (item.state_ == State::active)
             {
                 control(gid, TaskAction::pause);
@@ -264,6 +375,14 @@ namespace aria2_next::core
             else
                 throw std::invalid_argument("Task is not paused");
         }
+        else if (item.request_.torrent_ && item.state_ == State::active &&
+                 item.pending_ == TaskAction::pause && action == TaskAction::remove)
+        {
+            // The handle is already draining. Wait for the same acknowledgement
+            // and discard a queued resume instead of resurrecting the torrent.
+            item.requeue_ = false;
+            item.pending_ = TaskAction::remove;
+        }
         else if (item.state_ == State::active && !item.finishing_ && !item.pending_)
         {
             item.pending_ = action;
@@ -271,7 +390,7 @@ namespace aria2_next::core
             boost::asio::dispatch(*item.executor_,
                                   [flag = item.runtime_.stopping_] { *flag = true; });
             if (item.job_)
-                item.job_->cancel();
+                interrupt(item);
         }
         else if (item.state_ == State::waiting ||
                  (item.state_ == State::paused && action == TaskAction::remove))
@@ -281,6 +400,9 @@ namespace aria2_next::core
             if (action == TaskAction::remove)
             {
                 ++impl_->finished_count;
+                if (auto& task = item.request_.torrent_; task && task->db_id_)
+                    impl_->deleted.push_back(task->db_id_);
+                releaseTorrent(item);
                 item.result_.exit_code_ = ExitCode::removed;
             }
             impl_->emit(action == TaskAction::pause ? "aria2.onDownloadPause"
@@ -295,7 +417,7 @@ namespace aria2_next::core
     auto DownloadEngine::enqueue(option::DownloadRequest req) -> std::string
     {
         auto& [opts, pool, db, limiter, stop, items, waiting, gids, active_paths, stats, cookies,
-               wake, listener, finished_count] = *impl_;
+               wake, listener, finished_count, deleted, adding, demand] = *impl_;
         std::string first_gid;
         auto add = [&](std::vector<std::string> sources)
         {
@@ -313,7 +435,7 @@ namespace aria2_next::core
                 throw std::invalid_argument("Invalid or duplicate download GID");
             auto& item = items.emplace_back();
             item.self_ = std::prev(items.end());
-            item.request_ = {std::move(sources), req.options_};
+            item.request_ = {std::move(sources), req.options_, req.torrent_};
             item.gid_ = gid;
             item.request_.options_.put(PrefId::gid, gid);
             auto integrity = req.options_.getView(PrefId::metalink_integrity);
@@ -323,7 +445,13 @@ namespace aria2_next::core
             item.runtime_.stop_ = &stop;
             item.runtime_.stats_ = &stats;
             item.runtime_.cookies_ = &cookies;
-            item.runtime_.active_paths_ = &active_paths;
+            item.runtime_.active_paths_ = active_paths.get();
+            if (req.torrent_)
+            {
+                item.runtime_.total_ = req.torrent_->status_.total_;
+                item.runtime_.bytes_ = req.torrent_->status_.completed_;
+                item.runtime_.output_path_ = req.torrent_->status_.name_;
+            }
             if (first_gid.empty())
                 first_gid = gid;
             if (item.request_.options_.getBool(PrefId::pause))
@@ -333,9 +461,9 @@ namespace aria2_next::core
             else
                 waiting.push_back(&item);
         };
-        if (req.uris_.empty())
+        if (req.uris_.empty() && !req.torrent_)
             throw std::invalid_argument("Empty URI group");
-        if (req.options_.getBool(PrefId::force_sequential))
+        if (!req.torrent_ && req.options_.getBool(PrefId::force_sequential))
         {
             for (auto& uri : req.uris_)
                 add({std::move(uri)});
@@ -344,6 +472,129 @@ namespace aria2_next::core
             add(std::move(req.uris_));
         wake.cancel();
         return first_gid;
+    }
+    auto DownloadEngine::addTorrent(std::string bytes, option::OptionStore opts,
+                                    std::vector<std::string> web_seeds, std::string origin,
+                                    std::string parent) -> boost::cobalt::promise<std::string>
+    {
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        if (bytes.size() > 10000000)
+            throw bt::Error(ExitCode::bittorrent_parse_error, "Torrent exceeds metadata limit");
+        for (auto key :
+             {PrefId::bt_require_crypto, PrefId::bt_force_encryption, PrefId::bt_min_crypto_level,
+              PrefId::interface_addr, PrefId::listen_port, PrefId::enable_dht, PrefId::enable_dht6,
+              PrefId::bt_enable_lpd, PrefId::disable_ipv6})
+        {
+            if (opts.getView(key) != impl_->opts.getView(key))
+                throw bt::Error(ExitCode::option_error,
+                                "BitTorrent network policy must match the shared session");
+        }
+        std::shared_ptr<bt::Task> task;
+        const bool upload =
+            origin.empty() && parent.empty() && opts.getBool(PrefId::rpc_save_upload_metadata);
+        co_await impl_->pool.asyncRun(
+            [&]
+            {
+                std::string digest;
+                if (upload)
+                {
+                    auto hash = checksum::DigestEngine::create("sha-1");
+                    if (!hash)
+                        throw std::runtime_error("SHA-1 unavailable");
+                    hash->update(std::as_bytes(std::span(bytes)));
+                    digest = hash->finalizeHex();
+                }
+                task = bt::load(opts, origin, bytes, web_seeds);
+                if (upload)
+                    origin = bt::saveMetadata(opts, digest, bytes);
+            });
+        if (impl_->stop || (!parent.empty() && impl_->find(parent).pending_))
+            co_return std::string{};
+        if (!parent.empty())
+        {
+            opts.put(PrefId::gid, "");
+            opts.put(PrefId::out, "");
+            opts.put(PrefId::pause,
+                     impl_->opts.getBool(PrefId::enable_rpc) && opts.getBool(PrefId::pause_metadata)
+                         ? "true"
+                         : "false");
+        }
+        for (const auto& existing : impl_->items)
+            if (existing.state_ != State::finished && existing.gid_ != parent &&
+                existing.request_.torrent_)
+            {
+                const auto& other = existing.request_.torrent_->status_;
+                if (task->status_.hash_ == other.hash_ ||
+                    (!other.hash_v2_.empty() && other.hash_v2_ == task->status_.hash_v2_))
+                    throw bt::Error(ExitCode::duplicate_info_hash, "Duplicate torrent info-hash");
+            }
+        auto id = util::toLowerAscii(opts.getView(PrefId::gid));
+        if (!id.empty() && (id.size() != 16 || !util::isValidHex(id) || id == "0000000000000000" ||
+                            impl_->gids.contains(id)))
+            throw std::invalid_argument("Invalid or duplicate download GID");
+        const auto hash = task->status_.hash_;
+        if (!impl_->adding.insert(hash).second)
+            throw bt::Error(ExitCode::duplicate_info_hash, "Torrent being added");
+        struct Guard
+        {
+                Impl& impl;
+                const std::string& hash;
+                ~Guard() { impl.adding.erase(hash); }
+        } guard{*impl_, hash};
+        const bool localFile = bytes.empty() && !origin.empty() && !origin.starts_with("magnet:");
+        std::optional<storage::ResumeRecord> prior;
+        if (!id.empty())
+            prior = co_await impl_->db.asyncFindByGid(id);
+        else if (localFile)
+        {
+            std::string key;
+            co_await impl_->pool.asyncRun([&] { key = btKey(task->status_, opts); });
+            prior = co_await impl_->db.asyncFindByPrimaryPath(std::move(key));
+        }
+        if (prior)
+        {
+            if (!localFile)
+                throw bt::Error(ExitCode::duplicate_download, "GID already stored");
+            co_await impl_->pool.asyncRun([&] { task = restoreBt(*prior, opts, task); });
+        }
+        else
+        {
+            if (id.empty())
+                do
+                {
+                    id = generateGid();
+                }
+                while (impl_->gids.contains(id) || id == "0000000000000000");
+            opts.put(PrefId::gid, id);
+            co_await saveBt(*task, opts,
+                            opts.getBool(PrefId::pause) ? storage::PersistedTaskState::paused
+                                                        : storage::PersistedTaskState::waiting,
+                            impl_->pool, impl_->db);
+        }
+        if (impl_->stop || (!parent.empty() && impl_->find(parent).pending_))
+        {
+            if (!prior)
+                co_await impl_->db.asyncDeleteTask(task->db_id_);
+            co_return std::string{};
+        }
+        std::vector<std::string> uris;
+        if (!origin.empty())
+            uris.push_back(std::move(origin));
+        auto gid = enqueue({std::move(uris), std::move(opts), std::move(task)});
+        impl_->items.back().following_ = std::move(parent);
+        co_return gid;
+#else
+        throw std::invalid_argument("BitTorrent disabled");
+        co_return std::string{};
+#endif
+    }
+    void DownloadEngine::queryTorrent(std::string_view gid, bool peers) const
+    {
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        const auto& item = impl_->find(gid);
+        if (bt_session_ && item.request_.torrent_ && item.state_ == State::active)
+            bt_session_->query(*item.request_.torrent_, peers);
+#endif
     }
     auto DownloadEngine::addMetalink(std::string document, option::OptionStore opts,
                                      std::string parent)
@@ -361,7 +612,7 @@ namespace aria2_next::core
     auto DownloadEngine::asyncRun(std::vector<std::string> uris) -> boost::cobalt::promise<ExitCode>
     {
         auto& [opts, pool, db, limiter, stop, items, waiting, gids, active_paths, stats, cookies,
-               wake, listener, finished_count] = *impl_;
+               wake, listener, finished_count, deleted, adding, demand] = *impl_;
         if (!opts.isBlank(PrefId::server_stat_if))
         {
             auto data = co_await util::asyncReadFile(
@@ -407,8 +658,26 @@ namespace aria2_next::core
             co_await addMetalink(
                 std::string(reinterpret_cast<const char*>(bytes->data()), bytes->size()), opts);
         }
-        if (!uris.empty())
-            enqueue({std::move(uris), opts});
+        try
+        {
+            if (!opts.isBlank(PrefId::torrent_file))
+                co_await addTorrent({}, opts, {}, std::string(opts.getView(PrefId::torrent_file)));
+            std::vector<std::string> direct;
+            for (auto& uri : uris)
+            {
+                if (torrentUri(uri))
+                    co_await addTorrent({}, opts, {}, std::move(uri));
+                else
+                    direct.push_back(std::move(uri));
+            }
+            if (!direct.empty())
+                enqueue({std::move(direct), opts});
+        }
+        catch (const bt::Error& ex)
+        {
+            A2_LOG_ERROR("{}", ex.what());
+            co_return ex.code_;
+        }
         auto globals = std::make_shared<option::OptionStore>(opts);
         globals->put(PrefId::out, "");
         globals->put(PrefId::gid, "");
@@ -421,7 +690,30 @@ namespace aria2_next::core
             if (request)
             {
                 auto paused = request->options_.getBool(PrefId::pause);
-                auto gid = enqueue(std::move(*request));
+                std::string gid;
+#if defined(ARIA2_NEXT_ENABLE_BT)
+                if (request->uris_.size() == 1 && request->uris_.front().starts_with("bt-resume:"))
+                {
+                    auto id = std::string(request->options_.getView(PrefId::gid));
+                    auto saved = co_await db.asyncFindByGid(id);
+                    if (!saved || saved->protocol_ != "bt" ||
+                        request->uris_.front() !=
+                            "bt-resume:" + id + ":" + saved->options_.at("hash"))
+                        throw std::invalid_argument("Missing or mismatched BitTorrent checkpoint");
+                    co_await pool.asyncRun(
+                        [&] { request->torrent_ = restoreBt(*saved, request->options_); });
+                    request->uris_.clear();
+                    if (!request->torrent_->location_.empty())
+                        request->uris_.push_back(request->torrent_->location_);
+                    gid = enqueue(std::move(*request));
+                }
+                else
+#endif
+                    if (request->uris_.size() == 1 && torrentUri(request->uris_.front()))
+                    gid = co_await addTorrent({}, std::move(request->options_), {},
+                                              std::move(request->uris_.front()));
+                else
+                    gid = enqueue(std::move(*request));
                 if (paused)
                 {
                     for (auto it = items.rbegin(); it != items.rend(); ++it)
@@ -445,6 +737,7 @@ namespace aria2_next::core
         const auto max_history =
             static_cast<std::size_t>(opts.getInt64(PrefId::max_download_result));
         std::size_t active = 0;
+        std::size_t detached = 0;
         ExitCode last_error = ExitCode::finished;
         bool interrupted = false;
         auto limit = static_cast<std::size_t>(
@@ -452,45 +745,304 @@ namespace aria2_next::core
         DownloadIoPool io_pool(static_cast<std::size_t>(opts.getInt64(PrefId::io_threads)), limit);
         auto target = limit;
 
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        std::once_flag init;
+        std::shared_ptr<bt::Session> startup;
+        auto runTorrent = [&](Item& item, const option::OptionStore& options,
+                              bool& consuming) -> boost::cobalt::task<void>
+        {
+            auto& task = item.request_.torrent_;
+            auto& st = task->status_;
+            item.result_ = {};
+            if (task->cached_metadata_)
+            {
+                item.runtime_.bytes_ = st.completed_;
+                item.result_.total_bytes_ = item.result_.downloaded_bytes_ = st.total_;
+                co_return;
+            }
+            auto cancelled = [&] { return item.pending_.has_value() || stop.load(); };
+            std::vector<std::string> names;
+            const bool resume = task->planned_;
+            const auto global = opts;
+            co_await pool.asyncRun(
+                [&]
+                {
+                    names = reserveTorrent(st, options, *active_paths, resume);
+                    try
+                    {
+                        std::call_once(init,
+                                       [&] { startup = std::make_shared<bt::Session>(global); });
+                    }
+                    catch (...)
+                    {
+                        if (!resume)
+                            active_paths->releaseGroup(item.gid_);
+                        throw;
+                    }
+                });
+            if (!resume)
+            {
+                task->release_ = [paths = active_paths, gid = item.gid_]
+                { paths->releaseGroup(gid); };
+                task->planned_ = true;
+                for (std::size_t i = 0; i < names.size(); ++i)
+                    st.files_[i].path_ = std::move(names[i]);
+            }
+            if (!st.restored_ && !resume)
+                co_await saveBt(*task, options, storage::PersistedTaskState::active, pool, db);
+            else
+                co_await db.asyncMarkActive(task->db_id_);
+            if (!bt_session_)
+            {
+                bt_session_ = std::move(startup);
+                auto exec = boost::cobalt::this_thread::get_executor();
+                bt_session_->notify(
+                    [weak = std::weak_ptr(bt_session_), exec]
+                    {
+                        boost::asio::post(exec,
+                                          [weak]
+                                          {
+                                              if (auto session = weak.lock())
+                                                  session->poll();
+                                          });
+                    });
+                bt_session_->poll();
+                impl_->allocateRates(*bt_session_);
+            }
+            if (cancelled())
+            {
+                item.result_.exit_code_ = ExitCode::in_progress;
+                co_return;
+            }
+            auto& runtime = item.runtime_;
+            if (!st.files_.empty())
+            {
+                auto selected = std::ranges::find(st.files_, true, &bt::File::selected_);
+                if (selected == st.files_.end())
+                    throw bt::Error(ExitCode::option_error, "No torrent files selected");
+                runtime.output_path_ = selected->path_;
+            }
+            boost::asio::steady_timer event(boost::cobalt::this_thread::get_executor());
+            task->wake_ = [&] { event.cancel(); };
+            struct ResetWake
+            {
+                    bt::Task& task;
+                    ~ResetWake() { task.wake_ = {}; }
+            } reset{*task};
+            const auto baseline = runtime.received_.load();
+            auto timeout = std::chrono::seconds(options.getInt64(PrefId::bt_stop_timeout));
+            auto last = Clock::now();
+            bool stopping = false, timed_out = false;
+            const auto interval =
+                std::chrono::seconds(options.getInt64(PrefId::auto_save_interval));
+            auto next =
+                interval.count() && !st.metadata_ ? last + interval : Clock::time_point::max();
+            const auto ratio = options.getDouble(PrefId::seed_ratio);
+            const double seed_limit = options.isBlank(PrefId::seed_time)
+                                          ? -1.0
+                                          : options.getDouble(PrefId::seed_time) * 60;
+            bt_session_->start(task, options);
+            for (;;)
+            {
+                if (runtime.bytes_ != static_cast<std::uint64_t>(st.completed_))
+                    last = Clock::now();
+                runtime.total_ = st.total_;
+                runtime.bytes_ = st.completed_;
+                runtime.received_ = std::max(runtime.received_.load(),
+                                             baseline + static_cast<std::uint64_t>(st.received_));
+                if (!task->checkpoint_error_.empty())
+                {
+                    A2_LOG_ERROR("[{}] BT checkpoint: {}", item.gid_, task->checkpoint_error_);
+                    item.result_.error_message_ = std::exchange(task->checkpoint_error_, {});
+                }
+                if (task->checkpoint_)
+                {
+                    if (item.pending_ == TaskAction::remove)
+                        task->checkpoint_.reset();
+                    else
+                    {
+                        using Saved = storage::PersistedTaskState;
+                        auto state = task->checkpoint_paused_ ? Saved::paused
+                                     : st.seeding_            ? Saved::seeding
+                                                              : Saved::active;
+                        try
+                        {
+                            co_await saveBt(*task, options, state, pool, db);
+                            item.result_.error_message_.clear();
+                        }
+                        catch (const std::exception& ex)
+                        {
+                            item.result_.error_message_ = ex.what();
+                            A2_LOG_ERROR("[{}] BT checkpoint: {}", item.gid_, ex.what());
+                        }
+                    }
+                    // Removal, a second save or a control request may have arrived during commit.
+                    continue;
+                }
+                if (task->finished_)
+                    break;
+                auto due = next;
+                if (!stopping && !cancelled() && st.seeding_)
+                {
+                    if (consuming)
+                    {
+                        consuming = false;
+                        if (--demand.torrents == 0)
+                            impl_->allocateRates(*bt_session_);
+                    }
+                    if (!task->notified_)
+                    {
+                        task->notified_ = true;
+                        if (!task->local_completion_ ||
+                            options.getBool(PrefId::bt_enable_hook_after_hash_check))
+                        {
+                            impl_->emit("aria2.onBtDownloadComplete", item);
+                            co_await hook(item, PrefId::on_bt_download_complete, pool);
+                        }
+                        continue;
+                    }
+                    const auto elapsed =
+                        std::chrono::duration<double>(task->seedDuration()).count();
+                    if ((task->local_completion_ && (!options.getBool(PrefId::bt_hash_check_seed) ||
+                                                     options.getBool(PrefId::hash_check_only))) ||
+                        (seed_limit >= 0 && elapsed >= seed_limit) ||
+                        (ratio > 0 && st.uploaded_ >= ratio * st.completed_))
+                    {
+                        stopping = true;
+                        bt_session_->stop(*task, true);
+                    }
+                    else
+                    {
+                        if (options.getBool(PrefId::bt_detach_seed_only) && !task->detached_)
+                        {
+                            task->detached_ = true;
+                            ++detached;
+                            wake.cancel();
+                        }
+                        if (seed_limit >= 0 && seed_limit - elapsed < 86400)
+                            due = std::min(
+                                due, Clock::now() +
+                                         std::chrono::ceil<std::chrono::milliseconds>(
+                                             std::chrono::duration<double>(seed_limit - elapsed)));
+                    }
+                }
+                if (!st.seeding_ && timeout.count())
+                    due = std::min(due, last + timeout);
+                if (!stopping && (cancelled() || (!st.seeding_ && timeout.count() &&
+                                                  Clock::now() - last >= timeout)))
+                {
+                    timed_out = !cancelled();
+                    stopping = true;
+                    bt_session_->stop(*task);
+                }
+                if (!stopping && Clock::now() >= next)
+                {
+                    bt_session_->checkpoint(*task);
+                    next = Clock::now() + interval;
+                    continue;
+                }
+                event.expires_at(stopping ? Clock::time_point::max() : due);
+                (void)co_await boost::cobalt::as_tuple(event.async_wait(boost::cobalt::use_op));
+            }
+            auto& result = item.result_;
+            result.exit_code_ = timed_out ? ExitCode::time_out : task->result_;
+            if (timed_out || !task->error_.empty())
+                result.error_message_ = timed_out ? "BitTorrent download stalled" : task->error_;
+            result.output_path_ = runtime.output_path_;
+            result.total_bytes_ = st.total_;
+            result.downloaded_bytes_ = st.completed_;
+            if (result.exit_code_ != ExitCode::finished || cancelled())
+                co_return;
+            if (!st.metadata_)
+                co_return;
+            co_await pool.asyncRun(
+                [&]
+                {
+                    bt::exportMetadata(*task);
+                    if (options.getBool(PrefId::bt_save_metadata))
+                        bt::saveMetadata(options, st.hash_, task->metadata_);
+                });
+            runtime.bytes_ = result.total_bytes_ = result.downloaded_bytes_ =
+                task->metadata_.size();
+            runtime.total_ = result.total_bytes_;
+            if (!cancelled() && !options.getBool(PrefId::bt_metadata_only))
+            {
+                auto child = co_await addTorrent(std::move(task->metadata_), options, {},
+                                                 task->location_, item.gid_);
+                if (!child.empty())
+                    item.followed_by_.push_back(std::move(child));
+            }
+        };
+#endif
         auto run = [&](Item& item, std::size_t thread_index) -> boost::cobalt::promise<void>
         {
+#if defined(ARIA2_NEXT_ENABLE_BT)
+            bool consuming = true;
+            auto& count = item.request_.torrent_ ? demand.torrents : demand.direct;
+            if (++count == 1 && bt_session_)
+                impl_->allocateRates(*bt_session_);
+#endif
             try
             {
                 co_await hook(item, PrefId::on_download_start, pool);
                 const auto attempt_options = item.request_.options_;
-                StreamDownloadTask task(item.request_.uris_, attempt_options, pool, db, limiter,
-                                        stop, &item.runtime_);
-                if (thread_index == 0)
-                    item.result_ = co_await task.asyncRun();
+#if defined(ARIA2_NEXT_ENABLE_BT)
+                if (item.request_.torrent_)
+                    co_await runTorrent(item, attempt_options, consuming);
                 else
-                    item.result_ = co_await boost::cobalt::spawn(
-                        io_pool.executor(thread_index), task.asyncRun(),
-                        boost::asio::bind_allocator(
-                            std::allocator<void>{},
-                            boost::asio::bind_executor(io_pool.executor(0),
-                                                       boost::cobalt::use_op)));
-                if (!item.pending_ && !stop && item.result_.exit_code_ == ExitCode::finished &&
-                    !item.result_.manifest_uri_.empty())
+#endif
                 {
-                    auto doc = std::move(item.result_.manifest_body_);
-                    if (attempt_options.getView(PrefId::follow_metalink) != "mem")
+                    StreamDownloadTask task(item.request_.uris_, attempt_options, pool, db, limiter,
+                                            stop, &item.runtime_);
+                    if (thread_index == 0)
+                        item.result_ = co_await task.asyncRun();
+                    else
+                        item.result_ = co_await boost::cobalt::spawn(
+                            io_pool.executor(thread_index), task.asyncRun(),
+                            boost::asio::bind_allocator(
+                                std::allocator<void>{},
+                                boost::asio::bind_executor(io_pool.executor(0),
+                                                           boost::cobalt::use_op)));
+                    if (!item.pending_ && !stop && item.result_.exit_code_ == ExitCode::finished &&
+                        !item.result_.manifest_uri_.empty())
                     {
-                        auto bytes = co_await util::asyncReadFile(
-                            pool, std::filesystem::u8path(item.result_.output_path_));
-                        if (!bytes)
-                            throw std::runtime_error("Cannot read downloaded Metalink");
-                        doc.assign(bytes->begin() == bytes->end()
-                                       ? ""
-                                       : reinterpret_cast<const char*>(bytes->data()),
-                                   bytes->size());
+                        auto doc = std::move(item.result_.manifest_body_);
+                        if (attempt_options.getView(item.result_.torrent_manifest_
+                                                        ? PrefId::follow_torrent
+                                                        : PrefId::follow_metalink) != "mem")
+                        {
+                            auto bytes = co_await util::asyncReadFile(
+                                pool, std::filesystem::u8path(item.result_.output_path_));
+                            if (!bytes)
+                                throw std::runtime_error("Cannot read downloaded metadata");
+                            doc.assign(bytes->begin() == bytes->end()
+                                           ? ""
+                                           : reinterpret_cast<const char*>(bytes->data()),
+                                       bytes->size());
+                        }
+                        auto child = attempt_options;
+                        child.put(PrefId::gid, "");
+                        child.put(PrefId::checksum, "");
+                        if (item.result_.torrent_manifest_)
+                        {
+                            auto id = co_await addTorrent(std::move(doc), std::move(child), {},
+                                                          item.result_.manifest_uri_, item.gid_);
+                            if (!id.empty())
+                                item.followed_by_.push_back(std::move(id));
+                        }
+                        else
+                        {
+                            child.put(PrefId::metalink_base_uri, item.result_.manifest_uri_);
+                            item.followed_by_ =
+                                co_await addMetalink(std::move(doc), std::move(child), item.gid_);
+                        }
                     }
-                    auto child = attempt_options;
-                    child.put(PrefId::gid, "");
-                    child.put(PrefId::checksum, "");
-                    child.put(PrefId::metalink_base_uri, item.result_.manifest_uri_);
-                    item.followed_by_ =
-                        co_await addMetalink(std::move(doc), std::move(child), item.gid_);
                 }
+            }
+            catch (const bt::Error& ex)
+            {
+                item.result_.exit_code_ = ex.code_;
+                item.result_.error_message_ = ex.what();
             }
             catch (const std::exception& ex)
             {
@@ -498,11 +1050,28 @@ namespace aria2_next::core
                 item.result_.error_message_ = ex.what();
             }
             item.finishing_ = true;
+#if defined(ARIA2_NEXT_ENABLE_BT)
+            if (consuming && --count == 0 && bt_session_)
+                impl_->allocateRates(*bt_session_);
+#endif
+            if (auto& task = item.request_.torrent_; task)
+            {
+                if (std::exchange(task->detached_, false))
+                    --detached;
+                task->seeded_ = task->seedDuration();
+                task->status_.seeding_ = false;
+                task->status_.peers_.clear();
+                task->status_.connections_ = task->status_.upload_speed_ = 0;
+            }
             if (item.pending_ == TaskAction::pause)
             {
                 co_await boost::asio::this_coro::reset_cancellation_state();
                 co_await hook(item, PrefId::on_download_pause, pool);
-                if (!item.runtime_.output_path_.empty())
+            }
+            // A remove may have superseded the pause while the hook ran.
+            if (item.pending_ == TaskAction::pause)
+            {
+                if (!item.request_.torrent_ && !item.runtime_.output_path_.empty())
                     item.request_.options_.put(PrefId::out, item.runtime_.output_path_);
                 item.pending_.reset();
                 item.state_ = State::paused;
@@ -513,13 +1082,21 @@ namespace aria2_next::core
                     item.state_ = State::waiting;
                     waiting.push_back(&item);
                 }
-                io_pool.release(thread_index);
+                if (!item.request_.torrent_)
+                    io_pool.release(thread_index);
                 --active;
                 wake.cancel();
                 co_return;
             }
             if (item.pending_ == TaskAction::remove)
                 item.result_.exit_code_ = ExitCode::removed;
+            if (auto& task = item.request_.torrent_;
+                task && task->db_id_ &&
+                (item.result_.exit_code_ == ExitCode::removed ||
+                 (item.result_.exit_code_ == ExitCode::finished &&
+                  !item.request_.options_.getBool(PrefId::force_save))))
+                deleted.push_back(task->db_id_);
+            releaseTorrent(item);
             auto code = item.result_.exit_code_;
             if (code == ExitCode::in_progress)
                 interrupted = true;
@@ -553,7 +1130,8 @@ namespace aria2_next::core
                     history.pop_front();
                 }
             }
-            io_pool.release(thread_index);
+            if (!item.request_.torrent_)
+                io_pool.release(thread_index);
             --active;
             wake.cancel();
         };
@@ -587,6 +1165,22 @@ namespace aria2_next::core
             }
         };
         std::exception_ptr failure;
+        auto cleanup = [&]() -> boost::cobalt::promise<void>
+        {
+            while (!deleted.empty())
+            {
+                auto id = deleted.back();
+                deleted.pop_back();
+                try
+                {
+                    co_await db.asyncDeleteTask(id);
+                }
+                catch (const std::exception& ex)
+                {
+                    A2_LOG_ERROR("Cannot remove BT checkpoint: {}", ex.what());
+                }
+            }
+        };
         std::uint64_t previous_bytes = 0;
         try
         {
@@ -596,8 +1190,10 @@ namespace aria2_next::core
                 limit = static_cast<std::size_t>(opts.getInt64(PrefId::max_concurrent_downloads));
                 if (!opts.getBool(PrefId::optimize_concurrent_downloads))
                     target = limit;
+                if (!deleted.empty())
+                    co_await cleanup();
                 prune();
-                while (!stop && active < target)
+                while (!stop && active - detached < target)
                 {
                     if (waiting.empty())
                     {
@@ -608,7 +1204,7 @@ namespace aria2_next::core
                     }
                     auto* item = waiting.front();
                     waiting.pop_front();
-                    auto thread_index = io_pool.acquire();
+                    auto thread_index = item->request_.torrent_ ? 0 : io_pool.acquire();
                     item->state_ = State::active;
                     item->executor_ = io_pool.executor(thread_index);
                     item->runtime_.stopping_ = std::make_shared<bool>(false);
@@ -632,13 +1228,17 @@ namespace aria2_next::core
                     cancelled = true;
                     for (auto& item : items)
                         if (item.state_ == State::active && item.job_)
-                            item.job_->cancel();
+                            interrupt(item);
                 }
                 wake.expires_after(std::chrono::milliseconds(200));
                 (void)co_await boost::cobalt::as_tuple(wake.async_wait(boost::cobalt::use_op));
                 auto now = Clock::now();
                 if (now - last_display >= std::chrono::seconds(1))
                 {
+#if defined(ARIA2_NEXT_ENABLE_BT)
+                    if (bt_session_)
+                        bt_session_->update();
+#endif
                     std::uint64_t bytes = retired_bytes;
                     for (auto& item : items)
                     {
@@ -648,7 +1248,16 @@ namespace aria2_next::core
                         item.rate_ = static_cast<double>(received - item.previous_wire_) /
                                      std::chrono::duration<double>(now - last_display).count();
                         item.previous_wire_ = received;
+#if defined(ARIA2_NEXT_ENABLE_BT)
+                        if (bt_session_ && item.state_ == State::active)
+                            (item.request_.torrent_ ? demand.bt_rate : demand.direct_rate) +=
+                                item.rate_;
+#endif
                     }
+#if defined(ARIA2_NEXT_ENABLE_BT)
+                    if (bt_session_)
+                        impl_->allocateRates(*bt_session_, true);
+#endif
                     auto speed = static_cast<double>(bytes - previous_bytes) /
                                  std::chrono::duration<double>(now - last_display).count();
                     previous_bytes = bytes;
@@ -687,15 +1296,31 @@ namespace aria2_next::core
             stop = true;
             for (auto& item : items)
                 if (item.state_ == State::active && item.job_)
-                    item.job_->cancel();
+                    interrupt(item);
         }
         prune();
         for (auto& item : items)
             if (item.job_)
                 co_await std::move(*item.job_);
+        try
+        {
+            co_await cleanup();
+            if (!failure)
+                co_await saveSession(items, pool, session);
+        }
+        catch (...)
+        {
+            failure = std::current_exception();
+        }
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        if (bt_session_ || startup)
+        {
+            auto session_to_close = bt_session_ ? std::move(bt_session_) : std::move(startup);
+            co_await pool.asyncRun([&] { session_to_close.reset(); });
+        }
+#endif
         if (failure)
             std::rethrow_exception(failure);
-        co_await saveSession(items, pool, session);
         if (!opts.isBlank(PrefId::server_stat_of))
         {
             auto text = stats.serialize();
@@ -723,8 +1348,9 @@ namespace aria2_next::core
                                     : code == ExitCode::in_progress ? "INPR"
                                                                     : "ERR";
                 out << item.gid_ << "  " << status << "  " << static_cast<int>(code) << "  "
-                    << (item.runtime_.output_path_.empty() ? item.request_.uris_.front()
-                                                           : item.runtime_.output_path_)
+                    << (item.runtime_.output_path_.empty() && !item.request_.uris_.empty()
+                            ? item.request_.uris_.front()
+                            : item.runtime_.output_path_)
                     << '\n';
                 if (full)
                 {

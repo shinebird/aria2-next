@@ -1,10 +1,26 @@
 #pragma once
-#include "core/StreamDownloadTask.hpp"
-#include "option/InputFileReader.hpp"
 
+#include "core/BlockingPool.hpp"
+#include "core/ExitCode.hpp"
+#include "core/RateLimiter.hpp"
+#include "option/InputFileReader.hpp"
+#include "storage/ResumeDatabase.hpp"
+
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
+#include <boost/cobalt/promise.hpp>
+
+namespace aria2_next::bt
+{
+    class Session;
+}
 namespace aria2_next::core
 {
     enum class DownloadState
@@ -30,6 +46,9 @@ namespace aria2_next::core
             std::string output_path_;
             ExitCode exit_code_;
             std::vector<std::string> followed_by_;
+            std::string following_;
+            std::shared_ptr<const bt::Task> torrent_;
+            std::string error_;
     };
     class DownloadEngine
     {
@@ -39,6 +58,10 @@ namespace aria2_next::core
                            std::atomic<bool>& stop);
             ~DownloadEngine();
             auto enqueue(option::DownloadRequest request) -> std::string;
+            auto addTorrent(std::string bytes, option::OptionStore options,
+                            std::vector<std::string> web_seeds = {}, std::string origin = {},
+                            std::string parent = {}) -> boost::cobalt::promise<std::string>;
+            void queryTorrent(std::string_view gid, bool peers) const;
             auto addMetalink(std::string document, option::OptionStore opts,
                              std::string parent = {})
                 -> boost::cobalt::promise<std::vector<std::string>>;
@@ -61,6 +84,7 @@ namespace aria2_next::core
         private:
             struct Impl;
             std::unique_ptr<Impl> impl_;
+            std::shared_ptr<bt::Session> bt_session_;
             std::shared_ptr<const option::OptionStore> rpc_defaults_;
     };
 } // namespace aria2_next::core

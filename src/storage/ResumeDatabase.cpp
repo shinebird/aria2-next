@@ -148,6 +148,11 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                 auto operator=(const StmtGuard&) -> StmtGuard& = delete;
 
                 [[nodiscard]] auto raw() const noexcept -> sqlite3_stmt* { return stmt_; }
+                void execute() const
+                {
+                    if (sqlite3_step(stmt_) != SQLITE_DONE)
+                        throw std::runtime_error(sqlite3_errmsg(sqlite3_db_handle(stmt_)));
+                }
 
             private:
                 sqlite3_stmt* stmt_ = nullptr;
@@ -506,7 +511,9 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                         "piece_hash_alg=excluded.piece_hash_alg, "
                         "piece_bitfield=excluded.piece_bitfield, "
                         "whole_hash_alg=excluded.whole_hash_alg, whole_hash=excluded.whole_hash, "
-                        "updated_at=excluded.updated_at;");
+                        "updated_at=excluded.updated_at "
+                        "WHERE (tasks.protocol='bt')=(excluded.protocol='bt') "
+                        "AND (tasks.protocol<>'bt' OR tasks.primary_path=excluded.primary_path);");
                     bindText(stmt.raw(), 1, rec.gid_);
                     bindText(stmt.raw(), 2, rec.protocol_);
                     sqlite3_bind_int(stmt.raw(), 3, static_cast<int>(rec.state_));
@@ -528,10 +535,9 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                     bindBlob(stmt.raw(), 14, rec.whole_hash_);
                     sqlite3_bind_int64(stmt.raw(), 15, static_cast<sqlite3_int64>(now));
                     sqlite3_bind_int64(stmt.raw(), 16, static_cast<sqlite3_int64>(now));
-                    if (sqlite3_step(stmt.raw()) != SQLITE_DONE)
-                    {
-                        throw std::runtime_error(sqlite3_errmsg(state->db_));
-                    }
+                    stmt.execute();
+                    if (!sqlite3_changes(state->db_))
+                        throw std::runtime_error("GID belongs to a different download");
                 }
 
                 {
@@ -553,13 +559,13 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                         "packed_intervals=excluded.packed_intervals;");
                     sqlite3_bind_int64(stmt.raw(), 1, assigned_id);
                     bindBlob(stmt.raw(), 2, packed);
-                    sqlite3_step(stmt.raw());
+                    stmt.execute();
                 }
 
                 {
                     const StmtGuard del(state->db_, "DELETE FROM task_files WHERE task_id = ?;");
                     sqlite3_bind_int64(del.raw(), 1, assigned_id);
-                    sqlite3_step(del.raw());
+                    del.execute();
 
                     const StmtGuard ins(
                         state->db_,
@@ -583,14 +589,14 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                                            static_cast<sqlite3_int64>(file.mtime_ns_));
                         bindText(ins.raw(), 10, file.hash_alg_);
                         bindBlob(ins.raw(), 11, file.hash_digest_);
-                        sqlite3_step(ins.raw());
+                        ins.execute();
                     }
                 }
 
                 {
                     const StmtGuard del(state->db_, "DELETE FROM task_sources WHERE task_id = ?;");
                     sqlite3_bind_int64(del.raw(), 1, assigned_id);
-                    sqlite3_step(del.raw());
+                    del.execute();
 
                     const StmtGuard ins(
                         state->db_,
@@ -606,14 +612,14 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                         bindText(ins.raw(), 3, src.uri_);
                         bindText(ins.raw(), 4, src.etag_);
                         bindText(ins.raw(), 5, src.last_modified_);
-                        sqlite3_step(ins.raw());
+                        ins.execute();
                     }
                 }
 
                 {
                     const StmtGuard del(state->db_, "DELETE FROM task_options WHERE task_id = ?;");
                     sqlite3_bind_int64(del.raw(), 1, assigned_id);
-                    sqlite3_step(del.raw());
+                    del.execute();
 
                     const StmtGuard ins(
                         state->db_,
@@ -625,7 +631,7 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                         sqlite3_bind_int64(ins.raw(), 1, assigned_id);
                         bindText(ins.raw(), 2, key);
                         bindText(ins.raw(), 3, val);
-                        sqlite3_step(ins.raw());
+                        ins.execute();
                     }
                 }
 
@@ -633,7 +639,7 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                     const StmtGuard del(state->db_,
                                         "DELETE FROM task_proto_ext WHERE task_id = ?;");
                     sqlite3_bind_int64(del.raw(), 1, assigned_id);
-                    sqlite3_step(del.raw());
+                    del.execute();
 
                     const StmtGuard ins(
                         state->db_,
@@ -649,7 +655,7 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                                            static_cast<sqlite3_int64>(ext.ext_version_));
                         bindBlob(ins.raw(), 4, ext.payload_blob_);
                         bindText(ins.raw(), 5, ext.payload_json_);
-                        sqlite3_step(ins.raw());
+                        ins.execute();
                     }
                 }
 
@@ -684,7 +690,7 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                     sqlite3_bind_int64(stmt.raw(), 2, static_cast<sqlite3_int64>(uploaded_bytes));
                     sqlite3_bind_int64(stmt.raw(), 3, static_cast<sqlite3_int64>(now));
                     sqlite3_bind_int64(stmt.raw(), 4, task_id);
-                    sqlite3_step(stmt.raw());
+                    stmt.execute();
                 }
                 {
                     const auto packed = ranges.serializePackedLe();
@@ -695,12 +701,26 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                         "packed_intervals=excluded.packed_intervals;");
                     sqlite3_bind_int64(stmt.raw(), 1, task_id);
                     bindBlob(stmt.raw(), 2, packed);
-                    sqlite3_step(stmt.raw());
+                    stmt.execute();
                 }
                 tx.commit();
             });
     }
 
+    auto ResumeDatabase::asyncMarkActive(std::int64_t task_id) -> boost::cobalt::promise<void>
+    {
+        auto state = impl_;
+        co_await state->pool_->asyncRunSerial(
+            *state->queue_, [state, task_id]
+            {
+                if (!state->db_)
+                    throw std::runtime_error("ResumeDatabase is not open");
+                const StmtGuard stmt(state->db_, "UPDATE tasks SET state=? WHERE task_id=?;");
+                sqlite3_bind_int(stmt.raw(), 1, static_cast<int>(PersistedTaskState::active));
+                sqlite3_bind_int64(stmt.raw(), 2, task_id);
+                stmt.execute();
+            });
+    }
     auto ResumeDatabase::asyncDeleteTask(std::int64_t task_id) -> boost::cobalt::promise<void>
     {
         auto state = impl_;
@@ -713,7 +733,7 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                 }
                 const StmtGuard stmt(state->db_, "DELETE FROM tasks WHERE task_id = ?;");
                 sqlite3_bind_int64(stmt.raw(), 1, task_id);
-                sqlite3_step(stmt.raw());
+                stmt.execute();
             });
     }
 } // namespace aria2_next::storage

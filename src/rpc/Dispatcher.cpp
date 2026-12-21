@@ -1,9 +1,10 @@
+#include "core/StreamDownloadTask.hpp"
 #include "option/OptionValidator.hpp"
+#include "protocol/bt/BtSession.hpp"
 #include "rpc/Rpc.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
-#include <array>
 #include <filesystem>
 #include <stdexcept>
 
@@ -25,6 +26,10 @@ namespace aria2_next::rpc
                                               "aria2.getSessionInfo",
                                               "aria2.addUri",
                                               "aria2.addMetalink",
+#if defined(ARIA2_NEXT_ENABLE_BT)
+                                              "aria2.addTorrent",
+                                              "aria2.getPeers",
+#endif
                                               "aria2.tellStatus",
                                               "aria2.tellActive",
                                               "aria2.tellWaiting",
@@ -93,6 +98,50 @@ namespace aria2_next::rpc
                     throw std::invalid_argument(*err);
             }
         }
+        bool requested(const json::array* keys, std::string_view field)
+        {
+            return !keys || keys->empty() ||
+                   std::ranges::any_of(*keys, [&](auto& key) { return key.as_string() == field; });
+        }
+        auto fileList(const bt::Task& task, const option::OptionStore& opts) -> json::array
+        {
+            json::array files;
+            for (auto& f : task.status_.files_)
+            {
+                auto path = (std::filesystem::u8path(opts.getView(PrefId::dir)) /
+                             std::filesystem::u8path(f.path_))
+                                .generic_u8string();
+                files.emplace_back(json::object{
+                    {"index", std::to_string(files.size() + 1)},
+                    {"path", std::string(path.begin(), path.end())},
+                    {"length", std::to_string(f.length_)},
+                    {"completedLength", std::to_string(f.completed_)},
+                    {"selected", f.selected_ ? "true" : "false"},
+                    {"uris", json::array{}}
+                });
+            }
+            return files;
+        }
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        auto decodeTorrent(std::string encoded) -> std::string
+        {
+            std::erase_if(encoded,
+                          [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; });
+            const auto padding =
+                static_cast<std::size_t>(encoded.ends_with("=") + encoded.ends_with("=="));
+            if (encoded.empty() || encoded.size() % 4 || encoded.size() > 13333336 ||
+                encoded.find('=') < encoded.size() - padding)
+                throw std::invalid_argument("Invalid torrent base64");
+            std::string data(encoded.size() / 4 * 3, '\0');
+            auto n = EVP_DecodeBlock(reinterpret_cast<unsigned char*>(data.data()),
+                                     reinterpret_cast<const unsigned char*>(encoded.data()),
+                                     static_cast<int>(encoded.size()));
+            if (n < 0 || static_cast<std::size_t>(n) <= padding)
+                throw std::invalid_argument("Invalid torrent base64");
+            data.resize(static_cast<std::size_t>(n) - padding);
+            return data;
+        }
+#endif
         json::object status(const core::DownloadSnapshot& s, const core::DownloadEngine& e,
                             const json::array* keys)
         {
@@ -122,24 +171,65 @@ namespace aria2_next::rpc
                     ids.emplace_back(id);
                 o["followedBy"] = std::move(ids);
             }
-            auto path = s.output_path_;
-            auto& opts = e.options(s.gid_);
-            if (path.empty() && !opts.isBlank(PrefId::metalink_integrity))
+            if (!s.error_.empty())
+                o["errorMessage"] = s.error_;
+            if (!s.following_.empty())
+                o["following"] = s.following_;
+            if (s.torrent_)
             {
-                auto joined = std::filesystem::u8path(opts.getView(PrefId::dir)) /
-                              std::filesystem::u8path(opts.getView(PrefId::out));
-                auto utf8 = joined.generic_u8string();
-                path.assign(utf8.begin(), utf8.end());
+                auto& st = s.torrent_->status_;
+                o["infoHash"] = st.hash_;
+                o["uploadLength"] = std::to_string(st.uploaded_);
+                o["uploadSpeed"] = std::to_string(st.upload_speed_);
+                o["connections"] = std::to_string(st.connections_);
+                o["numSeeders"] = std::to_string(st.seeds_);
+                o["pieceLength"] = std::to_string(st.piece_length_);
+                o["numPieces"] = std::to_string(st.pieces_);
+                o["seeder"] = st.seeding_ ? "true" : "false";
+                if (requested(keys, "bittorrent"))
+                {
+                    json::array trackers;
+                    for (const auto& url : st.trackers_)
+                        trackers.emplace_back(json::array{url});
+                    json::object bt{
+                        {"announceList", std::move(trackers)}
+                    };
+                    if (!st.metadata_)
+                    {
+                        bt["mode"] = st.multi_ ? "multi" : "single";
+                        bt["info"] = json::object{
+                            {"name", st.name_}
+                        };
+                    }
+                    o["bittorrent"] = std::move(bt);
+                }
+                if (requested(keys, "files"))
+                {
+                    e.queryTorrent(s.gid_, false);
+                    o["files"] = fileList(*s.torrent_, e.options(s.gid_));
+                }
             }
-            json::object file{
-                {          "index",                     "1"},
-                {           "path",                    path},
-                {         "length",                    size},
-                {"completedLength",                    done},
-                {       "selected",                  "true"},
-                {           "uris", uris(e.sources(s.gid_))}
-            };
-            o["files"] = json::array{std::move(file)};
+            else if (requested(keys, "files"))
+            {
+                auto path = s.output_path_;
+                auto& opts = e.options(s.gid_);
+                if (path.empty() && !opts.isBlank(PrefId::metalink_integrity))
+                {
+                    auto joined = std::filesystem::u8path(opts.getView(PrefId::dir)) /
+                                  std::filesystem::u8path(opts.getView(PrefId::out));
+                    auto utf8 = joined.generic_u8string();
+                    path.assign(utf8.begin(), utf8.end());
+                }
+                json::object file{
+                    {          "index",                     "1"},
+                    {           "path",                    path},
+                    {         "length",                    size},
+                    {"completedLength",                    done},
+                    {       "selected",                  "true"},
+                    {           "uris", uris(e.sources(s.gid_))}
+                };
+                o["files"] = json::array{std::move(file)};
+            }
             if (!keys || keys->empty())
                 return o;
             json::object selected;
@@ -168,6 +258,9 @@ namespace aria2_next::rpc
             for (auto s : {"aria2.onDownloadStart", "aria2.onDownloadPause", "aria2.onDownloadStop",
                            "aria2.onDownloadComplete", "aria2.onDownloadError"})
                 out.emplace_back(s);
+#if defined(ARIA2_NEXT_ENABLE_BT)
+            out.emplace_back("aria2.onBtDownloadComplete");
+#endif
             co_return out;
         }
         if (method == "system.multicall")
@@ -208,11 +301,17 @@ namespace aria2_next::rpc
             throw std::invalid_argument("Unknown method");
         auto m = method.substr(6);
         if (m == "getVersion")
+        {
+            json::array features{"HTTPS", "Metalink", "SFTP", "XML-RPC"};
+#if defined(ARIA2_NEXT_ENABLE_BT)
+            features.emplace_back("BitTorrent");
+#endif
             co_return json::object{
-                {        "version",                                             "0.1.0"},
-                {        "product",                                        "aria2-next"},
-                {"enabledFeatures", json::array{"HTTPS", "Metalink", "SFTP", "XML-RPC"}}
+                {        "version",             "0.1.0"},
+                {        "product",        "aria2-next"},
+                {"enabledFeatures", std::move(features)}
             };
+        }
         if (m == "getSessionInfo")
             co_return json::object{
                 {"sessionId", session_}
@@ -221,6 +320,32 @@ namespace aria2_next::rpc
             co_return options(engine_.options());
         if (m == "getOption")
             co_return options(engine_.options(stringAt(p, 0)));
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        if (m == "addTorrent")
+        {
+            auto data = decodeTorrent(stringAt(p, 0));
+            std::vector<std::string> seeds;
+            if (p.size() > 1)
+                for (auto& v : p[1].as_array())
+                {
+                    auto url = boost::urls::parse_uri(v.as_string());
+                    if (!url || url->host().empty() ||
+                        (url->scheme() != "http" && url->scheme() != "https"))
+                        throw std::invalid_argument("Invalid web seed");
+                    seeds.emplace_back(v.as_string());
+                }
+            option::OptionStore opts(engine_.rpcDefaults());
+            if (p.size() > 2)
+                apply(opts, p[2].as_object(), option::perm::initial);
+            if (p.size() > 3 && p[3].as_int64() < 0)
+                throw std::invalid_argument("Negative position");
+            auto gid =
+                co_await engine_.addTorrent(std::move(data), std::move(opts), std::move(seeds));
+            if (p.size() > 3 && !engine_.options(gid).getBool(PrefId::pause))
+                engine_.move(gid, p[3].as_int64(), "POS_SET");
+            co_return json::value(gid);
+        }
+#endif
         if (m == "addUri" || m == "addMetalink")
         {
             option::OptionStore opts(engine_.rpcDefaults());
@@ -256,6 +381,20 @@ namespace aria2_next::rpc
                 }
                 co_return result;
             }
+#if defined(ARIA2_NEXT_ENABLE_BT)
+            auto& group = p.at(0).as_array();
+            if (group.size() == 1 &&
+                std::string_view(group.front().as_string()).starts_with("magnet:"))
+            {
+                if (p.size() > 2 && p[2].as_int64() < 0)
+                    throw std::invalid_argument("Negative position");
+                auto gid = co_await engine_.addTorrent({}, std::move(opts), {},
+                                                       std::string(group.front().as_string()));
+                if (p.size() > 2 && !engine_.options(gid).getBool(PrefId::pause))
+                    engine_.move(gid, p[2].as_int64(), "POS_SET");
+                co_return json::value(gid);
+            }
+#endif
             std::vector<std::string> urls;
             for (auto& u : p.at(0).as_array())
             {
@@ -344,13 +483,15 @@ namespace aria2_next::rpc
         if (m == "getGlobalStat")
         {
             std::size_t a = 0, w = 0, t = 0;
-            uint64_t speed = 0;
+            uint64_t speed = 0, up = 0;
             for (auto& s : list)
             {
                 if (s.state_ == DownloadState::active)
                 {
                     ++a;
                     speed += static_cast<uint64_t>(s.bytes_per_second_);
+                    if (s.torrent_)
+                        up += s.torrent_->status_.upload_speed_;
                 }
                 else if (s.state_ == DownloadState::finished)
                     ++t;
@@ -363,9 +504,35 @@ namespace aria2_next::rpc
                 {     "numStopped",                       std::to_string(t)},
                 {"numStoppedTotal", std::to_string(engine_.finishedCount())},
                 {  "downloadSpeed",                   std::to_string(speed)},
-                {    "uploadSpeed",                                     "0"}
+                {    "uploadSpeed",                      std::to_string(up)}
             };
         }
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        if (m == "getPeers")
+        {
+            auto gid = util::toLowerAscii(stringAt(p, 0));
+            engine_.queryTorrent(gid, true);
+            for (auto& s : list)
+                if (s.gid_.starts_with(gid) && s.torrent_)
+                {
+                    for (const auto& peer : s.torrent_->status_.peers_)
+                    {
+                        out.emplace_back(json::object{
+                            {       "peerId",                              peer.id_},
+                            {           "ip",                         peer.address_},
+                            {         "port",            std::to_string(peer.port_)},
+                            {"downloadSpeed",            std::to_string(peer.down_)},
+                            {  "uploadSpeed",              std::to_string(peer.up_)},
+                            {       "seeder",       peer.seeder_ ? "true" : "false"},
+                            {    "amChoking",   peer.am_choking_ ? "true" : "false"},
+                            {  "peerChoking", peer.peer_choking_ ? "true" : "false"}
+                        });
+                    }
+                    co_return out;
+                }
+            throw std::invalid_argument("Not a torrent task");
+        }
+#endif
         if (m == "tellStatus" || m == "getFiles")
         {
             auto gid = util::toLowerAscii(stringAt(p, 0));

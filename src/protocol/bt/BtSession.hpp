@@ -1,0 +1,106 @@
+#pragma once
+
+#include "core/ExitCode.hpp"
+#include "option/OptionStore.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace aria2_next::bt
+{
+    struct Error : std::runtime_error
+    {
+            core::ExitCode code_;
+            Error(core::ExitCode code, const std::string& message)
+                : std::runtime_error(message), code_(code)
+            {
+            }
+    };
+    struct File
+    {
+            int slot_;
+            std::string path_;
+            std::int64_t length_;
+            std::int64_t completed_{};
+            bool selected_{};
+    };
+    struct Peer
+    {
+            std::string address_, id_;
+            int port_, down_, up_;
+            bool seeder_, am_choking_, peer_choking_, incoming_;
+    };
+    struct Status
+    {
+            std::string hash_, hash_v2_, name_;
+            int piece_length_{}, pieces_{}, connections_{}, seeds_{}, upload_speed_{};
+            std::int64_t uploaded_{}, completed_{}, total_{}, received_{};
+            std::vector<File> files_;
+            std::vector<Peer> peers_;
+            std::vector<std::string> trackers_;
+            bool metadata_{}, multi_{}, private_{}, restored_{}, seeding_{};
+    };
+    struct Source;
+    struct Resume;
+    struct Task
+    {
+            std::shared_ptr<Source> source_;
+            Status status_;
+            std::shared_ptr<Resume> checkpoint_;
+            std::string torrent_, checkpoint_error_;
+            std::vector<std::string> web_seeds_;
+            std::int64_t db_id_{};
+            std::chrono::milliseconds seeded_{};
+            std::chrono::steady_clock::time_point seed_start_{};
+            bool notified_{}, detached_{}, checkpoint_paused_{}, local_completion_{};
+            auto seedDuration() const -> std::chrono::milliseconds
+            {
+                return status_.seeding_
+                           ? seeded_ + std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           std::chrono::steady_clock::now() - seed_start_)
+                           : seeded_;
+            }
+            std::string location_, metadata_, error_;
+            core::ExitCode result_{};
+            bool finished_{}, planned_{}, draining_{}, cached_metadata_{};
+            std::function<void()> wake_;
+            std::function<void()> release_;
+            ~Task()
+            {
+                if (release_)
+                    release_();
+            }
+    };
+
+    // Worker operations. Native libtorrent types never cross this boundary.
+    auto load(const option::OptionStore& opts, std::string location, const std::string& bytes,
+              const std::vector<std::string>& web_seeds = {}) -> std::shared_ptr<Task>;
+    auto encodeResume(const Resume&) -> std::vector<std::byte>;
+    auto restoreResume(Task&, const std::vector<std::byte>&) -> bool;
+    void exportMetadata(Task& task);
+    auto saveMetadata(const option::OptionStore& opts, const std::string& name,
+                      const std::string& bytes) -> std::string;
+    class Session
+    {
+            struct Impl;
+            std::unique_ptr<Impl> impl_;
+
+        public:
+            explicit Session(const option::OptionStore& opts);
+            ~Session();
+            void notify(std::function<void()> wake);
+            void start(const std::shared_ptr<Task>& task, const option::OptionStore& opts);
+            void stop(Task& task, bool finished = false);
+            void checkpoint(Task& task);
+            void setLimits(std::int64_t down, std::int64_t up);
+            void poll();
+            void update();
+            void query(const Task& task, bool peers);
+    };
+} // namespace aria2_next::bt

@@ -11,9 +11,9 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -25,11 +25,10 @@ namespace aria2_next::core
     class OutputReservations
     {
         public:
-            bool acquire(const std::filesystem::path& path)
-            {
-                std::lock_guard lock(mutex_);
-                return paths_.insert(path).second;
-            }
+            bool acquire(const std::filesystem::path& path) { return reserve({path}, {}, {}); }
+            auto reserve(const std::vector<std::filesystem::path>& paths,
+                         const std::vector<std::string>& hashes, const std::string& gid) -> bool;
+            void releaseGroup(const std::string& gid);
             void release(const std::filesystem::path& path)
             {
                 std::lock_guard lock(mutex_);
@@ -38,7 +37,8 @@ namespace aria2_next::core
 
         private:
             std::mutex mutex_;
-            std::set<std::filesystem::path> paths_;
+            std::map<std::filesystem::path, std::string> paths_;
+            std::map<std::string, std::string> hashes_;
     };
     struct DownloadRuntime
     {
@@ -60,6 +60,7 @@ namespace aria2_next::core
     {
             std::string manifest_uri_;
             std::string manifest_body_;
+            bool torrent_manifest_ = false;
             ExitCode exit_code_ = ExitCode::finished;
             std::string output_path_;
             std::uint64_t total_bytes_ = 0U;

@@ -16,6 +16,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(CTest)
 include(GNUInstallDirs)
 
+option(ARIA2_NEXT_ENABLE_BT "Enable BitTorrent metadata, transfers and seeding" ON)
+
 find_package(
     Boost 1.93 CONFIG REQUIRED
     COMPONENTS cobalt cobalt_io cobalt_io_ssl url json
@@ -55,6 +57,7 @@ add_library(
     src/rpc/Server.cpp
     src/rpc/Xml.cpp
     src/core/DownloadEngine.cpp
+    src/core/OutputReservations.cpp
     src/option/InputFileReader.cpp
     src/pal/HookProcess.cpp
     src/util/AsyncFile.cpp
@@ -109,6 +112,25 @@ target_compile_definitions(
         BOOST_ASIO_NO_DEPRECATED
         BOOST_SYSTEM_USE_UTF8
 )
+
+if(ARIA2_NEXT_ENABLE_BT)
+    if(POLICY CMP0167)
+        cmake_policy(SET CMP0167 NEW)
+    endif()
+    find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)
+    # Keep libtorrent's Asio and OpenSSL definitions out of the download engine.
+    add_library(aria2next_bt STATIC src/protocol/bt/TorrentMetadata.cpp src/protocol/bt/BtSession.cpp)
+    target_include_directories(aria2next_bt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(aria2next_bt PRIVATE LibtorrentRasterbar::torrent-rasterbar)
+    # Static WebTorrent builds embed Boost.JSON. Resolve them before Boost::json.
+    target_link_libraries(aria2next_core PRIVATE aria2next_bt)
+    target_sources(aria2next_core PRIVATE
+        src/core/BtCheckpoint.cpp
+    )
+    set_property(SOURCE src/app/Main.cpp src/option/OptionParser.cpp src/core/DownloadEngine.cpp
+                 src/core/StreamDownloadTask.cpp src/rpc/Dispatcher.cpp APPEND
+                 PROPERTY COMPILE_DEFINITIONS ARIA2_NEXT_ENABLE_BT=1)
+endif()
 
 target_link_libraries(
     aria2next_core
@@ -184,10 +206,14 @@ if(BUILD_TESTING)
 
     function(aria2_next_add_test target_name source_file)
         add_executable(${target_name} ${source_file})
+        set(test_libraries aria2next_core)
+        if(ARGC GREATER 2)
+            set(test_libraries ${ARGN})
+        endif()
         target_link_libraries(
             ${target_name}
             PRIVATE
-                aria2next_core
+                ${test_libraries}
                 Boost::unit_test_framework
         )
         add_test(NAME ${target_name} COMMAND ${target_name})
@@ -215,8 +241,30 @@ if(BUILD_TESTING)
         endif()
     endfunction()
 
+    if(ARIA2_NEXT_ENABLE_BT)
+        # Exercise the allocator boundary with the same build flags as the BT target.
+        aria2_next_add_test(aria2_next_bt_disk_buffer_tests tests/BtDiskBufferTest.cpp
+                            LibtorrentRasterbar::torrent-rasterbar)
+    endif()
+
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME aria2_next_torrent_tests COMMAND Python3::Interpreter
+                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/TorrentTest.py" $<TARGET_FILE:aria2-next>
+                 $<BOOL:${ARIA2_NEXT_ENABLE_BT}>)
+        if(ARIA2_NEXT_ENABLE_BT)
+            find_program(ARIA2_NEXT_REFERENCE_ARIA2 NAMES aria2c)
+            if(ARIA2_NEXT_REFERENCE_ARIA2)
+                add_test(NAME aria2_next_bt_transfer_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BitTorrentTransferTest.py"
+                         $<TARGET_FILE:aria2-next> "${ARIA2_NEXT_REFERENCE_ARIA2}" both)
+                set_tests_properties(aria2_next_bt_transfer_tests PROPERTIES TIMEOUT 180)
+                add_test(NAME aria2_next_bt_resume_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtResumeTest.py"
+                         $<TARGET_FILE:aria2-next> "${ARIA2_NEXT_REFERENCE_ARIA2}")
+                set_tests_properties(aria2_next_bt_resume_tests PROPERTIES TIMEOUT 180)
+            endif()
+        endif()
         add_test(NAME aria2_next_metalink_tests COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/MetalinkTest.py" $<TARGET_FILE:aria2-next>)
         add_test(NAME aria2_next_rpc_tests COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/RpcTest.py" $<TARGET_FILE:aria2-next>)
         add_executable(aria2_next_hook_recorder tests/HookRecorder.cpp)

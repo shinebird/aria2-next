@@ -9,12 +9,17 @@
 #include <string>
 #include <vector>
 
+namespace aria2_next::bt
+{
+    struct Task;
+}
 namespace aria2_next::option
 {
     struct DownloadRequest
     {
             std::vector<std::string> uris_;
             OptionStore options_;
+            std::shared_ptr<bt::Task> torrent_;
     };
     class InputFileReader
     {

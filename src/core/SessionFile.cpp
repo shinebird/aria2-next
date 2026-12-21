@@ -31,7 +31,11 @@ namespace aria2_next::core
         std::string text;
         for (const auto& item : items)
         {
+            const auto& torrent = item.request_.torrent_;
+            bool stored = torrent && torrent->db_id_ &&
+                          item.request_.options_.getView(PrefId::resume_db) != ":memory:";
             if (!item.followed_by_.empty() || item.hidden_ ||
+                (!stored && item.request_.uris_.empty()) ||
                 item.result_.exit_code_ == ExitCode::removed)
                 continue;
             const auto& options = item.request_.options_;
@@ -40,12 +44,15 @@ namespace aria2_next::core
                  (item.result_.exit_code_ == ExitCode::resource_not_found &&
                   !options.getBool(PrefId::save_not_found))))
                 continue;
-            for (std::size_t i = 0; i < item.request_.uris_.size(); ++i)
-            {
-                if (i)
-                    text += '\t';
-                text += item.request_.uris_[i];
-            }
+            if (stored)
+                text += "bt-resume:" + item.gid_ + ":" + torrent->status_.hash_;
+            else
+                for (std::size_t i = 0; i < item.request_.uris_.size(); ++i)
+                {
+                    if (i)
+                        text += '\t';
+                    text += item.request_.uris_[i];
+                }
             text += '\n';
             appendOption(text, "gid", item.gid_);
             if (item.state_ == DownloadState::paused)
@@ -63,7 +70,7 @@ namespace aria2_next::core
             std::string out(options.getView(PrefId::out));
             {
                 std::lock_guard lock(item.runtime_.metadata_mutex_);
-                if (!item.runtime_.output_path_.empty())
+                if (!item.request_.torrent_ && !item.runtime_.output_path_.empty())
                     out = item.runtime_.output_path_;
             }
             appendOption(text, "out", out);

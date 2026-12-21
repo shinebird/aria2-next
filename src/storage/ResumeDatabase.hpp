@@ -95,6 +95,7 @@ namespace aria2_next::storage
                 -> boost::cobalt::promise<std::optional<ResumeRecord>>;
 
             auto asyncUpsertTask(ResumeRecord record) -> boost::cobalt::promise<std::int64_t>;
+            auto asyncMarkActive(std::int64_t task_id) -> boost::cobalt::promise<void>;
             auto asyncUpdateProgress(std::int64_t task_id, std::uint64_t downloaded_bytes,
                                      std::uint64_t uploaded_bytes,
                                      segment::ByteRangeSet completed_ranges)

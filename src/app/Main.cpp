@@ -6,10 +6,13 @@
 #include "option/OptionParser.hpp"
 #include "option/PrefId.hpp"
 #include "pal/Platform.hpp"
+#if defined(ARIA2_NEXT_ENABLE_BT)
+    #include "protocol/bt/TorrentMetadata.hpp"
+#endif
 #include "rpc/Rpc.hpp"
 #include "storage/ResumeDatabase.hpp"
-#include "util/Compiler.hpp"
 #include "util/Log.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -20,6 +23,7 @@
 #include <exception>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <boost/asio/steady_timer.hpp>
@@ -30,6 +34,46 @@
 #include <boost/cobalt/spawn.hpp>
 #include <boost/cobalt/task.hpp>
 #include <boost/cobalt/this_thread.hpp>
+
+namespace
+{
+    auto hasTorrentSuffix(std::string_view arg) -> bool
+    {
+        constexpr std::string_view suffix = ".torrent";
+        return arg.size() >= suffix.size() &&
+               aria2_next::util::iequalsAscii(arg.substr(arg.size() - suffix.size()), suffix);
+    }
+
+    auto isLocalTorrent(std::string_view arg) -> bool
+    {
+        return hasTorrentSuffix(arg) && !arg.contains("://") && !arg.starts_with("magnet:");
+    }
+
+#if defined(ARIA2_NEXT_ENABLE_BT)
+    auto printListing(const aria2_next::bt::Inspection& result) -> int
+    {
+        if (!result)
+        {
+            std::cerr << "Cannot inspect torrent: " << result.error().message_ << '\n';
+            return static_cast<int>(result.error().code_);
+        }
+        const auto& info = *result;
+        std::cout << "*** BitTorrent File Information ***\n";
+        if (!info.hash_v1_.empty())
+            std::cout << "Info Hash: " << info.hash_v1_ << '\n';
+        if (!info.hash_v2_.empty())
+            std::cout << "Info Hash v2: " << info.hash_v2_ << '\n';
+        std::cout << "Piece Length: " << info.piece_length_ << "B\n"
+                  << "The Number of Pieces: " << info.piece_count_ << '\n'
+                  << "Total Length: " << info.total_length_ << "B\n"
+                  << "Name: " << info.name_ << "\nFiles:\nidx|path/length\n";
+        std::size_t index = 0;
+        for (const auto& file : info.files_)
+            std::cout << ++index << "|./" << file.path_ << "\n   |" << file.length_ << "B\n";
+        return static_cast<int>(aria2_next::core::ExitCode::finished);
+    }
+#endif
+} // namespace
 
 auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readability-identifier-naming)
 {
@@ -64,6 +108,55 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
     }
 
     const auto& opts = outcome.options_;
+    auto& inputs = outcome.positional_uris_;
+    const bool explicit_torrent = !opts.isBlank(PrefId::torrent_file);
+    const bool listing = opts.getBool(PrefId::show_files);
+    if (explicit_torrent ||
+        std::ranges::any_of(inputs,
+                            [listing](std::string_view input)
+                            {
+                                return input.starts_with("magnet:") ||
+                                       (listing ? hasTorrentSuffix(
+                                                      input.substr(0, input.find_first_of("?#")))
+                                                : isLocalTorrent(input));
+                            }))
+    {
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        if (listing)
+        {
+            if ((explicit_torrent && !inputs.empty()) || !opts.isBlank(PrefId::input_file) ||
+                !opts.isBlank(PrefId::metalink_file) ||
+                !std::ranges::all_of(inputs, isLocalTorrent))
+            {
+                std::cerr << "Use --show-files with -T FILE or local .torrent paths only.\n";
+                co_return static_cast<int>(ExitCode::option_error);
+            }
+            try
+            {
+                BlockingPool pool(1);
+                if (explicit_torrent)
+                    inputs.emplace_back(opts.getView(PrefId::torrent_file));
+                for (const auto& path : inputs)
+                {
+                    aria2_next::bt::Inspection result;
+                    co_await pool.asyncRun([&] { result = aria2_next::bt::inspect(path); });
+                    if (const auto code = printListing(result); code != 0)
+                        co_return code;
+                }
+                co_return static_cast<int>(ExitCode::finished);
+            }
+            catch (const std::exception& ex)
+            {
+                std::cerr << "Cannot inspect torrent: " << ex.what() << '\n';
+                co_return static_cast<int>(ExitCode::unknown_error);
+            }
+        }
+#else
+        std::cerr << "BitTorrent support is disabled in this build.\n";
+        co_return static_cast<int>(ExitCode::option_error);
+#endif
+    }
+
     aria2_next::log::initialize({
         .log_file_ = opts.getView(PrefId::log),
         .file_level_ = aria2_next::log::parseLevel(opts.getView(PrefId::log_level)),
@@ -73,7 +166,7 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
         .console_to_stderr_ = opts.getBool(PrefId::stderr_redirect),
     });
 
-    if (outcome.positional_uris_.empty() && opts.isBlank(PrefId::input_file) &&
+    if (outcome.positional_uris_.empty() && opts.isBlank(PrefId::input_file) && !explicit_torrent &&
         opts.isBlank(PrefId::metalink_file) && !opts.getBool(PrefId::enable_rpc))
     {
         A2_LOG_NOTICE("No URI specified.");

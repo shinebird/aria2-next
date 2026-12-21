@@ -41,6 +41,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -708,11 +709,18 @@ namespace aria2_next::core
         effective_uris.front() = probe.final_uri_;
         segment::UriSelector selector(effective_uris, stats, mode, cap);
 
-        const auto follow = opts.getView(PrefId::follow_metalink);
-        if (follow != "false" && (probe.suggested_filename_.ends_with(".meta4") ||
-                                  probe.suggested_filename_.ends_with(".metalink") ||
-                                  probe.content_type_ == "application/metalink4+xml" ||
-                                  probe.content_type_ == "application/metalink+xml"))
+        const bool metalink = probe.suggested_filename_.ends_with(".meta4") ||
+                              probe.suggested_filename_.ends_with(".metalink") ||
+                              probe.content_type_ == "application/metalink4+xml" ||
+                              probe.content_type_ == "application/metalink+xml";
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        result.torrent_manifest_ =
+            !metalink && (probe.content_type_ == "application/x-bittorrent" ||
+                          util::toLowerAscii(probe.suggested_filename_).ends_with(".torrent"));
+#endif
+        const auto follow = opts.getView(result.torrent_manifest_ ? PrefId::follow_torrent
+                                                                  : PrefId::follow_metalink);
+        if (follow != "false" && (metalink || result.torrent_manifest_))
         {
             result.manifest_uri_ = probe.final_uri_;
             if (follow == "mem")
@@ -729,8 +737,10 @@ namespace aria2_next::core
                     auto got = co_await source.readChunk(buffer);
                     if (!got)
                         break;
-                    if (result.manifest_body_.size() + got > util::default_max_whole_file_bytes)
-                        throw std::invalid_argument("Metalink document too large");
+                    if (result.manifest_body_.size() + got >
+                        (result.torrent_manifest_ ? 10000000UZ
+                                                  : util::default_max_whole_file_bytes))
+                        throw std::invalid_argument("Metadata document too large");
                     co_await rate_limiter_->acquireDownload(source.protocolBucket(), bucket, got);
                     result.manifest_body_.append(reinterpret_cast<const char*>(buffer.data()), got);
                     if (runtime_)
@@ -749,7 +759,7 @@ namespace aria2_next::core
                         !util::iequalsAscii(hash->finalizeHex(), expected_checksum.substr(pos + 1)))
                     {
                         result.exit_code_ = ExitCode::checksum_error;
-                        result.error_message_ = "Metalink document checksum mismatch";
+                        result.error_message_ = "Metadata document checksum mismatch";
                     }
                 }
                 if (stopping())

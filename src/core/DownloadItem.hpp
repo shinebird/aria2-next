@@ -1,16 +1,23 @@
 #pragma once
 
 #include "core/DownloadEngine.hpp"
+#include "core/StreamDownloadTask.hpp"
+#include "protocol/bt/BtSession.hpp"
 
+#include <filesystem>
 #include <list>
 
 namespace aria2_next::core
 {
+    auto torrentPath(const bt::Status&, const bt::File&, int attempt) -> std::filesystem::path;
+    auto reserveTorrent(const bt::Status&, const option::OptionStore&, OutputReservations&,
+                        bool resume) -> std::vector<std::string>;
     struct DownloadItem
     {
             option::DownloadRequest request_;
             std::string gid_;
             std::vector<std::string> followed_by_;
+            std::string following_;
             DownloadRuntime runtime_;
             DownloadState state_ = DownloadState::waiting;
             StreamDownloadResult result_;
