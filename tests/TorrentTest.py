@@ -43,8 +43,13 @@ def main(exe, enabled, root):
     single = {b"name": b"one.bin", b"length": 3, b"piece length": 16384,
               b"pieces": hashlib.sha1(b"abc").digest()}
     raw = write_torrent(one, single)
+    hash_paths = (fixtures / "dir#1" / "one.torrent", fixtures / "one#2.TORRENT")
+    hash_paths[0].parent.mkdir()
+    for path in hash_paths:
+        path.write_bytes(one.read_bytes())
     run("-S", "http://127.0.0.1:1/remote.torrent", code=28)
     run("-S", "http://127.0.0.1:1/remote.torrent?q=1", code=28)
+    run("-S", "http://127.0.0.1:1/remote.torrent#part", code=28)
     run("-S", "magnet:?xt=urn:btih:" + "12" * 20, code=28)
     if not enabled:
         run("-T", one, code=28)
@@ -52,12 +57,16 @@ def main(exe, enabled, root):
         run("--show-files=false", "-T", one, code=28)
         run("-S", "-T", one, code=28)
         run("--show-files", one, code=28)
+        for path in hash_paths:
+            run("-S", path, code=28)
         return
 
     listing = run("-S", "-T", one)
     assert "Info Hash: " + hashlib.sha1(raw).hexdigest() in listing, listing
     assert "Name: one.bin\n" in listing and "1|./one.bin\n   |3B" in listing, listing
     assert run("--show-files", one) == listing
+    for path in hash_paths:
+        assert run("-S", path) == listing
     assert run("--show-files=true", "--torrent-file=" + str(one)) == listing
     assert run("--enable-rpc", "-S", one) == listing
     no_ext = fixtures / "no extension"

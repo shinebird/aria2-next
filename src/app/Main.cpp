@@ -115,10 +115,11 @@ auto co_main(int argc, char* argv[]) -> boost::cobalt::main // NOLINT(readabilit
         std::ranges::any_of(inputs,
                             [listing](std::string_view input)
                             {
-                                return input.starts_with("magnet:") ||
-                                       (listing ? hasTorrentSuffix(
-                                                      input.substr(0, input.find_first_of("?#")))
-                                                : isLocalTorrent(input));
+                                if (input.starts_with("magnet:") || isLocalTorrent(input))
+                                    return true;
+                                // Only URLs have query strings and fragments.
+                                return listing && input.contains("://") &&
+                                       hasTorrentSuffix(input.substr(0, input.find_first_of("?#")));
                             }))
     {
 #if defined(ARIA2_NEXT_ENABLE_BT)
