@@ -123,7 +123,52 @@ namespace aria2_next::core
             RateLimiter& limiter;
             std::atomic<bool>& stop;
             std::list<Item> items;
-            std::deque<Item*> waiting;
+            struct PendingQueue
+            {
+                    // Paused items keep their queue positions but must not keep the scheduler
+                    // awake.
+                    std::deque<Item*> order;
+                    std::size_t runnable = 0;
+
+                    void add(Item& item)
+                    {
+                        order.push_back(&item);
+                        if (item.request_.options_.getBool(PrefId::pause))
+                            item.state_ = State::paused;
+                        else
+                            ++runnable;
+                    }
+                    void pause(Item& item)
+                    {
+                        if (item.state_ == State::active)
+                            order.push_front(&item);
+                        else
+                            --runnable;
+                        item.state_ = State::paused;
+                    }
+                    void resume(Item& item)
+                    {
+                        item.state_ = State::waiting;
+                        ++runnable;
+                    }
+                    void remove(Item& item)
+                    {
+                        if (item.state_ == State::waiting)
+                            --runnable;
+                        std::erase(order, &item);
+                        item.state_ = State::finished;
+                    }
+                    Item* take()
+                    {
+                        if (!runnable)
+                            return nullptr;
+                        auto it = std::ranges::find(order, State::waiting, &Item::state_);
+                        auto* item = *it;
+                        order.erase(it);
+                        --runnable;
+                        return item;
+                    }
+            } waiting;
             std::set<std::string> gids;
             std::shared_ptr<OutputReservations> active_paths =
                 std::make_shared<OutputReservations>();
@@ -285,10 +330,10 @@ namespace aria2_next::core
                               item.request_.torrent_, item.result_.error_message_});
         };
         // Queue positions and completion order can both differ from submission order.
-        for (const auto* item : impl_->waiting)
+        for (const auto* item : impl_->waiting.order)
             append(*item);
         for (const auto& item : impl_->items)
-            if (item.state_ == State::active || item.state_ == State::paused)
+            if (item.state_ == State::active)
                 append(item);
         for (const auto* item : impl_->results.history)
             append(*item);
@@ -375,7 +420,7 @@ namespace aria2_next::core
     std::size_t DownloadEngine::move(std::string_view gid, std::int64_t pos, std::string_view how)
     {
         auto& item = impl_->find(gid);
-        auto& q = impl_->waiting;
+        auto& q = impl_->waiting.order;
         auto it = std::ranges::find(q, &item);
         if (it == q.end())
             throw std::invalid_argument("Task is not waiting");
@@ -416,7 +461,8 @@ namespace aria2_next::core
         auto path = impl_->opts.getView(PrefId::save_session);
         if (path.empty())
             throw std::invalid_argument("No session file configured");
-        co_await saveSession(impl_->items, impl_->results.archive, impl_->pool, std::string(path));
+        co_await saveSession(impl_->items, impl_->waiting.order, impl_->results.archive,
+                             impl_->pool, std::string(path));
     }
     std::string DownloadEngine::control(std::string_view gid, TaskAction action)
     {
@@ -426,10 +472,7 @@ namespace aria2_next::core
             if (item.pending_ == TaskAction::pause)
                 item.requeue_ = true;
             else if (item.state_ == State::paused)
-            {
-                item.state_ = State::waiting;
-                impl_->waiting.push_back(&item);
-            }
+                impl_->waiting.resume(item);
             else
                 throw std::invalid_argument("Task is not paused");
         }
@@ -453,10 +496,11 @@ namespace aria2_next::core
         else if (item.state_ == State::waiting ||
                  (item.state_ == State::paused && action == TaskAction::remove))
         {
-            std::erase(impl_->waiting, &item);
-            item.state_ = action == TaskAction::pause ? State::paused : State::finished;
-            if (action == TaskAction::remove)
+            if (action == TaskAction::pause)
+                impl_->waiting.pause(item);
+            else
             {
+                impl_->waiting.remove(item);
                 if (auto& task = item.request_.torrent_; task && task->db_id_)
                     impl_->deleted.push_back(task->db_id_);
                 releaseTorrent(item);
@@ -511,12 +555,7 @@ namespace aria2_next::core
             }
             if (first_gid.empty())
                 first_gid = gid;
-            if (item.request_.options_.getBool(PrefId::pause))
-            {
-                item.state_ = State::paused;
-            }
-            else
-                waiting.push_back(&item);
+            waiting.add(item);
         };
         if (req.uris_.empty() && !req.torrent_)
             throw std::invalid_argument("Empty URI group");
@@ -1162,14 +1201,10 @@ namespace aria2_next::core
                 // Keep bytes received since the last sample out of the next rate window.
                 item.rate_ = 0;
                 item.previous_wire_ = item.runtime_.received_.load(std::memory_order_relaxed);
-                item.state_ = State::paused;
+                waiting.pause(item);
                 impl_->emit("aria2.onDownloadPause", item);
-                if (item.requeue_)
-                {
-                    item.requeue_ = false;
-                    item.state_ = State::waiting;
-                    waiting.push_back(&item);
-                }
+                if (std::exchange(item.requeue_, false))
+                    waiting.resume(item);
                 if (!item.request_.torrent_)
                     io_pool.release(thread_index);
                 --active;
@@ -1256,7 +1291,7 @@ namespace aria2_next::core
         try
         {
             while (active ||
-                   (!stop && (reader || !waiting.empty() || opts.getBool(PrefId::enable_rpc))))
+                   (!stop && (reader || waiting.runnable || opts.getBool(PrefId::enable_rpc))))
             {
                 limit = static_cast<std::size_t>(opts.getInt64(PrefId::max_concurrent_downloads));
                 if (!opts.getBool(PrefId::optimize_concurrent_downloads))
@@ -1266,15 +1301,14 @@ namespace aria2_next::core
                 prune();
                 while (!stop && active - detached < target)
                 {
-                    if (waiting.empty())
+                    auto* item = waiting.take();
+                    if (!item)
                     {
                         if (!reader)
                             break;
                         co_await loadOne();
                         continue;
                     }
-                    auto* item = waiting.front();
-                    waiting.pop_front();
                     auto thread_index = item->request_.torrent_ ? 0 : io_pool.acquire();
                     item->state_ = State::active;
                     item->executor_ = io_pool.executor(thread_index);
@@ -1286,7 +1320,7 @@ namespace aria2_next::core
                 }
                 if (!active)
                 {
-                    if (!stop && opts.getBool(PrefId::enable_rpc) && waiting.empty() && !reader)
+                    if (!stop && opts.getBool(PrefId::enable_rpc) && !waiting.runnable && !reader)
                     {
                         wake.expires_at(Clock::time_point::max());
                         (void)co_await boost::cobalt::as_tuple(
@@ -1355,14 +1389,14 @@ namespace aria2_next::core
                     if (!opts.getBool(PrefId::quiet) &&
                         (opts.getBool(PrefId::show_console_readout) || summary))
                     {
-                        app::renderProgress(opts, snapshot(), active, waiting.size(), speed,
+                        app::renderProgress(opts, snapshot(), active, waiting.runnable, speed,
                                             summary);
                     }
                 }
                 if (!session.empty() && save_interval.count() > 0 &&
                     now - last_save >= save_interval)
                 {
-                    co_await saveSession(items, results.archive, pool, session);
+                    co_await saveSession(items, waiting.order, results.archive, pool, session);
                     last_save = now;
                 }
             }
@@ -1383,7 +1417,7 @@ namespace aria2_next::core
         {
             co_await cleanup();
             if (!failure)
-                co_await saveSession(items, results.archive, pool, session);
+                co_await saveSession(items, waiting.order, results.archive, pool, session);
         }
         catch (...)
         {

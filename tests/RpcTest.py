@@ -84,11 +84,17 @@ class Origin(http.server.BaseHTTPRequestHandler):
             if self.path == "/slow":
                 RESUME_OFFSETS.append(start)
             try:
+                if self.path.startswith("/hold/"):
+                    # Keep the only slot occupied until the client pauses this transfer.
+                    self.wfile.write(DATA[start:min(start + 262144, end + 1)])
+                    self.connection.settimeout(20)
+                    self.connection.recv(1)
+                    return
                 for offset in range(start, end + 1, 32768):
                     self.wfile.write(DATA[offset:min(offset + 32768, end + 1)])
                     if self.path in ("/slow", "/peer"):
                         time.sleep(.025 if self.path == "/peer" else .012)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            except (ConnectionError, TimeoutError):
                 pass
 
     def do_GET(self): self.serve(True)
@@ -109,6 +115,49 @@ def until(f):
 def saved_gids(root):
     lines = (root / "session.txt").read_text().splitlines()
     return [line.strip().removeprefix("gid=") for line in lines if line.strip().startswith("gid=")]
+
+
+def waiting_order(call, origin, root):
+    def add(name, paused=False, position=None):
+        opts = {"out": name, "pause": "true" if paused else "false", "split": "1"}
+        pos = [] if position is None else [position]
+        return call("addUri", [origin + "/hold/" + name], opts, *pos)
+
+    def waiting(offset=0, count=10):
+        return [row["gid"] for row in call("tellWaiting", offset, count, ["gid"])]
+
+    def downloading(gid):
+        rows = call("tellActive", ["gid", "completedLength"])
+        return len(rows) == 1 and rows[0]["gid"] == gid and int(rows[0]["completedLength"]) > 0
+
+    x = add("x")
+    until(lambda: downloading(x))
+    a, b, c, d = add("a", True), add("b"), add("c", True), add("d")
+    assert waiting() == [a, b, c, d]
+    e = add("e", True, 1)
+    assert waiting() == [a, e, b, c, d]
+    assert call("changePosition", c, 0, "POS_SET") == 0
+    assert call("changePosition", b, 0, "POS_END") == 4
+    assert call("changePosition", a, 1, "POS_CUR") == 2
+    assert waiting() == [c, e, a, d, b]
+    assert waiting(-1, 3) == [b, d, a]
+    assert call("pause", d) == d
+    assert call("unpause", d) == d
+    assert call("unpause", a) == a
+    assert waiting() == [c, e, a, d, b]
+    assert call("saveSession") == "OK"
+    assert saved_gids(root) == [x, c, e, a, d, b]
+
+    # Skip C and E without moving them. The active task comes back at the front.
+    assert call("pause", x) == x
+    until(lambda: downloading(a))
+    assert waiting() == [x, c, e, d, b]
+    assert call("pauseAll") == "OK"
+    until(lambda: not call("tellActive", ["gid"]))
+    assert waiting() == [a, x, c, e, d, b]
+    assert all(row["status"] == "paused" for row in call("tellWaiting", 0, 10, ["status"]))
+    assert call("shutdown") == "OK"
+    return [a, x, c, e, d, b]
 
 
 def stopped_order(call, origin):
@@ -229,6 +278,8 @@ def exercise(root, port, origin, tls, redirect, exit_case):
             return False
 
     until(ready)
+    if exit_case == "waiting":
+        return waiting_order(call, origin, root)
     if exit_case == "order":
         return stopped_order(call, origin)
     if exit_case:
@@ -368,6 +419,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     origin = f"http://127.0.0.1:{server.server_port}"
     try:
         for case, expected, extra in (
+                ("waiting", 7, ["-j1"]),
                 ("order", 0, ["--max-download-result=3"]),
                 ("retain", 3, []), ("drop", 1, []), ("purge", 0, []),
                 ("evict", 1, ["--max-download-result=1", "--keep-unfinished-download-result=false"]),

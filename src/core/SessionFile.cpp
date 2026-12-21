@@ -70,14 +70,18 @@ namespace aria2_next::core
         appendOption(text, "out", out);
         return true;
     }
-    auto saveSession(const std::list<DownloadItem>& items, const std::string& archive,
-                     BlockingPool& pool, std::string path) -> boost::cobalt::promise<void>
+    auto saveSession(const std::list<DownloadItem>& items, const std::deque<DownloadItem*>& order,
+                     const std::string& archive, BlockingPool& pool, std::string path)
+        -> boost::cobalt::promise<void>
     {
         if (path.empty())
             co_return;
         std::string text(archive);
         for (const auto& item : items)
-            appendSessionItem(text, item);
+            if (item.state_ == DownloadState::active || item.state_ == DownloadState::finished)
+                appendSessionItem(text, item);
+        for (const auto* item : order)
+            appendSessionItem(text, *item);
         auto bytes = std::as_bytes(std::span(text));
         co_await util::asyncWriteFileAtomic(pool, std::filesystem::u8path(path),
                                             {bytes.begin(), bytes.end()});

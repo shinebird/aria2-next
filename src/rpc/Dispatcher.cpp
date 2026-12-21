@@ -342,7 +342,7 @@ namespace aria2_next::rpc
                 throw std::invalid_argument("Negative position");
             auto gid =
                 co_await engine_.addTorrent(std::move(data), std::move(opts), std::move(seeds));
-            if (p.size() > 3 && !engine_.options(gid).getBool(PrefId::pause))
+            if (p.size() > 3)
                 engine_.move(gid, p[3].as_int64(), "POS_SET");
             co_return json::value(gid);
         }
@@ -374,7 +374,7 @@ namespace aria2_next::rpc
                 json::array result;
                 for (auto& id : ids)
                 {
-                    if (p.size() > 2 && !engine_.options(id).getBool(PrefId::pause))
+                    if (p.size() > 2)
                         engine_.move(id, pos, "POS_SET");
                     if (pos < INT64_MAX)
                         ++pos;
@@ -391,7 +391,7 @@ namespace aria2_next::rpc
                     throw std::invalid_argument("Negative position");
                 auto gid = co_await engine_.addTorrent({}, std::move(opts), {},
                                                        std::string(group.front().as_string()));
-                if (p.size() > 2 && !engine_.options(gid).getBool(PrefId::pause))
+                if (p.size() > 2)
                     engine_.move(gid, p[2].as_int64(), "POS_SET");
                 co_return json::value(gid);
             }
@@ -411,7 +411,7 @@ namespace aria2_next::rpc
             if (p.size() > 2 && p[2].as_int64() < 0)
                 throw std::invalid_argument("Negative position");
             auto gid = engine_.enqueue({std::move(urls), std::move(opts)});
-            if (p.size() > 2 && !engine_.options(gid).getBool(PrefId::pause))
+            if (p.size() > 2)
                 engine_.move(gid, p[2].as_int64(), "POS_SET");
             co_return json::value(gid);
         }
