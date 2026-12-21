@@ -3,6 +3,7 @@ import base64
 from contextlib import contextmanager
 import http.server
 from pathlib import Path
+from queue import Empty, Queue
 import socket
 import subprocess
 import sys
@@ -14,7 +15,7 @@ import BtResumeTest as resume
 from BitTorrentTransferTest import BODY, COMMON, EXE, Tracker, free_port, notifications, seeder, torrent, wait
 from BtResumeTest import engine, row, status, verify
 from BtSingleFileTest import BLOCK, metadata
-from BtSwarmTest import Job, tracker
+from BtSwarmTest import Job, Seed, tracker
 
 # Leave the reference seeder's IPv4 interface flags intact.
 FLAGS = [arg for arg in COMMON if not arg.startswith(("--disable-ipv6", "--interface"))]
@@ -48,6 +49,104 @@ def source(root, case="plain", ipv6=False):
             yield job
         finally:
             job.close()
+
+
+class MeteredSeed(Seed):
+    """Hold responses until the test releases a known number of 16 KiB blocks."""
+    def __init__(self, job, host, role):
+        self.commands = Queue()
+        self.free = False
+        super().__init__(job, host, role)
+
+    def send_block(self, conn, index, off, part):
+        while not self.free:
+            if self.job.done.is_set():
+                raise EOFError
+            try:
+                action = self.commands.get(timeout=.1)
+            except Empty:
+                continue
+            if action == "disconnect":
+                raise EOFError
+            if action == "duplicate":
+                super().send_block(conn, index, off, part)
+            self.free = action == "finish"
+            break
+        super().send_block(conn, index, off, part)
+
+
+def peer_rates(root):
+    folder = root / "peer-rates"
+    with source(folder, "empty", True) as job, engine(folder, *NATIVE) as (call, _):
+        v4 = MeteredSeed(job, "127.0.0.1", "even")
+        v6 = MeteredSeed(job, "::1", "odd")
+        job.seeds.extend([v4, v6])
+        gid = job.add(call)
+        reads = 0
+
+        def rates():
+            nonlocal reads
+            peers = call("getPeers", gid)
+            reads += 1
+            assert all(p["uploadSpeed"] == "0" for p in peers)
+            by_ip = {p["ip"]: int(p["downloadSpeed"]) for p in peers}
+            return (by_ip["127.0.0.1"], by_ip["::1"]) if len(by_ip) == 2 else None
+
+        def task_speed():
+            return int(call("tellStatus", gid, ["downloadSpeed"])["downloadSpeed"])
+
+        def pulse(fast, slow):
+            # Drop-in duplicate frame must not count towards the faster peer's rate.
+            for action in ("duplicate", "block", "block", "block"):
+                fast.commands.put(action)
+            slow.commands.put("block")
+            end = time.monotonic() + 6
+            observed = []
+            while time.monotonic() < end:
+                pair = rates()
+                if pair and (not observed or observed[-1] != pair):
+                    observed.append(pair)
+                if pair and min(pair) > 0:
+                    hi, lo = pair if fast is v4 else pair[::-1]
+                    if 0 <= hi - 4 * lo <= 3:
+                        # Integer truncation can cost the sum of the two peers one byte/s.
+                        total = task_speed()
+                        if 0 <= total - sum(pair) <= 1:
+                            print("peer rates IPv4 IPv6 task", *pair, total, flush=True)
+                            return
+                time.sleep(.025)
+            raise AssertionError((observed, job.events))
+
+        wait(lambda: rates() == (0, 0))
+        # Synchronize to a real engine update, even when startup was mid-window.
+        v4.commands.put("block")
+        wait(task_speed, 6)
+        initial = rates()
+        print("first peer rates", initial, flush=True)
+        assert initial and initial[0] > 0 and initial[1] == 0, initial
+        pulse(v4, v6)
+        pulse(v6, v4)
+        wait(lambda: rates() == (0, 0), 6)
+        v4.commands.put("block")
+        wait(lambda: (pair := rates()) and pair[0] > 0, 6)
+        for seed in job.seeds:
+            seed.commands.put("disconnect")
+        wait(lambda: min(v4.connections, v6.connections) >= 2 and rates() == (0, 0), 8)
+        v6.commands.put("block")
+        wait(lambda: (pair := rates()) and pair[1] > 0 and pair[0] == 0, 6)
+        call("pause", gid)
+        wait(lambda: status(call, gid, "paused"))
+        assert call("getPeers", gid) == []
+        for seed in job.seeds:
+            seed.commands.put("disconnect")
+        call("unpause", gid)
+        wait(lambda: min(v4.connections, v6.connections) >= 3 and rates() == (0, 0), 8)
+        for seed in job.seeds:
+            seed.commands.put("finish")
+        wait(lambda: status(call, gid, "complete"))
+        assert call("getPeers", gid) == []
+        verify(folder / "source.bin", job.data)
+        print("swap, duplicate blocks, idle, reconnect, pause and resume passed, queries", reads, flush=True)
 
 
 def cli(root):
@@ -159,6 +258,7 @@ def cancel(root):
             wait(lambda: len([e for e in job.events if e[0] == "started"]) == 2, 3)
             call("remove", gid)
             wait(lambda: status(call, gid, "removed"), 3)
+            assert call("getPeers", gid) == []
             assert time.monotonic() - start < 6 and not any(e[0] == "completed" for e in job.events)
         assert not checkpoint(folder) and existing.read_bytes() == b"keep"
         print("collision suffix, pause and removal while waiting for credit passed", flush=True)
@@ -349,7 +449,7 @@ def mixed(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        cases = [cli, failed_transfer, fallback, recovery, restart, ownership, cancel, unlimit, limits,
+        cases = [cli, peer_rates, failed_transfer, fallback, recovery, restart, ownership, cancel, unlimit, limits,
                  local_check, same_process, direct]
         if sys.argv[2] != "local":
             cases.append(mixed)

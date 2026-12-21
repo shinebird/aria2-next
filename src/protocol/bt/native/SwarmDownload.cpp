@@ -503,6 +503,7 @@ namespace aria2_next::bt::native
                                 continue;
                             slot_.release(1);
                             --peer.pending_;
+                            peer.state_.received_ += bytes;
                             result_.received_ += bytes;
                             progress();
                             ++result_.blocks_by_slot_[peer.slot_];

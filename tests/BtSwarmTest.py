@@ -101,8 +101,11 @@ class Seed:
             part = job.data[pos:pos + n]
             if self.role == "corrupt" and len(self.requests) == 1:
                 part = bytes([part[0] ^ 1]) + part[1:]
-            send_piece(conn, index, off, part)
+            self.send_block(conn, index, off, part)
             job.delivery.append(self.role)
+
+    def send_block(self, conn, index, off, part):
+        send_piece(conn, index, off, part)
 
 
 class Job:

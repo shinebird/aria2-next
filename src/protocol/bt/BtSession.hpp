@@ -33,7 +33,9 @@ namespace aria2_next::bt
     struct Peer
     {
             std::string address_, id_;
-            int port_, down_, up_;
+            int port_;
+            std::int64_t down_;
+            int up_;
             bool seeder_, am_choking_, peer_choking_, incoming_;
     };
     struct Status
@@ -77,6 +79,7 @@ namespace aria2_next::bt
             core::ExitCode result_{};
             bool finished_{}, planned_{}, draining_{}, cached_metadata_{};
             std::function<void()> wake_;
+            std::function<void(std::chrono::steady_clock::time_point)> sample_peers_;
             std::function<void()> release_;
             ~Task()
             {

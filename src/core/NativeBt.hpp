@@ -3,7 +3,10 @@
 #include "core/DownloadItem.hpp"
 #include "protocol/bt/native/SwarmDownload.hpp"
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 
 #include <boost/cobalt/task.hpp>
 
@@ -13,6 +16,27 @@ namespace aria2_next::core
     {
             bt::native::SessionBudget budget_{};
             TokenBucket shared_rate_{};
+    };
+
+    // The task executor owns both the sampler and the RPC snapshot. A connection
+    // publishes its counter at handshake and detaches before its slot is reused.
+    class NativePeerStats
+    {
+        public:
+            using Time = std::chrono::steady_clock::time_point;
+            explicit NativePeerStats(bt::Status& status);
+            void change(std::uint8_t index, const bt::native::SwarmPeer* peer, Time now);
+            void sample(Time now);
+
+        private:
+            struct Slot
+            {
+                    const bt::native::SwarmPeer* peer_{};
+                    Time since_{};
+                    std::uint64_t previous_{};
+            };
+            std::array<Slot, 4> slots_{};
+            bt::Status& status_;
     };
 
     auto nativePolicy(const option::OptionStore&) -> bool;

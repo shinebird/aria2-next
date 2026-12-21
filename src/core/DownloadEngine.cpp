@@ -1303,8 +1303,12 @@ namespace aria2_next::core
                         item.previous_wire_ = received;
 #if defined(ARIA2_NEXT_ENABLE_BT)
                         if (demand.torrents && item.state_ == State::active)
-                            (item.request_.torrent_ ? demand.bt_rate : demand.direct_rate) +=
-                                item.rate_;
+                        {
+                            const auto& task = item.request_.torrent_;
+                            (task ? demand.bt_rate : demand.direct_rate) += item.rate_;
+                            if (task && task->sample_peers_)
+                                task->sample_peers_(now);
+                        }
 #endif
                     }
 #if defined(ARIA2_NEXT_ENABLE_BT)

@@ -48,6 +48,8 @@ namespace aria2_next::bt::native
             PeerId id_{};
             std::uint16_t port_{};
             bool choked_{true}, seed_{};
+            // Connection lifetime, independent of the scheduler slot and verified file progress.
+            std::uint64_t received_{};
     };
     struct SwarmOptions
     {

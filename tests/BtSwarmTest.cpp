@@ -1,11 +1,13 @@
 #define BOOST_TEST_MODULE Aria2NextBtSwarmTests
 
 #include "core/BlockingPool.hpp"
+#include "core/NativeBt.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
 #include "protocol/bt/native/SwarmDownload.hpp"
 #include "protocol/bt/native/TrackerReply.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -95,6 +97,14 @@ namespace
         options.peer_timeout_ = mode == "cancel" ? 3000ms : 1200ms;
         options.tracker_timeout_ = 900ms;
         options.retry_delay_ = 50ms;
+        std::array<const SwarmPeer*, 4> active{};
+        std::uint64_t delivered = 0;
+        options.peer_changed_ = [&](std::uint8_t slot, const SwarmPeer* peer)
+        {
+            if (!peer && active[slot])
+                delivered += active[slot]->received_;
+            active[slot] = peer;
+        };
         auto disk = pro::make_proxy<aria2_next::storage::DiskAdaptorFacade, ObservedDisk>(
             prefix, pool, mode);
         asio::steady_timer timer(co::this_thread::get_executor(), mode == "queued" ? 100ms : 450ms);
@@ -105,6 +115,7 @@ namespace
         {
             auto result =
                 co_await op.run(metadata(prefix + ".torrent"), std::move(options), std::move(disk));
+            BOOST_CHECK_EQUAL(delivered, result.received_);
             std::cout << "RESULT " << index << ' ' << result.written_ << ' ' << result.received_
                       << ' ' << result.discoveries_ << ' ' << result.retries_ << ' '
                       << result.peak_requests_ << ' ' << result.dropped_ << ' ' << result.reclaimed_
@@ -123,6 +134,8 @@ namespace
         {
             std::cout << "ERROR " << index << ' ' << e.what() << std::endl;
         }
+        for (auto* peer : active)
+            BOOST_CHECK(peer == nullptr);
         timer.cancel();
         if (cancel)
             co_await *cancel;
@@ -148,6 +161,58 @@ namespace
                   << peak.piece_bytes_ << std::endl;
     }
 } // namespace
+
+BOOST_AUTO_TEST_CASE(nativePeerRates)
+{
+    using aria2_next::core::NativePeerStats;
+    using namespace std::chrono_literals;
+    aria2_next::bt::Status status;
+    NativePeerStats stats(status);
+    NativePeerStats::Time start{};
+    SwarmPeer v4{"127.0.0.1", {}, 101}, v6{"::1", {}, 102};
+    stats.change(3, &v6, start);
+    stats.change(0, &v4, start + 500ms);
+    v6.received_ = 3 * block_size;
+    v4.received_ = 4 * block_size;
+    stats.sample(start + 1500ms);
+    BOOST_REQUIRE_EQUAL(status.peers_.size(), 2U);
+    BOOST_CHECK_EQUAL(status.peers_[0].port_, 101);
+    BOOST_CHECK_EQUAL(status.peers_[0].down_, 4 * block_size);
+    BOOST_CHECK_EQUAL(status.peers_[1].down_, 2 * block_size);
+
+    // A status update or a second read at the same instant must not restart the window.
+    v6.received_ += 2 * block_size + 6;
+    stats.sample(start + 1500ms);
+    v6.choked_ = false;
+    v6.seed_ = true;
+    stats.change(3, &v6, start + 1800ms);
+    stats.change(0, nullptr, start + 2s);
+    BOOST_REQUIRE_EQUAL(status.connections_, 1);
+    BOOST_CHECK_EQUAL(status.seeds_, 1);
+    BOOST_CHECK(!status.peers_.front().peer_choking_);
+    BOOST_CHECK_EQUAL(status.peers_.front().down_, 2 * block_size);
+    stats.sample(start + 3500ms);
+    BOOST_CHECK_EQUAL(status.peers_.front().down_, block_size + 3);
+    stats.sample(start + 4500ms);
+    BOOST_CHECK_EQUAL(status.peers_.front().down_, 0);
+
+    // Simulate reusing both the slot and its storage for a fresh connection.
+    stats.change(3, nullptr, start + 5s);
+    BOOST_CHECK(status.peers_.empty());
+    BOOST_CHECK_EQUAL(status.seeds_, 0);
+    v6 = {"::1", {}, 103};
+    stats.change(3, &v6, start + 5s);
+    BOOST_REQUIRE_EQUAL(status.peers_.size(), 1U);
+    BOOST_CHECK_EQUAL(status.peers_.front().port_, 103);
+    BOOST_CHECK_EQUAL(status.peers_.front().down_, 0);
+    v6.received_ = 3ULL << 30;
+    stats.sample(start + 6s);
+    BOOST_CHECK_EQUAL(status.peers_.front().down_, 3LL << 30);
+    stats.change(3, nullptr, start + 7s);
+    stats.sample(start + 8s);
+    BOOST_CHECK_EQUAL(status.connections_, 0);
+    BOOST_CHECK(status.peers_.empty());
+}
 
 BOOST_AUTO_TEST_CASE(g2Rebalances)
 {

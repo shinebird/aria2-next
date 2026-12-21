@@ -6,10 +6,10 @@
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <span>
 #include <utility>
 
@@ -112,6 +112,72 @@ namespace aria2_next::core
         }
     } // namespace
 
+    NativePeerStats::NativePeerStats(bt::Status& status) : status_(status)
+    {
+        status_.peers_.clear();
+        status_.connections_ = status_.seeds_ = 0;
+    }
+
+    void NativePeerStats::change(std::uint8_t index, const native::SwarmPeer* peer, Time now)
+    {
+        auto& slot = slots_.at(index);
+        auto& peers = status_.peers_;
+        // Only connected slots appear in the snapshot, in slot order. A detach
+        // must not rebuild strings or reset a surviving neighbour's last rate.
+        auto entry = peers.begin();
+        for (std::size_t i = 0; i < index; ++i)
+            if (slots_[i].peer_)
+                ++entry;
+
+        if (!peer)
+        {
+            if (!slot.peer_)
+                return;
+            peers.erase(entry);
+            slot = {};
+        }
+        else if (slot.peer_ == peer)
+        {
+            entry->seeder_ = peer->seed_;
+            entry->peer_choking_ = peer->choked_;
+        }
+        else
+        {
+            bt::Peer snapshot{peer->address_, peerId(peer->id_), peer->port_, 0, 0, peer->seed_,
+                              true,           peer->choked_,     false};
+            if (slot.peer_)
+                *entry = std::move(snapshot);
+            else
+                peers.insert(entry, std::move(snapshot));
+            slot = {peer, now, peer->received_};
+        }
+        status_.connections_ = static_cast<int>(peers.size());
+        status_.seeds_ = static_cast<int>(std::ranges::count(peers, true, &bt::Peer::seeder_));
+    }
+
+    void NativePeerStats::sample(Time now)
+    {
+        auto entry = status_.peers_.begin();
+        for (auto& slot : slots_)
+        {
+            if (!slot.peer_)
+                continue;
+            if (now > slot.since_)
+            {
+                const auto bytes = slot.peer_->received_;
+                const auto seconds = std::chrono::duration<double>(now - slot.since_).count();
+                const auto rate = static_cast<double>(bytes - slot.previous_) / seconds;
+                constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
+                entry->down_ = rate >= static_cast<double>(maximum)
+                                   ? maximum
+                                   : static_cast<std::int64_t>(rate);
+                slot.previous_ = bytes;
+                slot.since_ = now;
+            }
+            ++entry;
+        }
+    }
+
     auto runNative(DownloadItem& item, const OptionStore& opts, NativeResources& shared,
                    BlockingPool& pool, storage::ResumeDatabase& db, const std::atomic<bool>& stop,
                    bool resume) -> co::task<void>
@@ -149,7 +215,7 @@ namespace aria2_next::core
         auto last = Clock::now();
         rt.bytes_ = 0;
         st.received_ = st.completed_ = file.completed_ = 0;
-        st.connections_ = st.seeds_ = 0;
+        NativePeerStats peers(st);
         task.local_completion_ = false;
         swarm.shared_rate_ = &shared.shared_rate_;
         swarm.progress_ = [&](std::uint64_t written, std::uint64_t received)
@@ -160,33 +226,25 @@ namespace aria2_next::core
             st.completed_ = file.completed_ = static_cast<std::int64_t>(written);
             last = Clock::now();
         };
-        std::array<const native::SwarmPeer*, 4> peers{};
         swarm.peer_changed_ = [&](std::uint8_t index, const native::SwarmPeer* peer)
-        {
-            peers[index] = peer;
-            st.peers_.clear();
-            st.seeds_ = 0;
-            for (auto* p : peers)
-                if (p)
-                {
-                    st.peers_.push_back({p->address_, peerId(p->id_), p->port_, 0, 0, p->seed_,
-                                         true, p->choked_, false});
-                    st.seeds_ += p->seed_;
-                }
-            st.connections_ = static_cast<int>(st.peers_.size());
-        };
+        { peers.change(index, peer, Clock::now()); };
         native::SwarmDownload op(shared.budget_, pool);
         boost::asio::steady_timer event(co::this_thread::get_executor());
+        struct ResetCallbacks
+        {
+                bt::Task& task;
+                ~ResetCallbacks()
+                {
+                    task.sample_peers_ = {};
+                    task.wake_ = {};
+                }
+        } reset{task};
+        task.sample_peers_ = [&](Clock::time_point now) { peers.sample(now); };
         task.wake_ = [&]
         {
             op.cancel();
             event.cancel();
         };
-        struct ResetWake
-        {
-                bt::Task& task;
-                ~ResetWake() { task.wake_ = {}; }
-        } reset{task};
 
         bool done = false, timed_out = false;
         std::exception_ptr failure;
@@ -237,6 +295,7 @@ namespace aria2_next::core
         // Drain readers, pacing timers and the last disk operation before saving
         // or returning ownership of the reserved path to the engine.
         co_await job;
+        task.sample_peers_ = {};
         task.wake_ = {};
         task.recheck_bytes_ = static_cast<std::uint64_t>(st.completed_);
         auto& result = item.result_;
