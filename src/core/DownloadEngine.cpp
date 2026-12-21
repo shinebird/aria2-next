@@ -1168,6 +1168,7 @@ namespace aria2_next::core
                               ? PrefId::on_download_stop
                               : PrefId::on_download_error,
                           pool);
+            item.rate_ = 0;
             item.state_ = State::finished;
             ++finished_count;
             impl_->emit(code == ExitCode::finished ? "aria2.onDownloadComplete"
@@ -1301,11 +1302,13 @@ namespace aria2_next::core
                         const auto received =
                             item.runtime_.received_.load(std::memory_order_relaxed);
                         bytes += received;
+                        if (item.state_ != State::active)
+                            continue;
                         item.rate_ = static_cast<double>(received - item.previous_wire_) /
                                      std::chrono::duration<double>(now - last_display).count();
                         item.previous_wire_ = received;
 #if defined(ARIA2_NEXT_ENABLE_BT)
-                        if (demand.torrents && item.state_ == State::active)
+                        if (demand.torrents)
                         {
                             const auto& task = item.request_.torrent_;
                             (task ? demand.bt_rate : demand.direct_rate) += item.rate_;

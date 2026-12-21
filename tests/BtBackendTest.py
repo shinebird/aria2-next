@@ -154,6 +154,36 @@ def peer_rates(root):
         print("swap, duplicate blocks, idle, reconnect, pause and resume passed, queries", reads, flush=True)
 
 
+def stopped_rates(root):
+    folder = root / "stopped-rates"
+    folder.mkdir()
+    with tracker(False) as (server, base), ExitStack() as stack:
+        for index, case in enumerate(("plain", "empty")):
+            job = Download(folder, index, case, base, False)
+            server.jobs.append(job)
+            stack.callback(job.close)
+        quick, held = server.jobs
+        seed = MeteredSeed(held, "127.0.0.1", "plain")
+        held.seeds.append(seed)
+        with engine(folder, *NATIVE) as (call, _):
+            first = quick.add(call)
+            wait(lambda: status(call, first, "complete"))
+            second = held.add(call)
+            # A real sample on the second task must not revive the first task's speed.
+            seed.commands.put("block")
+            wait(lambda: int(call("tellStatus", second, ["downloadSpeed"])["downloadSpeed"]) > 0, 6)
+            completed = status(call, first, "complete")
+            assert completed["downloadSpeed"] == "0", completed
+            call("remove", second)
+            removed = wait(lambda: status(call, second, "removed"))
+            assert removed["downloadSpeed"] == "0", removed
+            stopped = call("tellStopped", 0, 2, ["gid", "status", "downloadSpeed"])
+            assert stopped == [{"gid": first, "status": "complete", "downloadSpeed": "0"},
+                               {"gid": second, "status": "removed", "downloadSpeed": "0"}], stopped
+        verify(folder / "source.bin", quick.data)
+        print("completed and removed tasks retained zero download speed", flush=True)
+
+
 def cli(root):
     folder = root / "cli"
     with source(folder, "dual", True) as job:
@@ -337,8 +367,9 @@ def limits(root):
         with source(folder) as job, engine(folder, *NATIVE, f"--{key}=384K") as (call, _):
             start = time.monotonic()
             gid = job.add(call)
-            wait(lambda: status(call, gid, "complete"), 15)
+            completed = wait(lambda: status(call, gid, "complete"), 15)
             elapsed = time.monotonic() - start
+            assert completed["downloadSpeed"] == "0", completed
             assert 2.2 < elapsed < 12, (key, elapsed)
             verify(folder / "source.bin", job.data)
             print(key, round(elapsed, 3), "s", flush=True)
@@ -567,8 +598,8 @@ def mixed(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        cases = [cli, peer_rates, failed_transfer, fallback, recovery, restart, ownership, cancel, unlimit, limits,
-                 local_check, same_process, queued_resume, direct]
+        cases = [cli, peer_rates, stopped_rates, failed_transfer, fallback, recovery, restart, ownership,
+                 cancel, unlimit, limits, local_check, same_process, queued_resume, direct]
         if sys.argv[2] != "local":
             cases.append(mixed)
         for case in cases:
