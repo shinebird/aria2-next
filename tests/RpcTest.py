@@ -77,11 +77,13 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.send_response(206 if partial else 200)
         self.send_header("Content-Length", str(end - start + 1))
         self.send_header("Accept-Ranges", "bytes")
+        if self.path in ("/hold/original", "/replacement"):
+            self.send_header("ETag", '"same-payload"')
         if partial:
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(DATA)}")
         self.end_headers()
         if body:
-            if self.path == "/slow":
+            if self.path in ("/slow", "/replacement"):
                 RESUME_OFFSETS.append(start)
             try:
                 if self.path.startswith("/hold/"):
@@ -202,6 +204,67 @@ def cancel_during_setup(call, origin, root):
     return last
 
 
+def change_sources(call, origin, root, restore):
+    original, replacement = origin + "/hold/original", origin + "/replacement"
+    a, b, c, d = [origin + "/" + name for name in ("a", "b", "c", "d")]
+    fast = origin + "/fast"
+
+    def check(gid, expected):
+        rows = [{"uri": url, "status": "waiting"} for url in expected]
+        assert call("getUris", gid) == rows
+        assert call("getFiles", gid)[0]["uris"] == rows
+        assert call("tellStatus", gid, ["files"])["files"][0]["uris"] == rows
+
+    def waiting():
+        return [row["gid"] for row in call("tellWaiting", 0, 10, ["gid"])]
+
+    if restore:
+        partial, queued = saved_gids(root)
+        until(lambda: waiting() == [partial, queued])
+        check(partial, [replacement])
+        check(queued, [fast, b])
+        for gid in (partial, queued):
+            assert call("unpause", gid) == gid
+            until(lambda: call("tellStatus", gid, ["status"])["status"] == "complete")
+            call("changeUri", gid, 1, [], [a], error=True)
+        assert RESUME_OFFSETS == [262144], RESUME_OFFSETS
+        assert (root / "partial").read_bytes() == (root / "queued").read_bytes() == DATA
+        assert call("shutdown") == "OK"
+        return
+
+    # Hold the sole slot open while editing another task in the waiting queue.
+    partial = call("addUri", [original], {"out": "partial", "split": "1"})
+    until(lambda: call("tellStatus", partial, ["completedLength"])["completedLength"] == "262144")
+    call("changeUri", partial, 1, [original], [replacement], error=True)
+    assert call("getUris", partial) == [{"uri": original, "status": "used"}]
+    queued = call("addUri", [a, b, a], {"out": "queued", "split": "1"})
+    check(queued, [a, b, a])
+    assert call("changeUri", queued, 1, [a], [c, d], 1) == [1, 2]
+    check(queued, [b, c, d, a])
+    assert call("pause", queued) == queued
+    for args in ((0, [b], []), (2, [b], []), (1, [b], [a], -1), (1, [b], "bad")):
+        call("changeUri", queued, *args, error=True)
+    check(queued, [b, c, d, a])
+    assert call("changeUri", queued, 1, [a, b, b, d, c], []) == [4, 0]
+    check(queued, [])
+    assert call("saveSession") == "OK"
+    assert saved_gids(root) == [partial]
+    assert call("changeUri", queued, 1, [], ["bad", b, "file:///unused"]) == [0, 1]
+    assert call("changeUri", queued, 1, [], [c, c], 99) == [0, 2]
+    check(queued, [b, c, c])
+    assert call("changeUri", queued, 1, [c, c], [fast], 0) == [2, 1]
+    assert call("pause", partial) == partial
+    until(lambda: call("tellStatus", partial, ["status"])["status"] == "paused")
+    check(partial, [original])
+    assert call("changeUri", partial, 1, [original], [replacement]) == [1, 1]
+    assert waiting() == [partial, queued]
+    assert call("saveSession") == "OK"
+    lines = (root / "session.txt").read_text().splitlines()
+    assert [line for line in lines if line and not line[0].isspace()] == [replacement, fast + "\t" + b]
+    assert call("shutdown") == "OK"
+    return [partial, queued]
+
+
 def stopped_order(call, origin):
     def stopped(offset, count):
         return [row["gid"] for row in call("tellStopped", offset, count, ["gid"])]
@@ -320,6 +383,8 @@ def exercise(root, port, origin, tls, redirect, exit_case):
             return False
 
     until(ready)
+    if exit_case in ("sources", "restore-sources"):
+        return change_sources(call, origin, root, exit_case == "restore-sources")
     if exit_case == "cancel":
         return cancel_during_setup(call, origin, root)
     if exit_case == "waiting":
@@ -331,6 +396,7 @@ def exercise(root, port, origin, tls, redirect, exit_case):
     assert "error" in post(request("aria2.getVersion"))
     batch = post([request("system.listMethods"), request("aria2.getSessionInfo","token:test")])
     assert "aria2.addUri" in batch[0]["result"] and batch[1]["result"]["sessionId"]
+    assert "aria2.changeUri" in batch[0]["result"]
     scheme = "https" if tls else "http"
     xml = xmlrpc.client.ServerProxy(f"{scheme}://127.0.0.1:{port}/rpc", context=tls)
     assert xml.aria2.getSessionInfo("token:test") == batch[1]["result"]
@@ -386,6 +452,7 @@ def exercise(root, port, origin, tls, redirect, exit_case):
     assert call("changeGlobalOption", {"user-agent": "new-default"}) == "OK"
     first = call("addUri", [origin + "/fast"], {"out": "first", "pause": "true"})
     second = call("addUri", [origin + "/fast"], {"out": "second", "pause": "true"})
+    assert xml.aria2.changeUri("token:test", second, 1, [], [origin + "/slow"], 0) == [0, 1]
     assert call("changeOption", first, {"user-agent": "local"}) == "OK"
     assert call("changeGlobalOption", {"user-agent": "next-default"}) == "OK"
     assert call("getOption", first)["user-agent"] == "local"
@@ -471,6 +538,10 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     try:
+        sources = Path(tmp) / "sources"
+        sources.mkdir()
+        run(sources, origin, extra=["-j1"], exit_case="sources", expected_exit=7)
+        run(sources, origin, extra=["-j1", "-i", "session.txt"], exit_case="restore-sources")
         for case, expected, extra in (
                 ("waiting", 7, ["-j1"]),
                 ("order", 0, ["--max-download-result=3"]),

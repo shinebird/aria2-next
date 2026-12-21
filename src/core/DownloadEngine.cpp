@@ -24,7 +24,9 @@
 #include <cmath>
 #include <deque>
 #include <iostream>
+#include <iterator>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -357,9 +359,44 @@ namespace aria2_next::core
         }
         return rpc_defaults_;
     }
-    std::vector<std::string> DownloadEngine::sources(std::string_view gid) const
+    DownloadSources DownloadEngine::sources(std::string_view gid) const
     {
-        return impl_->find(gid).request_.uris_;
+        const auto& item = impl_->find(gid);
+        return {item.request_.uris_, !item.request_.torrent_ && (item.state_ == State::waiting ||
+                                                                 item.state_ == State::paused)};
+    }
+    auto DownloadEngine::changeUris(std::string_view gid, std::span<const std::string_view> drop,
+                                    std::vector<std::string> add, std::int64_t position)
+        -> std::pair<std::size_t, std::size_t>
+    {
+        auto& item = impl_->find(gid);
+        if (item.request_.torrent_ ||
+            (item.state_ != State::waiting && item.state_ != State::paused))
+            throw std::invalid_argument("Expected a waiting or paused stream download");
+        if (position < 0)
+            throw std::invalid_argument("Negative position");
+
+        // Each removal consumes just one occurrence, in the original source order.
+        std::map<std::string_view, std::size_t> remaining;
+        for (auto uri : drop)
+            ++remaining[uri];
+        auto& sources = item.request_.uris_;
+        std::vector<std::string> next;
+        next.reserve(sources.size() + add.size());
+        for (const auto& uri : sources)
+        {
+            auto it = remaining.find(uri);
+            if (it != remaining.end() && it->second)
+                --it->second;
+            else
+                next.push_back(uri);
+        }
+        const auto removed = sources.size() - next.size();
+        const auto offset = std::min(position, static_cast<std::int64_t>(next.size()));
+        next.insert(next.begin() + offset, std::make_move_iterator(add.begin()),
+                    std::make_move_iterator(add.end()));
+        sources.swap(next);
+        return {removed, add.size()};
     }
     void DownloadEngine::setOptions(std::string_view gid, option::OptionStore opts)
     {

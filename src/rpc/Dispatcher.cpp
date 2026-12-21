@@ -42,6 +42,7 @@ namespace aria2_next::rpc
                                               "aria2.changeOption",
                                               "aria2.changeGlobalOption",
                                               "aria2.changePosition",
+                                              "aria2.changeUri",
                                               "aria2.pause",
                                               "aria2.forcePause",
                                               "aria2.unpause",
@@ -67,13 +68,24 @@ namespace aria2_next::rpc
         {
             return std::string(p.at(i).as_string());
         }
-        json::array uris(const std::vector<std::string>& list)
+        const char* downloadUriError(std::string_view value)
+        {
+            auto uri = boost::urls::parse_uri(value);
+            if (!uri || uri->host().empty())
+                return "Invalid download URI";
+            auto scheme = util::toLowerAscii(uri->scheme());
+            if (scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "ftps" &&
+                scheme != "sftp")
+                return "Unsupported download protocol";
+            return nullptr;
+        }
+        json::array uris(core::DownloadSources sources)
         {
             json::array out;
-            for (const auto& uri : list)
+            for (const auto& uri : sources.uris_)
                 out.push_back({
-                    {   "uri",    uri},
-                    {"status", "used"}
+                    {   "uri",                                   uri},
+                    {"status", sources.waiting_ ? "waiting" : "used"}
                 });
             return out;
         }
@@ -399,13 +411,8 @@ namespace aria2_next::rpc
             std::vector<std::string> urls;
             for (auto& u : p.at(0).as_array())
             {
-                auto uri = boost::urls::parse_uri(u.as_string());
-                if (!uri || uri->host().empty())
-                    throw std::invalid_argument("Invalid download URI");
-                auto scheme = util::toLowerAscii(uri->scheme());
-                if (scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "ftps" &&
-                    scheme != "sftp")
-                    throw std::invalid_argument("Unsupported download protocol");
+                if (auto why = downloadUriError(u.as_string()))
+                    throw std::invalid_argument(why);
                 urls.emplace_back(u.as_string());
             }
             if (p.size() > 2 && p[2].as_int64() < 0)
@@ -437,6 +444,23 @@ namespace aria2_next::rpc
         }
         if (m == "changePosition")
             co_return engine_.move(stringAt(p, 0), p.at(1).as_int64(), stringAt(p, 2));
+        if (m == "changeUri")
+        {
+            auto gid = stringAt(p, 0);
+            if (p.at(1).as_int64() != 1)
+                throw std::invalid_argument("fileIndex is out of range");
+            const auto pos = p.size() > 4 ? p[4].as_int64() : INT64_MAX;
+            std::vector<std::string_view> drop;
+            for (const auto& u : p.at(2).as_array())
+                if (u.is_string())
+                    drop.emplace_back(u.as_string());
+            std::vector<std::string> add;
+            for (const auto& u : p.at(3).as_array())
+                if (u.is_string() && !downloadUriError(u.as_string()))
+                    add.emplace_back(u.as_string());
+            auto [removed, added] = engine_.changeUris(gid, drop, std::move(add), pos);
+            co_return json::array{removed, added};
+        }
         if (m == "saveSession")
         {
             co_await engine_.persist();

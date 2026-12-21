@@ -11,8 +11,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <boost/cobalt/promise.hpp>
@@ -35,6 +37,11 @@ namespace aria2_next::core
         pause,
         resume,
         remove
+    };
+    struct DownloadSources
+    {
+            std::span<const std::string> uris_;
+            bool waiting_;
     };
     struct DownloadSnapshot
     {
@@ -74,7 +81,11 @@ namespace aria2_next::core
             std::string control(std::string_view gid, TaskAction action);
             const option::OptionStore& options(std::string_view gid = {}) const;
             auto rpcDefaults() -> std::shared_ptr<const option::OptionStore>;
-            std::vector<std::string> sources(std::string_view gid) const;
+            // Borrowed for synchronous serialization on the engine executor.
+            DownloadSources sources(std::string_view gid) const;
+            auto changeUris(std::string_view gid, std::span<const std::string_view> drop,
+                            std::vector<std::string> add, std::int64_t position)
+                -> std::pair<std::size_t, std::size_t>;
             void setOptions(std::string_view gid, option::OptionStore options);
             std::size_t move(std::string_view gid, std::int64_t position, std::string_view how);
             void clearResults(std::string_view gid = {});
