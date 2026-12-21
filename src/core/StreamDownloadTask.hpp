@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
+#include <memory_resource>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -76,7 +78,11 @@ namespace aria2_next::core
                                RateLimiter& rate_limiter, std::atomic<bool>& stop_flag,
                                DownloadRuntime* runtime = nullptr);
 
-            [[nodiscard]] auto asyncRun() -> boost::cobalt::task<StreamDownloadResult>;
+            // The engine creates this frame on the scheduler and may destroy it on an I/O worker.
+            [[nodiscard]] auto
+                asyncRun(std::allocator_arg_t = std::allocator_arg,
+                         std::pmr::polymorphic_allocator<> = std::pmr::new_delete_resource())
+                    -> boost::cobalt::task<StreamDownloadResult>;
 
         private:
             DownloadRuntime* runtime_;

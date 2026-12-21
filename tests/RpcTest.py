@@ -160,6 +160,48 @@ def waiting_order(call, origin, root):
     return [a, x, c, e, d, b]
 
 
+class CancelOrigin(Origin):
+    def handle(self):
+        try:
+            super().handle()
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            # A pause or removal may close the socket before the headers arrive.
+            pass
+
+
+def cancel_during_setup(call, origin, root):
+    def add(name):
+        opts = {"out": name, "pause": "true", "split": "1", "max-tries": "1"}
+        return call("addUri", [origin + "/hold/" + name], opts)
+
+    def active():
+        return {row["gid"] for row in call("tellActive", ["gid"])}
+
+    # Cancel as soon as the scheduler assigns the slots, including during file setup.
+    first = [add(name) for name in "xyz"]
+    for _ in range(8):
+        assert call("unpauseAll") == "OK"
+        until(lambda: active() == set(first))
+        assert call("pauseAll") == "OK"
+        until(lambda: not active())
+        rows = call("tellWaiting", 0, 4, ["gid", "status"])
+        assert len(rows) == 3 and all(row["status"] == "paused" for row in rows)
+        paused = [row["gid"] for row in rows]
+        assert set(paused) == set(first)
+        assert call("saveSession") == "OK"
+        assert saved_gids(root) == paused
+
+    last = [add(name) for name in "abc"]
+    assert call("unpauseAll") == "OK"
+    until(lambda: active() == set(first))
+    for gid in first:
+        assert call("remove", gid) == gid
+    until(lambda: active() == set(last))
+    assert all(call("tellStatus", gid, ["status"])["status"] == "removed" for gid in first)
+    assert call("shutdown") == "OK"
+    return last
+
+
 def stopped_order(call, origin):
     def stopped(offset, count):
         return [row["gid"] for row in call("tellStopped", offset, count, ["gid"])]
@@ -278,6 +320,8 @@ def exercise(root, port, origin, tls, redirect, exit_case):
             return False
 
     until(ready)
+    if exit_case == "cancel":
+        return cancel_during_setup(call, origin, root)
     if exit_case == "waiting":
         return waiting_order(call, origin, root)
     if exit_case == "order":
@@ -412,6 +456,15 @@ def run(root, origin, tls=None, extra=(), redirect=None, exit_case=None, expecte
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), CancelOrigin) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        run(Path(tmp), f"http://127.0.0.1:{server.server_port}", exit_case="cancel",
+            extra=["-j3", "--io-threads=3", "--blocking-threads=1"], expected_exit=7)
+    finally:
+        server.shutdown()
 
 
 with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:

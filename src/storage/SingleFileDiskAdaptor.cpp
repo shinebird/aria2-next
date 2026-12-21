@@ -22,10 +22,13 @@
 #include <vector>
 
 #include <boost/asio/buffer.hpp>
+#include <boost/asio/error.hpp>
 #include <boost/cobalt/io/file.hpp>
 #include <boost/cobalt/io/random_access_file.hpp>
 #include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/result.hpp>
+#include <boost/cobalt/this_coro.hpp>
+#include <boost/system/system_error.hpp>
 
 #include <proxy/proxy.h>
 
@@ -136,6 +139,9 @@ namespace aria2_next::storage
         impl_->total_length_ = total_length;
 
         co_await util::asyncCreateDirectories(*impl_->pool_, impl_->file_path_.parent_path());
+        // Do not post an eager open that borrows this object after cancellation.
+        if (!!(co_await boost::cobalt::this_coro::cancelled))
+            throw boost::system::system_error(boost::asio::error::operation_aborted);
 
 #if defined(BOOST_ASIO_HAS_FILE)
         using OpenFlags = boost::cobalt::io::file::flags;
@@ -214,6 +220,8 @@ namespace aria2_next::storage
         {
             const auto count = static_cast<std::size_t>(
                 std::min<std::uint64_t>(zeros.size(), target_size - offset));
+            if (!!(co_await boost::cobalt::this_coro::cancelled))
+                throw boost::system::system_error(boost::asio::error::operation_aborted);
             co_await writeAt(offset, std::span(zeros).first(count));
             offset += count;
         }
@@ -233,6 +241,8 @@ namespace aria2_next::storage
             {
                 auto count = static_cast<std::size_t>(
                     std::min<std::uint64_t>(target_size - current, zeros.size()));
+                if (!!(co_await boost::cobalt::this_coro::cancelled))
+                    throw boost::system::system_error(boost::asio::error::operation_aborted);
                 co_await writeAt(current, std::span(zeros).first(count));
                 current += count;
             }

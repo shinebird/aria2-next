@@ -39,6 +39,7 @@
 #include <filesystem>
 #include <format>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <random>
 #include <set>
@@ -450,7 +451,8 @@ namespace aria2_next::core
     {
     }
 
-    auto StreamDownloadTask::asyncRun() -> boost::cobalt::task<StreamDownloadResult>
+    auto StreamDownloadTask::asyncRun(std::allocator_arg_t, std::pmr::polymorphic_allocator<>)
+        -> boost::cobalt::task<StreamDownloadResult>
     {
         using option::PrefId;
 
@@ -460,11 +462,13 @@ namespace aria2_next::core
                    stop_flag_->load(std::memory_order_relaxed);
         };
         StreamDownloadResult result;
-        if (stopping())
+        auto interrupted = [&]
         {
             result.exit_code_ = ExitCode::in_progress;
-            co_return result;
-        }
+            return std::move(result);
+        };
+        if (stopping())
+            co_return interrupted();
         if (uris_.empty())
         {
             result.exit_code_ = ExitCode::option_error;
@@ -615,10 +619,7 @@ namespace aria2_next::core
         for (; primary < uris_.size(); ++primary)
         {
             if (stopping())
-            {
-                result.exit_code_ = ExitCode::in_progress;
-                co_return result;
-            }
+                co_return interrupted();
             probe = {};
             try
             {
@@ -700,6 +701,10 @@ namespace aria2_next::core
             }
         }
         uris_.erase(uris_.begin(), uris_.begin() + static_cast<std::ptrdiff_t>(primary));
+        // Cobalt promises start before await_transform checks cancellation. Check between
+        // setup steps so that a new operation cannot outlive the locals it borrows.
+        if (stopping())
+            co_return interrupted();
         if (runtime_)
         {
             std::lock_guard lock(runtime_->metadata_mutex_);
@@ -794,6 +799,8 @@ namespace aria2_next::core
                 normalized_primary = fromFsPath(resume_path.lexically_normal());
             });
 
+        if (stopping())
+            co_return interrupted();
         segment::ByteRangeSet completed_ranges;
         std::string gid = std::string(opts.getView(PrefId::gid));
         if (gid.empty())
@@ -804,6 +811,8 @@ namespace aria2_next::core
         bool resumed = false;
 
         auto existing = co_await resume_db_->asyncFindByGid(gid);
+        if (stopping())
+            co_return interrupted();
         if (existing)
         {
             bool same_path = false;
@@ -827,6 +836,8 @@ namespace aria2_next::core
         }
         else
             existing = co_await resume_db_->asyncFindByPrimaryPath(normalized_primary);
+        if (stopping())
+            co_return interrupted();
         std::string identity;
         if (!integrity.empty())
         {
@@ -886,6 +897,8 @@ namespace aria2_next::core
             }
         }
 
+        if (stopping())
+            co_return interrupted();
         auto final_path = candidate_path;
         if (!resumed)
             co_await blocking_pool_->asyncRun(
@@ -905,6 +918,8 @@ namespace aria2_next::core
             auto base = candidate_path;
             for (unsigned suffix = 0;; ++suffix)
             {
+                if (stopping())
+                    co_return interrupted();
                 std::filesystem::path key;
                 bool exists = false;
                 co_await blocking_pool_->asyncRun(
@@ -918,6 +933,8 @@ namespace aria2_next::core
                         key = std::move(native);
 #endif
                     });
+                if (stopping())
+                    co_return interrupted();
                 if (runtime_->active_paths_->acquire(key))
                 {
                     reservation.key_ = std::move(key);
@@ -939,9 +956,13 @@ namespace aria2_next::core
                 final_path = toFsPath(fromFsPath(base) + "." + std::to_string(suffix + 1));
             }
         }
+        if (stopping())
+            co_return interrupted();
         if (runtime_)
             co_await blocking_pool_->asyncRun(
                 [&] { final_path = std::filesystem::absolute(final_path).lexically_normal(); });
+        if (stopping())
+            co_return interrupted();
         const std::string final_path_str = fromFsPath(final_path.lexically_normal());
         result.output_path_ = final_path_str;
         if (runtime_)
@@ -955,6 +976,8 @@ namespace aria2_next::core
         const std::uint64_t initial_len =
             probe.is_compressed_transfer_ ? 0U : probe.total_length_.value_or(0U);
         co_await disk_adaptor->openOrCreate(initial_len, !resumed);
+        if (stopping())
+            co_return interrupted();
         if (initial_len > 0U && !resumed)
         {
             const auto alloc_mode =
@@ -964,6 +987,8 @@ namespace aria2_next::core
             co_await disk_adaptor->allocateSpace(alloc_mode, no_alloc_limit);
         }
 
+        if (stopping())
+            co_return interrupted();
         if (resumed && !integrity.empty() && initial_len && !completed_ranges.empty())
         {
             std::istringstream fields{std::string(integrity)};
@@ -1001,6 +1026,8 @@ namespace aria2_next::core
                 completed_ranges = std::move(verified);
             }
         }
+        if (stopping())
+            co_return interrupted();
         const auto cache_bytes =
             static_cast<std::size_t>(std::max<std::int64_t>(0, opts.getInt64(PrefId::disk_cache)));
         storage::WriteDiskCache disk_cache(disk_adaptor, cache_bytes);
@@ -1049,6 +1076,8 @@ namespace aria2_next::core
             persisted_task_id = co_await resume_db_->asyncUpsertTask(buildResumeRecord(
                 storage::PersistedTaskState::active, completed_ranges, total_len));
 
+            if (stopping())
+                co_return interrupted();
             const auto split_opt =
                 static_cast<std::size_t>(std::max<std::int64_t>(1, opts.getInt64(PrefId::split)));
             const std::size_t max_possible_splits =

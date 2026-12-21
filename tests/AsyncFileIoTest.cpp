@@ -15,9 +15,11 @@
 #include <span>
 #include <utility>
 
+#include <boost/asio/error.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/cobalt/run.hpp>
 #include <boost/cobalt/task.hpp>
+#include <boost/system/system_error.hpp>
 #include <boost/test/unit_test.hpp>
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
@@ -58,6 +60,27 @@ namespace
             failed = true;
         }
         BOOST_CHECK(failed);
+        {
+            // Directory creation posts its completion back to this executor. Cancel
+            // before yielding so openOrCreate must not enqueue a truncating open.
+            core::BlockingPool serial(1);
+            storage::SingleFileDiskAdaptor cancelled(path, serial);
+            auto opening = cancelled.openOrCreate(data.size(), true);
+            opening.cancel();
+            try
+            {
+                co_await opening;
+                BOOST_FAIL("Cancelled open completed successfully");
+            }
+            catch (const boost::system::system_error& e)
+            {
+                BOOST_CHECK(e.code() == boost::asio::error::operation_aborted);
+            }
+            co_await serial.asyncRun([] {});
+        }
+        contents = co_await util::asyncReadFile(pool, path);
+        BOOST_REQUIRE(contents && *contents == data);
+
         storage::SingleFileDiskAdaptor disk(path, pool);
         constexpr std::size_t target = 1024 * 1024;
         co_await disk.openOrCreate(target, true);
