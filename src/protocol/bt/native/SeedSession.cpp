@@ -165,6 +165,7 @@ namespace aria2_next::bt::native
                 const auto& file = swarm_.source_.payload();
                 const auto count = file.piece_hashes_.size();
                 swarm_.budget_ = &listener.uploads_;
+                previous_ = swarm_.uploaded_ = handoff.uploaded_;
                 tracker_.emplace(options_.tracker_, file.info_hash_, options_.peer_id_,
                                  listener.port());
                 bool attached = false;

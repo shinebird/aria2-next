@@ -76,7 +76,7 @@ namespace aria2_next::bt::native
             std::exception_ptr failure_;
             std::uint64_t generation_{};
             std::uint16_t port_{};
-            unsigned users_{};
+            unsigned users_{}, required_{};
             bool closing_{};
 
             auto handshake(Pending& p, tcp::endpoint endpoint, std::uint64_t generation)
@@ -197,7 +197,7 @@ namespace aria2_next::bt::native
     SeedListener::~SeedListener() = default;
     auto SeedListener::port() const noexcept -> std::uint16_t { return impl_ ? impl_->port_ : 0; }
 
-    auto SeedListener::open(const SeedOptions& options) -> std::uint16_t
+    auto SeedListener::open(const SeedOptions& options, bool required) -> std::uint16_t
     {
         if (!impl_)
         {
@@ -213,12 +213,27 @@ namespace aria2_next::bt::native
         if (options.port_ && (port() < options.port_ ||
                               port() > (options.last_port_ ? options.last_port_ : options.port_)))
             throw ProtocolError("Incompatible native listen port");
+        if (impl_->closing_)
+            throw ProtocolError("Native listen port released");
+        if (required)
+            ++impl_->required_;
         ++impl_->users_;
         return port();
     }
 
-    auto SeedListener::close() -> co::promise<void>
+    auto SeedListener::yieldPort() -> bool
     {
+        if (!impl_ || impl_->required_)
+            return false;
+        impl_->shutdown();
+        impl_->port_ = 0;
+        return true;
+    }
+
+    auto SeedListener::close(bool required) -> co::promise<void>
+    {
+        if (required)
+            --impl_->required_;
         if (--impl_->users_)
             co_return;
         auto state = std::move(impl_);

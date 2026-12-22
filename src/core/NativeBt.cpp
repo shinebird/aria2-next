@@ -4,6 +4,7 @@
 #include "protocol/bt/native/MultiFileDisk.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
+#include "protocol/bt/native/VerifiedPieces.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
 #include "util/Log.hpp"
 #include "util/StringUtil.hpp"
@@ -60,12 +61,15 @@ namespace aria2_next::core
 
     auto openNativePort(const OptionStore& opts, NativeResources& shared, bool legacy) -> bool
     {
-        if (SeedPolicy(opts).limit_ == 0)
-            return false;
+        const bool required = SeedPolicy(opts).limit_ != 0;
         const auto ports = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
         auto [first, last] = ports->front();
         if (legacy && first == last)
+        {
+            if (!required)
+                return false;
             throw bt::Error(ExitCode::network_problem, "BT listen port reserved by libtorrent");
+        }
         native::SeedOptions config;
         config.port_ = static_cast<std::uint16_t>(first);
         config.last_port_ = static_cast<std::uint16_t>(last);
@@ -76,10 +80,12 @@ namespace aria2_next::core
             std::chrono::seconds(std::min<std::int64_t>(10, opts.getInt64(PrefId::bt_timeout)));
         try
         {
-            shared.listener_.open(config);
+            shared.listener_.open(config, required);
         }
         catch (const std::exception& e)
         {
+            if (!required)
+                return false;
             throw bt::Error(ExitCode::network_problem,
                             std::string("Native BT listen: ") + e.what());
         }
@@ -169,7 +175,8 @@ namespace aria2_next::core
         }
     } // namespace
 
-    NativePeerStats::NativePeerStats(bt::Status& status) : status_(status)
+    NativePeerStats::NativePeerStats(bt::Status& status)
+        : status_(status), since_(Clock::now()), uploaded_(status.uploaded_)
     {
         status_.peers_.clear();
         status_.connections_ = status_.seeds_ = 0;
@@ -197,16 +204,18 @@ namespace aria2_next::core
         {
             entry->seeder_ = peer->seed_;
             entry->peer_choking_ = peer->choked_;
+            entry->am_choking_ = peer->am_choking_;
         }
         else
         {
-            bt::Peer snapshot{peer->address_, peerId(peer->id_), peer->port_, 0, 0, peer->seed_,
-                              true,           peer->choked_,     false};
+            bt::Peer snapshot{
+                peer->address_,    peerId(peer->id_), peer->port_,    0, 0, peer->seed_,
+                peer->am_choking_, peer->choked_,     peer->incoming_};
             if (slot.peer_)
                 *entry = std::move(snapshot);
             else
                 peers.insert(entry, std::move(snapshot));
-            slot = {peer, now, peer->received_};
+            slot = {peer, now, peer->received_, peer->uploaded_};
         }
         status_.connections_ = static_cast<int>(peers.size());
         status_.seeds_ = static_cast<int>(std::ranges::count(peers, true, &bt::Peer::seeder_));
@@ -214,6 +223,15 @@ namespace aria2_next::core
 
     void NativePeerStats::sample(Time now)
     {
+        if (now > since_)
+        {
+            const auto bytes = status_.uploaded_ - uploaded_;
+            const auto seconds = std::chrono::duration<double>(now - since_).count();
+            status_.upload_speed_ = static_cast<int>(std::min<double>(
+                std::numeric_limits<int>::max(), static_cast<double>(bytes) / seconds));
+            uploaded_ = status_.uploaded_;
+            since_ = now;
+        }
         auto entry = status_.peers_.begin();
         for (auto& slot : slots_)
         {
@@ -228,6 +246,11 @@ namespace aria2_next::core
                 entry->down_ = rate >= static_cast<double>(maximum)
                                    ? maximum
                                    : static_cast<std::int64_t>(rate);
+                const auto sent = slot.peer_->uploaded_;
+                const auto up = static_cast<double>(sent - slot.uploaded_) / seconds;
+                entry->up_ =
+                    static_cast<int>(std::min<double>(std::numeric_limits<int>::max(), up));
+                slot.uploaded_ = sent;
                 slot.previous_ = bytes;
                 slot.since_ = now;
             }
@@ -260,6 +283,42 @@ namespace aria2_next::core
         }
     }
 
+    void NativeProgress::addPiece(std::uint32_t index)
+    {
+        const auto offset = std::int64_t(index) * status_.piece_length_;
+        const auto end = std::min(status_.total_, offset + status_.piece_length_);
+        // After scanning the old bytes, the first repair may be in an earlier file.
+        if (offset < begin_)
+        {
+            index_ = 0;
+            begin_ = 0;
+        }
+        while (begin_ < end && index_ < status_.files_.size())
+        {
+            auto& file = status_.files_[index_];
+            const auto next = begin_ + file.length_;
+            if (next > offset)
+                file.completed_ += std::min(next, end) - std::max(begin_, offset);
+            if (next > end)
+                break;
+            begin_ = next;
+            ++index_;
+        }
+        status_.completed_ += end - offset;
+    }
+
+    void NativeProgress::restore(const native::VerifiedPieces& verified)
+    {
+        set(0);
+        set(verified.prefixBytes());
+        if (verified.prefixBytes() == verified.bytes())
+            return;
+        for (auto i = static_cast<std::uint32_t>(verified.prefixBytes() / status_.piece_length_);
+             i < verified.count(); ++i)
+            if (verified.has(i))
+                addPiece(i);
+    }
+
     auto runNative(DownloadItem& item, const OptionStore& opts, NativeResources& shared,
                    BlockingPool& pool, storage::ResumeDatabase& db, const std::atomic<bool>& stop,
                    bool resume, const NativeEvents& events) -> co::task<void>
@@ -275,47 +334,26 @@ namespace aria2_next::core
         const SeedPolicy policy(opts);
         const bool continuing = policy.limit_ != 0;
         native::TrackerHandoff handoff;
-        std::optional<native::SeedSource> source;
+        native::SeedSource source(root, st.files_, *task.native_file_, pool);
         native::SeedOptions seed;
+        TokenBucket upload_rate(opts.getInt64(PrefId::max_upload_limit));
+        seed.task_upload_ = &upload_rate;
+        seed.status_ = &st;
+        native::SwarmUpload upload{source, shared.listener_, seed, events.listening_};
+        swarm.upload_ = &upload;
+        if (resume || opts.getBool(PrefId::check_integrity))
+            swarm.existing_ = &source;
+        if (events.listening_ && shared.listener_.port())
+            swarm.announce_port_ = shared.listener_.port();
         if (continuing)
         {
-            source.emplace(root, st.files_, *task.native_file_, pool);
-            swarm.announce_port_ = shared.listener_.port();
-            swarm.existing_ = &*source;
             swarm.handoff_ = &handoff;
             seed.tracker_ = swarm.tracker_;
             seed.peer_id_ = swarm.peer_id_;
             seed.max_peers_ = swarm.max_peers_;
             seed.peer_timeout_ = swarm.peer_timeout_;
             seed.tracker_timeout_ = swarm.tracker_timeout_;
-            seed.upload_rate_ = opts.getInt64(PrefId::max_upload_limit);
-            seed.status_ = &st;
             seed.goal_reached_ = [&] { return policy.reached(task); };
-        }
-        if (resume || opts.getBool(PrefId::check_integrity))
-        {
-            std::uint64_t length = 0;
-            co_await pool.asyncRun(
-                [&]
-                {
-                    bool contiguous = true;
-                    for (const auto& file : st.files_)
-                    {
-                        const auto path = root / fs::u8path(file.path_);
-                        const auto size = fs::exists(path) ? fs::file_size(path) : 0;
-                        const auto expected = static_cast<std::uint64_t>(file.length_);
-                        if (size > expected)
-                            throw bt::Error(ExitCode::cannot_resume,
-                                            "Native torrent output exceeds expected length");
-                        if (contiguous)
-                            length += size;
-                        if (size < expected)
-                            contiguous = false;
-                    }
-                });
-            swarm.recheck_bytes_ = opts.getBool(PrefId::check_integrity)
-                                       ? length
-                                       : std::min(length, task.recheck_bytes_);
         }
         if (cancelled())
         {
@@ -325,31 +363,28 @@ namespace aria2_next::core
         const auto baseline = rt.received_.load();
         auto last = Clock::now();
         // A queued or interrupted scan must not shorten the previous checkpoint.
-        const auto saved = static_cast<std::uint64_t>(st.completed_);
         bool checking = resume;
-        auto setCompleted = [&](std::uint64_t written)
-        {
-            rt.bytes_ = written;
-            progress.set(written);
-        };
         st.received_ = 0;
         NativePeerStats peers(st);
         const bool was_download = task.notified_ && !task.local_completion_;
         swarm.shared_rate_ = &shared.shared_rate_;
-        if (resume)
+        swarm.ready_ =
+            [&](std::shared_ptr<const native::VerifiedPieces> verified) -> co::promise<void>
         {
-            swarm.rechecked_ = [&](std::uint64_t verified) -> co::promise<void>
-            {
+            if (checking)
                 co_await db.asyncMarkActive(task.db_id_);
-                setCompleted(verified);
-                checking = false;
-            };
-        }
+            task.verified_ = std::move(verified);
+            progress.restore(*task.verified_);
+            rt.bytes_ = task.verified_->bytes();
+            checking = false;
+            last = Clock::now();
+        };
+        swarm.piece_written_ = [&](std::uint32_t index) { progress.addPiece(index); };
         swarm.progress_ = [&](std::uint64_t written, std::uint64_t received)
         {
             rt.received_ = baseline + received;
             st.received_ = static_cast<std::int64_t>(received);
-            setCompleted(written);
+            rt.bytes_ = written;
             last = Clock::now();
         };
         swarm.peer_changed_ = [&](std::uint8_t index, const native::SwarmPeer* peer)
@@ -429,10 +464,7 @@ namespace aria2_next::core
         co_await job;
         task.sample_peers_ = {};
         task.wake_ = {};
-        if (checking)
-            setCompleted(saved);
-        else
-            task.recheck_bytes_ = static_cast<std::uint64_t>(st.completed_);
+        st.upload_speed_ = 0;
         auto& result = item.result_;
         result.total_bytes_ = st.total_;
         result.downloaded_bytes_ = st.completed_;
@@ -458,7 +490,7 @@ namespace aria2_next::core
         // A committed tracker handoff must be retired even if a hook paused us.
         if (continuing && (st.seeding_ || handoff.started_))
         {
-            native::SeedSession session(*source, std::move(seed));
+            native::SeedSession session(source, std::move(seed));
             bool settled = false;
             task.sample_peers_ = [&](Clock::time_point now) { session.sample(now); };
             task.wake_ = [&]

@@ -28,6 +28,10 @@ NATIVE = ["--seed-time=0", "--bt-backend=native"]
 
 
 class Download(Job):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.exchange = True
+
     def announce(self, values, server):
         assert values["info_hash"][0].encode("latin1") == self.digest
         self.peer_id = values["peer_id"][0].encode("latin1")
@@ -313,21 +317,115 @@ def multi_resume(root):
         print("native multi-file checkpoint and cross-file piece repair passed", flush=True)
 
 
+def sparse(root):
+    # The two complementary maps include a cross-file piece and a short last piece.
+    for parity in (0, 1):
+        folder = root / f"sparse-{parity}"
+        with source(folder, "empty") as job:
+            multi_source(job)
+            seed = MeteredSeed(job, "127.0.0.1", "plain")
+            job.seeds.append(seed)
+            first = folder / "bundle/first.dat"
+            tail = folder / "bundle/sub/tail.dat"
+            tail.parent.mkdir(parents=True)
+            data = bytearray(BODY)
+            missing = set(range(1 - parity, job.count, 2))
+            for i in missing:
+                data[i * BLOCK] ^= 1
+            first.write_bytes(data[:len(DATA)])
+            tail.write_bytes(data[len(DATA):])
+            left = sum(min(BLOCK, len(BODY) - i * BLOCK) for i in missing)
+            done = len(BODY) - left
+            head = len(DATA) if parity == 0 else 0
+
+            def check(call, state):
+                s = wait(lambda: status(call, gid, state))
+                assert s["btBackend"] == "native" and int(s["completedLength"]) == done, s
+                files = call("getFiles", gid)
+                assert s["files"] == files
+                assert [int(f["completedLength"]) for f in files] == [head, done - head], files
+
+            with engine(folder, *NATIVE, "--check-integrity=true") as (call, _):
+                gid = job.add(call)
+                wait(lambda: seed.requests)
+                check(call, "active")
+                assert job.events[0] == ("started", 0, left), job.events
+                assert seed.requests[0] == (min(missing), 0)
+                call("pause", gid)
+                check(call, "paused")
+                seed.commands.put("disconnect")
+                saved = checkpoint(folder)
+                prefix = BLOCK if parity == 0 else 0
+                assert saved[:2] == (gid, done) and int.from_bytes(saved[2], "big") == prefix
+                bits = row(folder, "SELECT payload_blob FROM task_proto_ext "
+                           "WHERE proto_ns='bt.cobalt.pieces' AND ext_version=1")
+                assert bits == (bytes([0xaa if parity == 0 else 0x55]),), bits
+            assert first.read_bytes() + tail.read_bytes() == data
+            seed.requests.clear()
+            count = len(job.events)
+            # The initial integrity option is saved in the session. With a forced
+            # recheck the paused snapshot must stay conservative until unpause.
+            with engine(folder, *NATIVE, restore=(gid,)) as (call, _):
+                paused = wait(lambda: status(call, gid, "paused"))
+                assert paused["completedLength"] == "0" and not seed.requests
+                assert call("changeOption", gid, {"check-integrity": "false"}) == "OK"
+            with engine(folder, *NATIVE, restore=(gid,)) as (call, _):
+                check(call, "paused")
+                assert not seed.requests and len(job.events) == count
+                seed.commands.put("finish")
+                call("unpause", gid)
+                final = wait(lambda: status(call, gid, "complete"))
+                assert int(final["completedLength"]) == len(BODY)
+                assert sorted(seed.requests) == [(i, 0) for i in sorted(missing)], seed.requests
+                assert job.events[count:] == [("started", 0, left), ("completed", left, 0),
+                                              ("stopped", left, 0)], job.events
+            verify(first, DATA)
+            verify(tail, TAIL)
+            print("sparse", parity, "verified", done, "requests", seed.requests, flush=True)
+
+
+def many_source(job, parts):
+    job.data, job.size = b"".join(parts), BLOCK
+    job.count = (len(job.data) + BLOCK - 1) // BLOCK
+    info = {b"name": b"many", b"piece length": BLOCK,
+            b"pieces": b"".join(hashlib.sha1(job.data[i:i+BLOCK]).digest()
+                                for i in range(0, len(job.data), BLOCK)),
+            b"files": [{b"path": [str(i).encode()], b"length": len(data)}
+                       for i, data in enumerate(parts)]}
+    job.digest = hashlib.sha1(encode(info)).digest()
+    path = job.prefix.with_suffix(".torrent")
+    path.write_bytes(encode({b"announce": job.url.encode(), b"info": info}))
+    return path, info
+
+
+def holes(root):
+    folder = root / "holes"
+    with source(folder) as job:
+        parts = [b"", b"a" * (BLOCK + 3), b"b" * (BLOCK - 3), b"c" * (2 * BLOCK),
+                 b"d" * (2 * BLOCK), b"tail", b""]
+        many_source(job, parts)
+        base = folder / "many"
+        base.mkdir()
+        for i in (2, 3, 4, 5):
+            (base / str(i)).write_bytes(parts[i][:BLOCK] if i == 3 else parts[i])
+        with engine(folder, *NATIVE, "--check-integrity=true") as (call, _):
+            gid = job.add(call)
+            final = wait(lambda: status(call, gid, "complete"))
+            assert final["btBackend"] == "native"
+            assert [int(f["completedLength"]) for f in final["files"]] == list(map(len, parts))
+            assert sorted(job.seeds[0].requests) == [(0, 0), (1, 0), (3, 0)], job.seeds[0].requests
+            assert job.events[0] == ("started", 0, 3 * BLOCK), job.events
+        for i, part in enumerate(parts):
+            verify(base / str(i), part)
+        print("missing member, partial member, empty files and verified suffix", flush=True)
+
+
 def multi_layout(root):
     folder = root / "multi-layout"
     with source(folder) as job:
         # Empty members, three non-empty files in a piece, exact boundary and short last piece.
         parts = [b"", b"abc", b"", b"de", b"f" * (BLOCK - 5), b"tail", b""]
-        job.data = b"".join(parts)
-        job.size, job.count = BLOCK, 2
-        info = {b"name": b"many", b"piece length": BLOCK,
-                b"pieces": b"".join(hashlib.sha1(job.data[i:i+BLOCK]).digest()
-                                    for i in range(0, len(job.data), BLOCK)),
-                b"files": [{b"path": [str(i).encode()], b"length": len(data)}
-                           for i, data in enumerate(parts)]}
-        job.digest = hashlib.sha1(encode(info)).digest()
-        path = job.prefix.with_suffix(".torrent")
-        path.write_bytes(encode({b"announce": job.url.encode(), b"info": info}))
+        path, info = many_source(job, parts)
         args = [EXE, *FLAGS, *NATIVE, "--resume-db=state.db", f"--listen-port={free_port()}",
                 "-T", path]
         result = subprocess.run(args, cwd=folder, capture_output=True, timeout=20)
@@ -449,8 +547,9 @@ def recovery(root):
             seen = events(gid)
             assert seen.count("aria2.onBtDownloadComplete") == 1 and seen[-2:] == [
                 "aria2.onBtDownloadComplete", "aria2.onDownloadComplete"], seen
-            assert min(i for i, _ in job.seeds[0].requests) == 1, job.seeds[0].requests
-            assert job.events[-3] == ("started", 0, len(job.data) - job.size), job.events
+            missing = {1} | set(range(saved[1] // job.size, job.count))
+            assert {i for i, _ in job.seeds[0].requests} == missing, job.seeds[0].requests
+            assert job.events[-3] == ("started", 0, len(job.data) - saved[1] + job.size), job.events
         verify(target, job.data)
         assert not checkpoint(folder)
         print("same GID across restart, changed second piece, notifications and cleanup passed", flush=True)
@@ -763,7 +862,8 @@ def mixed(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        cases = [cli, multi_resume, multi_layout, multi_collision, peer_rates, stopped_rates,
+        cases = [cli, multi_resume, sparse, holes, multi_layout, multi_collision,
+                 peer_rates, stopped_rates,
                  failed_transfer, fallback, recovery, restart, ownership,
                  cancel, unlimit, limits, local_check, same_process, queued_resume, direct]
         if sys.argv[2] != "local":

@@ -6,13 +6,16 @@
 #include "protocol/bt/native/HttpTracker.hpp"
 #include "protocol/bt/native/PeerWire.hpp"
 #include "protocol/bt/native/PieceWindow.hpp"
+#include "protocol/bt/native/SeedPeer.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
 #include "protocol/bt/native/SingleFileDownload.hpp"
+#include "protocol/bt/native/VerifiedPieces.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cassert>
+#include <deque>
 #include <exception>
 #include <optional>
 #include <stdexcept>
@@ -35,6 +38,13 @@ namespace aria2_next::bt::native
         using Endpoint = asio::ip::tcp::endpoint;
         using Disk = pro::proxy<storage::DiskAdaptorFacade>;
 
+        struct Incoming
+        {
+                std::unique_ptr<PeerWire> wire_;
+                Handshake hello_;
+                Endpoint endpoint_;
+        };
+
         struct Peer
         {
                 explicit Peer(std::uint8_t slot, std::size_t pieces)
@@ -47,10 +57,31 @@ namespace aria2_next::bt::native
                     if (std::exchange(waiting_, false))
                         wake_.cancel();
                 }
+                ~Peer()
+                {
+                    if (budget_)
+                        budget_->release(reserved_);
+                }
+                auto settled() const -> bool
+                {
+                    return !alive_ && (!reader_ || reader_->ready()) &&
+                           (!writer_ || writer_->ready()) && (!preparing_ || preparing_->ready());
+                }
                 const std::uint8_t slot_;
                 std::vector<std::byte> bits_;
                 net::CobaltTcpSocket socket_{co::this_thread::get_executor()};
-                std::optional<PeerWire> wire_;
+                std::unique_ptr<PeerWire> wire_;
+                std::optional<UploadQueue> upload_;
+                UploadBudget* budget_{};
+                std::size_t reserved_{};
+                std::optional<co::promise<void>> preparing_;
+                std::optional<BlockRequest> request_;
+                // Writes commit in ascending missing-piece order. Two cursors and the
+                // bitfield sent at handshake suffice even when a receiver is very slow.
+                std::vector<std::byte> initial_;
+                std::uint32_t next_have_{}, end_have_{};
+                bool advertising_{}, sending_have_{};
+                std::uint64_t complement_{};
                 asio::steady_timer wake_{co::this_thread::get_executor()};
                 Clock::time_point progress_ = Clock::now();
                 std::uint32_t pending_{};
@@ -100,43 +131,38 @@ namespace aria2_next::bt::native
                     std::exception_ptr failure;
                     try
                     {
-                        if (options_.recheck_bytes_)
+                        const auto* existing = options_.existing_;
+                        for (unsigned repair = 0;; ++repair)
                         {
-                            // A complete source may be read-only. Charge the verification
-                            // buffer to this download slot, never open it for writing on success.
-                            if (options_.existing_ && *options_.recheck_bytes_ == file_.length_)
+                            verified_ = std::make_shared<VerifiedPieces>(file_);
+                            bool missingEmpty = false;
+                            if (existing)
                             {
-                                try
-                                {
-                                    co_await options_.existing_->verify(cancelled_);
-                                    check();
-                                    result_.written_ = file_.length_;
-                                    progress();
-                                }
-                                catch (const ProtocolError&)
-                                {
-                                    // A missing or corrupt member follows normal prefix repair.
-                                    check();
-                                }
+                                missingEmpty = co_await existing->scan(*verified_, cancelled_);
+                                check();
                             }
-                            if (result_.written_ != file_.length_)
+                            result_.written_ = verified_->bytes();
+                            if (options_.ready_)
+                            {
+                                co_await options_.ready_(verified_);
+                                check();
+                            }
+                            if (missingEmpty || (existing && result_.written_ < file_.length_))
                             {
                                 co_await disk_->openOrCreate(file_.length_, false);
                                 opened = true;
                                 check();
-                                co_await recheck(*options_.recheck_bytes_);
                             }
-                            if (options_.rechecked_)
+                            if (result_.written_ == file_.length_)
                             {
-                                co_await options_.rechecked_(result_.written_);
-                                check();
+                                // A repaired transfer already synced and closed before scanning.
+                                committed_ = repair && !opened;
+                                break;
                             }
-                        }
-                        if (result_.written_ < file_.length_)
-                        {
-                            pieces_.allocate(
-                                static_cast<std::uint32_t>(result_.written_ / file_.piece_size_));
-                            co_await discover();
+                            pieces_.allocate(*verified_);
+                            attach();
+                            if (!repair || candidates_.empty())
+                                co_await discover();
                             check();
                             if (!opened)
                             {
@@ -145,6 +171,22 @@ namespace aria2_next::bt::native
                                 check();
                             }
                             co_await collect();
+                            detach();
+                            co_await drain();
+                            check();
+                            if (!stale_)
+                                break;
+
+                            // A previously advertised range changed during the transfer.
+                            // All connections must forget their bitfields before a rescan.
+                            if (repair >= SingleFileDownload::max_retries)
+                                std::rethrow_exception(stale_);
+                            stale_ = {};
+                            opened = false;
+                            co_await disk_->flushAndClose();
+                            check();
+                            existing = &options_.upload_->source_;
+                            cursor_ = 0;
                         }
                     }
                     catch (...)
@@ -153,6 +195,7 @@ namespace aria2_next::bt::native
                     }
 
                     // No worker or borrowed write buffer may outlive the transfer.
+                    detach();
                     co_await drain();
                     if (opened && ((!failure && !cancelled_) || options_.progress_))
                     {
@@ -169,7 +212,7 @@ namespace aria2_next::bt::native
                     if (committed_ && started_)
                         result_.completed_sent_ = co_await report("completed");
                     if (committed_ && started_ && options_.handoff_)
-                        *options_.handoff_ = {result_.received_, next_announce_, true};
+                        *options_.handoff_ = {result_.received_, next_announce_, true, uploaded()};
                     else if (started_)
                         result_.stopped_sent_ = co_await report("stopped");
                     check();
@@ -179,8 +222,15 @@ namespace aria2_next::bt::native
                 }
 
             private:
+                auto uploaded() const -> std::uint64_t
+                {
+                    return uploads_ ? uploads_->uploaded_ : 0;
+                }
+
                 void check() const
                 {
+                    if (listener_error_)
+                        std::rethrow_exception(listener_error_);
                     if (cancelled_)
                         throw boost::system::system_error(asio::error::operation_aborted);
                 }
@@ -209,36 +259,6 @@ namespace aria2_next::bt::native
                     co_return valid;
                 }
 
-                auto recheck(std::uint64_t limit) -> co::promise<void>
-                {
-                    // Charge the scratch piece to the same slot, before allocating the ring.
-                    std::vector<std::byte> scratch(static_cast<std::size_t>(
-                        std::min<std::uint64_t>(file_.piece_size_, file_.length_)));
-                    std::uint32_t index = 0;
-                    while (result_.written_ < file_.length_)
-                    {
-                        const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(
-                            scratch.size(), file_.length_ - result_.written_));
-                        if (result_.written_ + length > limit)
-                            break;
-                        auto data = std::span(scratch).first(length);
-                        std::size_t offset = 0;
-                        while (offset < length)
-                        {
-                            auto count = co_await disk_->readAt(result_.written_ + offset,
-                                                                data.subspan(offset));
-                            check();
-                            if (!count)
-                                co_return;
-                            offset += count;
-                        }
-                        if (!(co_await matches(index++, data)))
-                            break;
-                        result_.written_ += length;
-                        progress();
-                    }
-                }
-
                 auto report(std::string_view event) -> co::promise<bool>
                 {
                     // A lost acknowledgement must not trigger a second file write.
@@ -247,7 +267,8 @@ namespace aria2_next::bt::native
                         const auto bound =
                             std::min(options_.tracker_timeout_, std::chrono::milliseconds(1000));
                         const auto reply = co_await tracker_.announce(
-                            event, result_.received_, file_.length_ - result_.written_, bound);
+                            event, result_.received_, file_.length_ - result_.written_, bound,
+                            uploaded());
                         next_announce_ = Clock::now() + (reply.interval_.count() > 0
                                                              ? reply.interval_
                                                              : std::chrono::seconds(1800));
@@ -275,14 +296,19 @@ namespace aria2_next::bt::native
                     while (result_.discoveries_ < options_.max_discoveries_)
                     {
                         check();
+                        if (started_ && !incoming_.empty())
+                            co_return;
                         if (Clock::now() < next_announce_)
                             co_await waitUntil(next_announce_);
+                        if (started_ && !incoming_.empty())
+                            co_return;
                         ++result_.discoveries_;
                         try
                         {
                             auto reply = co_await tracker_.announce(
                                 started_ ? "" : "started", result_.received_,
-                                file_.length_ - result_.written_, options_.tracker_timeout_);
+                                file_.length_ - result_.written_, options_.tracker_timeout_,
+                                uploaded());
                             started_ = true;
                             next_announce_ =
                                 Clock::now() +
@@ -290,7 +316,7 @@ namespace aria2_next::bt::native
                                          std::chrono::duration_cast<std::chrono::milliseconds>(
                                              reply.interval_));
                             candidates_ = std::move(reply.peers_);
-                            if (!candidates_.empty())
+                            if (!candidates_.empty() || !incoming_.empty())
                                 co_return;
                         }
                         catch (...)
@@ -304,6 +330,57 @@ namespace aria2_next::bt::native
                     throw ProtocolError("Tracker discovery exhausted");
                 }
 
+                auto capacity() const -> std::size_t
+                {
+                    return std::min(slot_.limits().peers_, options_.max_peers_);
+                }
+
+                auto available() const -> bool
+                {
+                    return !cancelled_ && !stale_ && !settling_ && !finishing_ &&
+                           live_ + incoming_.size() < capacity();
+                }
+
+                void attach()
+                {
+                    const auto* config = options_.upload_;
+                    if (!config)
+                        return;
+                    if (!uploads_)
+                    {
+                        uploads_.reset(new SeedSwarm{config->source_, config->options_, {}, {}});
+                        uploads_->budget_ = &config->listener_.uploads_;
+                    }
+                    uploads_->verified_ = verified_.get();
+                    if (!config->listening_ || !config->listener_.port())
+                        return;
+                    config->listener_.attach(
+                        file_.info_hash_,
+                        [this](std::unique_ptr<PeerWire> wire, const Handshake& hello,
+                               const Endpoint& endpoint)
+                        {
+                            if (!available())
+                                return;
+                            validateHandshake(hello, file_.info_hash_, options_.peer_id_);
+                            incoming_.push_back({std::move(wire), hello, endpoint});
+                            event_.cancel();
+                        },
+                        [this] { return available(); },
+                        [this](std::exception_ptr error)
+                        {
+                            listener_error_ = error;
+                            cancel();
+                        });
+                    attached_ = true;
+                }
+
+                void detach()
+                {
+                    if (std::exchange(attached_, false))
+                        options_.upload_->listener_.detach(file_.info_hash_);
+                    incoming_.clear();
+                }
+
                 void wakeSenders()
                 {
                     for (auto& p : peers_)
@@ -315,6 +392,7 @@ namespace aria2_next::bt::native
                 {
                     if (!peer.pending_)
                         return;
+                    peer.request_.reset();
                     if (std::exchange(peer.pacing_, false))
                         peer.wake_.cancel();
                     const auto count = pieces_.reclaim(peer.slot_);
@@ -333,6 +411,8 @@ namespace aria2_next::bt::native
                     --live_;
                     if (options_.peer_changed_ && !peer.state_.address_.empty())
                         options_.peer_changed_(peer.slot_, nullptr);
+                    if (peer.upload_)
+                        peer.upload_->discard();
                     if (peer.wire_)
                         peer.wire_->cancel();
                     else
@@ -365,74 +445,176 @@ namespace aria2_next::bt::native
                             co_await *peer->reader_;
                         if (peer->writer_)
                             co_await *peer->writer_;
+                        if (peer->preparing_)
+                            co_await *peer->preparing_;
                         peer.reset();
                     }
                 }
 
-                auto pace(Peer& peer, std::uint32_t bytes) -> co::promise<bool>
+                auto prepare(Peer& peer) -> co::promise<void>
                 {
-                    // Reserve only once both buckets have credit. A dropped or choked
-                    // peer must not leave seconds of debt for the next download.
-                    peer.pacing_ = true;
-                    while (peer.pacing_)
+                    try
                     {
-                        auto wait = task_rate_.availableIn(bytes);
-                        if (options_.shared_rate_)
-                            wait = std::max(wait, options_.shared_rate_->availableIn(bytes));
-                        if (wait.count() == 0)
-                        {
-                            static_cast<void>(task_rate_.reserve(bytes));
-                            if (options_.shared_rate_)
-                                static_cast<void>(options_.shared_rate_->reserve(bytes));
-                            peer.pacing_ = false;
-                            peer.wake_.expires_at(Clock::time_point::max());
-                            if (peer.pending_ == 1)
-                                peer.progress_ = Clock::now();
-                            event_.cancel();
-                            co_return true;
-                        }
-                        // Re-evaluate dynamic limits, including limits lifted during a wait.
-                        peer.wake_.expires_after(
-                            std::min(wait, std::chrono::nanoseconds(250000000)));
-                        static_cast<void>(co_await co::as_tuple(peer.wake_.async_wait(co::use_op)));
+                        co_await peer.upload_->prepare();
                     }
-                    peer.wake_.expires_at(Clock::time_point::max());
-                    co_return false;
+                    catch (...)
+                    {
+                        // A failed verification invalidates what every peer was told.
+                        stale_ = std::current_exception();
+                        closeAll();
+                        event_.cancel();
+                    }
+                    peer.notify();
+                    if (!peer.alive_ && !incoming_.empty())
+                        event_.cancel();
+                }
+
+                void queueHave(std::uint32_t index)
+                {
+                    for (auto& p : peers_)
+                    {
+                        if (!p || !p->alive_ || !p->advertising_)
+                            continue;
+                        if (p->next_have_ == p->end_have_)
+                            p->next_have_ = index;
+                        p->end_have_ = index + 1;
+                    }
+                }
+
+                auto takeHave(Peer& peer) const -> std::optional<std::uint32_t>
+                {
+                    while (peer.next_have_ < peer.end_have_)
+                    {
+                        const auto i = peer.next_have_++;
+                        if (peer.initial_.empty() ||
+                            (peer.initial_[i / 8] & std::byte(0x80U >> (i % 8))) == std::byte{})
+                            return i;
+                    }
+                    return std::nullopt;
+                }
+
+                auto quota(const Peer& peer) const -> std::uint32_t
+                {
+                    const auto target = scheduler_.quota(peer.slot_);
+                    return uploads_ ? std::min(UploadQueue::capacity, target) : target;
+                }
+
+                // Reserve at most one unsent block. A wait for download credit must
+                // not prevent this peer from sending an upload or a HAVE.
+                auto nextRequest(Peer& peer) -> std::optional<BlockRequest>
+                {
+                    if (!peer.request_)
+                    {
+                        if (peer.choked_ || peer.pending_ >= quota(peer) ||
+                            slot_.pending() >= slot_.limits().requests_)
+                            return {};
+                        peer.request_ = pieces_.pick(peer.slot_, peer.bits_);
+                        if (!peer.request_)
+                            return {};
+                        slot_.request();
+                        if (peer.pending_++ == 0)
+                        {
+                            peer.progress_ = Clock::now();
+                            scheduler_.begin(peer.slot_, peer.progress_);
+                        }
+                        result_.peak_requests_ = std::max(result_.peak_requests_, slot_.pending());
+                    }
+                    const auto n = peer.request_->length_;
+                    if (!task_rate_.unlimited() ||
+                        (options_.shared_rate_ && !options_.shared_rate_->unlimited()))
+                    {
+                        auto wait = task_rate_.availableIn(n);
+                        if (options_.shared_rate_)
+                            wait = std::max(wait, options_.shared_rate_->availableIn(n));
+                        if (wait.count() > 0)
+                        {
+                            peer.pacing_ = true;
+                            peer.wake_.expires_after(
+                                std::min(wait, std::chrono::nanoseconds(250000000)));
+                            return {};
+                        }
+                        (void)task_rate_.reserve(n);
+                        if (options_.shared_rate_)
+                            (void)options_.shared_rate_->reserve(n);
+                    }
+                    if (std::exchange(peer.pacing_, false))
+                    {
+                        if (peer.pending_ == 1)
+                            peer.progress_ = Clock::now();
+                        event_.cancel();
+                    }
+                    return std::exchange(peer.request_, {});
                 }
 
                 auto send(Peer& peer) -> co::promise<void>
                 {
                     try
                     {
+                        auto& wire = *peer.wire_;
+                        if (uploads_)
+                        {
+                            peer.advertising_ = true;
+                            if (verified_->bytes())
+                            {
+                                const auto bits = verified_->bitmap();
+                                peer.initial_.assign(bits.begin(), bits.end());
+                                co_await wire.writeBitfield(peer.initial_);
+                            }
+                        }
+                        co_await wire.writeControl(MessageId::interested);
                         while (peer.alive_)
                         {
-                            while (peer.alive_ && !peer.choked_ &&
-                                   peer.pending_ < scheduler_.quota(peer.slot_) &&
-                                   slot_.pending() < slot_.limits().requests_)
+                            if (peer.upload_)
                             {
-                                auto block = pieces_.pick(peer.slot_, peer.bits_);
-                                if (!block)
-                                    break;
-                                slot_.request();
-                                if (peer.pending_++ == 0)
+                                auto& upload = *peer.upload_;
+                                if (auto id = upload.control())
                                 {
-                                    peer.progress_ = Clock::now();
-                                    scheduler_.begin(peer.slot_, peer.progress_);
-                                }
-                                result_.peak_requests_ =
-                                    std::max(result_.peak_requests_, slot_.pending());
-                                if ((!task_rate_.unlimited() ||
-                                     (options_.shared_rate_ &&
-                                      !options_.shared_rate_->unlimited())) &&
-                                    !(co_await pace(peer, block->length_)))
+                                    peer.state_.am_choking_ = *id == MessageId::choke;
+                                    if (options_.peer_changed_)
+                                        options_.peer_changed_(peer.slot_, &peer.state_);
+                                    co_await wire.writeControl(*id);
                                     continue;
-                                co_await peer.wire_->writeRequest(*block);
+                                }
+                                if (peer.preparing_ && peer.preparing_->ready())
+                                {
+                                    co_await *peer.preparing_;
+                                    peer.preparing_.reset();
+                                    if (upload.ready())
+                                    {
+                                        peer.state_.uploaded_ += co_await upload.write(wire);
+                                        if (finishing_ || settling_)
+                                            event_.cancel();
+                                    }
+                                }
+                                if (peer.alive_ && !peer.preparing_ && upload.pending())
+                                    peer.preparing_.emplace(prepare(peer));
                             }
                             if (!peer.alive_)
                                 break;
+                            if (auto index = takeHave(peer))
+                            {
+                                peer.sending_have_ = true;
+                                co_await wire.writeHave(*index);
+                                peer.sending_have_ = false;
+                                if (finishing_ || settling_)
+                                    event_.cancel();
+                                continue;
+                            }
+                            if (!finishing_)
+                            {
+                                if (auto block = nextRequest(peer))
+                                {
+                                    co_await wire.writeRequest(*block);
+                                    continue;
+                                }
+                            }
+                            if ((peer.preparing_ && peer.preparing_->ready()) ||
+                                (peer.upload_ && peer.upload_->controlPending()))
+                                continue;
+                            if (!peer.pacing_)
+                                peer.wake_.expires_at(Clock::time_point::max());
                             peer.waiting_ = true;
-                            static_cast<void>(
-                                co_await co::as_tuple(peer.wake_.async_wait(co::use_op)));
+                            co_await co::as_tuple(peer.wake_.async_wait(co::use_op));
                             peer.waiting_ = false;
                         }
                     }
@@ -451,17 +633,65 @@ namespace aria2_next::bt::native
                     const bool seed = state.seed_, choked = state.choked_;
                     switch (*message.id_)
                     {
+                    case MessageId::interested:
+                        if (uploads_ && !peer.upload_ && !settling_ && !finishing_)
+                        {
+                            auto& budget = *uploads_->budget_;
+                            if (!budget.acquire(file_.piece_size_))
+                                return;
+                            peer.budget_ = &budget;
+                            peer.reserved_ = file_.piece_size_;
+                            peer.upload_.emplace(*uploads_);
+                        }
+                        [[fallthrough]];
+                    case MessageId::not_interested:
+                    case MessageId::cancel:
+                    case MessageId::request:
+                        if (finishing_ && message.id_ == MessageId::request)
+                            return;
+                        if (peer.upload_ && peer.upload_->receive(message))
+                        {
+                            peer.notify();
+                            if (finishing_ || settling_)
+                                event_.cancel();
+                        }
+                        return;
                     case MessageId::bitfield:
-                        if (peer.announced_ || message.payload_.size() != peer.bits_.size() ||
+                    {
+                        if (message.payload_.size() != peer.bits_.size() ||
                             (count % 8 && (std::to_integer<unsigned>(message.payload_.back()) &
                                            (0xffU >> (count % 8)))))
                             throw ProtocolError("Invalid peer bitfield");
-                        std::ranges::copy(message.payload_, peer.bits_.begin());
-                        if (options_.peer_changed_)
-                            for (auto b : peer.bits_)
-                                peer.available_ += std::popcount(std::to_integer<unsigned>(b));
+                        // aria2c may send a cumulative bitfield instead of individual
+                        // HAVEs. Never revoke an outstanding request's source.
+                        bool covered = !peer.announced_ && !peer.initial_.empty();
+                        for (std::size_t i = 0; i < peer.bits_.size(); ++i)
+                        {
+                            const auto bits = message.payload_[i];
+                            const auto old = peer.bits_[i];
+                            if ((bits & old) != old)
+                                throw ProtocolError("Peer withdrew an advertised piece");
+                            peer.available_ += std::popcount(std::to_integer<unsigned>(bits ^ old));
+                            peer.bits_[i] = bits;
+                            if (covered)
+                            {
+                                const auto used = std::min<std::size_t>(8, count - 8 * i);
+                                const auto full = std::byte(0xffU << (8 - used));
+                                covered = (bits | peer.initial_[i]) == full;
+                            }
+                        }
+                        if (covered)
+                        {
+                            const auto tail = std::byte(0x80U >> ((count - 1) % 8));
+                            peer.complement_ =
+                                (count - peer.available_) * std::uint64_t(file_.piece_size_);
+                            if ((peer.bits_.back() & tail) == std::byte{})
+                                peer.complement_ -=
+                                    count * std::uint64_t(file_.piece_size_) - file_.length_;
+                        }
                         peer.announced_ = true;
                         break;
+                    }
                     case MessageId::have:
                     {
                         auto index = message.haveIndex();
@@ -484,6 +714,8 @@ namespace aria2_next::bt::native
                         return;
                     }
                     state.seed_ = peer.available_ == count;
+                    if (settling_ && state.seed_)
+                        event_.cancel();
                     state.choked_ = peer.choked_;
                     if (options_.peer_changed_ && (seed != state.seed_ || choked != state.choked_))
                         options_.peer_changed_(peer.slot_, &state);
@@ -491,22 +723,32 @@ namespace aria2_next::bt::native
                     wakeSenders();
                 }
 
-                auto receive(Peer& peer, Endpoint endpoint) -> co::promise<void>
+                auto receive(Peer& peer, Endpoint endpoint, Handshake remote = {})
+                    -> co::promise<void>
                 {
                     try
                     {
-                        co_await peer.socket_.async_connect(endpoint, co::use_op);
-                        if (!peer.alive_)
-                            co_return;
-                        peer.socket_.set_option(asio::ip::tcp::no_delay(true));
-                        peer.wire_.emplace(net::wrapTcpSocket(std::move(peer.socket_)));
-                        auto& wire = *peer.wire_;
                         Handshake hello{};
                         hello.info_hash_ = file_.info_hash_;
                         hello.peer_id_ = options_.peer_id_;
-                        co_await wire.writeHandshake(hello);
-                        auto remote = co_await wire.readHandshake();
-                        validateHandshake(remote, hello.info_hash_, hello.peer_id_);
+                        if (!peer.wire_)
+                        {
+                            co_await peer.socket_.async_connect(endpoint, co::use_op);
+                            if (!peer.alive_)
+                                co_return;
+                            peer.socket_.set_option(asio::ip::tcp::no_delay(true));
+                            peer.wire_ = std::make_unique<PeerWire>(
+                                net::wrapTcpSocket(std::move(peer.socket_)));
+                            co_await peer.wire_->writeHandshake(hello);
+                            remote = co_await peer.wire_->readHandshake();
+                            validateHandshake(remote, hello.info_hash_, hello.peer_id_);
+                        }
+                        else
+                        {
+                            peer.state_.incoming_ = true;
+                            co_await peer.wire_->writeHandshake(hello);
+                        }
+                        auto& wire = *peer.wire_;
                         if (!peer.alive_)
                             co_return;
                         if (options_.peer_changed_)
@@ -516,9 +758,6 @@ namespace aria2_next::bt::native
                             peer.state_.port_ = endpoint.port();
                             options_.peer_changed_(peer.slot_, &peer.state_);
                         }
-                        co_await wire.writeControl(MessageId::interested);
-                        if (!peer.alive_)
-                            co_return;
                         peer.writer_.emplace(send(peer));
                         while (peer.alive_)
                         {
@@ -541,7 +780,7 @@ namespace aria2_next::bt::native
                             ++result_.blocks_by_slot_[peer.slot_];
                             last_data_ = peer.progress_ = Clock::now();
                             scheduler_.delivered(peer.slot_, last_data_);
-                            if (peer.pending_ <= scheduler_.quota(peer.slot_) / 2)
+                            if (peer.pending_ <= quota(peer) / 2)
                                 wakeSenders();
                             if (waiting_ && !pieces_.front().empty())
                             {
@@ -556,31 +795,90 @@ namespace aria2_next::bt::native
                     }
                 }
 
+                void startPeers(bool outbound)
+                {
+                    for (std::uint8_t i = 0; i < capacity(); ++i)
+                    {
+                        if (incoming_.empty() && (!outbound || cursor_ == candidates_.size()))
+                            break;
+                        auto& p = peers_[i];
+                        if (p && !p->settled())
+                            continue;
+                        p = std::make_unique<Peer>(i, file_.piece_hashes_.size());
+                        slot_.openPeer();
+                        ++live_;
+                        if (incoming_.empty())
+                            p->reader_.emplace(receive(*p, candidates_[cursor_++]));
+                        else
+                        {
+                            auto incoming = std::move(incoming_.front());
+                            incoming_.pop_front();
+                            p->wire_ = std::move(incoming.wire_);
+                            p->reader_.emplace(receive(*p, incoming.endpoint_, incoming.hello_));
+                        }
+                    }
+                }
+
                 auto startBatch() -> co::promise<void>
                 {
                     co_await drain();
                     check();
-                    if (cursor_ == candidates_.size())
+                    if (stale_)
+                        co_return;
+                    if (cursor_ == candidates_.size() && incoming_.empty())
                         co_await discover();
                     check();
                     last_data_ = Clock::now();
-                    for (std::uint8_t i = 0;
-                         i < std::min(slot_.limits().peers_, options_.max_peers_) &&
-                         cursor_ < candidates_.size();
-                         ++i)
-                    {
-                        auto& p = peers_[i];
-                        p = std::make_unique<Peer>(i, file_.piece_hashes_.size());
-                        slot_.openPeer();
-                        ++live_;
-                        p->reader_.emplace(receive(*p, candidates_[cursor_++]));
-                    }
+                    startPeers(true);
+                }
+
+                // The other downloader may still be advancing its eight-piece window.
+                // Before the final write, let existing reciprocal peers request their
+                // remaining ranges. The byte goal only bounds this wait, never progress.
+                auto settleExchange() -> co::promise<void>
+                {
+                    settling_ = true;
+                    const auto deadline = Clock::now() + std::min(options_.peer_timeout_,
+                                                                  std::chrono::milliseconds(1000));
+                    while (Clock::now() < deadline &&
+                           std::ranges::any_of(peers_,
+                                               [](const auto& p)
+                                               {
+                                                   if (!p || !p->alive_ || !p->upload_)
+                                                       return false;
+                                                   const auto& state = p->state_;
+                                                   return !state.am_choking_ && state.received_ &&
+                                                          !state.seed_ &&
+                                                          state.uploaded_ < p->complement_;
+                                               }))
+                        co_await waitUntil(deadline);
+                    settling_ = false;
+                }
+
+                // Finish only work already accepted before the last verified write.
+                // An unresponsive peer cannot hold up sync or turn zero seed time into seeding.
+                auto finishFrames() -> co::promise<void>
+                {
+                    finishing_ = true;
+                    const auto deadline = Clock::now() + std::min(options_.peer_timeout_,
+                                                                  std::chrono::milliseconds(1000));
+                    while (Clock::now() < deadline &&
+                           std::ranges::any_of(peers_,
+                                               [](const auto& p)
+                                               {
+                                                   return p && p->alive_ &&
+                                                          ((p->upload_ && p->upload_->pending()) ||
+                                                           p->sending_have_ ||
+                                                           p->next_have_ < p->end_have_);
+                                               }))
+                        co_await waitUntil(deadline);
+                    finishing_ = false;
                 }
 
                 auto collect() -> co::promise<void>
                 {
                     std::uint32_t attempt = 0;
-                    while (result_.written_ < file_.length_)
+                    while (!stale_ && result_.written_ < file_.length_)
                     {
                         check();
                         const auto bytes = pieces_.front();
@@ -596,9 +894,20 @@ namespace aria2_next::bt::native
                             }
                             else
                             {
-                                co_await disk_->writeAt(result_.written_, bytes);
+                                if (uploads_ && result_.written_ + bytes.size() == file_.length_)
+                                {
+                                    co_await settleExchange();
+                                    if (stale_)
+                                        break;
+                                }
+                                co_await disk_->writeAt(std::uint64_t(index) * file_.piece_size_,
+                                                        bytes);
                                 check();
-                                result_.written_ += bytes.size();
+                                verified_->mark(index);
+                                queueHave(index);
+                                result_.written_ = verified_->bytes();
+                                if (options_.piece_written_)
+                                    options_.piece_written_(index);
                                 progress();
                                 pieces_.advance();
                                 attempt = 0;
@@ -612,6 +921,8 @@ namespace aria2_next::bt::native
                             co_await startBatch();
                             continue;
                         }
+                        if (!incoming_.empty())
+                            startPeers(false);
                         const auto now = Clock::now();
                         // Only time out owners of outstanding work or incomplete handshakes.
                         // Other peers may simply be waiting for those blocks to be reclaimed.
@@ -654,14 +965,21 @@ namespace aria2_next::bt::native
                         }
                         co_await waitUntil(deadline);
                     }
+                    if (uploads_ && !stale_)
+                        co_await finishFrames();
                 }
 
+                std::unique_ptr<SeedSwarm> uploads_;
+                std::deque<Incoming> incoming_;
+                std::exception_ptr stale_, listener_error_;
+                bool attached_{}, settling_{}, finishing_{};
                 core::BlockingPool& pool_;
                 const V1Payload& file_;
                 const SwarmOptions& options_;
                 Disk& disk_;
                 BudgetSlot slot_;
                 core::TokenBucket task_rate_;
+                std::shared_ptr<VerifiedPieces> verified_;
                 PieceWindow pieces_;
                 G2Scheduler scheduler_;
                 HttpTracker tracker_;

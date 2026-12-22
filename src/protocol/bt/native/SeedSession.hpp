@@ -11,6 +11,11 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/cobalt/promise.hpp>
 
+namespace aria2_next::core
+{
+    class TokenBucket;
+}
+
 namespace aria2_next::bt
 {
     struct Status;
@@ -25,6 +30,7 @@ namespace aria2_next::bt::native
             std::uint64_t downloaded_{};
             std::chrono::steady_clock::time_point next_{};
             bool started_{};
+            std::uint64_t uploaded_{};
     };
 
     struct SeedOptions
@@ -39,6 +45,8 @@ namespace aria2_next::bt::native
             Status* status_{};
             std::function<bool()> goal_reached_;
             std::uint64_t upload_rate_{};
+            // Borrow the same task bucket across download and seeding.
+            core::TokenBucket* task_upload_{};
             std::chrono::milliseconds peer_timeout_{30000}, tracker_timeout_{5000};
     };
 

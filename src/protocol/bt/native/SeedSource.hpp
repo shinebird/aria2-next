@@ -12,6 +12,7 @@
 
 namespace aria2_next::bt::native
 {
+    class VerifiedPieces;
     // The caller owns the metadata and has reserved the paths for the entire session.
     // Independent readers never share a file position or a writable buffer.
     class SeedSource
@@ -21,11 +22,19 @@ namespace aria2_next::bt::native
                        const V1Payload& payload, core::BlockingPool& pool);
             auto payload() const noexcept -> const V1Payload& { return payload_; }
             auto pieceLength(std::uint32_t index) const -> std::uint32_t;
+            // Read only complete local ranges. Returns true if an empty member needs creating.
+            auto scan(VerifiedPieces& verified, const bool& stopping) const
+                -> boost::cobalt::promise<bool>;
             auto verify(const bool& stopping) const -> boost::cobalt::promise<void>;
+            // A downloading member can still be growing beyond the requested range.
+            auto readVerifiedRange(std::uint32_t index, std::span<std::byte> buffer) const
+                -> boost::cobalt::promise<void>;
             auto readVerified(std::uint32_t index, std::span<std::byte> buffer) const
                 -> boost::cobalt::promise<void>;
 
         private:
+            auto readPiece(std::uint32_t index, std::span<std::byte> buffer, bool strictSize) const
+                -> boost::cobalt::promise<bool>;
             FileLayout layout_;
             const V1Payload& payload_;
             core::BlockingPool& pool_;

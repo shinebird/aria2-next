@@ -69,6 +69,7 @@ namespace aria2_next::core
                     std::exchange(task->release_, {})();
                 task->source_.reset();
                 task->native_file_.reset();
+                task->verified_.reset();
                 std::string{}.swap(task->metadata_);
                 std::string{}.swap(task->torrent_);
                 task->checkpoint_.reset();
@@ -242,7 +243,7 @@ namespace aria2_next::core
                 const auto limit = overall && bt ? std::min(overall, bt) : std::max(overall, bt);
                 auto legacy = limit, native = limit;
                 bool blocked = false;
-                if (limit && listener.port() && d.legacy_active)
+                if (limit && (listener.port() || d.native_count) && d.legacy_active)
                 {
                     // An attached but idle peer does not need a sustained upload share.
                     // Keep a small allowance for the first request on either backend.
@@ -927,8 +928,8 @@ namespace aria2_next::core
 #if defined(ARIA2_NEXT_ENABLE_BT)
         std::once_flag init;
         std::shared_ptr<bt::Session> startup;
-        auto runTorrent = [&](Item& item, const option::OptionStore& options,
-                              bool& consuming) -> boost::cobalt::task<void>
+        auto runTorrent = [&](Item& item, const option::OptionStore& options, bool& consuming,
+                              bool listening) -> boost::cobalt::task<void>
         {
             auto& task = item.request_.torrent_;
             auto& st = task->status_;
@@ -952,10 +953,10 @@ namespace aria2_next::core
                                     "BT requires one contiguous listen port range");
                 auto [first, last] = ports->front();
                 const auto taken = demand.native.listener_.port();
-                if (first == last && first == taken)
+                if (first == last && first == taken && !demand.native.listener_.yieldPort())
                     throw bt::Error(ExitCode::network_problem,
                                     "BT listen port reserved by native seeding");
-                if (taken >= first && taken <= last)
+                if (first != last && taken >= first && taken <= last)
                 {
                     if (first == taken)
                         ++first;
@@ -1060,7 +1061,7 @@ namespace aria2_next::core
             };
             if (task->native_)
             {
-                const NativeEvents events{completed, detach};
+                const NativeEvents events{completed, detach, listening};
                 co_await runNative(item, options, demand.native, pool, db, stop,
                                    resume || st.restored_, events);
                 co_return;
@@ -1195,7 +1196,7 @@ namespace aria2_next::core
             auto& count = item.request_.torrent_ ? demand.torrents : demand.direct;
             const bool is_native = item.request_.torrent_ && item.request_.torrent_->native_;
             const bool legacy = item.request_.torrent_ && !is_native;
-            bool listening = false;
+            bool listening = false, required = false;
             if (is_native)
                 ++demand.native_count;
             if (legacy)
@@ -1211,10 +1212,13 @@ namespace aria2_next::core
                 if (item.request_.torrent_)
                 {
                     if (is_native)
+                    {
+                        required = SeedPolicy(attempt_options).limit_ != 0;
                         listening = openNativePort(attempt_options, demand.native,
                                                    bt_session_ || demand.legacy_active);
+                    }
                     impl_->allocateUploads(bt_session_.get());
-                    co_await runTorrent(item, attempt_options, consuming);
+                    co_await runTorrent(item, attempt_options, consuming, listening);
                 }
                 else
 #endif
@@ -1279,7 +1283,7 @@ namespace aria2_next::core
             item.finishing_ = true;
 #if defined(ARIA2_NEXT_ENABLE_BT)
             if (listening)
-                co_await demand.native.listener_.close();
+                co_await demand.native.listener_.close(required);
             if (legacy)
                 --demand.legacy_active;
             if (consuming && is_native)
@@ -1477,7 +1481,8 @@ namespace aria2_next::core
 #if defined(ARIA2_NEXT_ENABLE_BT)
                     if (demand.torrents)
                         impl_->allocateRates(bt_session_.get(), true);
-                    if (demand.native.listener_.port() && demand.legacy_active)
+                    if ((demand.native.listener_.port() || demand.native_count) &&
+                        demand.legacy_active)
                         impl_->allocateUploads(bt_session_.get());
 #endif
                     auto speed = static_cast<double>(bytes - previous_bytes) /

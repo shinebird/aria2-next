@@ -396,7 +396,7 @@ def recheck(root):
             call("remove", gid)
             wait(lambda: status(call, gid, "removed"))
             history = [r[3:] for r in server.history if r[0] == port]
-            missing = len(BODY) - BLOCK
+            missing = BLOCK
             assert history == [("started", 0, missing, 0), ("completed", missing, 0, 0),
                                ("stopped", missing, 0, BLOCK)], history
             verify(file, BODY)

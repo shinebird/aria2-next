@@ -1,5 +1,7 @@
 #include "protocol/bt/native/PieceWindow.hpp"
 
+#include "protocol/bt/native/VerifiedPieces.hpp"
+
 #include <algorithm>
 #include <stdexcept>
 
@@ -23,16 +25,29 @@ namespace aria2_next::bt::native
             throw std::length_error("Piece exceeds task budget");
     }
     auto PieceWindow::bytes() const -> std::uint64_t { return std::uint64_t(count_) * size_; }
-    void PieceWindow::allocate(std::uint32_t first)
+    void PieceWindow::allocate(const VerifiedPieces& verified)
     {
-        head_ = first;
+        verified_ = &verified;
+        head_ = next_ = 0;
         slots_.resize(count_);
-        for (auto i = head_; i < head_ + count_ && i < file_.piece_hashes_.size(); ++i)
-            reset(i);
+        for (auto& slot : slots_)
+            fill(slot);
     }
-    void PieceWindow::reset(std::uint32_t index)
+    void PieceWindow::fill(Piece& slot)
     {
-        auto& slot = slots_[index % count_];
+        while (verified_->has(next_))
+            ++next_;
+        if (next_ == file_.piece_hashes_.size())
+        {
+            slot.index_ = next_;
+            slot.owners_.clear();
+            return;
+        }
+        reset(slot, next_++);
+    }
+    void PieceWindow::reset(Piece& slot, std::uint32_t index)
+    {
+        slot.index_ = index;
         const auto offset = std::uint64_t(index) * file_.piece_size_;
         const auto length =
             static_cast<std::uint32_t>(std::min<std::uint64_t>(file_.length_ - offset, size_));
@@ -50,11 +65,14 @@ namespace aria2_next::bt::native
     auto PieceWindow::pick(std::uint8_t peer, std::span<const std::byte> available)
         -> std::optional<BlockRequest>
     {
-        for (auto i = head_; i < head_ + count_ && i < file_.piece_hashes_.size(); ++i)
+        for (std::uint32_t n = 0; n < count_; ++n)
         {
+            auto& slot = slots_[(head_ + n) % count_];
+            const auto i = slot.index_;
+            if (i >= file_.piece_hashes_.size())
+                break;
             if ((available[i / 8] & std::byte(0x80U >> (i % 8))) == std::byte{})
                 continue;
-            auto& slot = slots_[i % count_];
             while (slot.next_ < slot.owners_.size())
             {
                 const auto b = slot.next_++;
@@ -72,11 +90,15 @@ namespace aria2_next::bt::native
             throw ProtocolError("Expected piece data");
         const auto* p = reinterpret_cast<const unsigned char*>(message.payload_.data());
         const auto i = boost::endian::load_big_u32(p);
-        if (i < head_)
+        // A late duplicate can land in a gap between two active slots.
+        if (i < index() || verified_->has(i))
             return 0;
-        if (i >= head_ + count_ || i >= file_.piece_hashes_.size())
+        if (i >= next_)
             throw ProtocolError("Piece outside current window");
-        auto& slot = slots_[i % count_];
+        auto it = std::ranges::find(slots_, i, &Piece::index_);
+        if (it == slots_.end())
+            throw ProtocolError("Piece outside current window");
+        auto& slot = *it;
         const auto offset = boost::endian::load_big_u32(p + 4);
         if (offset % block_size || offset >= slot.data_.size())
             throw ProtocolError("Invalid block offset");
@@ -107,21 +129,20 @@ namespace aria2_next::bt::native
         }
         return released;
     }
-    auto PieceWindow::index() const -> std::uint32_t { return head_; }
+    auto PieceWindow::index() const -> std::uint32_t { return slots_[head_].index_; }
     auto PieceWindow::front() const -> std::span<const std::byte>
     {
-        if (head_ >= file_.piece_hashes_.size())
+        if (index() >= file_.piece_hashes_.size())
             return {};
-        const auto& slot = slots_[head_ % count_];
+        const auto& slot = slots_[head_];
         if (slot.remaining_)
             return {};
         return slot.data_;
     }
-    void PieceWindow::retry() { reset(head_); }
+    void PieceWindow::retry() { reset(slots_[head_], index()); }
     void PieceWindow::advance()
     {
-        if (head_ + count_ < file_.piece_hashes_.size())
-            reset(head_ + count_);
-        ++head_;
+        fill(slots_[head_]);
+        head_ = (head_ + 1) % count_;
     }
 } // namespace aria2_next::bt::native

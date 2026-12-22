@@ -73,12 +73,30 @@ class Seed:
                 bits[i // 8] |= 0x80 >> (i % 8)
         response = hello[:20] + bytes(8) + job.digest + bytes([self.port % 64]) * 20
         conn.sendall(response + frame(5, bits))
-        assert read(conn, 5) == frame(2)
+        first = read(conn, 5)
+        if job.exchange and first[4] == 5:
+            assert int.from_bytes(first[:4], "big") == 1 + len(bits)
+            local = read(conn, len(bits))
+            if job.count % 8:
+                assert not local[-1] & (0xff >> (job.count % 8))
+            first = read(conn, 5)
+        assert first == frame(2)
         if self.role == "backup":
             assert job.started.wait(3)
         conn.sendall(frame(1))
         while True:
-            index, off, n = request(conn)
+            if job.exchange:
+                header = read(conn, 5)
+                while header == struct.pack("!IB", 5, 4):
+                    have = int.from_bytes(read(conn, 4), "big")
+                    assert have < job.count
+                    if job.case == "write":
+                        assert have == 0, have
+                    header = read(conn, 5)
+                assert header == struct.pack("!IB", 13, 6)
+                index, off, n = struct.unpack("!III", read(conn, 12))
+            else:
+                index, off, n = request(conn)
             assert index < job.count and self.serves(index) and off % BLOCK == 0
             pos = index * job.size + off
             assert off < job.size and n == min(BLOCK, job.size - off, len(job.data) - pos)
@@ -111,6 +129,7 @@ class Seed:
 class Job:
     def __init__(self, root, index, case, base, tight):
         self.index, self.case = index, case
+        self.exchange = case in ("write", "sync")
         self.prefix = root / f"task{index}"
         self.url = f"{base}/announce/{index}?fixture=643"
         self.peer_id = bytes([0x50 + index]) * 20

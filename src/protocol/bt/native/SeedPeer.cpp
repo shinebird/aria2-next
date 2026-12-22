@@ -1,4 +1,5 @@
 #include "protocol/bt/native/SeedPeer.hpp"
+#include "protocol/bt/native/VerifiedPieces.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -19,7 +20,7 @@ namespace aria2_next::bt::native
                        const asio::ip::tcp::endpoint& endpoint)
         : swarm_(swarm), wire_(std::move(wire)), wake_(co::this_thread::get_executor()),
           timeout_(co::this_thread::get_executor()),
-          deadline_(Clock::now() + swarm.options_.peer_timeout_)
+          deadline_(Clock::now() + swarm.options_.peer_timeout_), upload_(swarm)
     {
         stats_.address_ = endpoint.address().to_string();
         stats_.port_ = endpoint.port();
@@ -45,9 +46,15 @@ namespace aria2_next::bt::native
         since_ = now;
     }
 
-    void SeedPeer::discard() noexcept
+    UploadQueue::UploadQueue(SeedSwarm& swarm)
+        : swarm_(swarm), wake_(co::this_thread::get_executor())
+    {
+    }
+
+    void UploadQueue::discard() noexcept
     {
         queue_.clear();
+        cached_.reset();
         current_.reset();
         wake_.cancel();
     }
@@ -56,7 +63,8 @@ namespace aria2_next::bt::native
     {
         if (!std::exchange(stopped_, true))
         {
-            discard();
+            upload_.discard();
+            wake_.cancel();
             wire_->cancel();
             timeout_.cancel();
         }
@@ -70,7 +78,7 @@ namespace aria2_next::bt::native
             const auto [ec] = co_await co::as_tuple(timeout_.async_wait(co::use_op));
             if (ec || stopped_)
                 break;
-            if (pacing_)
+            if (upload_.pacing())
                 deadline_ = Clock::now() + swarm_.options_.peer_timeout_;
             else if (Clock::now() >= deadline_)
                 stop();
@@ -88,14 +96,27 @@ namespace aria2_next::bt::native
             stats_.peer_choking_ = *message.id_ == MessageId::choke;
             swarm_.changed_();
             break;
-        case MessageId::interested:
-            if (!std::exchange(interested_, true))
+        case MessageId::piece:
+            throw ProtocolError("Unexpected piece at seed");
+        default:
+            if (upload_.receive(message))
                 wake_.cancel();
             break;
+        }
+    }
+
+    auto UploadQueue::receive(MessageView message) -> bool
+    {
+        if (message.keepAlive())
+            return false;
+        switch (*message.id_)
+        {
+        case MessageId::interested:
+            return !std::exchange(interested_, true);
         case MessageId::not_interested:
             interested_ = false;
             discard();
-            break;
+            return true;
         case MessageId::cancel:
         {
             const auto r = message.request();
@@ -105,28 +126,35 @@ namespace aria2_next::bt::native
                 current_.reset();
                 wake_.cancel();
             }
-            break;
+            return true;
         }
         case MessageId::request:
         {
             const auto r = message.request();
             if (!validRequest(r, swarm_.source_.pieceLength(r.piece_)))
                 throw ProtocolError("Invalid seed request");
-            if (!interested_ || !unchoked_)
-                break;
-            if (queue_.size() + current_.has_value() >= 64)
+            if (!interested_ || !unchoked_ ||
+                (swarm_.verified_ && !swarm_.verified_->has(r.piece_)))
+                return false;
+            if (queue_.size() + current_.has_value() >= capacity)
                 throw ProtocolError("Too many seed requests");
-            if (queue_.empty() && !current_)
-                wake_.cancel();
+            const bool idle = !pending();
+            if (idle)
+                cached_.reset();
             queue_.push_back(r);
-            break;
+            return idle;
         }
-        case MessageId::piece:
-            throw ProtocolError("Unexpected piece at seed");
         default:
-            // The remote peer's choke and availability only affect downloads.
-            break;
+            return false;
         }
+    }
+
+    auto UploadQueue::control() -> std::optional<MessageId>
+    {
+        if (!controlPending())
+            return std::nullopt;
+        unchoked_ = interested_;
+        return unchoked_ ? MessageId::unchoke : MessageId::choke;
     }
 
     auto SeedPeer::read() -> co::promise<void>
@@ -149,7 +177,7 @@ namespace aria2_next::bt::native
         stop();
     }
 
-    auto SeedPeer::pace() -> co::promise<void>
+    auto UploadQueue::pace() -> co::promise<void>
     {
         // Only the task head competes for shared tokens. A slow task waits
         // outside the shared FIFO, without borrowing credit for a cancelled frame.
@@ -162,7 +190,7 @@ namespace aria2_next::bt::native
         bool queued = false;
         while (current_)
         {
-            wake_.expires_at(Clock::time_point::max());
+            wake_.expires_at(asio::steady_timer::time_point::max());
             if (local.front() == &wake_)
             {
                 const auto n = current_->length_;
@@ -202,67 +230,79 @@ namespace aria2_next::bt::native
             leave(global);
         leave(local);
         pacing_ = false;
-        deadline_ = Clock::now() + swarm_.options_.peer_timeout_;
+    }
+
+    auto UploadQueue::prepare() -> co::promise<void>
+    {
+        const auto r = queue_.front();
+        queue_.pop_front();
+        current_ = r;
+        if (!swarm_.rate_.unlimited() || !swarm_.budget_->rate_.unlimited() ||
+            swarm_.budget_->blocked_)
+            co_await pace();
+        if (!current_ || cached_ == r.piece_)
+            co_return;
+        const auto& source = swarm_.source_;
+        if (!bytes_)
+            bytes_ = std::make_unique_for_overwrite<std::byte[]>(source.payload().piece_size_);
+        const std::span piece(bytes_.get(), source.pieceLength(r.piece_));
+        if (swarm_.verified_)
+            co_await source.readVerifiedRange(r.piece_, piece);
+        else
+            co_await source.readVerified(r.piece_, piece);
+        if (current_)
+            cached_ = r.piece_;
+    }
+
+    auto UploadQueue::write(PeerWire& wire) -> co::promise<std::uint32_t>
+    {
+        const auto r = *current_;
+        if (swarm_.verified_ && !swarm_.verified_->has(r.piece_))
+        {
+            current_.reset();
+            co_return 0;
+        }
+        // Cancellation after the frame header can only close the connection or
+        // finish this frame. Neither path reuses the buffer until the write returns.
+        co_await wire.writePiece(r, {bytes_.get() + r.offset_, r.length_});
+        current_.reset();
+        swarm_.uploaded_ += r.length_;
+        if (auto* status = swarm_.options_.status_)
+            status->uploaded_ += r.length_;
+        co_return r.length_;
     }
 
     auto SeedPeer::write() -> co::promise<void>
     {
-        const auto& source = swarm_.source_;
-        std::unique_ptr<std::byte[]> bytes;
-        std::optional<std::uint32_t> cached;
         while (!stopped_)
         {
-            if (unchoked_ != interested_)
+            if (auto id = upload_.control())
             {
-                unchoked_ = interested_;
-                stats_.am_choking_ = !unchoked_;
+                stats_.am_choking_ = *id == MessageId::choke;
                 swarm_.changed_();
-                co_await wire_->writeControl(unchoked_ ? MessageId::unchoke : MessageId::choke);
+                co_await wire_->writeControl(*id);
                 continue;
             }
-            if (queue_.empty())
+            if (!upload_.pending())
             {
-                cached.reset();
                 wake_.expires_at(Clock::time_point::max());
                 co_await co::as_tuple(wake_.async_wait(co::use_op));
                 continue;
             }
-            const auto r = queue_.front();
-            queue_.pop_front();
-            current_ = r;
-            if (cached != r.piece_)
+            try
             {
-                if (!bytes)
-                    bytes =
-                        std::make_unique_for_overwrite<std::byte[]>(source.payload().piece_size_);
-                try
-                {
-                    co_await source.readVerified(r.piece_,
-                                                 {bytes.get(), source.pieceLength(r.piece_)});
-                }
-                catch (...)
-                {
-                    // No longer a complete seed. Withdraw the entire advertisement.
-                    swarm_.fail_(std::current_exception());
-                    co_return;
-                }
-                cached = r.piece_;
+                co_await upload_.prepare();
             }
-            if (current_ && (!swarm_.rate_.unlimited() || !swarm_.budget_->rate_.unlimited() ||
-                             swarm_.budget_->blocked_))
-                co_await pace();
-            if (!current_)
+            catch (...)
+            {
+                swarm_.fail_(std::current_exception());
+                co_return;
+            }
+            if (!upload_.ready())
                 continue;
-            // A started frame must finish or the connection must close. The buffer
-            // belongs to this writer and cannot be recycled by the reader.
-            co_await wire_->writePiece(r, {bytes.get() + r.offset_, r.length_});
-            swarm_.uploaded_ += r.length_;
-            sent_ += r.length_;
-            if (auto* status = swarm_.options_.status_)
-                status->uploaded_ += r.length_;
+            sent_ += co_await upload_.write(*wire_);
             if (swarm_.options_.goal_reached_ && swarm_.options_.goal_reached_())
                 swarm_.fail_(nullptr);
-            current_.reset();
             deadline_ = Clock::now() + swarm_.options_.peer_timeout_;
         }
     }

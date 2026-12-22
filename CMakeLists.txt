@@ -141,6 +141,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/G2Scheduler.cpp
         src/protocol/bt/native/HttpTracker.cpp
         src/protocol/bt/native/PieceWindow.cpp
+        src/protocol/bt/native/VerifiedPieces.cpp
         src/protocol/bt/native/SeedListener.cpp
         src/protocol/bt/native/SeedPeer.cpp
         src/protocol/bt/native/SeedSession.cpp
@@ -291,6 +292,10 @@ if(BUILD_TESTING)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtBackendTest.py" $<TARGET_FILE:aria2-next>
                      "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
             set_tests_properties(aria2_next_bt_backend_tests PROPERTIES TIMEOUT 150)
+            add_test(NAME aria2_next_bt_exchange_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtExchangeTest.py" $<TARGET_FILE:aria2-next>
+                     "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
+            set_tests_properties(aria2_next_bt_exchange_tests PROPERTIES TIMEOUT 120)
             add_test(NAME aria2_next_bt_swarm_peer_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSwarmTest.py"
                      $<TARGET_FILE:aria2_next_bt_swarm_tests> local)

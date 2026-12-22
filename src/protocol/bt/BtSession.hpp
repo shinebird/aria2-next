@@ -52,14 +52,15 @@ namespace aria2_next::bt
     namespace native
     {
         struct V1Payload;
-    }
+        class VerifiedPieces;
+    } // namespace native
     struct Resume;
     struct Task
     {
             std::shared_ptr<Source> source_;
             std::shared_ptr<const native::V1Payload> native_file_;
             bool native_{}, has_web_seeds_{};
-            std::uint64_t recheck_bytes_{};
+            std::shared_ptr<const native::VerifiedPieces> verified_;
             Status status_;
             std::shared_ptr<Resume> checkpoint_;
             std::string torrent_, checkpoint_error_;

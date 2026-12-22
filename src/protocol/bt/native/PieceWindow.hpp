@@ -10,14 +10,15 @@
 
 namespace aria2_next::bt::native
 {
-    // Fixed storage for at most eight adjacent pieces. A slot is recycled only
+    class VerifiedPieces;
+    // Fixed storage for at most eight missing pieces. A slot is recycled only
     // after verification and the asynchronous write have both finished.
     class PieceWindow
     {
         public:
             explicit PieceWindow(const V1Payload& file, std::uint64_t budget);
             [[nodiscard]] auto bytes() const -> std::uint64_t;
-            void allocate(std::uint32_t first = 0);
+            void allocate(const VerifiedPieces& verified);
             auto pick(std::uint8_t peer, std::span<const std::byte> available)
                 -> std::optional<BlockRequest>;
             auto accept(std::uint8_t peer, const MessageView& message) -> std::size_t;
@@ -32,12 +33,14 @@ namespace aria2_next::bt::native
             {
                     std::vector<std::byte> data_;
                     std::vector<std::uint8_t> owners_;
-                    std::uint32_t next_{}, remaining_{};
+                    std::uint32_t index_{}, next_{}, remaining_{};
                     auto request(std::uint32_t index, std::uint32_t block) const -> BlockRequest;
             };
-            void reset(std::uint32_t index);
+            void fill(Piece& slot);
+            void reset(Piece& slot, std::uint32_t index);
             const V1Payload& file_;
-            std::uint32_t size_, count_, head_{};
+            const VerifiedPieces* verified_{};
+            std::uint32_t size_, count_, head_{}, next_{};
             std::vector<Piece> slots_;
     };
 } // namespace aria2_next::bt::native

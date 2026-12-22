@@ -1,10 +1,12 @@
 #include "core/BtCheckpoint.hpp"
 #include "core/DownloadItem.hpp"
 #include "core/NativeBt.hpp"
+#include "protocol/bt/native/VerifiedPieces.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <utility>
 
@@ -82,11 +84,15 @@ namespace aria2_next::core
         st.restored_ = r.options_.at("planned") == "1";
         // A planned legacy task may have no usable resume blob after an unclean stop.
         // Never reinterpret libtorrent state as a verified native prefix.
+        std::uint64_t prefix = 0;
+        std::span<const std::byte> bits;
         if (task->native_)
         {
             bool legacy = false, marker = false;
             for (const auto& ext : r.proto_extensions_)
             {
+                if (ext.proto_ns_ == "bt.cobalt.pieces" && ext.ext_version_ == 1)
+                    bits = ext.payload_blob_;
                 if (ext.proto_ns_ == "bt.resume")
                     legacy = true;
                 if (ext.proto_ns_ != "bt.cobalt" || ext.ext_version_ != 1 ||
@@ -98,9 +104,7 @@ namespace aria2_next::core
                     (hint == static_cast<std::uint64_t>(st.total_) || hint % st.piece_length_ == 0))
                 {
                     marker = true;
-                    // An active row can predate the last write after process loss.
-                    task->recheck_bytes_ =
-                        r.state_ == State::active ? static_cast<std::uint64_t>(st.total_) : hint;
+                    prefix = hint;
                 }
             }
             if (legacy || (st.restored_ && !marker))
@@ -111,6 +115,14 @@ namespace aria2_next::core
         }
         bool clean =
             st.restored_ && r.state_ == State::paused && !opts.getBool(PrefId::check_integrity);
+        // Never use a cached bitmap to skip the read-only scan on unpause.
+        std::shared_ptr<bt::native::VerifiedPieces> sparse;
+        if (clean && task->native_ && (prefix != r.downloaded_bytes_ || !bits.empty()))
+        {
+            sparse = std::make_shared<bt::native::VerifiedPieces>(*task->native_file_);
+            clean = sparse->restore(bits) && sparse->bytes() == r.downloaded_bytes_ &&
+                    sparse->prefixBytes() == prefix;
+        }
         auto root = fs::u8path(r.base_dir_);
         // All files must use the same collision suffix from the original reservation.
         int attempt = 0;
@@ -119,7 +131,7 @@ namespace aria2_next::core
                    utf8(torrentPath(st, st.files_.front(), attempt)) != r.files_.front().rel_path_)
                 ++attempt;
         requireMatch(attempt < 1000);
-        auto remaining = r.downloaded_bytes_;
+        std::uint64_t offset = 0;
         for (std::size_t i = 0; i < st.files_.size(); ++i)
         {
             auto& file = st.files_[i];
@@ -132,9 +144,12 @@ namespace aria2_next::core
                 !saved.rel_path_.empty() &&
                 (!st.restored_ || utf8(torrentPath(st, file, attempt)) == saved.rel_path_));
             file.path_ = saved.rel_path_;
-            // A sequential writer may not have opened later files yet.
-            const auto covered = std::min(remaining, saved.length_);
-            remaining -= covered;
+            const auto end = offset + saved.length_;
+            const auto covered = !clean || !task->native_ ? 0
+                                 : sparse                 ? sparse->requiredSize(offset, end)
+                                 : prefix > offset        ? std::min(prefix, end) - offset
+                                                          : 0;
+            offset = end;
             if (clean && (task->native_ ? covered != 0 : (file.selected_ || saved.mtime_ns_)))
             {
                 std::uint64_t size{};
@@ -149,8 +164,16 @@ namespace aria2_next::core
             }
         }
         // Publish only after checking every covered file. Resuming still rechecks all pieces.
-        if (clean && task->native_ && !remaining && task->recheck_bytes_ == r.downloaded_bytes_)
-            NativeProgress(st).set(r.downloaded_bytes_);
+        if (clean && task->native_)
+        {
+            if (sparse)
+            {
+                NativeProgress(st).restore(*sparse);
+                task->verified_ = std::move(sparse);
+            }
+            else
+                NativeProgress(st).set(prefix);
+        }
         if (clean && !task->native_)
             for (auto& ext : r.proto_extensions_)
                 if (ext.proto_ns_ == "bt.resume" && ext.ext_version_ == 1 &&
@@ -187,8 +210,17 @@ namespace aria2_next::core
             marker.proto_ns_ = "bt.cobalt";
             marker.ext_version_ = 1;
             marker.payload_blob_.resize(8);
+            const auto prefix = t.verified_ ? t.verified_->prefixBytes() : r.downloaded_bytes_;
             boost::endian::store_big_u64(
-                reinterpret_cast<unsigned char*>(marker.payload_blob_.data()), r.downloaded_bytes_);
+                reinterpret_cast<unsigned char*>(marker.payload_blob_.data()), prefix);
+            if (t.verified_ && prefix != r.downloaded_bytes_)
+            {
+                auto& ext = r.proto_extensions_.emplace_back();
+                ext.proto_ns_ = "bt.cobalt.pieces";
+                ext.ext_version_ = 1;
+                auto bits = t.verified_->bitmap();
+                ext.payload_blob_.assign(bits.begin(), bits.end());
+            }
         }
         auto duration = t.seedDuration().count();
         r.seed_seconds_ = duration / 1000;

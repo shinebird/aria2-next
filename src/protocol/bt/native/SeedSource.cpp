@@ -1,6 +1,7 @@
 #include "protocol/bt/native/SeedSource.hpp"
 
 #include "checksum/DigestEngine.hpp"
+#include "protocol/bt/native/VerifiedPieces.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -49,9 +50,73 @@ namespace aria2_next::bt::native
             co_await readVerified(i, {bytes.get(), pieceLength(i)});
     }
 
+    auto SeedSource::scan(VerifiedPieces& verified, const bool& stopping) const -> co::promise<bool>
+    {
+        // A short member leaves a hole only up to the next member, even when
+        // the first missing byte belongs to a piece spanning several paths.
+        std::vector<std::uint64_t> ends(paths_.size());
+        bool missingEmpty = false;
+        for (std::size_t base = 0; base < paths_.size() && !stopping; base += 64)
+            co_await pool_.asyncRun(
+                [&]
+                {
+                    const auto end = std::min(base + 64, paths_.size());
+                    for (auto i = base; i < end; ++i)
+                    {
+                        const auto length = layout_.end(i) - layout_.begin(i);
+                        const bool present = fs::exists(paths_[i]);
+                        const auto size = present ? fs::file_size(paths_[i]) : 0;
+                        if (size > length)
+                            throw Error(core::ExitCode::cannot_resume,
+                                        "Native torrent output exceeds expected length");
+                        if (!present && !length)
+                            missingEmpty = true;
+                        ends[i] = layout_.begin(i) + size;
+                    }
+                });
+        const auto size = std::min<std::uint64_t>(payload_.piece_size_, payload_.length_);
+        std::unique_ptr<std::byte[]> scratch;
+        std::uint32_t index = 0;
+        // Scan each contiguous run once. Skip whole holes without reading zeros.
+        for (std::size_t i = 0; i < ends.size() && !stopping; ++i)
+        {
+            if (ends[i] == layout_.end(i) && i + 1 < ends.size())
+                continue;
+            while (index < verified.count() && !stopping)
+            {
+                const auto n = pieceLength(index);
+                if (std::uint64_t(index) * payload_.piece_size_ + n > ends[i])
+                    break;
+                if (!scratch)
+                    scratch = std::make_unique_for_overwrite<std::byte[]>(size);
+                if (co_await readPiece(index, {scratch.get(), n}, false))
+                    verified.mark(index);
+                ++index;
+            }
+            index = static_cast<std::uint32_t>((layout_.end(i) + payload_.piece_size_ - 1) /
+                                               payload_.piece_size_);
+        }
+        co_return missingEmpty;
+    }
+
+    auto SeedSource::readVerifiedRange(std::uint32_t index, std::span<std::byte> buffer) const
+        -> co::promise<void>
+    {
+        if (!(co_await readPiece(index, buffer, false)))
+            throw ProtocolError("Corrupt downloaded piece " + std::to_string(index));
+    }
+
     auto SeedSource::readVerified(std::uint32_t index, std::span<std::byte> buffer) const
         -> co::promise<void>
     {
+        if (!(co_await readPiece(index, buffer, true)))
+            throw ProtocolError("Corrupt seed piece " + std::to_string(index));
+    }
+
+    auto SeedSource::readPiece(std::uint32_t index, std::span<std::byte> buffer,
+                               bool strictSize) const -> co::promise<bool>
+    {
+        bool matches = false;
         if (buffer.size() != pieceLength(index))
             throw ProtocolError("Invalid seed buffer");
         co_await pool_.asyncRun(
@@ -65,9 +130,10 @@ namespace aria2_next::bt::native
                     const auto count =
                         std::min<std::uint64_t>(remaining.size(), layout_.end(i) - offset);
                     std::ifstream in(paths_[i], std::ios::binary | std::ios::ate);
-                    if (!in ||
-                        in.tellg() !=
-                            static_cast<std::streamoff>(layout_.end(i) - layout_.begin(i)) ||
+                    const auto length =
+                        static_cast<std::streamoff>(layout_.end(i) - layout_.begin(i));
+                    const auto size = in.tellg();
+                    if (!in || size > length || (strictSize && size != length) ||
                         !in.seekg(static_cast<std::streamoff>(offset - layout_.begin(i)))
                              .read(reinterpret_cast<char*>(remaining.data()),
                                    static_cast<std::streamsize>(count)))
@@ -79,8 +145,9 @@ namespace aria2_next::bt::native
                 if (!digest)
                     throw ProtocolError("Missing v1 piece digest");
                 digest->update(buffer);
-                if (!std::ranges::equal(digest->finalizeBytes(), payload_.piece_hashes_[index]))
-                    throw ProtocolError("Corrupt seed piece " + std::to_string(index));
+                matches =
+                    std::ranges::equal(digest->finalizeBytes(), payload_.piece_hashes_[index]);
             });
+        co_return matches;
     }
 } // namespace aria2_next::bt::native

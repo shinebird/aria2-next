@@ -39,8 +39,10 @@ namespace aria2_next::bt::native
             ~SeedListener();
             auto port() const noexcept -> std::uint16_t;
             // Each successful open must be paired with close, including failed downloads.
-            auto open(const SeedOptions& options) -> std::uint16_t;
-            auto close() -> boost::cobalt::promise<void>;
+            auto open(const SeedOptions& options, bool required = true) -> std::uint16_t;
+            auto close(bool required = true) -> boost::cobalt::promise<void>;
+            // Release an optional listen port to libtorrent without dropping live peers.
+            auto yieldPort() -> bool;
             void attach(const InfoHash& hash, Accept accept, std::function<bool()> available,
                         std::function<void(std::exception_ptr)> fail);
             void detach(const InfoHash& hash) noexcept;

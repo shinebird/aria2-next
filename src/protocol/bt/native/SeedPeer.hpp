@@ -27,10 +27,40 @@ namespace aria2_next::bt::native
             std::function<void(std::exception_ptr)> fail_;
             std::function<void()> changed_;
             UploadBudget* budget_{};
-            core::TokenBucket rate_{options_.upload_rate_};
+            core::TokenBucket local_rate_{options_.upload_rate_};
+            core::TokenBucket& rate_ = options_.task_upload_ ? *options_.task_upload_ : local_rate_;
             std::deque<boost::asio::steady_timer*> waiters_;
             std::vector<std::byte> bits_;
             std::uint64_t uploaded_{};
+            const VerifiedPieces* verified_{};
+    };
+
+    // A connection owns one read buffer. Disk and token waits never own the wire.
+    // The connection writer alone sends controls and prepared blocks.
+    class UploadQueue
+    {
+        public:
+            static constexpr std::uint32_t capacity = 64;
+            explicit UploadQueue(SeedSwarm& swarm);
+            auto controlPending() const -> bool { return unchoked_ != interested_; }
+            auto receive(MessageView message) -> bool;
+            auto control() -> std::optional<MessageId>;
+            auto pending() const -> bool { return current_ || !queue_.empty(); }
+            auto ready() const -> bool { return current_.has_value(); }
+            auto pacing() const -> bool { return pacing_; }
+            void discard() noexcept;
+            auto prepare() -> boost::cobalt::promise<void>;
+            auto write(PeerWire& wire) -> boost::cobalt::promise<std::uint32_t>;
+
+        private:
+            auto pace() -> boost::cobalt::promise<void>;
+            SeedSwarm& swarm_;
+            boost::asio::steady_timer wake_;
+            std::deque<BlockRequest> queue_;
+            std::optional<BlockRequest> current_;
+            std::unique_ptr<std::byte[]> bytes_;
+            std::optional<std::uint32_t> cached_;
+            bool interested_{}, unchoked_{}, pacing_{};
     };
 
     class SeedPeer
@@ -49,9 +79,7 @@ namespace aria2_next::bt::native
             auto watch() -> boost::cobalt::promise<void>;
             auto read() -> boost::cobalt::promise<void>;
             auto write() -> boost::cobalt::promise<void>;
-            auto pace() -> boost::cobalt::promise<void>;
             void receive(MessageView message);
-            void discard() noexcept;
 
             SeedSwarm& swarm_;
             std::unique_ptr<PeerWire> wire_;
@@ -59,8 +87,7 @@ namespace aria2_next::bt::native
             Clock::time_point since_{Clock::now()};
             boost::asio::steady_timer wake_, timeout_;
             Clock::time_point deadline_;
-            std::deque<BlockRequest> queue_;
-            std::optional<BlockRequest> current_;
-            bool interested_{}, unchoked_{}, pacing_{}, stopped_{};
+            UploadQueue upload_;
+            bool stopped_{};
     };
 } // namespace aria2_next::bt::native

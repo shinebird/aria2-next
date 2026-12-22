@@ -37,18 +37,22 @@ namespace aria2_next::core
             {
                     const bt::native::SwarmPeer* peer_{};
                     Time since_{};
-                    std::uint64_t previous_{};
+                    std::uint64_t previous_{}, uploaded_{};
             };
             std::array<Slot, 4> slots_{};
             bt::Status& status_;
+            Time since_;
+            std::int64_t uploaded_{};
     };
 
-    // A verified prefix only touches newly covered files as it advances.
+    // Local scan and new writes each visit verified ranges in ascending order.
     class NativeProgress
     {
         public:
             explicit NativeProgress(bt::Status& status) : status_(status) {}
             void set(std::uint64_t bytes);
+            void restore(const bt::native::VerifiedPieces& verified);
+            void addPiece(std::uint32_t index);
 
         private:
             bt::Status& status_;
@@ -69,6 +73,7 @@ namespace aria2_next::core
     {
             std::function<boost::cobalt::promise<void>()> complete_;
             std::function<void()> detach_;
+            bool listening_{};
     };
 
     auto openNativePort(const option::OptionStore&, NativeResources&, bool legacy) -> bool;

@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 
 #include <boost/cobalt/promise.hpp>
@@ -49,10 +48,21 @@ namespace aria2_next::bt::native
             std::uint16_t port_{};
             bool choked_{true}, seed_{};
             // Connection lifetime, independent of the scheduler slot and verified file progress.
-            std::uint64_t received_{};
+            std::uint64_t received_{}, uploaded_{};
+            bool incoming_{}, am_choking_{true};
     };
     class SeedSource;
+    class VerifiedPieces;
     struct TrackerHandoff;
+    class SeedListener;
+    struct SeedOptions;
+    struct SwarmUpload
+    {
+            const SeedSource& source_;
+            SeedListener& listener_;
+            const SeedOptions& options_;
+            bool listening_;
+    };
     struct SwarmOptions
     {
             std::string tracker_;
@@ -61,14 +71,15 @@ namespace aria2_next::bt::native
             std::chrono::milliseconds tracker_timeout_{5000}, peer_timeout_{10000},
                 retry_delay_{250};
             std::uint32_t max_discoveries_{3}, max_peers_{4};
-            // Presence means resume, including an empty or missing partial file.
-            std::optional<std::uint64_t> recheck_bytes_;
-            // Awaited once after the local scan, before discovery or new writes.
-            std::function<boost::cobalt::promise<void>(std::uint64_t)> rechecked_;
-            // Both are borrowed until the operation settles. The caller continues
-            // a started announce sequence only after a successful final flush.
+            // A non-null source requests a read-only recheck before any writes.
+            // Publish only a finished scan, then credit each successful piece write.
+            std::function<boost::cobalt::promise<void>(std::shared_ptr<const VerifiedPieces>)>
+                ready_;
+            std::function<void(std::uint32_t)> piece_written_;
+            // Borrowed until the operation settles.
             const SeedSource* existing_{};
             TrackerHandoff* handoff_{};
+            const SwarmUpload* upload_{};
             core::TokenBucket* shared_rate_{};
             std::uint64_t task_rate_{};
             std::function<void(std::uint64_t, std::uint64_t)> progress_;

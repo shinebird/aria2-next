@@ -4,8 +4,12 @@
 #include "core/NativeBt.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
+#include "protocol/bt/native/PieceWindow.hpp"
+#include "protocol/bt/native/SeedSession.hpp"
+#include "protocol/bt/native/SeedSource.hpp"
 #include "protocol/bt/native/SwarmDownload.hpp"
 #include "protocol/bt/native/TrackerReply.hpp"
+#include "protocol/bt/native/VerifiedPieces.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
 
 #include <algorithm>
@@ -16,6 +20,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -107,16 +113,34 @@ namespace
                 delivered += active[slot]->received_;
             active[slot] = peer;
         };
+        std::shared_ptr<const VerifiedPieces> verified;
+        options.ready_ = [&](std::shared_ptr<const VerifiedPieces> scan) -> co::promise<void>
+        {
+            verified = std::move(scan);
+            co_return;
+        };
         auto disk = pro::make_proxy<aria2_next::storage::DiskAdaptorFacade, ObservedDisk>(
             prefix, pool, mode);
         asio::steady_timer timer(co::this_thread::get_executor(), mode == "queued" ? 100ms : 450ms);
         std::optional<co::promise<void>> cancel;
         if (mode == "cancel" || mode == "queued")
             cancel.emplace(cancelLater(timer, op));
+        auto file = std::make_shared<const V1Payload>(metadata(prefix + ".torrent"));
+        const std::array files{
+            aria2_next::bt::File{0, prefix + ".bin", static_cast<std::int64_t>(file->length_)}
+        };
+        SeedListener listener;
+        SeedOptions seed;
+        SeedSource source(std::filesystem::current_path(), files, *file, pool);
+        const SwarmUpload upload{source, listener, seed, false};
+        if (mode == "write" || mode == "sync")
+            options.upload_ = &upload;
         try
         {
-            auto result =
-                co_await op.run(metadata(prefix + ".torrent"), std::move(options), std::move(disk));
+            auto result = co_await op.runShared(file, std::move(options), std::move(disk));
+            BOOST_REQUIRE(verified);
+            BOOST_CHECK_EQUAL(verified->bytes(), result.written_);
+            BOOST_CHECK_EQUAL(verified->prefixBytes(), result.written_);
             BOOST_CHECK_EQUAL(delivered, result.received_);
             std::cout << "RESULT " << index << ' ' << result.written_ << ' ' << result.received_
                       << ' ' << result.discoveries_ << ' ' << result.retries_ << ' '
@@ -135,6 +159,15 @@ namespace
         catch (const std::exception& e)
         {
             std::cout << "ERROR " << index << ' ' << e.what() << std::endl;
+        }
+        BOOST_CHECK_EQUAL(listener.uploads_.connections_, 0U);
+        BOOST_CHECK_EQUAL(listener.uploads_.bytes_, 0U);
+        if (mode == "write")
+        {
+            BOOST_REQUIRE(verified);
+            BOOST_CHECK(verified->has(0));
+            BOOST_CHECK(!verified->has(1));
+            BOOST_CHECK_EQUAL(verified->prefixBytes(), verified->bytes());
         }
         for (auto* peer : active)
             BOOST_CHECK(peer == nullptr);
@@ -235,6 +268,69 @@ BOOST_AUTO_TEST_CASE(multiFileBoundaries)
     co::run(multiFileIo(root));
 }
 
+BOOST_AUTO_TEST_CASE(sparsePieces)
+{
+    V1Payload file;
+    file.piece_size_ = 4;
+    file.length_ = 81;
+    file.piece_hashes_.resize(21);
+    VerifiedPieces done(file);
+    for (std::uint32_t i = 0; i < 21; i += 2)
+        done.mark(i);
+    done.mark(20);
+    BOOST_CHECK_EQUAL(done.bytes(), 41);
+    BOOST_CHECK_EQUAL(done.prefixBytes(), 4);
+    BOOST_CHECK_EQUAL(done.requiredSize(3, 8), 1);
+    BOOST_CHECK_EQUAL(done.requiredSize(4, 8), 0);
+    BOOST_CHECK_EQUAL(done.requiredSize(79, 81), 2);
+    BOOST_CHECK_THROW(done.mark(21), std::out_of_range);
+    VerifiedPieces restored(file);
+    const std::array bits{std::byte{0xaa}, std::byte{0xaa}, std::byte{0xa8}};
+    BOOST_CHECK(std::ranges::equal(bits, done.bitmap()));
+    auto invalid = bits;
+    invalid.back() |= std::byte{1};
+    BOOST_CHECK(!restored.restore(invalid));
+    BOOST_CHECK(!restored.restore(std::span(bits).first(2)));
+    BOOST_REQUIRE(restored.restore(bits));
+    BOOST_CHECK_EQUAL(restored.bytes(), done.bytes());
+    PieceWindow window(file, 1024);
+    window.allocate(restored);
+    BOOST_CHECK_EQUAL(window.bytes(), 32);
+    const std::array peer{std::byte{0xff}, std::byte{0xff}, std::byte{0xf8}};
+    for (std::uint32_t i = 1; i < 17; i += 2)
+    {
+        const auto block = window.pick(0, peer);
+        BOOST_REQUIRE(block);
+        BOOST_CHECK_EQUAL(block->piece_, i);
+    }
+    BOOST_CHECK(!window.pick(0, peer));
+    BOOST_CHECK_EQUAL(window.reclaim(0), 8);
+    for (std::uint32_t i = 1; i < 21; i += 2)
+    {
+        const auto block = window.pick(1, peer);
+        BOOST_REQUIRE(block);
+        BOOST_CHECK_EQUAL(block->piece_, i);
+        std::array<std::byte, 12> message{};
+        message[3] = std::byte(i);
+        BOOST_CHECK_EQUAL(window.accept(1, {MessageId::piece, message}), 4);
+        BOOST_CHECK_EQUAL(window.index(), i);
+        BOOST_CHECK_EQUAL(window.front().size(), 4);
+        if (i == 3)
+        {
+            window.retry();
+            BOOST_CHECK(window.front().empty());
+            BOOST_REQUIRE(window.pick(1, peer));
+            BOOST_CHECK_EQUAL(window.accept(1, {MessageId::piece, message}), 4);
+        }
+        restored.mark(i);
+        window.advance();
+        BOOST_CHECK_EQUAL(window.accept(1, {MessageId::piece, message}), 0);
+    }
+    BOOST_CHECK_EQUAL(restored.prefixBytes(), file.length_);
+    BOOST_CHECK(!window.pick(0, peer));
+    BOOST_CHECK(window.front().empty());
+}
+
 BOOST_AUTO_TEST_CASE(nativeProgressRecheck)
 {
     aria2_next::bt::Status st;
@@ -264,26 +360,32 @@ BOOST_AUTO_TEST_CASE(nativePeerRates)
     NativePeerStats stats(status);
     NativePeerStats::Time start{};
     SwarmPeer v4{"127.0.0.1", {}, 101}, v6{"::1", {}, 102};
+    v6.incoming_ = true;
     stats.change(3, &v6, start);
     stats.change(0, &v4, start + 500ms);
     v6.received_ = 3 * block_size;
     v4.received_ = 4 * block_size;
+    v6.uploaded_ = 6 * block_size;
     stats.sample(start + 1500ms);
     BOOST_REQUIRE_EQUAL(status.peers_.size(), 2U);
     BOOST_CHECK_EQUAL(status.peers_[0].port_, 101);
     BOOST_CHECK_EQUAL(status.peers_[0].down_, 4 * block_size);
     BOOST_CHECK_EQUAL(status.peers_[1].down_, 2 * block_size);
+    BOOST_CHECK_EQUAL(status.peers_[1].up_, 4 * block_size);
+    BOOST_CHECK(status.peers_[1].incoming_);
 
     // A status update or a second read at the same instant must not restart the window.
     v6.received_ += 2 * block_size + 6;
     stats.sample(start + 1500ms);
     v6.choked_ = false;
+    v6.am_choking_ = false;
     v6.seed_ = true;
     stats.change(3, &v6, start + 1800ms);
     stats.change(0, nullptr, start + 2s);
     BOOST_REQUIRE_EQUAL(status.connections_, 1);
     BOOST_CHECK_EQUAL(status.seeds_, 1);
     BOOST_CHECK(!status.peers_.front().peer_choking_);
+    BOOST_CHECK(!status.peers_.front().am_choking_);
     BOOST_CHECK_EQUAL(status.peers_.front().down_, 2 * block_size);
     stats.sample(start + 3500ms);
     BOOST_CHECK_EQUAL(status.peers_.front().down_, block_size + 3);
@@ -300,8 +402,10 @@ BOOST_AUTO_TEST_CASE(nativePeerRates)
     BOOST_CHECK_EQUAL(status.peers_.front().port_, 103);
     BOOST_CHECK_EQUAL(status.peers_.front().down_, 0);
     v6.received_ = 3ULL << 30;
+    v6.uploaded_ = 3ULL << 30;
     stats.sample(start + 6s);
     BOOST_CHECK_EQUAL(status.peers_.front().down_, 3LL << 30);
+    BOOST_CHECK_EQUAL(status.peers_.front().up_, std::numeric_limits<int>::max());
     stats.change(3, nullptr, start + 7s);
     stats.sample(start + 8s);
     BOOST_CHECK_EQUAL(status.connections_, 0);
