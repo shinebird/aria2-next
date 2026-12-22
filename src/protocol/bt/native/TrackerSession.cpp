@@ -83,15 +83,24 @@ namespace aria2_next::bt::native
         }
     }
 
+    auto TrackerSession::nextUntried() const -> Clock::time_point
+    {
+        auto due = Clock::time_point::max();
+        for (const auto& entry : entries_)
+            if (!entry.tried_)
+                due = std::min(due, entry.due_);
+        return due;
+    }
+
     void TrackerSession::cancel() noexcept
     {
         cancelled_ = true;
         stopRequest();
     }
 
-    void TrackerSession::peerArrived() noexcept
+    void TrackerSession::interruptProbe() noexcept
     {
-        incoming_ = true;
+        interrupted_ = true;
         // Let the initial registration finish. Only interrupt a redundant probe.
         if (probing_)
             stopRequest();
@@ -116,7 +125,7 @@ namespace aria2_next::bt::native
 
     auto TrackerSession::announce(AnnounceStats stats, Mode mode) -> co::promise<TrackerReply>
     {
-        cancelled_ = incoming_ = false;
+        cancelled_ = interrupted_ = false;
         std::exception_ptr failure;
         TrackerReply reply;
         if (mode == Mode::discover)
@@ -130,7 +139,7 @@ namespace aria2_next::bt::native
         auto first = entries_.begin();
         for (auto it = first; it != entries_.end(); ++it)
         {
-            if (registered && (incoming_ || cancelled_))
+            if (registered && (interrupted_ || cancelled_))
                 break;
             if (it->tier_ != first->tier_)
                 first = it;
@@ -153,6 +162,10 @@ namespace aria2_next::bt::native
                 probing_ = false;
                 if (cancelled_)
                     throw;
+                // A useful HAVE or inbound peer can interrupt a speculative request.
+                // If the new source runs out, this URL is still eligible.
+                if (resume && interrupted_)
+                    it->tried_ = false;
                 failure = std::current_exception();
                 continue;
             }
@@ -177,7 +190,8 @@ namespace aria2_next::bt::native
                 continue;
             }
             discovery_ = it->due_;
-            next_ = refresh;
+            // A backup with a long interval must not defer a pending refresh.
+            next_ = resume ? std::min(next_, refresh) : refresh;
             std::rotate(first, it, it + 1);
             co_return reply;
         }

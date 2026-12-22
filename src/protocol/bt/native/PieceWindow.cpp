@@ -78,6 +78,20 @@ namespace aria2_next::bt::native
         return {index, offset,
                 std::min(block_size, static_cast<std::uint32_t>(data_.size()) - offset)};
     }
+    // Only the current window can make progress. Completed out-of-order slots
+    // and virtual blocks no longer need a source.
+    auto PieceWindow::canSupply(std::span<const std::byte> available) const -> bool
+    {
+        for (const auto& slot : slots_)
+        {
+            const auto i = slot.index_;
+            if (i < file_.piece_hashes_.size() && slot.remaining_ &&
+                (available[i / 8] & std::byte(0x80U >> (i % 8))) != std::byte{})
+                return true;
+        }
+        return false;
+    }
+
     auto PieceWindow::pick(std::uint8_t peer, std::span<const std::byte> available)
         -> std::optional<BlockRequest>
     {

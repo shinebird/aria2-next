@@ -326,20 +326,84 @@ namespace aria2_next::bt::native
                         event_.cancel();
                 }
 
+                auto needsSource() -> bool
+                {
+                    if (!live_ || !available() || canStartPeer() || slot_.pending() ||
+                        !pieces_.front().empty() || result_.written_ == file_.targetLength())
+                        return false;
+                    for (const auto& p : peers_)
+                        if (p && p->alive_ &&
+                            (!p->announced_ || p->choked_ || pieces_.canSupply(p->bits_)))
+                            return false;
+                    return true;
+                }
+
+                // Keep the grace deadline independent of URL eligibility. An interrupted
+                // tracker may become eligible again only after its request has unwound.
+                auto probeAt() const -> Clock::time_point
+                {
+                    if (probe_after_ == Clock::time_point::max())
+                        return probe_after_;
+                    return std::max(probe_after_, tracker_->nextUntried());
+                }
+
+                void updateProbe()
+                {
+                    if (!refreshing_)
+                        return;
+                    if (!needsSource())
+                    {
+                        if (probe_after_ != Clock::time_point::max())
+                        {
+                            probe_after_ = Clock::time_point::max();
+                            tracker_->interruptProbe();
+                        }
+                        return;
+                    }
+                    // Unrelated HAVE messages must not keep moving the deadline.
+                    if (probe_after_ != Clock::time_point::max())
+                        return;
+                    const auto grace =
+                        std::min(std::chrono::milliseconds(2000), options_.peer_timeout_ / 3);
+                    probe_after_ = Clock::now() + grace;
+                    if (probeAt() < refresh_timer_.expiry())
+                        refresh_timer_.cancel();
+                }
+
                 auto refresh() -> co::promise<void>
                 {
+                    using Mode = TrackerSession::Mode;
                     while (refreshing_ && !cancelled_)
                     {
-                        refresh_timer_.expires_at(tracker_->next());
+                        // A periodic update takes priority when both are due. Recheck
+                        // the window after every wait, including a timer reschedule.
+                        refresh_timer_.expires_at(std::min(tracker_->next(), probeAt()));
                         const auto [ec] =
                             co_await co::as_tuple(refresh_timer_.async_wait(co::use_op));
-                        if (ec || !refreshing_ || cancelled_ || stale_ ||
+                        if (!refreshing_ || cancelled_ || stale_ ||
                             result_.written_ == file_.targetLength())
                             break;
+                        if (ec == asio::error::operation_aborted)
+                            continue;
+                        if (ec)
+                            break;
+                        const auto now = Clock::now();
+                        auto mode = Mode::refresh;
+                        if (now < tracker_->next())
+                        {
+                            if (now < probeAt())
+                                continue;
+                            if (!needsSource())
+                            {
+                                probe_after_ = Clock::time_point::max();
+                                continue;
+                            }
+                            mode = Mode::resume;
+                        }
                         TrackerReply reply;
                         try
                         {
-                            reply = co_await tracker_->announce(stats());
+                            reply = co_await tracker_->announce(stats(), mode);
                         }
                         catch (...)
                         {
@@ -348,6 +412,8 @@ namespace aria2_next::bt::native
                             continue;
                         }
                         replenish(reply);
+                        if (canStartPeer())
+                            probe_after_ = Clock::time_point::max();
                     }
                 }
 
@@ -362,6 +428,7 @@ namespace aria2_next::bt::native
                     if (!refresh_)
                         co_return;
                     refreshing_ = false;
+                    probe_after_ = Clock::time_point::max();
                     refresh_timer_.cancel();
                     if (abort)
                         tracker_->cancel();
@@ -473,7 +540,8 @@ namespace aria2_next::bt::native
                                 return;
                             validateHandshake(hello, file_.info_hash_, options_.peer_id_);
                             incoming_.push_back({std::move(wire), hello, endpoint});
-                            tracker_->peerArrived();
+                            probe_after_ = Clock::time_point::max();
+                            tracker_->interruptProbe();
                             event_.cancel();
                         },
                         [this] { return available(); },
@@ -834,6 +902,8 @@ namespace aria2_next::bt::native
                     if (options_.peer_changed_ && (seed != state.seed_ || choked != state.choked_))
                         options_.peer_changed_(peer.slot_, &state);
                     scheduler_.enable(peer.slot_, peer.announced_ && !peer.choked_);
+                    if (!slot_.pending())
+                        updateProbe();
                     wakeSenders();
                 }
 
@@ -903,6 +973,8 @@ namespace aria2_next::bt::native
                                 waiting_ = false;
                                 event_.cancel();
                             }
+                            else if (!peer.pending_ && !slot_.pending())
+                                updateProbe();
                         }
                     }
                     catch (...)
@@ -1080,6 +1152,7 @@ namespace aria2_next::bt::native
                         // No pending work anywhere: the available pieces may not cover the file.
                         if (!pacing && deadline == Clock::time_point::max())
                         {
+                            updateProbe();
                             deadline = last_data_ + options_.peer_timeout_;
                             if (now >= deadline)
                             {
@@ -1109,6 +1182,7 @@ namespace aria2_next::bt::native
                 PieceWindow pieces_;
                 G2Scheduler scheduler_;
                 std::unique_ptr<TrackerSession> tracker_;
+                Clock::time_point probe_after_{Clock::time_point::max()};
                 asio::steady_timer refresh_timer_{co::this_thread::get_executor()};
                 std::optional<co::promise<void>> refresh_;
                 bool refreshing_{};

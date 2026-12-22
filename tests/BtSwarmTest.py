@@ -152,7 +152,10 @@ class Job:
             return
         if case in ("no-pieces", "first-only"):
             self.mode = "fallback"
+        if case == "full-slot":
+            self.mode = case
         choices = {
+            "full-slot": [(4, "none"), (4, "plain")],
             "no-pieces": [(4, "none"), (4, "plain")],
             "first-only": [(4, "first"), (4, "plain")],
             "dual": [(4, "even"), (6, "odd")],
@@ -207,7 +210,7 @@ class Job:
             return {b"peers": socket.inet_aton("127.0.0.1") + struct.pack("!H", server.seed_port)}
         if self.case == "reference6":
             return {b"peers6": socket.inet_pton(socket.AF_INET6, "::1") + struct.pack("!H", server.seed_port)}
-        if self.mode == "fallback":
+        if self.mode in ("fallback", "full-slot"):
             seed = self.seeds[1 if "backup" in values else 0]
             return {b"interval": 120, b"peers": seed.address}
         active = self.seeds
@@ -321,8 +324,8 @@ def verify(job, output, tight):
     assert sum(blocks) == (received + BLOCK - 1) // BLOCK, row
     assert 0 < peak <= (4 if tight else 64), row
     assert stopped == 1 and completed == int(case != "lost-ack")
-    if job.mode == "fallback":
-        assert discoveries == 1 and drops == 1, row
+    if job.mode in ("fallback", "full-slot"):
+        assert discoveries == 1 and drops == int(case == "full-slot"), row
         assert events == ["started"] * 2 + ["completed"] * 2 + ["stopped"] * 2, events
         first, backup = job.seeds
         assert len(first.requests) == (job.size // BLOCK if case == "first-only" else 0)
@@ -389,7 +392,7 @@ if __name__ == "__main__":
         raise RuntimeError("These interop fixtures require Python assertions")
     if sys.argv[2] == "local":
         for scenario in ("plain", "v6", "dual", "four", "mixed", "swap", "recover", "stall", "corrupt",
-                         "no-pieces", "first-only",
+                         "no-pieces", "first-only", "full-slot",
                          "invalid", "empty", "timeout", "tracker-cancel", "cancel", "write", "sync", "lost-ack"):
             exercise([scenario], ipv6=scenario in ("v6", "dual", "swap", "tracker-cancel"))
         exercise(["oversize"], tight=True)

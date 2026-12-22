@@ -13,7 +13,7 @@ from BtBackendTest import (BLOCK, MeteredSeed, NATIVE, announce_list, engine, fr
                            resume, source, status, verify, wait)
 from BtContinueTest import block, hello, peer
 from BtHttpsTrackerTest import certificate, check_requests, secure
-from BtSingleFileTest import frame, read, request
+from BtSingleFileTest import frame, read, request, send_piece
 from BtUdpTrackerTest import tracker
 
 
@@ -255,19 +255,20 @@ def exhausted_batch(root, case):
             print("exhausted peers", case, flush=True)
 
 
+class IdleSeed(MeteredSeed):
+    def serve(self, conn):
+        # Keep the idle source online past the deadline for observing a new peer.
+        conn.settimeout(20)
+        super().serve(conn)
+
+
 def refill(root, case):
     folder = root / ("refill-" + case)
     limit = 4 if case == "default" else 2
     options = [] if limit == 4 else ["--bt-max-peers=2"]
     with source(folder, "empty") as job, tracker(job) as unused, socket.socket() as refused:
-        class Source(MeteredSeed):
-            def serve(self, conn):
-                # Idle peers must outlive the refill deadline, even on a slow connect failure.
-                conn.settimeout(20)
-                super().serve(conn)
-
         def seed(role):
-            peer = Source(job, "127.0.0.1", role)
+            peer = IdleSeed(job, "127.0.0.1", role)
             job.seeds.append(peer)
             return peer
 
@@ -431,15 +432,121 @@ def discovery_limit(root):
             print("two failed batches in each of three discovery rounds", flush=True)
 
 
-def interrupt_probe(root, action, exhausted=False):
-    folder, port = root / (("spent-" if exhausted else "probe-") + action), free_port()
+def live_shortage(root, role):
+    folder = root / ("shortage-" + role)
+    with source(folder, "empty") as job, tracker(job, "expiry", "::1") as udp, tracker(job) as unused:
+        first = IdleSeed(job, "127.0.0.1", role)
+        backup = MeteredSeed(job, "::1", "plain")
+        job.seeds.extend((first, backup))
+        first.commands.put("finish")
+        original, history = job.announce, []
+
+        def announce(values, server):
+            original(values, server)
+            tag = values["fixture"][0]
+            history.append((tag, job.events[-1][0], time.monotonic()))
+            interval = 1 if role == "none" and tag == "643" else 120
+            return {b"interval": interval, b"peers": first.address}
+
+        job.announce = announce
+        tiers = [[job.url], [udp.url], [unused.url]]
+        if role == "none":
+            # Neither a periodic repeat nor another URL returning the live peer is useful.
+            tiers.insert(1, [job.url.replace("fixture=643", "fixture=duplicate")])
+        with engine(folder, *NATIVE) as (call, _):
+            gid = start(job, call, tiers)
+            wait(lambda: backup.requests, 7)
+            ports = {int(p["port"]) for p in call("getPeers", gid)}
+            assert ports == {first.port, backup.port}, ports
+            size = len(job.data)
+            prior = {"none": 0, "first": job.size, "odd": 2 * job.size}[role]
+            verified = job.size if role == "first" else 0
+            assert udp.events == [("started", prior, size - verified)], udp.events
+            assert udp.announces[0][0] - history[0][2] >= 1.95
+            if role == "none":
+                assert sum(t == "duplicate" and e == "started" for t, e, _ in history) == 1
+                assert any(e == "update" for _, e, _ in history)
+            backup.commands.put("finish")
+            wait(lambda: status(call, gid, "complete"), 6)
+            verify(folder / "source.bin", job.data)
+            assert first.connections == backup.connections == 1 and not unused.connects
+            assert not set(first.requests).intersection(backup.requests)
+            assert len(first.requests) + len(backup.requests) == (size + BLOCK - 1) // BLOCK
+            assert udp.events[1:] == [("completed", size, 0), ("stopped", size, 0)]
+            print("live shortage", role, "primary and backup blocks", len(first.requests), len(backup.requests),
+                  flush=True)
+
+
+def resume_probe(root, case):
+    # Re-arm after a useful piece runs out or a choke ends. The old request
+    # may still be unwinding when both control messages arrive together.
+    folder = root / case
+    with source(folder) as job, tracker(job, "hold") as held, tracker(job) as unused:
+        original = job.announce
+        release = threading.Event()
+
+        def announce(values, server):
+            reply = original(values, server)
+            reply[b"interval"] = 120
+            return reply
+
+        def serve(conn):
+            greeting = read(conn, 68)
+            conn.sendall(greeting[:20] + bytes(8) + job.digest + b"H" * 20 + frame(5, bytes(1)) + frame(1))
+            assert read(conn, 5) == frame(2)
+            if not release.wait(9):
+                return
+            if case == "choke-unchoke":
+                conn.sendall(frame(0) + frame(1))
+            else:
+                conn.sendall(frame(4, bytes(4)))
+                for _ in range(job.size // BLOCK):
+                    index, offset, length = request(conn)
+                    assert index == 0 and offset + length <= job.size
+                    send_piece(conn, index, offset, job.data[offset:offset + length])
+            job.done.wait(10)
+
+        job.announce = announce
+        job.seeds[0].serve = serve
+        with engine(folder, *NATIVE, "--bt-tracker-timeout=30") as (call, _):
+            gid = start(job, call, [[job.url], [held.url], [unused.url]])
+            wait(lambda: held.announces, 7)
+            sent = time.monotonic()
+            release.set()
+            wait(lambda: len(held.announces) == 2, 7)
+            assert held.announces[-1][0] - sent >= 1.95
+            prior = job.size if case == "late-have" else 0
+            assert held.events[-1] == ("started", prior, len(job.data) - prior), held.events
+            assert len(call("getPeers", gid)) == 1 and not unused.connects
+            call("pause", gid)
+            wait(lambda: status(call, gid, "paused"), 4)
+            assert job.seeds[0].connections == 1 and not unused.connects
+            print(case, "interrupted probe and restarted grace period", flush=True)
+
+
+def paced_source(root):
+    folder = root / "paced-source"
+    with source(folder) as job, tracker(job) as unused:
+        with engine(folder, *NATIVE, "--max-download-limit=16K") as (call, _):
+            gid = start(job, call, [[job.url], [unused.url]])
+            wait(lambda: len(job.seeds[0].requests) >= 4, 8)
+            assert not unused.connects
+            call("pause", gid)
+            wait(lambda: status(call, gid, "paused"), 4)
+            assert not unused.connects
+            print("no early probe while rate limited", flush=True)
+
+
+def interrupt_probe(root, action, mode):
+    folder, port = root / (mode + "-" + action), free_port()
     with source(folder, "empty") as job, tracker(job, "hold") as held, tracker(job) as unused:
         original, http = job.announce, []
         peers = b""
-        if exhausted:
-            seed = MeteredSeed(job, "127.0.0.1", "plain")
+        if mode != "probe":
+            seed = IdleSeed(job, "127.0.0.1", "none" if mode == "live" else "plain")
             job.seeds.append(seed)
-            seed.commands.put("disconnect")
+            if mode == "spent":
+                seed.commands.put("disconnect")
             peers = seed.address
 
         def announce(values, server):
@@ -465,10 +572,10 @@ def interrupt_probe(root, action, exhausted=False):
             else:
                 call(action, gid)
                 wait(lambda: status(call, gid, "paused" if action == "pause" else "removed"), 4)
-                if not exhausted:
+                if mode == "probe":
                     assert not (folder / "source.bin").exists()
-            if exhausted:
-                assert seed.connections == 1 and seed.requests
+            if mode != "probe":
+                assert seed.connections == 1 and bool(seed.requests) == (mode == "spent")
             assert http == [("started", 0, size), ("stopped", 0, size)], http
             assert held.events == [("started", 0, size)] and not unused.connects, held.events
             print(folder.name, "during stalled backup probe", flush=True)
@@ -706,9 +813,14 @@ if __name__ == "__main__":
         repeated_endpoint(root)
         full_batch(root)
         discovery_limit(root)
+        for role in ("none", "first", "odd"):
+            live_shortage(root, role)
+        for case in ("late-have", "choke-unchoke"):
+            resume_probe(root, case)
+        paced_source(root)
         for action in ("incoming", "pause", "remove"):
-            interrupt_probe(root, action)
-            interrupt_probe(root, action, exhausted=True)
+            for mode in ("probe", "spent", "live"):
+                interrupt_probe(root, action, mode)
         timeout(root)
         cancel(root, "pause")
         cancel(root, "remove")

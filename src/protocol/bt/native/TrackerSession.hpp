@@ -42,6 +42,7 @@ namespace aria2_next::bt::native
             [[nodiscard]] auto started() const -> bool { return started_ != 0; }
             [[nodiscard]] auto next() const -> Clock::time_point { return next_; }
             [[nodiscard]] auto discovery() const -> Clock::time_point { return discovery_; }
+            [[nodiscard]] auto nextUntried() const -> Clock::time_point;
             // A discovery round can yield several batches before a new round is due.
             enum class Mode
             {
@@ -51,7 +52,7 @@ namespace aria2_next::bt::native
             };
             auto announce(AnnounceStats stats, Mode mode = Mode::refresh)
                 -> boost::cobalt::promise<TrackerReply>;
-            void peerArrived() noexcept;
+            void interruptProbe() noexcept;
             auto report(std::string_view event, AnnounceStats stats)
                 -> boost::cobalt::promise<bool>;
             void cancel() noexcept;
@@ -77,6 +78,6 @@ namespace aria2_next::bt::native
             std::chrono::seconds backoff_{1};
             std::size_t started_{};
             HttpTracker* active_{};
-            bool cancelled_{}, incoming_{}, probing_{};
+            bool cancelled_{}, interrupted_{}, probing_{};
     };
 } // namespace aria2_next::bt::native
