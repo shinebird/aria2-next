@@ -47,8 +47,8 @@ namespace aria2_next::bt::native
 
         private:
             using Target = std::variant<std::unique_ptr<HttpTracker>, UdpTracker::Target>;
-            static auto parse(bool udp, std::string_view url, const InfoHash& hash,
-                              const PeerId& id, std::uint16_t port, TrackerTls tls) -> Target;
+            static auto parse(std::string_view url, const InfoHash& hash, const PeerId& id,
+                              std::uint16_t port, TrackerTls tls) -> Target;
             struct Entry
             {
                     Target tracker_;

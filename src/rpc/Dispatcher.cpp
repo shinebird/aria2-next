@@ -202,8 +202,13 @@ namespace aria2_next::rpc
                 if (requested(keys, "bittorrent"))
                 {
                     json::array trackers;
-                    for (const auto& url : st.trackers_)
-                        trackers.emplace_back(json::array{url});
+                    const auto& tiers = s.torrent_->tracker_tiers_;
+                    for (std::size_t i = 0; i < st.trackers_.size(); ++i)
+                    {
+                        if (i == 0 || tiers[i] != tiers[i - 1])
+                            trackers.emplace_back(json::array{});
+                        trackers.back().as_array().emplace_back(st.trackers_[i]);
+                    }
                     json::object bt{
                         {"announceList", std::move(trackers)}
                     };

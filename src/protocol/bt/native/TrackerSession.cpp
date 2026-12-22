@@ -13,21 +13,10 @@ namespace aria2_next::bt::native
     namespace co = boost::cobalt;
     using namespace std::chrono_literals;
 
-    namespace
+    auto TrackerSession::parse(std::string_view url, const InfoHash& hash, const PeerId& id,
+                               std::uint16_t port, TrackerTls tls) -> Target
     {
-        auto usesUdp(std::string_view url) -> bool
-        {
-            return util::iequalsAscii(url.substr(0, 4), "udp:");
-        }
-    } // namespace
-
-    auto TrackerSession::parse(bool udp, std::string_view url, const InfoHash& hash,
-                               const PeerId& id, std::uint16_t port, TrackerTls tls) -> Target
-    {
-        // A session accepts HTTP(S) tiers or UDP tiers. Never silently drop a URL.
-        if (udp != usesUdp(url))
-            throw ProtocolError("Mixed UDP and HTTP trackers");
-        if (udp)
+        if (util::iequalsAscii(url.substr(0, 4), "udp:"))
             return UdpTracker::parse(url);
         return std::make_unique<HttpTracker>(url, hash, id, port, tls);
     }
@@ -36,9 +25,8 @@ namespace aria2_next::bt::native
     {
         if (urls.empty())
             throw ProtocolError("No tracker");
-        const bool udp = usesUdp(urls.front());
         for (const auto& url : urls)
-            parse(udp, url, {}, {}, 1, {});
+            parse(url, {}, {}, 1, {});
     }
 
     TrackerSession::TrackerSession(std::span<const TrackerUrl> urls, const InfoHash& hash,
@@ -48,17 +36,19 @@ namespace aria2_next::bt::native
     {
         if (urls.empty())
             throw ProtocolError("No tracker");
-        const bool udp = usesUdp(urls.front().url_);
-        if (udp)
-            udp_ = std::make_unique<UdpTracker>(hash, id, port);
         std::set<std::string_view> seen;
         for (const auto& [url, tier] : urls)
         {
             if (!seen.insert(url).second)
                 continue;
-            auto tracker = parse(udp, url, hash, id, port, tls);
-            if (!udp && !tls.context_ && std::get<std::unique_ptr<HttpTracker>>(tracker)->https())
-                throw ProtocolError("Missing HTTPS tracker context");
+            auto tracker = parse(url, hash, id, port, tls);
+            if (const auto* http = std::get_if<std::unique_ptr<HttpTracker>>(&tracker))
+            {
+                if ((*http)->https() && !tls.context_)
+                    throw ProtocolError("Missing HTTPS tracker context");
+            }
+            else if (!udp_)
+                udp_ = std::make_unique<UdpTracker>(hash, id, port);
             entries_.push_back({std::move(tracker), tier});
         }
         // Metadata and appended options are already in tier order. Shuffle each
@@ -81,16 +71,15 @@ namespace aria2_next::bt::native
         cancelled_ = true;
         if (active_)
             active_->cancel();
-        if (udp_)
+        else if (udp_)
             udp_->cancel();
     }
 
     auto TrackerSession::request(Entry& entry, std::string_view event, AnnounceStats stats,
                                  std::chrono::milliseconds timeout) -> co::promise<TrackerReply>
     {
-        if (udp_)
-            return udp_->announce(std::get<UdpTracker::Target>(entry.tracker_), event, stats,
-                                  timeout);
+        if (const auto* target = std::get_if<UdpTracker::Target>(&entry.tracker_))
+            return udp_->announce(*target, event, stats, timeout);
         active_ = std::get<std::unique_ptr<HttpTracker>>(entry.tracker_).get();
         return active_->announce(event, stats.downloaded_, stats.left_, timeout, stats.uploaded_);
     }

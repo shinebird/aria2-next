@@ -604,7 +604,14 @@ BOOST_AUTO_TEST_CASE(udpTrackerUrls)
          {"udp://localhost", "udp://:80", "udp://localhost:0", "udp://localhost:65536",
           "udp://u@localhost:1", "udp://localhost:1/a#b", "ws://localhost:1"})
         BOOST_CHECK_THROW(static_cast<void>(UdpTracker::parse(url)), ProtocolError);
-    const std::array<std::string, 2> mixed{"udp://localhost:1", "http://localhost:2"};
+    std::array<std::string, 3> mixed{"udp://localhost:1", "http://localhost:2",
+                                     "https://localhost"};
+    BOOST_CHECK_NO_THROW(TrackerSession::validate(mixed));
+    std::ranges::reverse(mixed);
+    BOOST_CHECK_NO_THROW(TrackerSession::validate(mixed));
+    mixed[1] = "ws://localhost:2";
+    BOOST_CHECK_THROW(TrackerSession::validate(mixed), ProtocolError);
+    mixed[1] = "udp://localhost";
     BOOST_CHECK_THROW(TrackerSession::validate(mixed), ProtocolError);
 }
 

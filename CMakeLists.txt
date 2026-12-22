@@ -300,6 +300,9 @@ if(BUILD_TESTING)
             add_test(NAME aria2_next_bt_udp_tracker_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtUdpTrackerTest.py" $<TARGET_FILE:aria2-next> local)
             set_tests_properties(aria2_next_bt_udp_tracker_tests PROPERTIES TIMEOUT 150)
+            add_test(NAME aria2_next_bt_mixed_tracker_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMixedTrackerTest.py" $<TARGET_FILE:aria2-next> local)
+            set_tests_properties(aria2_next_bt_mixed_tracker_tests PROPERTIES TIMEOUT 120)
             add_test(NAME aria2_next_bt_exchange_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtExchangeTest.py" $<TARGET_FILE:aria2-next>
                      "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")

@@ -391,7 +391,7 @@ def fallback(root):
             options["pause"] = "true"
             key = call("addTorrent", base64.b64encode(raw).decode(), links, options)
             selected = call("tellStatus", key, ["btBackend"])
-            assert selected == {"btBackend": "native" if i in (1, 3, 5, 6, 8, 10, 11, 13) else "libtorrent"}, (i, selected)
+            assert selected == {"btBackend": "native" if i in (1, 3, 5, 6, 8, 10, 11, 12, 13) else "libtorrent"}, (i, selected)
             if i in (6, 11):
                 assert call("changeOption", key, {"seed-time": "1"}) == "OK"
                 before = call("getOption", key)
@@ -404,8 +404,10 @@ def fallback(root):
         udp6 = "udp://[::1]:23456/announce"
         for i, (url, extra, backend) in enumerate([
                 (udp, {}, "native"), (udp6, {"bt-tracker": udp}, "native"),
-                (udp, {"bt-tracker": job.url}, "libtorrent"),
-                (udp, {"bt-tracker": "https://[::1]:443/announce"}, "libtorrent"),
+                (udp, {"bt-tracker": job.url}, "native"),
+                (udp, {"bt-tracker": "https://[::1]:443/announce"}, "native"),
+                (udp, {"bt-tracker": "ws://127.0.0.1:1/announce"}, "libtorrent"),
+                (udp, {"bt-tracker": "wss://127.0.0.1:1/announce"}, "libtorrent"),
                 (udp, {"bt-backend": "libtorrent"}, "libtorrent"),
                 (udp, {"enable-peer-exchange": "true"}, "libtorrent"),
                 (job.url, {"bt-tracker": udp, "bt-exclude-tracker": "*"}, "native")]):
