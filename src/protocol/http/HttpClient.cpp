@@ -35,6 +35,7 @@
 #include <boost/beast/http/message.hpp>
 #include <boost/beast/http/parser.hpp>
 #include <boost/beast/http/read.hpp>
+#include <boost/beast/http/string_body.hpp>
 #include <boost/beast/http/verb.hpp>
 #include <boost/beast/http/write.hpp>
 #include <boost/cobalt/op.hpp>
@@ -342,6 +343,25 @@ namespace aria2_next::protocol::http
             co_return co_await net::upgradeToTlsStream(std::move(tcp_sock), *ssl_ctx, hs_opts);
         }
     } // namespace
+
+    auto getSmallBody(net::AnyStream& stream, std::string_view authority, std::string_view target)
+        -> boost::cobalt::promise<std::optional<std::string>>
+    {
+        namespace bh = boost::beast::http;
+        PrivateBeastStreamBridge bridge{stream};
+        bh::request<bh::empty_body> request(bh::verb::get, target, 11);
+        request.set(bh::field::host, authority);
+        request.keep_alive(false);
+        co_await bh::async_write(bridge, request, boost::cobalt::use_op);
+        boost::beast::flat_buffer buffer;
+        bh::response_parser<bh::string_body> parser;
+        parser.header_limit(16384);
+        parser.body_limit(65536);
+        co_await bh::async_read(bridge, buffer, parser, boost::cobalt::use_op);
+        if (parser.get().result() != bh::status::ok)
+            co_return std::nullopt;
+        co_return std::move(parser.get().body());
+    }
 
     struct HttpRangeStream::Impl
     {

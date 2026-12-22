@@ -4,6 +4,7 @@
 #include <exception>
 #include <random>
 #include <set>
+#include <utility>
 
 namespace aria2_next::bt::native
 {
@@ -12,16 +13,20 @@ namespace aria2_next::bt::native
 
     TrackerSession::TrackerSession(std::span<const TrackerUrl> urls, const InfoHash& hash,
                                    const PeerId& id, std::uint16_t port,
-                                   std::chrono::milliseconds timeout)
+                                   std::chrono::milliseconds timeout, TrackerTls tls)
         : timeout_(timeout)
     {
         if (urls.empty())
-            throw ProtocolError("No HTTP tracker");
+            throw ProtocolError("No HTTP or HTTPS tracker");
         std::set<std::string_view> seen;
         for (const auto& [url, tier] : urls)
         {
-            if (seen.insert(url).second)
-                entries_.push_back({std::make_unique<HttpTracker>(url, hash, id, port), tier});
+            if (!seen.insert(url).second)
+                continue;
+            auto tracker = std::make_unique<HttpTracker>(url, hash, id, port, tls);
+            if (tracker->https() && !tls.context_)
+                throw ProtocolError("Missing HTTPS tracker context");
+            entries_.push_back({std::move(tracker), tier});
         }
         // Metadata and appended options are already in tier order. Shuffle each
         // tier just once, keeping the RPC and libtorrent lists in their original order.

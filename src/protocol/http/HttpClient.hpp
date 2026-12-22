@@ -1,5 +1,6 @@
 #pragma once
 
+#include "net/AnyStream.hpp"
 #include "net/DnsResolver.hpp"
 #include "net/HandshakeSplit.hpp"
 #include "net/ProxyTunnel.hpp"
@@ -21,6 +22,12 @@
 
 namespace aria2_next::protocol::http
 {
+    // One GET on an already connected stream. No redirects, cookies or credentials.
+    // Keep the stream and both strings alive until completion. Non-200 returns nullopt.
+    [[nodiscard]] auto getSmallBody(net::AnyStream& stream, std::string_view authority,
+                                    std::string_view target)
+        -> boost::cobalt::promise<std::optional<std::string>>;
+
     struct HttpClientConfig
     {
             std::string user_agent_ = "aria2-next/0.1.0";

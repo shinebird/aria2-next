@@ -1,5 +1,6 @@
 #include "core/NativeBt.hpp"
 #include "core/BtCheckpoint.hpp"
+#include "net/TlsContextFactory.hpp"
 #include "protocol/bt/native/HttpTracker.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
@@ -342,7 +343,21 @@ namespace aria2_next::core
         auto cancelled = [&] { return item.pending_.has_value() || stop.load(); };
         const auto dir = opts.getView(PrefId::dir);
         const auto root = fs::u8path(dir.empty() ? "." : dir);
+        // Certificate stores are loaded on the blocking pool only when an HTTPS
+        // URL is actually tried. The same context survives the seed handoff.
+        net::TlsContextOptions tls_opts;
+        tls_opts.check_certificate_ = opts.getBool(PrefId::check_certificate);
+        tls_opts.min_tls_version_ = std::string(opts.getView(PrefId::min_tls_version));
+        tls_opts.ca_certificate_path_ = std::string(opts.getView(PrefId::ca_certificate));
+        const bool verify = tls_opts.check_certificate_;
+        net::ClientTlsContext tls(pool, std::move(tls_opts));
         auto swarm = swarmOptions(task, opts);
+        swarm.tracker_tls_ = {&tls, verify,
+                              static_cast<std::size_t>(std::max<std::int64_t>(
+                                  0, opts.getInt64(PrefId::tls_split_client_hello))),
+                              util::iequalsAscii(opts.getView(PrefId::tls_split_mode), "tcp")
+                                  ? net::TlsSplitMode::tcp
+                                  : net::TlsSplitMode::record};
         const SeedPolicy policy(opts);
         const bool continuing = policy.limit_ != 0;
         native::TrackerHandoff handoff;

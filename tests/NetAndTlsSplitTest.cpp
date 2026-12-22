@@ -37,8 +37,17 @@
 #include <boost/test/unit_test.hpp>
 
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509_vfy.h>
+
+#ifdef _WIN32
+    #include <windows.h>
+
+    #include <wincrypt.h>
+    #undef X509_NAME
+#endif
 
 namespace
 {
@@ -287,6 +296,71 @@ namespace
                                       .count();
         BOOST_CHECK_GE(throttled_ms, 40);
     }
+
+#ifdef _WIN32
+    BOOST_AUTO_TEST_CASE(WindowsRootsAndExplicitCaAreIsolated)
+    {
+        auto system = createClientTlsContext({});
+        const auto* roots = X509_STORE_get0_objects(SSL_CTX_get_cert_store(system.native_handle()));
+        BOOST_REQUIRE(roots);
+        const auto contains = [roots](const X509* cert)
+        {
+            for (int i = 0; i < sk_X509_OBJECT_num(roots); ++i)
+            {
+                const auto* entry = X509_OBJECT_get0_X509(sk_X509_OBJECT_value(roots, i));
+                if (entry && X509_cmp(entry, cert) == 0)
+                    return true;
+            }
+            return false;
+        };
+
+        const auto close = [](HCERTSTORE store) { CertCloseStore(store, 0U); };
+        std::unique_ptr<void, decltype(close)> store(CertOpenSystemStoreW(0U, L"ROOT"), close);
+        BOOST_REQUIRE(store);
+        std::unique_ptr<const CERT_CONTEXT, decltype(&CertFreeCertificateContext)> current(
+            nullptr, &CertFreeCertificateContext);
+        unsigned checked = 0;
+        while (true)
+        {
+            current.reset(CertEnumCertificatesInStore(store.get(), current.release()));
+            if (!current)
+                break;
+            const unsigned char* der = current->pbCertEncoded;
+            std::unique_ptr<X509, decltype(&X509_free)> cert(
+                d2i_X509(nullptr, &der, static_cast<long>(current->cbCertEncoded)), &X509_free);
+            if (cert)
+            {
+                BOOST_CHECK(contains(cert.get()));
+                ++checked;
+            }
+        }
+        BOOST_CHECK_GT(checked, 0U);
+        BOOST_TEST_MESSAGE("Windows ROOT certificates checked: " << checked);
+
+        auto server = createSelfSignedServerContext();
+        auto* local = SSL_CTX_get0_certificate(server.native_handle());
+        BOOST_REQUIRE(local);
+        BOOST_CHECK(!contains(local));
+        std::array<char, MAX_PATH> path{};
+        BOOST_REQUIRE_NE(GetTempFileNameA(".", "a2", 0, path.data()), 0U);
+        const auto cleanup = [](char* file) { DeleteFileA(file); };
+        const std::unique_ptr<char, decltype(cleanup)> pem(path.data(), cleanup);
+        {
+            std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new_file(pem.get(), "wb"), &BIO_free);
+            BOOST_REQUIRE(out);
+            BOOST_REQUIRE_EQUAL(PEM_write_bio_X509(out.get(), local), 1);
+        }
+        TlsContextOptions custom;
+        custom.ca_certificate_path_ = pem.get();
+        auto isolated = createClientTlsContext(custom);
+        const auto* certs =
+            X509_STORE_get0_objects(SSL_CTX_get_cert_store(isolated.native_handle()));
+        BOOST_REQUIRE_EQUAL(sk_X509_OBJECT_num(certs), 1);
+        const auto* loaded = X509_OBJECT_get0_X509(sk_X509_OBJECT_value(certs, 0));
+        BOOST_REQUIRE(loaded);
+        BOOST_CHECK_EQUAL(X509_cmp(loaded, local), 0);
+    }
+#endif
 
     BOOST_AUTO_TEST_CASE(LazyTlsContextsAreTaskLocal) { boost::cobalt::run(runLazyTlsContexts()); }
 } // namespace

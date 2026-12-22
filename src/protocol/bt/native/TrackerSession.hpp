@@ -32,7 +32,8 @@ namespace aria2_next::bt::native
         public:
             using Clock = std::chrono::steady_clock;
             TrackerSession(std::span<const TrackerUrl> urls, const InfoHash& hash, const PeerId& id,
-                           std::uint16_t port, std::chrono::milliseconds timeout);
+                           std::uint16_t port, std::chrono::milliseconds timeout,
+                           TrackerTls tls = {});
             [[nodiscard]] auto started() const -> bool { return started_ != 0; }
             [[nodiscard]] auto next() const -> Clock::time_point { return next_; }
             [[nodiscard]] auto discovery() const -> Clock::time_point { return discovery_; }

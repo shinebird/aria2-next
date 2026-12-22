@@ -1,14 +1,16 @@
 #include "protocol/bt/native/HttpTracker.hpp"
 
 #include "net/AnyStream.hpp"
+#include "net/TlsStream.hpp"
+#include "protocol/http/HttpClient.hpp"
 
 #include <exception>
+#include <optional>
 #include <stdexcept>
+#include <utility>
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <boost/beast/core/flat_buffer.hpp>
-#include <boost/beast/http.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/this_thread.hpp>
 #include <boost/url/parse.hpp>
@@ -18,7 +20,6 @@ namespace aria2_next::bt::native
     namespace
     {
         namespace asio = boost::asio;
-        namespace http = boost::beast::http;
         namespace co = boost::cobalt;
 
         auto escape(const InfoHash& bytes) -> std::string
@@ -42,7 +43,15 @@ namespace aria2_next::bt::native
             asio::ip::tcp::resolver resolver_{co::this_thread::get_executor()};
             net::CobaltTcpSocket socket_{co::this_thread::get_executor()};
             asio::steady_timer timer_{co::this_thread::get_executor()};
+            std::optional<co::promise<net::AnyStream>> handshake_;
+            net::AnyStream stream_;
             bool stopped_{};
+
+            void checkStopped() const
+            {
+                if (stopped_)
+                    throw ProtocolError("Tracker stopped");
+            }
 
             void stop() noexcept
             {
@@ -50,6 +59,11 @@ namespace aria2_next::bt::native
                 resolver_.cancel();
                 boost::system::error_code ignored;
                 socket_.close(ignored);
+                // The handshake takes ownership of the connected socket. After
+                // it settles, the stream owns all outstanding HTTP operations.
+                if (handshake_)
+                    handshake_->cancel();
+                stream_.close();
             }
             auto deadline() -> co::promise<void>
             {
@@ -60,39 +74,57 @@ namespace aria2_next::bt::native
             auto request(const HttpTracker& tracker, const std::string& target)
                 -> co::promise<TrackerReply>
             {
+                asio::ssl::context* context = nullptr;
+                if (tracker.https_)
+                {
+                    if (!tracker.tls_.context_)
+                        throw ProtocolError("Missing HTTPS tracker context");
+                    context = co_await tracker.tls_.context_->asyncGet();
+                    checkStopped();
+                }
                 const auto endpoints =
                     co_await resolver_.async_resolve(tracker.host_, tracker.service_, co::use_op);
-                if (stopped_)
-                    throw ProtocolError("Tracker stopped");
+                checkStopped();
                 co_await asio::async_connect(socket_, endpoints, co::use_op);
-                if (stopped_)
-                    throw ProtocolError("Tracker stopped");
-                http::request<http::empty_body> request(http::verb::get, target, 11);
-                request.set(http::field::host, tracker.authority_);
-                request.keep_alive(false);
-                co_await http::async_write(socket_, request, co::use_op);
-                boost::beast::flat_buffer buffer;
-                http::response_parser<http::string_body> parser;
-                parser.header_limit(16384);
-                parser.body_limit(65536);
-                co_await http::async_read(socket_, buffer, parser, co::use_op);
-                if (parser.get().result() != http::status::ok)
+                checkStopped();
+                if (context)
+                {
+                    net::TlsHandshakeOptions hs;
+                    hs.sni_host_ = tracker.host_;
+                    hs.verify_peer_ = tracker.tls_.verify_;
+                    hs.split_client_hello_size_ = tracker.tls_.split_size_;
+                    hs.split_mode_ = tracker.tls_.split_mode_;
+                    handshake_.emplace(
+                        net::upgradeToTlsStream(std::move(socket_), *context, std::move(hs)));
+                    stream_ = co_await *handshake_;
+                    handshake_.reset();
+                    checkStopped();
+                }
+                else
+                    stream_ = net::wrapTcpSocket(std::move(socket_));
+                auto body =
+                    co_await protocol::http::getSmallBody(stream_, tracker.authority_, target);
+                checkStopped();
+                if (!body)
                     throw ProtocolError("Tracker HTTP error");
-                co_return decodeTrackerReply(parser.get().body());
+                co_return decodeTrackerReply(*body);
             }
     };
 
     HttpTracker::HttpTracker(std::string_view url, const InfoHash& hash, const PeerId& id,
-                             std::uint16_t port)
+                             std::uint16_t port, TrackerTls tls)
+        : tls_(tls)
     {
         const auto parsed = boost::urls::parse_uri(url);
-        if (!parsed || parsed->scheme_id() != boost::urls::scheme::http ||
+        https_ = parsed && parsed->scheme_id() == boost::urls::scheme::https;
+        if (!parsed || (!https_ && parsed->scheme_id() != boost::urls::scheme::http) ||
             !parsed->has_authority() || parsed->has_userinfo() || parsed->has_fragment() ||
             parsed->host_address().empty() || (parsed->has_port() && !parsed->port_number()) ||
             !port)
-            throw ProtocolError("Expected an HTTP tracker URL and announce port");
+            throw ProtocolError("Expected an HTTP or HTTPS tracker URL and announce port");
         host_ = parsed->host_address();
-        service_ = parsed->has_port() ? std::to_string(parsed->port_number()) : "80";
+        service_ =
+            parsed->has_port() ? std::to_string(parsed->port_number()) : (https_ ? "443" : "80");
         authority_ = std::string(parsed->encoded_authority());
         target_ = std::string(parsed->encoded_path());
         if (target_.empty())

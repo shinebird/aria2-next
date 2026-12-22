@@ -103,7 +103,7 @@ namespace aria2_next::bt::native
                       scheduler_(slot_.limits().requests_),
                       tracker_(std::make_unique<TrackerSession>(
                           options.trackers_, file.info_hash_, options.peer_id_,
-                          options.announce_port_, options.tracker_timeout_))
+                          options.announce_port_, options.tracker_timeout_, options.tracker_tls_))
                 {
                     if (!disk || !options.max_peers_ || !options.max_discoveries_ ||
                         options.max_discoveries_ > 16 || options.peer_timeout_.count() <= 0 ||

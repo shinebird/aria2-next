@@ -68,6 +68,7 @@ namespace aria2_next::bt::native
     struct SwarmOptions
     {
             std::vector<TrackerUrl> trackers_;
+            TrackerTls tracker_tls_;
             PeerId peer_id_{};
             std::uint16_t announce_port_{};
             std::chrono::milliseconds tracker_timeout_{5000}, peer_timeout_{10000},
