@@ -407,6 +407,16 @@ namespace aria2_next::bt
         p.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
         return task;
     }
+    auto nativeMagnetHash(const Task& task) -> native::InfoHash
+    {
+        const auto& link = task.source_->params;
+        if (!link.peers.empty() || !link.info_hashes.has_v1() || link.info_hashes.has_v2())
+            throw native::ProtocolError("Expected a v1 magnet without explicit peers");
+        native::InfoHash hash;
+        std::memcpy(hash.data(), link.info_hashes.v1.data(), hash.size());
+        return hash;
+    }
+
     auto nativePayload(const Task& task) -> native::V1Payload
     {
         if (!task.source_->params.peers.empty())
@@ -547,6 +557,31 @@ namespace aria2_next::bt
     }
     void exportMetadata(Task& t)
     {
+        if (t.native_)
+        {
+            // The verified minimal torrent contains the original info bytes. Insert
+            // only the outer announce list, in configuration order, not runtime order.
+            auto& raw = t.metadata_;
+            if (!raw.starts_with("d4:info") || raw.size() > 10000000)
+                throw Error(ExitCode::bittorrent_parse_error, "Missing magnet metadata");
+            std::string list = "13:announce-listl";
+            const auto& tiers = t.tracker_tiers_;
+            const auto& urls = t.status_.trackers_;
+            const auto room = 10000000 - raw.size();
+            for (std::size_t i = 0; i < urls.size(); ++i)
+            {
+                if (i == 0 || tiers[i] != tiers[i - 1])
+                    list += i == 0 ? "l" : "el";
+                list += std::to_string(urls[i].size());
+                list += ':';
+                if (list.size() + 2 > room || urls[i].size() > room - list.size() - 2)
+                    throw Error(ExitCode::bittorrent_parse_error, "Torrent exceeds metadata limit");
+                list += urls[i];
+            }
+            list += "ee";
+            raw.insert(1, list);
+            return;
+        }
         auto& metadata = t.source_->metadata;
         if (!metadata)
             throw Error(ExitCode::bittorrent_parse_error, "Missing magnet metadata");

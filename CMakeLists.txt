@@ -143,6 +143,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/MultiFileDisk.cpp
         src/protocol/bt/native/BudgetSlot.cpp
         src/protocol/bt/native/MetadataDownload.cpp
+        src/protocol/bt/native/MetadataSession.cpp
         src/protocol/bt/native/G2Scheduler.cpp
         src/protocol/bt/native/HttpTracker.cpp
         src/protocol/bt/native/TrackerSession.cpp
@@ -314,6 +315,10 @@ if(BUILD_TESTING)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataTest.py" $<TARGET_FILE:aria2-next>
                      "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
             set_tests_properties(aria2_next_bt_metadata_tests PROPERTIES TIMEOUT 120)
+            add_test(NAME aria2_next_bt_metadata_session_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataSessionTest.py" $<TARGET_FILE:aria2-next>
+                     "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
+            set_tests_properties(aria2_next_bt_metadata_session_tests PROPERTIES TIMEOUT 120)
             add_test(NAME aria2_next_bt_https_tracker_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHttpsTrackerTest.py" $<TARGET_FILE:aria2-next> local)
             set_tests_properties(aria2_next_bt_https_tracker_tests PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)

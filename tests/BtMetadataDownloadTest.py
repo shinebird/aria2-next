@@ -32,7 +32,7 @@ def info_bytes(length):
 
 @contextmanager
 def download(root, info, endpoints, *, window=8, budget=2 * LIMIT, timeout=5000, cancel=0,
-             error=None, peak=None):
+             error=None, peak=None, received=None):
     args = [CLIENT, "--run_test=localMetadata", "--", hashlib.sha1(info).hexdigest(),
             str(window), str(budget), str(timeout), str(cancel), *endpoints]
     work = root / "client"
@@ -47,6 +47,8 @@ def download(root, info, endpoints, *, window=8, budget=2 * LIMIT, timeout=5000,
         else:
             raw = b"d4:info" + info + b"e"
             assert f"TORRENT {len(raw)} {hashlib.sha256(raw).hexdigest()}" in out, out
+        if received is not None:
+            assert f"RECEIVED {received}" in out.splitlines(), out
         if peak is not None:
             assert f"PEAK {peak} {min(budget, LIMIT)}" in out, out
         assert not list(work.iterdir())
@@ -76,13 +78,13 @@ def data(info, index, *, total=None, block=None):
                          b"total_size": len(info) if total is None else total}, block)
 
 
-def serve(sock, info, mode, window):
+def serve(sock, info, mode, window, peer_id=b"7" * 20):
     sock.settimeout(8)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     hello = read(sock, 68)
     assert hello[:20] == b"\x13BitTorrent protocol" and hello[25] & 16
     assert hello[28:48] == hashlib.sha1(info).digest()
-    assert hello[48:] == b"7" * 20
+    assert hello[48:] == peer_id
     if mode == "silent":
         assert not sock.recv(1)
         return
@@ -191,7 +193,7 @@ def scenario(root, info, *modes, ipv6=False, **options):
 
 def local(root):
     info = info_bytes(6 * BLOCK + 3)
-    scenario(root, info, "remap", peak=4)
+    scenario(root, info, "remap", peak=4, received=len(info))
     scenario(root, info, "unknown-size", window=2, peak=2)
     scenario(root, info_bytes(BLOCK), "normal", budget=BLOCK + 8, peak=1)
     scenario(root, info, "budget", budget=len(info) + 7, error="Invalid metadata size", peak=0)
@@ -201,7 +203,7 @@ def local(root):
     scenario(root, info, "reject", "reject", "reject", "reject", "unused", error="request rejected")
     scenario(root, info, "short", "unsolicited", "inconsistent", "normal")
     scenario(root, info, "disable", "corrupt", "duplicate", "normal")
-    scenario(root, info, "corrupt", error="info-hash mismatch")
+    scenario(root, info, "corrupt", error="info-hash mismatch", received=len(info))
     scenario(root, b"d4:name3:bade", "normal", error="Invalid metadata torrent")
     multi = encode({b"name": b"multi", b"files": [{b"length": 1, b"path": [b"a"]},
                                                 {b"length": 2, b"path": [b"b"]}],
@@ -211,7 +213,7 @@ def local(root):
     scenario(root, info, "silent", "normal", timeout=850)
     # Total time exceeds the deadline, but every block arrives before its own deadline.
     scenario(root, info, "paced", timeout=1200)
-    scenario(root, info, "silent", "unused", cancel=650, error="CANCELLED", peak=0)
+    scenario(root, info, "silent", "unused", cancel=650, error="CANCELLED", peak=0, received=0)
     scenario(root, info, "cancel", "unused", cancel=650, error="CANCELLED", peak=4)
     if socket.has_ipv6:
         try:

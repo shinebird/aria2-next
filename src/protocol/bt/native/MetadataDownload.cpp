@@ -53,14 +53,19 @@ namespace aria2_next::bt::native
             BudgetSlot& slot_;
             std::uint32_t limit_;
             std::chrono::milliseconds timeout_;
+            const MetadataFlow* flow_;
             net::CobaltTcpSocket socket_{co::this_thread::get_executor()};
             std::optional<PeerWire> wire_{};
             asio::steady_timer timer_{co::this_thread::get_executor()};
             Clock::time_point deadline_{Clock::now() + timeout_};
-            bool done_{}, expired_{};
+            std::optional<asio::steady_timer> pacing_{};
+            bool done_{}, expired_{}, closed_{};
 
             void close() noexcept
             {
+                closed_ = true;
+                if (pacing_)
+                    pacing_->cancel();
                 if (wire_)
                     wire_->cancel();
                 else
@@ -114,6 +119,37 @@ namespace aria2_next::bt::native
                     const auto count = size ? (size + block_size - 1) / block_size : 1U;
                     while (wire.remoteMetadataId() && next < count && slot_.pending() < window)
                     {
+                        if (flow_ && (!flow_->task_.unlimited() ||
+                                      (flow_->shared_ && !flow_->shared_->unlimited())))
+                        {
+                            // Drain outstanding replies before sleeping for the next quota.
+                            // If the peer omitted metadata_size, reserve one full first block.
+                            const auto bytes =
+                                size ? std::min(block_size, size - next * block_size) : block_size;
+                            auto wait = flow_->task_.availableIn(bytes);
+                            if (flow_->shared_)
+                                wait = std::max(wait, flow_->shared_->availableIn(bytes));
+                            if (wait.count() > 0)
+                            {
+                                if (slot_.pending())
+                                    break;
+                                if (!pacing_)
+                                    pacing_.emplace(co::this_thread::get_executor());
+                                // The shared rate can change while the task is waiting.
+                                const auto delay = std::min(
+                                    wait, std::chrono::nanoseconds(std::chrono::milliseconds(250)));
+                                deadline_ = Clock::now() + timeout_ + delay;
+                                pacing_->expires_after(delay);
+                                co_await pacing_->async_wait(co::use_op);
+                                if (closed_)
+                                    throw boost::system::system_error(
+                                        asio::error::operation_aborted);
+                                continue;
+                            }
+                            (void)flow_->task_.reserve(bytes);
+                            if (flow_->shared_)
+                                (void)flow_->shared_->reserve(bytes);
+                        }
                         const auto header = encodeMetadataHeader(MetadataType::request, next);
                         pending[slot_.pending()] = next++;
                         slot_.request();
@@ -165,6 +201,8 @@ namespace aria2_next::bt::native
                                 view->block_.data(), view->block_.size());
                     *match = outstanding.back();
                     slot_.release(1);
+                    if (flow_ && flow_->received_)
+                        flow_->received_(view->block_.size());
                     deadline_ = Clock::now() + timeout_;
                 }
             }
@@ -202,8 +240,9 @@ namespace aria2_next::bt::native
             }
     };
 
-    MetadataDownload::MetadataDownload(SessionBudget& budget, core::BlockingPool& pool)
-        : budget_(budget), pool_(pool)
+    MetadataDownload::MetadataDownload(SessionBudget& budget, core::BlockingPool& pool,
+                                       const MetadataFlow* flow)
+        : budget_(budget), pool_(pool), flow_(flow)
     {
     }
 
@@ -243,7 +282,8 @@ namespace aria2_next::bt::native
             {
                 std::string torrent;
                 {
-                    Attempt peer{slot, static_cast<std::uint32_t>(bytes - overhead), timeout};
+                    Attempt peer{slot, static_cast<std::uint32_t>(bytes - overhead), timeout,
+                                 flow_};
                     active_ = &peer;
                     const boost::scope::scope_exit clear([&] { active_ = nullptr; });
                     torrent = co_await peer.fetch(endpoint, hash, local);

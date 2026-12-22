@@ -1,6 +1,7 @@
 #include "core/NativeBt.hpp"
 #include "core/BtCheckpoint.hpp"
 #include "net/TlsContextFactory.hpp"
+#include "protocol/bt/native/MetadataSession.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
@@ -22,6 +23,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/this_thread.hpp>
+#include <boost/scope/scope_exit.hpp>
 
 namespace aria2_next::core
 {
@@ -93,19 +95,20 @@ namespace aria2_next::core
         return true;
     }
 
-    auto nativePolicy(const OptionStore& opts) -> bool
+    auto nativePolicy(const OptionStore& opts, bool metadata) -> bool
     {
         if (opts.getView(PrefId::bt_backend) != "native" ||
+            (!metadata && opts.getBool(PrefId::bt_metadata_only)) ||
             opts.getView(PrefId::bt_min_crypto_level) != "plain" ||
             opts.getInt64(PrefId::bt_tracker_interval) ||
             opts.getInt64(PrefId::bt_tracker_timeout) > 3600 ||
             opts.getInt64(PrefId::bt_request_timeout) > 3600 ||
             opts.getView(PrefId::peer_id_prefix).size() > 20)
             return false;
-        for (auto key : {PrefId::enable_dht, PrefId::enable_dht6, PrefId::enable_peer_exchange,
-                         PrefId::bt_enable_lpd, PrefId::disable_ipv6, PrefId::bt_metadata_only,
-                         PrefId::bt_force_encryption, PrefId::bt_require_crypto,
-                         PrefId::bt_seed_unverified, PrefId::hash_check_only})
+        for (auto key :
+             {PrefId::enable_dht, PrefId::enable_dht6, PrefId::enable_peer_exchange,
+              PrefId::bt_enable_lpd, PrefId::disable_ipv6, PrefId::bt_force_encryption,
+              PrefId::bt_require_crypto, PrefId::bt_seed_unverified, PrefId::hash_check_only})
             if (opts.getBool(key))
                 return false;
         for (auto key : {PrefId::interface_addr, PrefId::multiple_interface, PrefId::bt_external_ip,
@@ -121,7 +124,8 @@ namespace aria2_next::core
     // listening on the only configured port. Downloads alone need no listener.
     auto magnetPortConflict(const bt::Task& task, const OptionStore& opts, bool legacy) -> bool
     {
-        if (!legacy || !task.location_.starts_with("magnet:") || SeedPolicy(opts).limit_ == 0)
+        if (!legacy || task.status_.metadata_ || !task.location_.starts_with("magnet:") ||
+            SeedPolicy(opts).limit_ == 0)
             return false;
         const auto ports = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
         return ports && ports->size() == 1 && ports->front().first == ports->front().second;
@@ -130,15 +134,19 @@ namespace aria2_next::core
     void prepareNative(bt::Task& task, const OptionStore& opts)
     {
         const auto& st = task.status_;
-        if (!nativePolicy(opts) || st.metadata_ || !st.hash_v2_.empty() || st.files_.empty() ||
-            task.has_web_seeds_ || st.trackers_.empty())
+        if (!nativePolicy(opts, st.metadata_) || !st.hash_v2_.empty() || task.cached_metadata_ ||
+            (!st.metadata_ && st.files_.empty()) || task.has_web_seeds_ || st.trackers_.empty())
             return;
         try
         {
             // Use the transfer's URL parser and geometry limits before committing
             // to an output owner. Runtime failures never switch the writer.
             auto skipped = native::TrackerSession::validate(st.trackers_);
-            task.native_file_ = std::make_shared<const native::V1Payload>(bt::nativePayload(task));
+            if (st.metadata_)
+                task.native_hash_ = bt::nativeMagnetHash(task);
+            else
+                task.native_file_ =
+                    std::make_shared<const native::V1Payload>(bt::nativePayload(task));
             task.skipped_trackers_ = std::move(skipped);
             task.native_ = true;
         }
@@ -150,9 +158,27 @@ namespace aria2_next::core
 
     namespace
     {
-        auto swarmOptions(const bt::Task& task, const OptionStore& opts) -> native::SwarmOptions
+        // Certificate stores load on demand on the blocking pool. The context
+        // must outlive every registration, including a potential seed handoff.
+        auto trackerTlsOptions(const OptionStore& opts) -> net::TlsContextOptions
+        {
+            net::TlsContextOptions tls_opts;
+            tls_opts.check_certificate_ = opts.getBool(PrefId::check_certificate);
+            tls_opts.min_tls_version_ = std::string(opts.getView(PrefId::min_tls_version));
+            tls_opts.ca_certificate_path_ = std::string(opts.getView(PrefId::ca_certificate));
+            return tls_opts;
+        }
+
+        auto swarmOptions(const bt::Task& task, const OptionStore& opts, net::ClientTlsContext& tls)
+            -> native::SwarmOptions
         {
             native::SwarmOptions swarm;
+            swarm.tracker_tls_ = {&tls, opts.getBool(PrefId::check_certificate),
+                                  static_cast<std::size_t>(std::max<std::int64_t>(
+                                      0, opts.getInt64(PrefId::tls_split_client_hello))),
+                                  util::iequalsAscii(opts.getView(PrefId::tls_split_mode), "tcp")
+                                      ? net::TlsSplitMode::tcp
+                                      : net::TlsSplitMode::record};
             const auto& skipped = task.skipped_trackers_;
             if (!skipped.empty())
                 A2_LOG_WARN("Native BT skipped {} WebSocket tracker(s)", skipped.size());
@@ -353,6 +379,60 @@ namespace aria2_next::core
                 addPiece(i);
     }
 
+    auto runNativeMetadata(DownloadItem& item, const OptionStore& opts, NativeResources& shared,
+                           BlockingPool& pool, storage::ResumeDatabase& db,
+                           const std::atomic<bool>& stop) -> co::task<void>
+    {
+        auto& task = *item.request_.torrent_;
+        auto cancelled = [&] { return item.pending_.has_value() || stop.load(); };
+        if (task.planned_ || task.status_.restored_)
+            co_await db.asyncMarkActive(task.db_id_);
+        else
+        {
+            task.planned_ = true;
+            co_await saveBt(task, opts, Saved::active, pool, db);
+        }
+        if (cancelled())
+        {
+            item.result_.exit_code_ = ExitCode::in_progress;
+            co_return;
+        }
+        A2_LOG_INFO("[{}] BT backend native (magnet metadata)", item.gid_);
+        net::ClientTlsContext tls(pool, trackerTlsOptions(opts));
+        auto swarm = swarmOptions(task, opts, tls);
+        swarm.shared_rate_ = &shared.shared_rate_;
+        const auto baseline = item.runtime_.received_.load();
+        swarm.progress_ = [&](std::uint64_t, std::uint64_t received)
+        {
+            // Only the verified, exported torrent contributes to completedLength.
+            item.runtime_.received_ = baseline + received;
+        };
+        native::MetadataSession session(shared.budget_, pool, task.native_hash_, swarm);
+        std::exception_ptr failure;
+        {
+            task.wake_ = [&] { session.cancel(); };
+            const boost::scope::scope_exit reset([&] { task.wake_ = {}; });
+            try
+            {
+                task.metadata_ = co_await session.run(
+                    std::chrono::seconds(opts.getInt64(PrefId::bt_stop_timeout)));
+            }
+            catch (...)
+            {
+                failure = std::current_exception();
+            }
+        }
+        if (item.pending_ != TaskAction::remove &&
+            (cancelled() || failure || opts.getBool(PrefId::force_save)))
+            co_await saveBt(task, opts, Saved::paused, pool, db);
+        if (cancelled())
+            item.result_.exit_code_ = ExitCode::in_progress;
+        else if (session.timedOut())
+            throw bt::Error(ExitCode::time_out, "Magnet metadata download stalled");
+        else if (failure)
+            std::rethrow_exception(failure);
+    }
+
     auto runNative(DownloadItem& item, const OptionStore& opts, NativeResources& shared,
                    BlockingPool& pool, storage::ResumeDatabase& db, const std::atomic<bool>& stop,
                    bool resume, const NativeEvents& events) -> co::task<void>
@@ -364,21 +444,8 @@ namespace aria2_next::core
         auto cancelled = [&] { return item.pending_.has_value() || stop.load(); };
         const auto dir = opts.getView(PrefId::dir);
         const auto root = fs::u8path(dir.empty() ? "." : dir);
-        // Certificate stores are loaded on the blocking pool only when an HTTPS
-        // URL is actually tried. The same context survives the seed handoff.
-        net::TlsContextOptions tls_opts;
-        tls_opts.check_certificate_ = opts.getBool(PrefId::check_certificate);
-        tls_opts.min_tls_version_ = std::string(opts.getView(PrefId::min_tls_version));
-        tls_opts.ca_certificate_path_ = std::string(opts.getView(PrefId::ca_certificate));
-        const bool verify = tls_opts.check_certificate_;
-        net::ClientTlsContext tls(pool, std::move(tls_opts));
-        auto swarm = swarmOptions(task, opts);
-        swarm.tracker_tls_ = {&tls, verify,
-                              static_cast<std::size_t>(std::max<std::int64_t>(
-                                  0, opts.getInt64(PrefId::tls_split_client_hello))),
-                              util::iequalsAscii(opts.getView(PrefId::tls_split_mode), "tcp")
-                                  ? net::TlsSplitMode::tcp
-                                  : net::TlsSplitMode::record};
+        net::ClientTlsContext tls(pool, trackerTlsOptions(opts));
+        auto swarm = swarmOptions(task, opts, tls);
         const SeedPolicy policy(opts);
         const bool continuing = policy.limit_ != 0;
         native::TrackerHandoff handoff;

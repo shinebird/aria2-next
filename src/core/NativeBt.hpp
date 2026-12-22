@@ -83,9 +83,12 @@ namespace aria2_next::core
 
     auto openNativePort(const option::OptionStore&, NativeResources&, bool legacy) -> bool;
 
-    auto nativePolicy(const option::OptionStore&) -> bool;
+    auto nativePolicy(const option::OptionStore&, bool metadata) -> bool;
     auto magnetPortConflict(const bt::Task&, const option::OptionStore&, bool legacy) -> bool;
     void prepareNative(bt::Task&, const option::OptionStore&);
+    auto runNativeMetadata(DownloadItem&, const option::OptionStore&, NativeResources&,
+                           BlockingPool&, storage::ResumeDatabase&, const std::atomic<bool>& stop)
+        -> boost::cobalt::task<void>;
     auto runNative(DownloadItem&, const option::OptionStore&, NativeResources&, BlockingPool&,
                    storage::ResumeDatabase&, const std::atomic<bool>& stop, bool resume,
                    const NativeEvents& events) -> boost::cobalt::task<void>;

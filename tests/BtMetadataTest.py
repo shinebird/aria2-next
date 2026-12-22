@@ -4,7 +4,7 @@ import sys
 import tempfile
 import urllib.parse
 
-from BitTorrentTransferTest import BODY, DATA, TAIL, encode, seeder, torrent, wait
+from BitTorrentTransferTest import BODY, DATA, TAIL, encode, free_port, seeder, torrent, wait
 from BtBackendTest import NATIVE, checkpoint, engine, row, source, status, verify
 from BtContinueTest import block, pair, peer, serving, tracker
 from BtResumeTest import seeding
@@ -97,7 +97,12 @@ def sources(root):
             paused(uri + "&ws=" + urllib.parse.quote(job.url, safe=""), "libtorrent")
             paused(uri + "&x.pe=127.0.0.1:1", "libtorrent")
             cache.write_bytes(torrent("different", BODY, job.url)[0])
-            assert not paused(uri, "libtorrent")["files"]
+            assert not paused(uri, "native")["files"]
+            paused(uri + "&ws=" + urllib.parse.quote(job.url, safe=""), "libtorrent")
+            paused(uri + "&x.pe=127.0.0.1:1", "libtorrent")
+            paused(magnet(digest, "wss://127.0.0.1:1/announce"), "libtorrent")
+            paused(magnet(digest), "libtorrent")
+            paused(uri + "&xt=urn:btmh:1220" + "ab" * 32, "libtorrent")
             assert not job.events
         print("tier order, exclusions, unsupported sources and cache miss", flush=True)
 
@@ -136,33 +141,44 @@ def online(root, mode):
         path = src / "sample.torrent"
         path.write_bytes(raw)
         uri = magnet(digest, url)
-        listen = None
+        listen = free_port()
         if mode == "range":
             lo, hi = pair()
             listen = f"{lo}-{hi}"
-        seed = mode in ("range", "fixed")
+        seed = mode in ("range", "fixed", "legacy")
         args = ["--bt-backend=native", "--seed-time=1" if seed else "--seed-time=0", "--pause-metadata=true"]
         with engine(folder, *args, listen=listen) as (call, _):
             with seeder(src, path, server):
+                if mode == "legacy":
+                    # Keep the regression for a legacy session occupying the only port.
+                    prior = call("addUri", [uri], {"bt-backend": "libtorrent", "bt-metadata-only": "true"})
+                    assert wait(lambda: status(call, prior, "complete"))["btBackend"] == "libtorrent"
                 if mode == "only":
                     opts = {"bt-metadata-only": "true", "bt-save-metadata": "true"}
                     for cached in ("false", "true"):
                         opts["bt-load-saved-metadata"] = cached
                         gid = call("addUri", [uri], opts)
                         s = wait(lambda: status(call, gid, "complete"))
+                        if cached == "false":
+                            assert s["btBackend"] == "native", s
+                            before = list(server.history)
+                        else:
+                            assert server.history == before
                         assert not s.get("followedBy") and not (folder / "sample").exists()
                         assert (folder / (digest + ".torrent")).is_file()
                     print("metadata only, online and cached", flush=True)
                     return
                 opts = {} if seed else {"select-file": "2", "index-out": "2=selected.bin"}
                 parent = call("addUri", [uri], opts)
-                backend = "libtorrent" if mode == "fixed" else "native"
+                backend = "libtorrent" if mode == "legacy" else "native"
                 child = child_of(call, parent, digest, backend)
-                assert call("tellStatus", parent, ["btBackend"]) == {"btBackend": "libtorrent"}
+                assert call("tellStatus", parent, ["btBackend"]) == {"btBackend": "native"}
                 assert not (folder / "sample").exists() and not (folder / "selected.bin").exists()
                 if not seed:
-                    call("changeOption", child, {"seed-time": "1"}, error=True)
-                    assert call("getOption", child)["seed-time"] == "0"
+                    # A native parent never acquires the fixed listen port.
+                    call("changeOption", child, {"seed-time": "1"})
+                    assert call("getOption", child)["seed-time"] == "1"
+                    call("changeOption", child, {"seed-time": "0"})
                     assert status(call, child, "paused")["btBackend"] == "native"
                 call("unpause", child)
                 if seed:
@@ -171,9 +187,11 @@ def online(root, mode):
                     wait(lambda: status(call, child, "complete"))
                     verify(folder / "selected.bin", TAIL)
                     assert not (folder / "sample").exists()
-            if mode == "range":
+            if mode in ("range", "fixed"):
                 serving(call, child, len(BODY))
-                with peer(hi, digest) as sock:
+                port = hi if mode == "range" else listen
+                assert any(r[0] == port and r[3] == "completed" for r in server.history)
+                with peer(port, digest) as sock:
                     block(sock, BODY)
             if seed:
                 call("remove", child)
@@ -182,7 +200,7 @@ def online(root, mode):
             # A seeder may still have pending disk writes. Verify after shutdown.
             verify(folder / "sample/first.dat", DATA)
             verify(folder / "sample/sub/tail.dat", TAIL)
-        print("online magnet", mode, "libtorrent to", backend, flush=True)
+        print("online magnet", mode, "native to", backend, flush=True)
 
 
 if __name__ == "__main__":
@@ -193,5 +211,5 @@ if __name__ == "__main__":
         sources(root)
         remote(root)
         if sys.argv[2] != "local":
-            for mode in ("only", "selected", "fixed", "range"):
+            for mode in ("only", "selected", "fixed", "range", "legacy"):
                 online(root, mode)

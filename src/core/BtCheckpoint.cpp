@@ -73,7 +73,16 @@ namespace aria2_next::core
                 seeds.push_back(source.uri_);
             opts.put(PrefId::select_file, r.options_.at("select-file"));
             opts.put(PrefId::index_out, r.options_.at("index-out"));
-            task = bt::load(opts, origin, bytes, seeds);
+            // A restored online parent must keep its GID and identity even if a
+            // saved torrent appeared after its last checkpoint.
+            if (r.options_.contains("native-metadata"))
+            {
+                auto online = opts;
+                online.put(PrefId::bt_load_saved_metadata, "false");
+                task = bt::load(online, origin, bytes, seeds);
+            }
+            else
+                task = bt::load(opts, origin, bytes, seeds);
             prepareNative(*task, opts);
         }
         auto& st = task->status_;
@@ -86,6 +95,21 @@ namespace aria2_next::core
         // Never reinterpret libtorrent state as a verified native prefix.
         std::uint64_t prefix = 0;
         std::span<const std::byte> bits;
+        if (task->native_ && st.metadata_)
+        {
+            // No file state or partial info is persisted. Never take ownership
+            // of an old parent's libtorrent checkpoint.
+            task->native_ = r.options_.contains("native-metadata") &&
+                            std::ranges::none_of(r.proto_extensions_, [](const auto& ext)
+                                                 { return ext.proto_ns_ == "bt.resume"; });
+            if (task->native_)
+            {
+                opts.put(PrefId::gid, r.gid_);
+                task->db_id_ = r.task_id_;
+                return task;
+            }
+            task->skipped_trackers_.clear();
+        }
         const bool mapped = task->native_ && task->native_file_->selection_;
         if (task->native_)
         {
@@ -216,7 +240,9 @@ namespace aria2_next::core
         r.total_length_ = st.total_;
         r.downloaded_bytes_ = st.completed_;
         r.uploaded_bytes_ = st.uploaded_;
-        if (t.native_ && t.native_file_->selection_)
+        if (t.native_ && st.metadata_)
+            r.options_["native-metadata"] = "1";
+        else if (t.native_ && t.native_file_->selection_)
         {
             // Selection progress is not a prefix or a claim of complete pieces.
             auto& ext = r.proto_extensions_.emplace_back();

@@ -493,7 +493,7 @@ namespace aria2_next::core
 #if defined(ARIA2_NEXT_ENABLE_BT)
             if (const auto& task = item.request_.torrent_;
                 task && task->native_ &&
-                (!nativePolicy(opts) ||
+                (!nativePolicy(opts, task->status_.metadata_) ||
                  (opts.getView(PrefId::seed_time) !=
                       item.request_.options_.getView(PrefId::seed_time) &&
                   magnetPortConflict(*task, opts, bt_session_ || impl_->demand.legacy_active))))
@@ -955,6 +955,35 @@ namespace aria2_next::core
                 co_return;
             }
             auto cancelled = [&] { return item.pending_.has_value() || stop.load(); };
+            auto finishMetadata = [&]() -> boost::cobalt::task<void>
+            {
+                auto& result = item.result_;
+                auto& runtime = item.runtime_;
+                co_await pool.asyncRun(
+                    [&]
+                    {
+                        bt::exportMetadata(*task);
+                        if (options.getBool(PrefId::bt_save_metadata))
+                            bt::saveMetadata(options, st.hash_, task->metadata_);
+                    });
+                runtime.bytes_ = result.total_bytes_ = result.downloaded_bytes_ =
+                    task->metadata_.size();
+                runtime.total_ = result.total_bytes_;
+                if (!cancelled() && !options.getBool(PrefId::bt_metadata_only))
+                {
+                    auto child = co_await addTorrent(std::move(task->metadata_), options, {},
+                                                     task->location_, item.gid_);
+                    if (!child.empty())
+                        item.followed_by_.push_back(std::move(child));
+                }
+            };
+            if (task->native_ && st.metadata_)
+            {
+                co_await runNativeMetadata(item, options, demand.native, pool, db, stop);
+                if (!cancelled() && item.result_.exit_code_ == ExitCode::finished)
+                    co_await finishMetadata();
+                co_return;
+            }
             std::vector<std::string> names;
             const bool resume = task->planned_;
             auto global = opts;
@@ -1184,23 +1213,7 @@ namespace aria2_next::core
                 co_return;
             if (!st.metadata_)
                 co_return;
-            co_await pool.asyncRun(
-                [&]
-                {
-                    bt::exportMetadata(*task);
-                    if (options.getBool(PrefId::bt_save_metadata))
-                        bt::saveMetadata(options, st.hash_, task->metadata_);
-                });
-            runtime.bytes_ = result.total_bytes_ = result.downloaded_bytes_ =
-                task->metadata_.size();
-            runtime.total_ = result.total_bytes_;
-            if (!cancelled() && !options.getBool(PrefId::bt_metadata_only))
-            {
-                auto child = co_await addTorrent(std::move(task->metadata_), options, {},
-                                                 task->location_, item.gid_);
-                if (!child.empty())
-                    item.followed_by_.push_back(std::move(child));
-            }
+            co_await finishMetadata();
         };
 #endif
         auto run = [&](Item& item, std::size_t thread_index) -> boost::cobalt::promise<void>
@@ -1225,7 +1238,7 @@ namespace aria2_next::core
 #if defined(ARIA2_NEXT_ENABLE_BT)
                 if (item.request_.torrent_)
                 {
-                    if (is_native)
+                    if (is_native && !item.request_.torrent_->status_.metadata_)
                     {
                         required = SeedPolicy(attempt_options).limit_ != 0;
                         listening = openNativePort(attempt_options, demand.native,

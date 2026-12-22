@@ -78,7 +78,15 @@ namespace
     {
         SessionBudget budget(limits);
         BlockingPool pool(1);
-        MetadataDownload op(budget, pool);
+        aria2_next::core::TokenBucket task, shared;
+        std::size_t received = 0;
+        const MetadataFlow flow{task, &shared, [&](std::size_t n)
+                                {
+                                    BOOST_REQUIRE_GT(n, 0U);
+                                    BOOST_REQUIRE_LE(n, block_size);
+                                    received += n;
+                                }};
+        MetadataDownload op(budget, pool, &flow);
         PeerId id;
         id.fill(std::byte{0x37});
         asio::steady_timer timer(co::this_thread::get_executor(), delay);
@@ -88,6 +96,7 @@ namespace
         try
         {
             const auto torrent = co_await op.run(hash, id, std::move(peers), timeout);
+            BOOST_CHECK_GE(received, torrent.size() - 8U);
             auto digest = aria2_next::checksum::DigestEngine::create("sha-256").value();
             digest.update(bytes(torrent));
             std::cout << "TORRENT " << torrent.size() << " " << digest.finalizeHex() << std::endl;
@@ -111,6 +120,7 @@ namespace
         BOOST_CHECK_LE(peak.requests_, 4U);
         BOOST_CHECK_LE(peak.requests_, limits.requests_);
         BOOST_CHECK_LE(peak.piece_bytes_, limits.piece_bytes_);
+        std::cout << "RECEIVED " << received << std::endl;
         std::cout << "PEAK " << peak.requests_ << ' ' << peak.piece_bytes_ << std::endl;
     }
 } // namespace
