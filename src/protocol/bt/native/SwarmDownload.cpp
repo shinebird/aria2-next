@@ -387,7 +387,7 @@ namespace aria2_next::bt::native
                         ++result_.discoveries_;
                         try
                         {
-                            auto reply = co_await tracker_->announce(stats());
+                            auto reply = co_await tracker_->announce(stats(), incoming_.empty());
                             candidates_ = std::move(reply.peers_);
                             if (!candidates_.empty() || !incoming_.empty())
                                 co_return;
@@ -442,6 +442,7 @@ namespace aria2_next::bt::native
                                 return;
                             validateHandshake(hello, file_.info_hash_, options_.peer_id_);
                             incoming_.push_back({std::move(wire), hello, endpoint});
+                            tracker_->peerArrived();
                             event_.cancel();
                         },
                         [this] { return available(); },

@@ -42,7 +42,10 @@ namespace aria2_next::bt::native
             [[nodiscard]] auto started() const -> bool { return started_ != 0; }
             [[nodiscard]] auto next() const -> Clock::time_point { return next_; }
             [[nodiscard]] auto discovery() const -> Clock::time_point { return discovery_; }
-            auto announce(AnnounceStats stats) -> boost::cobalt::promise<TrackerReply>;
+            // Only a download without peers should look past a successful empty reply.
+            auto announce(AnnounceStats stats, bool discover = false)
+                -> boost::cobalt::promise<TrackerReply>;
+            void peerArrived() noexcept;
             auto report(std::string_view event, AnnounceStats stats)
                 -> boost::cobalt::promise<bool>;
             void cancel() noexcept;
@@ -58,6 +61,7 @@ namespace aria2_next::bt::native
                     Clock::time_point due_{};
                     bool started_{};
             };
+            void stopRequest() noexcept;
             auto request(Entry& entry, std::string_view event, AnnounceStats stats,
                          std::chrono::milliseconds timeout) -> boost::cobalt::promise<TrackerReply>;
             std::vector<Entry> entries_;
@@ -67,6 +71,6 @@ namespace aria2_next::bt::native
             std::chrono::seconds backoff_{1};
             std::size_t started_{};
             HttpTracker* active_{};
-            bool cancelled_{};
+            bool cancelled_{}, incoming_{}, probing_{};
     };
 } // namespace aria2_next::bt::native

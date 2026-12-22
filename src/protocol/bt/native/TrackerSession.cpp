@@ -86,6 +86,19 @@ namespace aria2_next::bt::native
     void TrackerSession::cancel() noexcept
     {
         cancelled_ = true;
+        stopRequest();
+    }
+
+    void TrackerSession::peerArrived() noexcept
+    {
+        incoming_ = true;
+        // Let the initial registration finish. Only interrupt a redundant probe.
+        if (probing_)
+            stopRequest();
+    }
+
+    void TrackerSession::stopRequest() noexcept
+    {
         if (active_)
             active_->cancel();
         else if (udp_)
@@ -101,18 +114,26 @@ namespace aria2_next::bt::native
         return active_->announce(event, stats.downloaded_, stats.left_, timeout, stats.uploaded_);
     }
 
-    auto TrackerSession::announce(AnnounceStats stats) -> co::promise<TrackerReply>
+    auto TrackerSession::announce(AnnounceStats stats, bool discover) -> co::promise<TrackerReply>
     {
-        cancelled_ = false;
+        cancelled_ = incoming_ = false;
         std::exception_ptr failure;
+        TrackerReply reply;
+        bool haveEmpty = false;
+        auto earliest = Clock::time_point::max();
         auto first = entries_.begin();
         for (auto it = first; it != entries_.end(); ++it)
         {
+            if (haveEmpty && (incoming_ || cancelled_))
+                break;
             if (it->tier_ != first->tier_)
                 first = it;
             if (Clock::now() < it->due_)
+            {
+                earliest = std::min(earliest, it->due_);
                 continue;
-            TrackerReply reply;
+            }
+            probing_ = haveEmpty;
             try
             {
                 reply = co_await request(*it, it->started_ ? "" : "started", stats, timeout_);
@@ -120,23 +141,42 @@ namespace aria2_next::bt::native
             catch (...)
             {
                 active_ = nullptr;
+                probing_ = false;
                 if (cancelled_)
                     throw;
                 failure = std::current_exception();
                 continue;
             }
             active_ = nullptr;
+            probing_ = false;
             if (!it->started_)
             {
                 it->started_ = true;
                 ++started_;
             }
             const auto now = Clock::now();
-            discovery_ = it->due_ = now + reply.interval_;
+            it->due_ = now + reply.interval_;
             // Missing/zero intervals permit on-demand rediscovery, never a busy refresh loop.
-            next_ = reply.interval_ > 0s ? discovery_ : now + 30min;
+            const auto refresh = reply.interval_ > 0s ? it->due_ : now + 30min;
             backoff_ = 1s;
+            if (discover && reply.peers_.empty())
+            {
+                // Keep this registration for final events. Only promote a peer source.
+                earliest = std::min(earliest, it->due_);
+                next_ = haveEmpty ? std::min(next_, refresh) : refresh;
+                haveEmpty = true;
+                continue;
+            }
+            discovery_ = it->due_;
+            next_ = refresh;
             std::rotate(first, it, it + 1);
+            co_return reply;
+        }
+        if (haveEmpty)
+        {
+            // A later failure cannot undo a successful announce. Previously skipped
+            // URLs may become eligible before the ones that answered this round.
+            discovery_ = earliest;
             co_return reply;
         }
         next_ = Clock::now() + backoff_;

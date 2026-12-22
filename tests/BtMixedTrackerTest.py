@@ -1,4 +1,5 @@
 """Mixed native tracker tiers, failover and final events on loopback."""
+from contextlib import nullcontext
 from pathlib import Path
 import shutil
 import socket
@@ -9,8 +10,9 @@ import time
 
 from BtBackendTest import (BLOCK, MeteredSeed, NATIVE, announce_list, engine, free_port,
                            resume, source, status, verify, wait)
-from BtContinueTest import block, peer
+from BtContinueTest import block, hello, peer
 from BtHttpsTrackerTest import certificate, check_requests, secure
+from BtSingleFileTest import frame, read, request
 from BtUdpTrackerTest import tracker
 
 
@@ -77,6 +79,160 @@ def dictionaries(root, malformed):
                 assert not udp.connects
                 job.check_transfer(len(job.data))
             print("dictionary peers", folder.name, flush=True)
+
+
+def empty_first(root, udp_first, pair=None):
+    web = "https" if pair else "http"
+    folder = root / (f"udp-{web}" if udp_first else f"{web}-udp")
+    # The seed is IPv4 only, so an IPv6 UDP tracker returns no candidates.
+    with source(folder) as job, tracker(job, "expiry", "::1" if udp_first else "127.0.0.1") as udp, \
+            tracker(job) as unused, (secure(job, pair) if pair else nullcontext()) as tls:
+        original, events = job.announce, []
+
+        def announce(values, server):
+            reply = original(values, server)
+            events.append(job.events[-1])
+            if not udp_first:
+                reply[b"peers"] = []
+            reply[b"min interval"] = 1800
+            return reply
+
+        job.announce = announce
+        urls = [tls.url if tls else job.url, udp.url]
+        if udp_first:
+            urls.reverse()
+        tiers = [[urls[0]], [urls[1]], [unused.url]]
+        ca = [f"--ca-certificate={pair[0]}"] if pair else []
+        with engine(folder, *NATIVE, *ca) as (call, _):
+            gid = start(job, call, tiers)
+            wait(lambda: status(call, gid, "complete"), 9)
+            size = len(job.data)
+            assert events == udp.events == [
+                ("started", 0, size), ("completed", size, 0), ("stopped", size, 0)], job.events
+            assert not unused.connects and job.seeds[0].connections == 1
+            if tls:
+                check_requests(tls, None)
+            check_list(call, gid, tiers)
+            verify(folder / "source.bin", job.data)
+            print("empty first tracker", folder.name, flush=True)
+
+
+def empty_intervals(root, exhaust):
+    folder = root / ("exhaust" if exhaust else "intervals")
+    with source(folder) as job, tracker(job, "error") as failed:
+        original, history = job.announce, []
+        a, b = (job.url.replace("fixture=643", "fixture=" + tag) for tag in ("a", "b"))
+
+        def announce(values, server):
+            reply = original(values, server)
+            tag = values["fixture"][0]
+            event = job.events[-1][0]
+            history.append((tag, event, time.monotonic()))
+            if not exhaust and tag == "b" and event == "update":
+                return reply
+            # A becomes due first, then goes quiet. B's original deadline still applies.
+            delay = 2 if tag == "b" else (1 if event == "started" else 1800)
+            return {b"interval": 0 if exhaust else delay, b"peers": b""}
+
+        job.announce = announce
+        with engine(folder, *NATIVE) as (call, proc):
+            gid = start(job, call, [[a], [b], [failed.url]])
+            wait(lambda: call("tellStatus", gid, ["status"])["status"] in ("error", "complete"), 10)
+            final = call("tellStatus", gid)
+            assert final["status"] == ("error" if exhaust else "complete"), final
+            for tag, delay in (("a", 1), ("b", 2)):
+                records = [(e, t) for k, e, t in history if k == tag]
+                if exhaust:
+                    assert [e for e, _ in records] == ["started", "update", "update", "stopped"], history
+                    assert all(records[i][1] - records[i - 1][1] >= .24 for i in (1, 2)), history
+                else:
+                    assert records[0][0] == "started" and records[1][0] == "update", history
+                    assert records[1][1] - records[0][1] >= delay - .05, history
+                    assert [e for e, _ in records[-2:]] == ["completed", "stopped"], history
+            assert failed.connects and not failed.announces
+            if exhaust:
+                assert len(failed.connects) == 3 and not job.seeds[0].connections
+                assert final["errorCode"] == "1" and "Tracker discovery exhausted" in final["errorMessage"], final
+                assert not (folder / "source.bin").exists()
+                # An exhausted download also determines the process exit code.
+                assert call("shutdown") == "OK"
+                assert proc.wait(15) == 1
+            else:
+                verify(folder / "source.bin", job.data)
+            print("successful empty replies followed by failure", folder.name, flush=True)
+
+
+def empty_promotion(root):
+    folder = root / "promotion"
+    with source(folder, "empty") as job, tracker(job) as unused:
+        seed = MeteredSeed(job, "127.0.0.1", "plain")
+        job.seeds.append(seed)
+        original, history = job.announce, []
+        urls = [job.url.replace("fixture=643", "fixture=" + tag) for tag in ("a", "b")]
+
+        def announce(values, server):
+            reply = original(values, server)
+            tag = values["fixture"][0]
+            event, _, left = job.events[-1]
+            history.append((tag, event, left))
+            # Only the second URL in the shuffled tier supplies a peer on registration.
+            if tag == history[0][0] or event != "started":
+                return {b"interval": 1, b"peers": b""}
+            return reply
+
+        job.announce = announce
+        with engine(folder, "--bt-backend=native", "--seed-time=2") as (call, _):
+            gid = start(job, call, [urls, [unused.url]])
+            wait(lambda: seed.requests and len(history) >= 3, 7)
+            first, preferred = history[0][0], history[1][0]
+            size = len(job.data)
+            assert first != preferred and history[:3] == [
+                (first, "started", size), (preferred, "started", size), (preferred, "update", size)], history
+            seed.commands.put("finish")
+            wait(lambda: resume.seeding(call, gid), 7)
+            wait(lambda: (preferred, "update", 0) in history, 6)
+            call("pause", gid)
+            wait(lambda: status(call, gid, "paused"), 4)
+            assert all(tag == preferred for tag, event, _ in history if event == "update"), history
+            for event in ("completed", "stopped"):
+                assert [tag for tag, ev, _ in history if ev == event] == [preferred, first], history
+            assert not unused.connects and seed.connections == 1
+            verify(folder / "source.bin", job.data)
+            print("empty periodic replies during download and seeding, preferred", preferred, flush=True)
+
+
+def interrupt_probe(root, action):
+    folder, port = root / ("probe-" + action), free_port()
+    with source(folder, "empty") as job, tracker(job, "hold") as held, tracker(job) as unused:
+        original, http = job.announce, []
+
+        def announce(values, server):
+            original(values, server)
+            http.append(job.events[-1])
+            return {b"interval": 1800, b"peers": b""}
+
+        job.announce = announce
+        with engine(folder, *NATIVE, "--bt-tracker-timeout=30", listen=port) as (call, _):
+            gid = start(job, call, [[job.url], [held.url], [unused.url]])
+            wait(lambda: held.announces, 5)
+            size = len(job.data)
+            if action == "incoming":
+                # A verified incoming handshake must unblock discovery before the probe times out.
+                with socket.create_connection(("127.0.0.1", port), timeout=4) as sock:
+                    sock.sendall(hello(job.digest.hex()))
+                    assert read(sock, 68)[28:48] == job.digest
+                    assert read(sock, 5) == frame(2)
+                    sock.sendall(frame(5, b"\xf8") + frame(1))
+                    assert request(sock) == (0, 0, BLOCK)
+                    call("pause", gid)
+                    wait(lambda: status(call, gid, "paused"), 4)
+            else:
+                call(action, gid)
+                wait(lambda: status(call, gid, "paused" if action == "pause" else "removed"), 4)
+                assert not (folder / "source.bin").exists()
+            assert http == [("started", 0, size), ("stopped", 0, size)], http
+            assert held.events == [("started", 0, size)] and not unused.connects, held.events
+            print(action, "during stalled backup probe", flush=True)
 
 
 def timeout(root):
@@ -299,6 +455,13 @@ if __name__ == "__main__":
         filtered(root)
         dictionaries(root, False)
         dictionaries(root, True)
+        for udp_first in (False, True):
+            empty_first(root, udp_first)
+        empty_intervals(root, False)
+        empty_intervals(root, True)
+        empty_promotion(root)
+        for action in ("incoming", "pause", "remove"):
+            interrupt_probe(root, action)
         timeout(root)
         cancel(root, "pause")
         cancel(root, "remove")
@@ -306,6 +469,8 @@ if __name__ == "__main__":
         lost_acks(root)
         if shutil.which("openssl"):
             pair = certificate(root, "loopback", "IP:127.0.0.1,IP:::1")
+            for udp_first in (False, True):
+                empty_first(root, udp_first, pair)
             untrusted(root, pair)
             tiers(root, pair)
         else:
