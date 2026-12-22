@@ -14,7 +14,7 @@ namespace aria2_next::bt::native
 
     SeedSource::SeedSource(const fs::path& root, std::span<const File> files,
                            const V1Payload& payload, core::BlockingPool& pool)
-        : layout_(files), payload_(payload), pool_(pool)
+        : layout_(files, payload.offsets()), payload_(payload), pool_(pool)
     {
         if (!payload.valid() || layout_.size() != payload.length_)
             throw ProtocolError("Invalid seed layout");
@@ -87,21 +87,30 @@ namespace aria2_next::bt::native
         std::unique_ptr<std::byte[]> scratch;
         std::uint32_t index = 0;
         // Scan each contiguous run once. Skip whole holes without reading zeros.
-        for (std::size_t i = 0; i < ends.size() && !stopping; ++i)
+        for (std::size_t i = 0; i <= ends.size() && !stopping; ++i)
         {
-            if (ends[i] == layout_.end(i) && i + 1 < ends.size())
+            if (i < ends.size() && ends[i] == layout_.end(i))
                 continue;
+            // Trailing virtual bytes are available even after the last real file.
+            const auto available = i < ends.size() ? ends[i] : layout_.size();
             while (index < verified.count() && !stopping)
             {
                 const auto n = pieceLength(index);
-                if (std::uint64_t(index) * payload_.piece_size_ + n > ends[i])
+                if (std::uint64_t(index) * payload_.piece_size_ + n > available)
                     break;
+                if (verified.has(index))
+                {
+                    ++index;
+                    continue;
+                }
                 if (!scratch)
                     scratch = std::make_unique_for_overwrite<std::byte[]>(size);
                 if (co_await readPiece(index, {scratch.get(), n}, false))
                     verified.mark(index);
                 ++index;
             }
+            if (i == ends.size())
+                break;
             index = static_cast<std::uint32_t>((layout_.end(i) + payload_.piece_size_ - 1) /
                                                payload_.piece_size_);
         }
@@ -136,6 +145,12 @@ namespace aria2_next::bt::native
                 while (!remaining.empty())
                 {
                     const auto i = layout_.locate(offset);
+                    if (const auto n = layout_.readPadding(i, offset, remaining))
+                    {
+                        remaining = remaining.subspan(n);
+                        offset += n;
+                        continue;
+                    }
                     const auto count =
                         std::min<std::uint64_t>(remaining.size(), layout_.end(i) - offset);
                     if (paths_[i].empty())

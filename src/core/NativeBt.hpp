@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 
 #include <boost/cobalt/task.hpp>
 
@@ -49,13 +50,17 @@ namespace aria2_next::core
     class NativeProgress
     {
         public:
-            explicit NativeProgress(bt::Status& status) : status_(status) {}
+            explicit NativeProgress(bt::Status& status, std::span<const std::uint64_t> offsets = {})
+                : status_(status), offsets_(offsets)
+            {
+            }
             void set(std::uint64_t bytes);
             void restore(const bt::native::VerifiedPieces& verified);
             void addPiece(std::uint32_t index);
 
         private:
             bt::Status& status_;
+            std::span<const std::uint64_t> offsets_;
             std::size_t index_{};
             std::int64_t begin_{};
     };

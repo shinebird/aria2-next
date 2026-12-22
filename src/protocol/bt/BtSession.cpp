@@ -349,41 +349,72 @@ namespace aria2_next::bt
         const auto& info = *task.source_->params.ti;
         const auto& layout = info.layout();
         const auto& st = task.status_;
-        // RPC indices exclude padding. Keep the original slot and byte offset until
-        // the native reader can reconstruct virtual padding too.
-        if (st.files_.size() != static_cast<std::size_t>(info.num_files()) || st.total_ <= 0)
-            throw native::ProtocolError("Expected non-empty selection without padding");
+        if (st.total_ <= 0)
+            throw native::ProtocolError("Expected non-empty selection");
         auto payload = pieces(info);
+        const bool padded = st.files_.size() != static_cast<std::size_t>(info.num_files());
+        const bool partial = !std::ranges::all_of(st.files_, &File::selected_);
         std::shared_ptr<native::FileSelection> selection;
-        if (std::ranges::any_of(st.files_, [](const File& f) { return !f.selected_; }))
+        if (partial || padded)
         {
             selection = std::make_shared<native::FileSelection>();
+            selection->partial_ = partial;
             selection->wanted_.resize(payload.piece_hashes_.size());
+            if (padded)
+            {
+                selection->pad_bytes_.resize(payload.piece_hashes_.size());
+                selection->offsets_.reserve(st.files_.size() + 1);
+            }
         }
         std::uint64_t offset = 0;
+        std::size_t visible = 0;
         for (auto idx : layout.file_range())
         {
-            const auto slot = static_cast<int>(idx);
-            const auto& file = st.files_[slot];
-            if (file.slot_ != slot || file.length_ != layout.file_size(idx) ||
-                offset != static_cast<std::uint64_t>(layout.file_offset(idx)))
-                throw native::ProtocolError("Inconsistent v1 file order");
-            const auto end = offset + file.length_;
-            if (selection && file.selected_)
+            const auto length = static_cast<std::uint64_t>(layout.file_size(idx));
+            if (offset != static_cast<std::uint64_t>(layout.file_offset(idx)) ||
+                length > payload.length_ - offset)
+                throw native::ProtocolError("Inconsistent v1 file range");
+            const auto end = offset + length;
+            const bool pad = layout.pad_file_at(idx);
+            if (pad)
             {
-                selection->total_ += file.length_;
-                while (offset < end)
-                {
-                    const auto piece = offset / payload.piece_size_;
-                    const auto next = std::min(end, (piece + 1) * payload.piece_size_);
-                    selection->wanted_[piece] += static_cast<std::uint32_t>(next - offset);
-                    offset = next;
-                }
+                if (!padded)
+                    throw native::ProtocolError("Unexpected v1 padding");
+                auto& ranges = selection->padding_;
+                if (length && !ranges.empty() && ranges.back().end_ == offset)
+                    ranges.back().end_ = end;
+                else if (length)
+                    ranges.push_back({offset, end});
             }
-            offset = end;
+            else
+            {
+                if (visible >= st.files_.size())
+                    throw native::ProtocolError("Missing v1 file");
+                const auto& file = st.files_[visible++];
+                if (file.slot_ != static_cast<int>(idx) || file.length_ != layout.file_size(idx))
+                    throw native::ProtocolError("Inconsistent v1 file order");
+                if (padded)
+                    selection->offsets_.push_back(offset);
+                if (!selection || !file.selected_)
+                {
+                    offset = end;
+                    continue;
+                }
+                selection->total_ += length;
+            }
+            auto& counts = pad ? selection->pad_bytes_ : selection->wanted_;
+            while (offset < end)
+            {
+                const auto piece = offset / payload.piece_size_;
+                const auto next = std::min(end, (piece + 1) * payload.piece_size_);
+                counts[piece] += static_cast<std::uint32_t>(next - offset);
+                offset = next;
+            }
         }
+        if (padded)
+            selection->offsets_.push_back(offset);
         payload.selection_ = std::move(selection);
-        if (offset != payload.length_ ||
+        if (visible != st.files_.size() || offset != payload.length_ ||
             payload.targetLength() != static_cast<std::uint64_t>(st.total_))
             throw native::ProtocolError("Inconsistent v1 selection");
         return payload;

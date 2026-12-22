@@ -205,6 +205,25 @@ namespace
         BOOST_CHECK_EQUAL(prefix, 5U);
         co_await disk.flushAndClose();
 
+        // Gaps before, between and after real members must not reach their files.
+        const std::array<std::uint64_t, 5> offsets{2, 6, 7, 11, 15};
+        MultiFileDisk padded(root, files, pool, [] { return false; }, offsets);
+        co_await padded.openOrCreate(15, true);
+        constexpr std::string_view wire = "XXabcXXdefghXXX";
+        constexpr std::string_view expected{"\0\0abc\0\0defgh\0\0\0", 15};
+        co_await padded.writeAt(0, std::as_bytes(std::span(wire)));
+        for (const auto offset : {12U, 0U, 6U, 2U, 14U, 5U})
+        {
+            bytes.fill(std::byte{0xff});
+            const auto n = co_await padded.readAt(offset, bytes);
+            BOOST_REQUIRE_EQUAL(n, std::min(bytes.size(), wire.size() - offset));
+            BOOST_CHECK_EQUAL(std::string_view(reinterpret_cast<const char*>(bytes.data()), n),
+                              expected.substr(offset, n));
+        }
+        co_await padded.flushAndClose();
+        for (const auto& file : files)
+            BOOST_CHECK_EQUAL(std::filesystem::file_size(root / file.path_), file.length_);
+
         // Cancel at the switch, after closing the first member but before opening the next.
         std::size_t checks = 0;
         const std::vector<aria2_next::bt::File> pair{
@@ -329,6 +348,45 @@ BOOST_AUTO_TEST_CASE(sparsePieces)
     BOOST_CHECK_EQUAL(restored.prefixBytes(), file.length_);
     BOOST_CHECK(!window.pick(0, peer));
     BOOST_CHECK(window.front().empty());
+}
+
+BOOST_AUTO_TEST_CASE(virtualBlocks)
+{
+    // The first and last byte of block 1 are padding. Blocks 0, 2 and
+    // the short tail are entirely virtual, even after a retry.
+    V1Payload file;
+    file.piece_size_ = 4 * block_size;
+    file.length_ = 3 * block_size + 7;
+    file.piece_hashes_.resize(1);
+    auto selection = std::make_shared<FileSelection>();
+    selection->wanted_ = {block_size - 2};
+    selection->total_ = block_size - 2;
+    selection->partial_ = false;
+    selection->padding_ = {
+        {                 0, block_size + 1},
+        {2 * block_size - 1,   file.length_}
+    };
+    selection->offsets_ = {block_size + 1, file.length_};
+    selection->pad_bytes_ = {2 * block_size + 9};
+    file.selection_ = selection;
+    VerifiedPieces pieces(file);
+    PieceWindow window(file, file.piece_size_);
+    window.allocate(pieces);
+    const std::array peer{std::byte{0x80}};
+    const BlockRequest mixed{0, block_size, block_size};
+    for (int n = 0; n < 2; ++n)
+    {
+        BOOST_REQUIRE(window.pick(0, peer) == mixed);
+        BOOST_CHECK(!window.pick(0, peer));
+        BOOST_CHECK_EQUAL(window.reclaim(0), 1);
+        BOOST_CHECK(window.pick(1, peer) == mixed);
+        window.retry();
+    }
+    pieces.mark(0);
+    BOOST_CHECK(pieces.has(0));
+    BOOST_CHECK_EQUAL(pieces.completedBytes(), file.targetLength());
+    BOOST_CHECK_EQUAL(pieces.bytes(), file.length_);
+    BOOST_CHECK(!file.partial());
 }
 
 BOOST_AUTO_TEST_CASE(partialSelection)

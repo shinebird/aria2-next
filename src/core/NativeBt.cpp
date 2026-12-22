@@ -117,7 +117,7 @@ namespace aria2_next::core
         if (SeedPolicy(opts).limit_ != 0)
         {
             const bool partial =
-                task.native_file_ ? bool(task.native_file_->selection_)
+                task.native_file_ ? task.native_file_->partial()
                                   : !std::ranges::all_of(task.status_.files_, &bt::File::selected_);
             if (partial)
                 return false;
@@ -307,10 +307,14 @@ namespace aria2_next::core
         while (begin_ < end && index_ < status_.files_.size())
         {
             auto& file = status_.files_[index_];
-            const auto next = begin_ + file.length_;
+            const auto start =
+                offsets_.empty() ? begin_ : static_cast<std::int64_t>(offsets_[index_]);
+            if (start >= end)
+                break;
+            const auto next = start + file.length_;
             if (file.selected_ && next > offset)
             {
-                const auto n = std::min(next, end) - std::max(begin_, offset);
+                const auto n = std::min(next, end) - std::max(start, offset);
                 file.completed_ += n;
                 status_.completed_ += n;
             }
@@ -324,10 +328,12 @@ namespace aria2_next::core
     void NativeProgress::restore(const native::VerifiedPieces& verified)
     {
         set(0);
-        set(verified.prefixBytes());
-        if (verified.prefixBytes() == verified.completedBytes())
+        // A wire prefix may include gaps absent from the visible file list.
+        const auto prefix = offsets_.empty() ? verified.prefixBytes() : 0;
+        set(prefix);
+        if (prefix == verified.completedBytes())
             return;
-        for (auto i = static_cast<std::uint32_t>(verified.prefixBytes() / status_.piece_length_);
+        for (auto i = static_cast<std::uint32_t>(prefix / status_.piece_length_);
              i < verified.count(); ++i)
             if (verified.completed(i))
                 addPiece(i);
@@ -340,14 +346,14 @@ namespace aria2_next::core
         auto& task = *item.request_.torrent_;
         auto& st = task.status_;
         auto& rt = item.runtime_;
-        NativeProgress progress(st);
+        NativeProgress progress(st, task.native_file_->offsets());
         auto cancelled = [&] { return item.pending_.has_value() || stop.load(); };
         const auto dir = opts.getView(PrefId::dir);
         const auto root = fs::u8path(dir.empty() ? "." : dir);
         auto swarm = swarmOptions(task, opts);
         const SeedPolicy policy(opts);
         const bool continuing = policy.limit_ != 0;
-        if (continuing && task.native_file_->selection_)
+        if (continuing && task.native_file_->partial())
             throw bt::Error(ExitCode::option_error,
                             "Partial native transfers require --seed-time=0");
         native::TrackerHandoff handoff;
@@ -431,13 +437,16 @@ namespace aria2_next::core
             try
             {
                 auto disk =
-                    st.files_.size() == 1
+                    st.files_.size() == 1 && task.native_file_->offsets().empty()
                         ? storage::SingleFileDiskAdaptor::makeProxy(
                               root / fs::u8path(st.files_.front().path_), pool)
                         : pro::make_proxy<storage::DiskAdaptorFacade, native::MultiFileDisk>(
-                              root, st.files_, pool, cancelled);
+                              root, st.files_, pool, cancelled, task.native_file_->offsets());
                 const auto result =
                     co_await op.runShared(task.native_file_, std::move(swarm), std::move(disk));
+                if (continuing &&
+                    (!task.verified_ || task.verified_->bytes() != task.native_file_->length_))
+                    throw native::ProtocolError("Incomplete native seed");
                 task.local_completion_ = result.received_ == 0 && !was_download;
             }
             catch (...)

@@ -24,7 +24,7 @@ namespace aria2_next::bt::native
             auto accept(std::uint8_t peer, const MessageView& message) -> std::size_t;
             auto reclaim(std::uint8_t peer) -> std::uint32_t;
             [[nodiscard]] auto index() const -> std::uint32_t;
-            [[nodiscard]] auto front() const -> std::span<const std::byte>;
+            [[nodiscard]] auto front() -> std::span<std::byte>;
             void retry();
             void advance();
 

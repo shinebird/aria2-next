@@ -135,6 +135,12 @@ namespace aria2_next::bt::native
                         for (unsigned repair = 0;; ++repair)
                         {
                             verified_ = std::make_shared<VerifiedPieces>(file_);
+                            if (!file_.offsets().empty())
+                            {
+                                co_await pool_.asyncRun(
+                                    [&] { verified_->verifyPadding(file_.piece_hashes_); });
+                                check();
+                            }
                             bool missingEmpty = false;
                             if (existing)
                             {
@@ -243,13 +249,21 @@ namespace aria2_next::bt::native
                         options_.progress_(result_.written_, result_.received_);
                 }
 
-                auto matches(std::uint32_t index, std::span<const std::byte> bytes)
-                    -> co::promise<bool>
+                auto matches(std::uint32_t index, std::span<std::byte> bytes) -> co::promise<bool>
                 {
                     bool valid = false;
                     co_await pool_.asyncRun(
                         [&]
                         {
+                            // Normalize mixed requests and skipped blocks in recycled slots.
+                            const auto offset = std::uint64_t(index) * file_.piece_size_;
+                            for (const auto& pad : file_.paddingFor(index))
+                            {
+                                const auto begin = std::max(offset, pad.begin_);
+                                const auto end = std::min(offset + bytes.size(), pad.end_);
+                                std::ranges::fill(bytes.subspan(begin - offset, end - begin),
+                                                  std::byte{});
+                            }
                             auto hash = checksum::DigestEngine::create("sha-1");
                             if (!hash)
                                 throw std::runtime_error("Missing v1 piece digest");
@@ -899,8 +913,8 @@ namespace aria2_next::bt::native
                             }
                             else
                             {
-                                if (uploads_ && !file_.selection_ &&
-                                    result_.written_ + bytes.size() == file_.length_)
+                                if (uploads_ && !file_.partial() &&
+                                    verified_->bytes() + bytes.size() == file_.length_)
                                 {
                                     co_await settleExchange();
                                     if (stale_)

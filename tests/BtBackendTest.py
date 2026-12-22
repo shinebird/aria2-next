@@ -395,18 +395,120 @@ def sparse(root):
             print("sparse", parity, "verified", done, "requests", seed.requests, flush=True)
 
 
-def many_source(job, parts):
-    job.data, job.size = b"".join(parts), BLOCK
-    job.count = (len(job.data) + BLOCK - 1) // BLOCK
-    info = {b"name": b"many", b"piece length": BLOCK,
-            b"pieces": b"".join(hashlib.sha1(job.data[i:i+BLOCK]).digest()
-                                for i in range(0, len(job.data), BLOCK)),
-            b"files": [{b"path": [str(i).encode()], b"length": len(data)}
-                       for i, data in enumerate(parts)]}
+def many_info(parts, size=BLOCK):
+    # Integers denote virtual runs. Real files keep their original slot names.
+    data = b"".join(bytes(part) for part in parts)
+    files = []
+    for i, part in enumerate(parts):
+        name = str(i).encode()
+        if isinstance(part, int):
+            files.append({b"path": [b".pad", name], b"attr": b"p", b"length": part})
+        else:
+            files.append({b"path": [name], b"length": len(part)})
+    return data, {b"name": b"many", b"piece length": size,
+                  b"pieces": b"".join(hashlib.sha1(data[i:i+size]).digest()
+                                      for i in range(0, len(data), size)), b"files": files}
+
+
+def many_source(job, parts, size=BLOCK):
+    job.data, info = many_info(parts, size)
+    job.size = size
+    job.count = (len(job.data) + size - 1) // size
     job.digest = hashlib.sha1(encode(info)).digest()
     path = job.prefix.with_suffix(".torrent")
     path.write_bytes(encode({b"announce": job.url.encode(), b"info": info}))
     return path, info
+
+
+def padding(root):
+    folder = root / "padding"
+    with source(folder) as job, engine(folder, *NATIVE, "--allow-overwrite=true") as (call, _):
+        # Of four blocks in piece 0, only block 1 contains real bytes. Piece 1
+        # is all padding, and piece 2 ends with a short, entirely virtual block.
+        parts = [BLOCK + 3, DATA, 2 * BLOCK - 3 - len(DATA), BLOCK, 4 * BLOCK,
+                 b"tail", 2 * BLOCK + 3]
+        many_source(job, parts, 4 * BLOCK)
+        # A peer may return arbitrary bytes inside mixed-block padding.
+        job.data = job.data[:BLOCK] + b"XYZ" + job.data[BLOCK + 3:]
+        job.data = job.data[:8 * BLOCK + 4] + b"x" * (2 * BLOCK + 3)
+        base = folder / "many"
+        sentinel = base / ".pad/0"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_bytes(b"keep")
+        stamp = sentinel.stat().st_mtime_ns
+        gid = job.add(call, **{"index-out": "2=chosen.bin"})
+        final = wait(lambda: status(call, gid, "complete"))
+        assert final["btBackend"] == "native", final
+        assert final["completedLength"] == final["totalLength"] == str(len(DATA) + 4)
+        assert [(f["index"], int(f["completedLength"])) for f in call("getFiles", gid)] == [
+            ("1", len(DATA)), ("2", 4)]
+        assert job.seeds[0].requests == [(0, BLOCK), (2, 0)], job.seeds[0].requests
+        assert job.events == [("started", 0, 6 * BLOCK + 7), ("completed", 2 * BLOCK, 0),
+                              ("stopped", 2 * BLOCK, 0)], job.events
+        verify(base / "1", DATA)
+        verify(folder / "chosen.bin", b"tail")
+        verify(sentinel, b"keep")
+        assert sentinel.stat().st_mtime_ns == stamp and list(sentinel.parent.iterdir()) == [sentinel]
+    print("virtual blocks, mixed requests, protected pad path and visible indices", flush=True)
+
+
+def padding_resume(root):
+    folder = root / "padding-resume"
+    with source(folder, "empty") as job:
+        many_source(job, [BLOCK, DATA, BLOCK - len(DATA), b"skip", b"yy", BLOCK - 6, b"tail", 7])
+        seed = MeteredSeed(job, "127.0.0.1", "plain")
+        job.seeds.append(seed)
+        done = len(DATA) + 2
+
+        def check(call):
+            paused = wait(lambda: status(call, gid, "paused"))
+            assert paused["btBackend"] == "native" and int(paused["completedLength"]) == done
+            assert int(paused["totalLength"]) == done + 4
+            assert [int(f["completedLength"]) for f in call("getFiles", gid)] == [len(DATA), 0, 2, 0]
+            assert row(folder, "SELECT downloaded_bytes,payload_blob FROM tasks JOIN task_proto_ext "
+                       "USING(task_id) WHERE proto_ns='bt.cobalt.selection'") == (done, b"\xe0")
+
+        with engine(folder, *NATIVE) as (call, _):
+            gid = job.add(call, **{"select-file": "1,3-4", "index-out": "3=out.bin"})
+            for _ in range(2):
+                seed.commands.put("block")
+            wait(lambda: len(seed.requests) >= 3 and int(status(call, gid)["completedLength"]) == done)
+            call("pause", gid)
+            check(call)
+            call("changeOption", gid, {"seed-time": "1"}, error=True)
+            seed.commands.put("disconnect")
+        seed.requests.clear()
+        with engine(folder, *NATIVE, restore=(gid,)) as (call, _):
+            check(call)
+            call("unpause", gid)
+            wait(lambda: seed.requests)
+            # Piece 1 can be reconstructed, piece 2 needs unselected real bytes.
+            assert int(status(call, gid)["completedLength"]) == len(DATA)
+            seed.commands.put("finish")
+            final = wait(lambda: status(call, gid, "complete"))
+            assert int(final["completedLength"]) == done + 4
+            assert seed.requests == [(2, 0), (3, 0)], seed.requests
+            assert job.events[-1] == ("stopped", BLOCK + 11, BLOCK), job.events
+        verify(folder / "many/1", DATA)
+        verify(folder / "out.bin", b"yy")
+        verify(folder / "many/6", b"tail")
+        assert {p.name for p in (folder / "many").iterdir()} == {"1", "6"}
+    print("padded selection checkpoint, mixed recheck and unselected boundary retry", flush=True)
+
+
+def bad_padding(root):
+    folder = root / "bad-padding"
+    with source(folder, "empty") as job:
+        path, info = many_source(job, [b"A" * BLOCK, BLOCK, 7])
+        # Only the short final padding hash is wrong.
+        info[b"pieces"] = info[b"pieces"][:-20] + hashlib.sha1(bytes(BLOCK)).digest()
+        job.digest = hashlib.sha1(encode(info)).digest()
+        path.write_bytes(encode({b"announce": job.url.encode(), b"info": info}))
+        args = [EXE, *FLAGS, *NATIVE, "--resume-db=state.db", f"--listen-port={free_port()}", "-T", path]
+        result = subprocess.run(args, cwd=folder, capture_output=True, timeout=15)
+        assert result.returncode and b"Invalid v1 padding piece" in result.stdout + result.stderr, result
+        assert not job.events and not (folder / "many").exists()
+    print("invalid pure padding digest rejected before discovery or output", flush=True)
 
 
 def selected(root):
@@ -551,9 +653,9 @@ def multi_layout(root):
             info[b"files"][1][b"attr"] = b"p"
             path.write_bytes(encode({b"announce": job.url.encode(), b"info": info}))
             pad = job.add(call, pause="true")
-            assert status(call, pad, "paused")["btBackend"] == "libtorrent"
+            assert status(call, pad, "paused")["btBackend"] == "native"
             call("remove", pad)
-        print("native multi-file CLI, empty files, local recheck and pad fallback passed", flush=True)
+        print("native multi-file CLI, empty files, local recheck and pad admission passed", flush=True)
 
 
 def multi_collision(root):
@@ -972,7 +1074,7 @@ def mixed(root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         cases = [cli, multi_resume, sparse, holes, multi_layout, multi_collision,
-                 selected, selected_first, selected_resume,
+                 selected, selected_first, selected_resume, padding, padding_resume, bad_padding,
                  peer_rates, stopped_rates,
                  failed_transfer, fallback, recovery, restart, ownership,
                  cancel, unlimit, limits, local_check, same_process, queued_resume, direct]

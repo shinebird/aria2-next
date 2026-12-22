@@ -86,7 +86,7 @@ namespace aria2_next::core
         // Never reinterpret libtorrent state as a verified native prefix.
         std::uint64_t prefix = 0;
         std::span<const std::byte> bits;
-        const bool partial = task->native_ && task->native_file_->selection_;
+        const bool mapped = task->native_ && task->native_file_->selection_;
         if (task->native_)
         {
             bool legacy = false, marker = false;
@@ -94,7 +94,7 @@ namespace aria2_next::core
             {
                 if (ext.proto_ns_ == "bt.resume")
                     legacy = true;
-                if (partial)
+                if (mapped)
                 {
                     if (ext.proto_ns_ == "bt.cobalt.selection" && ext.ext_version_ == 1)
                     {
@@ -127,11 +127,11 @@ namespace aria2_next::core
             st.restored_ && r.state_ == State::paused && !opts.getBool(PrefId::check_integrity);
         // Never use a cached bitmap to skip the read-only scan on unpause.
         std::shared_ptr<bt::native::VerifiedPieces> sparse;
-        if (clean && task->native_ && (partial || prefix != r.downloaded_bytes_ || !bits.empty()))
+        if (clean && task->native_ && (mapped || prefix != r.downloaded_bytes_ || !bits.empty()))
         {
             sparse = std::make_shared<bt::native::VerifiedPieces>(*task->native_file_);
             clean = sparse->restore(bits) && sparse->completedBytes() == r.downloaded_bytes_ &&
-                    (partial || sparse->prefixBytes() == prefix);
+                    (mapped || sparse->prefixBytes() == prefix);
         }
         auto root = fs::u8path(r.base_dir_);
         // All files must use the same collision suffix from the original reservation.
@@ -154,6 +154,8 @@ namespace aria2_next::core
                 !saved.rel_path_.empty() &&
                 (!st.restored_ || utf8(torrentPath(st, file, attempt)) == saved.rel_path_));
             file.path_ = saved.rel_path_;
+            if (sparse && !task->native_file_->offsets().empty())
+                offset = task->native_file_->offsets()[i];
             const auto end = offset + saved.length_;
             const auto covered = !clean || !task->native_ || !file.selected_ ? 0
                                  : sparse          ? sparse->requiredSize(offset, end)
@@ -178,7 +180,7 @@ namespace aria2_next::core
         {
             if (sparse)
             {
-                NativeProgress(st).restore(*sparse);
+                NativeProgress(st, task->native_file_->offsets()).restore(*sparse);
                 task->verified_ = std::move(sparse);
             }
             else

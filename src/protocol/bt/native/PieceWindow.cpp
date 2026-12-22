@@ -56,6 +56,21 @@ namespace aria2_next::bt::native
         slot.next_ = 0;
         slot.remaining_ = (length + block_size - 1) / block_size;
         slot.owners_.assign(slot.remaining_, missing);
+        // Keep the original request size for mixed blocks. A fully virtual
+        // block, including a short last one, never needs an owner.
+        for (const auto& pad : file_.paddingFor(index))
+        {
+            const auto begin = std::max(offset, pad.begin_) - offset;
+            const auto end = std::min(offset + length, pad.end_) - offset;
+            for (auto b = (begin + block_size - 1) / block_size;
+                 b < slot.owners_.size() &&
+                 std::min<std::uint64_t>((b + 1) * block_size, length) <= end;
+                 ++b)
+            {
+                slot.owners_[b] = complete;
+                --slot.remaining_;
+            }
+        }
     }
     auto PieceWindow::Piece::request(std::uint32_t index, std::uint32_t block) const -> BlockRequest
     {
@@ -131,11 +146,11 @@ namespace aria2_next::bt::native
         return released;
     }
     auto PieceWindow::index() const -> std::uint32_t { return slots_[head_].index_; }
-    auto PieceWindow::front() const -> std::span<const std::byte>
+    auto PieceWindow::front() -> std::span<std::byte>
     {
         if (index() >= file_.piece_hashes_.size())
             return {};
-        const auto& slot = slots_[head_];
+        auto& slot = slots_[head_];
         if (slot.remaining_)
             return {};
         return slot.data_;

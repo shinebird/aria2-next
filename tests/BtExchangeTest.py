@@ -1,6 +1,7 @@
 """Bidirectional native v1 transfers. The tracker has no complete source."""
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+import hashlib
 import socket
 import struct
 import subprocess
@@ -9,8 +10,9 @@ import tempfile
 import time
 
 from BitTorrentTransferTest import ARIA, BODY, DATA, TAIL, client, free_port, stop, torrent, wait
-from BtContinueTest import (LOCAL, add, closed, engine, frame, hello, read, serving, status,
-                            tracker, verify)
+from BtBackendTest import encode, many_info, source
+from BtContinueTest import (LOCAL, NATIVE, add, block, closed, engine, frame, hello, peer, read, serving,
+                            status, tracker, verify)
 from BtSingleFileTest import BLOCK, metadata, send_piece
 
 
@@ -170,6 +172,79 @@ def selected(root):
         verify(first, DATA)
         assert first.stat().st_mtime_ns == stamp
         print("selected upload bitmap, withheld boundary, full hash retry and tracker left", flush=True)
+
+
+def padded_exchange(root):
+    folder = root / "padded-exchange"
+    with tracker() as (server, url), engine(folder, *LOCAL, "--seed-time=0",
+                                           listen=server.seed_port) as (call, _):
+        data, info = many_info([b"abc", 2, b"x" * (BLOCK - 5), BLOCK, BLOCK - 4,
+                                b"last", b"y" * BLOCK])
+        raw = encode({b"announce": url.encode(), b"info": info})
+        base = folder / "many"
+        base.mkdir()
+        (base / "5").write_bytes(b"last")
+        gid = add(call, raw, **{"select-file": "2-4"})
+        assert server.ready.wait(8)
+        digest = call("tellStatus", gid)["infoHash"]
+        # The local bitmap covers one virtual piece and one reconstructed piece.
+        with connect(server.seed_port, digest, bits=0x60, remote=0x90) as sock:
+            sock.sendall(frame(1))
+            assert [message(sock), message(sock)] == [req(i)[4:] for i in (0, 3)]
+            send_piece(sock, 0, 0, data[:BLOCK])
+            wait(lambda: int(status(call, gid)["completedLength"]) == BLOCK - 1)
+            # No HAVE or upload for the shared piece that lost real bytes.
+            sock.sendall(req(0) + req(1) + req(2))
+            for i in (1, 2):
+                assert message(sock) == frame(7, struct.pack("!II", i, 0) +
+                                              data[i * BLOCK:(i + 1) * BLOCK])[4:]
+            send_piece(sock, 3, 0, data[3 * BLOCK:])
+            assert message(sock) == have(3)
+            closed(sock)
+        final = wait(lambda: status(call, gid, "complete"))
+        assert int(final["completedLength"]) == 2 * BLOCK - 1
+        assert [r[3:] for r in server.history] == [
+            ("started", 0, 2 * BLOCK, 0), ("stopped", 2 * BLOCK, BLOCK, 2 * BLOCK)]
+        verify(base / "2", b"x" * (BLOCK - 5))
+        verify(base / "6", b"y" * BLOCK)
+        assert not (base / "0").exists() and not (base / ".pad").exists()
+    print("padded partial bitmap, reconstructed uploads and withheld shared piece", flush=True)
+
+
+def padded_seed(root):
+    folder = root / "padded-seed"
+    port = free_port()
+    with source(folder) as job:
+        # A single real file named like a pad is still content without attr=p.
+        data, info = many_info([BLOCK + 3, DATA, BLOCK - len(DATA) - 3, 13])
+        info[b"files"][1][b"path"] = [b".pad", b"ordinary"]
+        job.data, job.size, job.count = data, BLOCK, 3
+        job.digest = hashlib.sha1(encode(info)).digest()
+        raw = encode({b"info": info, b"announce": job.url.encode()})
+        target = folder / "many/.pad/ordinary"
+        with engine(folder, NATIVE, listen=port) as (call, _):
+            gid = add(call, raw)
+            serving(call, gid, len(DATA))
+            assert job.seeds[0].requests == [(1, 0)]
+            verify(target, DATA)
+            assert list(target.parent.iterdir()) == [target]
+            with peer(port, job.digest.hex()) as sock:
+                for i in (2, 1, 0):
+                    block(sock, data, i)
+            call("pause", gid)
+            wait(lambda: status(call, gid, "paused"))
+        with engine(folder, NATIVE, listen=port, restore=(gid,)) as (call, _):
+            paused = status(call, gid, "paused")
+            assert int(paused["completedLength"]) == len(DATA)
+            assert int(call("getFiles", gid)[0]["completedLength"]) == len(DATA)
+            assert call("changeOption", gid, {"seed-time": "1"}) == "OK"
+            call("unpause", gid)
+            serving(call, gid, len(DATA))
+            with peer(port, job.digest.hex()) as sock:
+                block(sock, data, 1)
+            assert job.seeds[0].requests == [(1, 0)]
+            verify(target, DATA)
+    print("padded single visible file, seed readback, pause and restart", flush=True)
 
 
 def limits(root):
@@ -416,6 +491,7 @@ def windows(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        for case in (pair, windows, peers, legacy, reference, pipeline, limits, changed, duplex, selected):
+        for case in (pair, windows, peers, legacy, reference, pipeline, limits, changed, duplex, selected,
+                     padded_exchange, padded_seed):
             if not sys.argv[3:] or case.__name__ in sys.argv[3:]:
                 case(Path(tmp))

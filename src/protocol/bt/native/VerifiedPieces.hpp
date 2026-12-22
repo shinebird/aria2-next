@@ -31,6 +31,8 @@ namespace aria2_next::bt::native
             }
             // Minimum selected file size needed to cover committed bytes in [begin,end).
             auto requiredSize(std::uint64_t begin, std::uint64_t end) const -> std::uint64_t;
+            // Run before announcing any availability, including on a fresh download.
+            void verifyPadding(std::span<const InfoHash> hashes);
             void mark(std::uint32_t index);
             auto restore(std::span<const std::byte> bits) -> bool;
 

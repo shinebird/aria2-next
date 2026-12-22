@@ -20,14 +20,26 @@ namespace aria2_next::bt::native
     class FileLayout
     {
         public:
-            explicit FileLayout(std::span<const File> files);
-            auto size() const -> std::uint64_t { return ends_.back(); }
-            auto begin(std::size_t i) const -> std::uint64_t { return i ? ends_[i - 1] : 0; }
+            // The task owns the immutable wire offsets for the lifetime of the layout.
+            explicit FileLayout(std::span<const File> files,
+                                std::span<const std::uint64_t> offsets = {});
+            auto size() const -> std::uint64_t
+            {
+                return offsets_.empty() ? ends_.back() : offsets_.back();
+            }
+            auto begin(std::size_t i) const -> std::uint64_t
+            {
+                return offsets_.empty() ? (i ? ends_[i - 1] : 0) : offsets_[i];
+            }
             auto end(std::size_t i) const -> std::uint64_t { return ends_[i]; }
+            // In a padding gap, locate returns the next file or the end sentinel.
             auto locate(std::uint64_t offset) const -> std::size_t;
+            auto readPadding(std::size_t i, std::uint64_t offset, std::span<std::byte> buffer) const
+                -> std::size_t;
 
         private:
             std::vector<std::uint64_t> ends_;
+            std::span<const std::uint64_t> offsets_;
     };
 
     // One serial reader/writer per transfer. The task owns the file list until drain.
@@ -35,7 +47,8 @@ namespace aria2_next::bt::native
     {
         public:
             MultiFileDisk(std::filesystem::path root, std::span<const File> files,
-                          core::BlockingPool& pool, std::function<bool()> cancelled);
+                          core::BlockingPool& pool, std::function<bool()> cancelled,
+                          std::span<const std::uint64_t> offsets = {});
             auto openOrCreate(std::uint64_t length, bool truncate) -> boost::cobalt::promise<void>;
             auto readAt(std::uint64_t offset, std::span<std::byte> buffer)
                 -> boost::cobalt::promise<std::size_t>;
