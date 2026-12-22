@@ -18,6 +18,7 @@
 
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/bdecode.hpp>
+#include <libtorrent/hasher.hpp>
 #include <libtorrent/ip_filter.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
@@ -46,8 +47,9 @@ namespace aria2_next::bt
     };
     namespace
     {
-        auto pieces(const lt::torrent_info& info) -> native::V1Payload
+        auto pieces(const std::shared_ptr<const lt::torrent_info>& owner) -> native::V1Payload
         {
+            const auto& info = *owner;
             using native::ProtocolError;
             using native::V1Payload;
             const auto hashes = info.info_hashes();
@@ -68,6 +70,13 @@ namespace aria2_next::bt
                 auto& hash = file.piece_hashes_[static_cast<std::size_t>(static_cast<int>(index))];
                 std::memcpy(hash.data(), info.hash_for_piece_ptr(index), hash.size());
             }
+            // Keep the original bytes rather than serializing a renamed or selected layout.
+            const auto raw = info.info_section();
+            if (raw.empty() || raw.size() > 10000000 - 8 || lt::hasher(raw).final() != hashes.v1)
+                throw ProtocolError("Invalid v1 info section");
+            file.info_ = std::shared_ptr<const std::byte[]>(
+                owner, reinterpret_cast<const std::byte*>(raw.data()));
+            file.info_size_ = static_cast<std::uint32_t>(raw.size());
             return file;
         }
         auto directory(const OptionStore& opts) -> fs::path
@@ -407,7 +416,7 @@ namespace aria2_next::bt
         const auto& st = task.status_;
         if (st.total_ <= 0)
             throw native::ProtocolError("Expected non-empty selection");
-        auto payload = pieces(info);
+        auto payload = pieces(task.source_->params.ti);
         const bool padded = st.files_.size() != static_cast<std::size_t>(info.num_files());
         const bool partial = !std::ranges::all_of(st.files_, &File::selected_);
         std::shared_ptr<native::FileSelection> selection;
@@ -494,7 +503,7 @@ namespace aria2_next::bt
             dict.dict_find_int_value("length", -1) != info.total_size())
             throw ProtocolError("Expected a single-file layout");
 
-        return pieces(info);
+        return pieces(params.ti);
     }
     auto encodeResume(const Resume& data) -> std::vector<std::byte>
     {

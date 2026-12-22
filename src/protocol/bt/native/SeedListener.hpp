@@ -21,12 +21,16 @@ namespace aria2_next::bt::native
     {
             core::TokenBucket rate_;
             std::deque<boost::asio::steady_timer*> waiters_;
-            std::size_t connections_{}, bytes_{};
+            // One connection may never request file data. Track the sum of peer
+            // piece sizes separately from the buffers actually reserved for uploads.
+            std::size_t connections_{}, capacity_{}, bytes_{};
             bool blocked_{};
 
             void setRate(std::uint64_t rate, bool blocked = false);
             auto acquire(std::size_t size) -> bool;
             void release(std::size_t size) noexcept;
+            auto reservePiece(std::size_t size) -> bool;
+            void releasePiece(std::size_t size) noexcept;
     };
 
     // All sockets, routes and upload reservations belong to the engine executor.

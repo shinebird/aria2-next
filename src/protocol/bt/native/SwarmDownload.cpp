@@ -60,6 +60,8 @@ namespace aria2_next::bt::native
                 }
                 ~Peer()
                 {
+                    if (upload_)
+                        upload_->releaseBuffer();
                     if (budget_)
                         budget_->release(reserved_);
                 }
@@ -851,6 +853,17 @@ namespace aria2_next::bt::native
                     const bool seed = state.seed_, choked = state.choked_;
                     switch (*message.id_)
                     {
+                    case MessageId::extended:
+                        // A metadata-only peer need never express interest in file pieces.
+                        if (!message.extension().id_)
+                        {
+                            if (peer.upload_)
+                                peer.upload_->receive(message, *peer.wire_);
+                            return;
+                        }
+                        if (!peer.wire_->remoteMetadataId() || settling_ || finishing_)
+                            return;
+                        [[fallthrough]];
                     case MessageId::interested:
                         if (uploads_ && !peer.upload_ && !settling_ && !finishing_)
                         {
@@ -867,7 +880,7 @@ namespace aria2_next::bt::native
                     case MessageId::request:
                         if (finishing_ && message.id_ == MessageId::request)
                             return;
-                        if (peer.upload_ && peer.upload_->receive(message))
+                        if (peer.upload_ && peer.upload_->receive(message, *peer.wire_))
                         {
                             peer.notify();
                             if (message.id_ == MessageId::interested && live_ == capacity() &&
@@ -973,7 +986,10 @@ namespace aria2_next::bt::native
                             validateHandshake(remote, file_.info_hash_, options_.peer_id_);
                         }
                         if (wire.extensionsNegotiated())
-                            co_await wire.startExtensions();
+                        {
+                            const auto size = uploads_ ? file_.info_size_ : 0U;
+                            co_await wire.startExtensions(size ? 1 : 0, size);
+                        }
                         if (!peer.alive_)
                             co_return;
                         if (options_.peer_changed_)

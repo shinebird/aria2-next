@@ -1,4 +1,5 @@
 #include "protocol/bt/native/SeedPeer.hpp"
+#include "protocol/bt/native/MetadataProtocol.hpp"
 #include "protocol/bt/native/VerifiedPieces.hpp"
 
 #include <algorithm>
@@ -59,6 +60,25 @@ namespace aria2_next::bt::native
         wake_.cancel();
     }
 
+    void UploadQueue::releaseBuffer() noexcept
+    {
+        if (std::exchange(reserved_, false))
+        {
+            bytes_.reset();
+            swarm_.budget_->releasePiece(swarm_.source_.payload().piece_size_);
+        }
+    }
+
+    void UploadQueue::discardKind(bool metadata) noexcept
+    {
+        std::erase_if(queue_, [metadata](const Request& r) { return r.metadata_ == metadata; });
+        if (current_ && current_->metadata_ == metadata)
+        {
+            current_.reset();
+            wake_.cancel();
+        }
+    }
+
     void SeedPeer::stop() noexcept
     {
         if (!std::exchange(stopped_, true))
@@ -99,29 +119,74 @@ namespace aria2_next::bt::native
         case MessageId::piece:
             throw ProtocolError("Unexpected piece at seed");
         default:
-            if (upload_.receive(message))
+            if (upload_.receive(message, *wire_))
                 wake_.cancel();
             break;
         }
     }
 
-    auto UploadQueue::receive(MessageView message) -> bool
+    auto UploadQueue::enqueue(Request request) -> bool
+    {
+        if (queue_.size() + current_.has_value() >= capacity)
+            throw ProtocolError("Too many seed requests");
+        const bool idle = !pending();
+        if (idle)
+            cached_.reset();
+        queue_.push_back(request);
+        return idle;
+    }
+
+    auto UploadQueue::receive(MessageView message, const PeerWire& wire) -> bool
     {
         if (message.keepAlive())
             return false;
         switch (*message.id_)
         {
+        case MessageId::extended:
+        {
+            const auto extension = message.extension();
+            if (!extension.id_)
+            {
+                // ID changes apply at write time. Withdrawal cancels unsent replies.
+                if (!wire.remoteMetadataId())
+                    discardKind(true);
+                return false;
+            }
+            if (!wire.remoteMetadataId())
+                return false;
+            const auto view = decodeMetadata(extension.body_);
+            if (!view || view->type_ != MetadataType::request)
+                return false;
+            const auto size = swarm_.source_.payload().info_size_;
+            const auto offset = std::uint64_t(view->piece_) * block_size;
+            const auto length =
+                offset < size
+                    ? std::min<std::uint32_t>(block_size, size - static_cast<std::uint32_t>(offset))
+                    : 0U;
+            return enqueue({
+                {view->piece_, 0, length},
+                true
+            });
+        }
         case MessageId::interested:
+            if (!reserved_)
+            {
+                reserved_ = swarm_.budget_->reservePiece(swarm_.source_.payload().piece_size_);
+                if (!reserved_)
+                    return false;
+            }
             return !std::exchange(interested_, true);
         case MessageId::not_interested:
             interested_ = false;
-            discard();
+            cached_.reset();
+            discardKind(false);
             return true;
         case MessageId::cancel:
         {
             const auto r = message.request();
-            std::erase(queue_, r);
-            if (current_ == r)
+            std::erase_if(queue_,
+                          [&](const Request& item) { return !item.metadata_ && item.range_ == r; });
+            if (current_ && !current_->metadata_ && current_->range_ == r)
             {
                 current_.reset();
                 wake_.cancel();
@@ -135,13 +200,7 @@ namespace aria2_next::bt::native
                 throw ProtocolError("Invalid seed request");
             if (!interested_ || !unchoked_ || !swarm_.verified_->has(r.piece_))
                 return false;
-            if (queue_.size() + current_.has_value() >= capacity)
-                throw ProtocolError("Too many seed requests");
-            const bool idle = !pending();
-            if (idle)
-                cached_.reset();
-            queue_.push_back(r);
-            return idle;
+            return enqueue({r, false});
         }
         default:
             return false;
@@ -192,7 +251,7 @@ namespace aria2_next::bt::native
             wake_.expires_at(asio::steady_timer::time_point::max());
             if (local.front() == &wake_)
             {
-                const auto n = current_->length_;
+                const auto n = current_->range_.length_;
                 const auto delay = rate.availableIn(n);
                 if (delay.count() > 0)
                     wake_.expires_after(delay);
@@ -233,13 +292,23 @@ namespace aria2_next::bt::native
 
     auto UploadQueue::prepare() -> co::promise<void>
     {
-        const auto r = queue_.front();
+        current_ = queue_.front();
         queue_.pop_front();
-        current_ = r;
+        if (current_->metadata_)
+        {
+            cached_.reset();
+            const auto size = swarm_.source_.payload().info_size_;
+            const auto count = (size + block_size - 1) / block_size;
+            if (served_ >= 2 * count)
+                current_->range_.length_ = 0;
+            if (!current_->range_.length_)
+                co_return;
+        }
+        const auto r = current_->range_;
         if (!swarm_.rate_.unlimited() || !swarm_.budget_->rate_.unlimited() ||
             swarm_.budget_->blocked_)
             co_await pace();
-        if (!current_ || cached_ == r.piece_)
+        if (!current_ || current_->metadata_ || cached_ == r.piece_)
             co_return;
         const auto& source = swarm_.source_;
         if (!bytes_)
@@ -255,7 +324,22 @@ namespace aria2_next::bt::native
 
     auto UploadQueue::write(PeerWire& wire) -> co::promise<std::uint32_t>
     {
-        const auto r = *current_;
+        const auto r = current_->range_;
+        if (current_->metadata_)
+        {
+            const auto& file = swarm_.source_.payload();
+            const auto kind = r.length_ ? MetadataType::data : MetadataType::reject;
+            const auto header = encodeMetadataHeader(kind, r.piece_, file.info_size_);
+            std::span<const std::byte> block;
+            if (r.length_)
+                block = {file.info_.get() + std::size_t(r.piece_) * block_size, r.length_};
+            co_await wire.writeMetadataMessage(header.bytes(), block);
+            if (r.length_)
+                ++served_;
+            current_.reset();
+            // Metadata consumes rate tokens, but never file or ratio credit.
+            co_return 0;
+        }
         if (!swarm_.verified_->has(r.piece_))
         {
             current_.reset();
@@ -299,10 +383,13 @@ namespace aria2_next::bt::native
             }
             if (!upload_.ready())
                 continue;
-            sent_ += co_await upload_.write(*wire_);
-            if (swarm_.options_.goal_reached_ && swarm_.options_.goal_reached_())
+            const bool payload = upload_.hasPayload();
+            const auto sent = co_await upload_.write(*wire_);
+            sent_ += sent;
+            if (sent && swarm_.options_.goal_reached_ && swarm_.options_.goal_reached_())
                 swarm_.fail_(nullptr);
-            deadline_ = Clock::now() + swarm_.options_.peer_timeout_;
+            if (payload)
+                deadline_ = Clock::now() + swarm_.options_.peer_timeout_;
         }
     }
 
@@ -316,7 +403,10 @@ namespace aria2_next::bt::native
             const auto& id = swarm_.options_.peer_id_;
             co_await wire_->writeHandshake(hash, id);
             if (wire_->extensionsNegotiated())
-                co_await wire_->startExtensions();
+            {
+                const auto size = swarm_.source_.payload().info_size_;
+                co_await wire_->startExtensions(size ? 1 : 0, size);
+            }
             co_await wire_->writeBitfield(swarm_.verified_->bitmap());
             reader.emplace(read());
             co_await write();
@@ -335,5 +425,6 @@ namespace aria2_next::bt::native
         if (reader)
             co_await *reader;
         co_await watchdog;
+        upload_.releaseBuffer();
     }
 } // namespace aria2_next::bt::native

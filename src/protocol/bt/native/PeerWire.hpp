@@ -36,7 +36,8 @@ namespace aria2_next::bt::native
             }
 
             // Call after checking the remote identity, before starting the regular writer.
-            auto startExtensions(std::uint8_t metadata_id = 0) -> boost::cobalt::promise<void>;
+            auto startExtensions(std::uint8_t metadata_id = 0, std::uint32_t metadata_size = 0)
+                -> boost::cobalt::promise<void>;
             [[nodiscard]] auto remoteMetadataId() const noexcept -> std::uint8_t
             {
                 return extensions_.remote_metadata_;
@@ -45,7 +46,9 @@ namespace aria2_next::bt::native
             {
                 return extensions_.remote_metadata_size_;
             }
-            auto writeMetadataMessage(std::span<const std::byte> body)
+            // Both spans must remain alive until the frame has been written.
+            auto writeMetadataMessage(std::span<const std::byte> header,
+                                      std::span<const std::byte> block = {})
                 -> boost::cobalt::promise<void>;
 
             // Extended messages expose handshake updates (ID zero) or locally enabled metadata.

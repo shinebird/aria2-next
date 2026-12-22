@@ -65,7 +65,8 @@ def prepare(root, tracker, multi, empty):
         p.write_bytes(data)
     url = f"http://{HOST}:{tracker.server_port}/announce"
     (root / "test.torrent").write_bytes(encode({b"info": info, b"announce": url.encode()}))
-    tracker.digest = hashlib.sha1(encode(info)).digest()
+    tracker.info = encode(info)
+    tracker.digest = hashlib.sha1(tracker.info).digest()
     return files
 
 
@@ -216,7 +217,13 @@ def extensions():
             mapping = frame(20, b"\0" + encode({b"m": {b"ut_metadata": 7}}))
             sock.sendall(greeting(b"E") + mapping)
             assert read(sock, 68) == greeting(b"S")
-            expected = frame(20, b"\0d1:mdee") + frame(5, b"\xe0")
+            offer = {b"m": {b"ut_metadata": 1}, b"metadata_size": len(s.info)}
+            expected = frame(20, b"\0" + encode(offer)) + frame(5, b"\xe0")
+            assert read(sock, len(expected)) == expected
+            # Metadata is independent of file interest and does not count towards seed bytes.
+            sock.sendall(frame(20, b"\x01" + encode({b"msg_type": 0, b"piece": 0})))
+            header = encode({b"msg_type": 1, b"piece": 0, b"total_size": len(s.info)})
+            expected = frame(20, b"\x07" + header + s.info)
             assert read(sock, len(expected)) == expected
             # An incremental update, an unknown ID and a disable must not break uploads.
             update = frame(20, b"\0" + encode({b"m": {b"ut_pex": 3}}))

@@ -1,5 +1,6 @@
 #include "protocol/bt/native/PeerWire.hpp"
 
+#include <array>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -141,13 +142,15 @@ namespace aria2_next::bt::native
         return writeHandshake(hello);
     }
 
-    auto PeerWire::startExtensions(std::uint8_t metadata_id) -> boost::cobalt::promise<void>
+    auto PeerWire::startExtensions(std::uint8_t metadata_id, std::uint32_t metadata_size)
+        -> boost::cobalt::promise<void>
     {
         if (!extensionsNegotiated())
             throw ProtocolError("Extensions not negotiated");
 
-        // Send the small handshake in a single write. Production peers currently
-        // announce an empty dictionary until they can handle metadata requests.
+        if (metadata_size && !metadata_id)
+            throw ProtocolError("Metadata size without extension ID");
+        // Size belongs to the handshake dictionary, outside the extension map.
         std::string packet(6, '\0');
         packet += "d1:md";
         // An omitted mapping preserves the previous ID. Withdraw it explicitly.
@@ -157,21 +160,42 @@ namespace aria2_next::bt::native
             packet += std::to_string(metadata_id);
             packet += 'e';
         }
-        packet += "ee";
+        packet += 'e';
+        if (metadata_size)
+        {
+            packet += "13:metadata_sizei";
+            packet += std::to_string(metadata_size);
+            packet += 'e';
+        }
+        packet += 'e';
         const auto header = encodeExtensionHeader(0, packet.size() - 6);
         std::memcpy(packet.data(), header.data(), header.size());
         co_await writeFrame(std::as_bytes(std::span(packet)));
         extensions_.local_metadata_ = metadata_id;
     }
 
-    auto PeerWire::writeMetadataMessage(std::span<const std::byte> body)
+    auto PeerWire::writeMetadataMessage(std::span<const std::byte> body,
+                                        std::span<const std::byte> block)
         -> boost::cobalt::promise<void>
     {
         if (!extensionsNegotiated() || !extensions_.local_metadata_ ||
             !extensions_.remote_metadata_)
             throw ProtocolError("Metadata exchange not enabled");
-        const auto header = encodeExtensionHeader(extensions_.remote_metadata_, body.size());
-        co_await writeFrame(header, body);
+        if (block.empty())
+        {
+            const auto header = encodeExtensionHeader(extensions_.remote_metadata_, body.size());
+            co_await writeFrame(header, body);
+            co_return;
+        }
+        // Combine the two small headers. The payload stays in the shared info section.
+        if (body.size() > 64 || block.size() > block_size)
+            throw ProtocolError("Invalid metadata frame size");
+        const auto header =
+            encodeExtensionHeader(extensions_.remote_metadata_, body.size() + block.size());
+        std::array<std::byte, 6 + 64> prefix;
+        std::memcpy(prefix.data(), header.data(), header.size());
+        std::memcpy(prefix.data() + header.size(), body.data(), body.size());
+        co_await writeFrame(std::span(prefix).first(header.size() + body.size()), block);
     }
 
     auto PeerWire::writeKeepAlive() -> boost::cobalt::promise<void>

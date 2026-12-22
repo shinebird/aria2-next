@@ -43,6 +43,10 @@ namespace aria2_next::bt::native
 
             std::shared_ptr<const FileSelection> selection_{};
 
+            // Alias the immutable, hash-checked info section owned by the parsed torrent.
+            std::shared_ptr<const std::byte[]> info_{};
+            std::uint32_t info_size_{};
+
             [[nodiscard]] auto targetLength() const noexcept -> std::uint64_t
             {
                 return selection_ ? selection_->total_ : length_;

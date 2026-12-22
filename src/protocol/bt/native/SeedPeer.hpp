@@ -42,21 +42,33 @@ namespace aria2_next::bt::native
             static constexpr std::uint32_t capacity = 64;
             explicit UploadQueue(SeedSwarm& swarm);
             auto controlPending() const -> bool { return unchoked_ != interested_; }
-            auto receive(MessageView message) -> bool;
+            auto receive(MessageView message, const PeerWire& wire) -> bool;
             auto control() -> std::optional<MessageId>;
             auto pending() const -> bool { return current_ || !queue_.empty(); }
             auto ready() const -> bool { return current_.has_value(); }
             auto pacing() const -> bool { return pacing_; }
             void discard() noexcept;
+            // Called only after the reader, writer and pending preparation have settled.
+            void releaseBuffer() noexcept;
+            auto hasPayload() const -> bool { return current_ && current_->range_.length_; }
             auto prepare() -> boost::cobalt::promise<void>;
             auto write(PeerWire& wire) -> boost::cobalt::promise<std::uint32_t>;
 
         private:
+            struct Request
+            {
+                    BlockRequest range_;
+                    bool metadata_; // A zero-length metadata reply is a reject.
+            };
+            auto enqueue(Request request) -> bool;
+            void discardKind(bool metadata) noexcept;
             auto pace() -> boost::cobalt::promise<void>;
             SeedSwarm& swarm_;
             boost::asio::steady_timer wake_;
-            std::deque<BlockRequest> queue_;
-            std::optional<BlockRequest> current_;
+            std::deque<Request> queue_;
+            std::optional<Request> current_;
+            std::uint32_t served_{};
+            bool reserved_{};
             std::unique_ptr<std::byte[]> bytes_;
             std::optional<std::uint32_t> cached_;
             bool interested_{}, unchoked_{}, pacing_{};

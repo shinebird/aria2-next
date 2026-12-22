@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <chrono>
 #include <map>
 #include <optional>
@@ -32,16 +33,33 @@ namespace aria2_next::bt::native
 
     auto UploadBudget::acquire(std::size_t size) -> bool
     {
-        if (connections_ >= 16 || bytes_ + size > 64U * 1024 * 1024)
+        if (connections_ >= 16)
             return false;
         ++connections_;
-        bytes_ += size;
+        capacity_ += size;
         return true;
     }
 
     void UploadBudget::release(std::size_t size) noexcept
     {
+        assert(connections_ && size <= capacity_);
         --connections_;
+        capacity_ -= size;
+        assert(bytes_ <= capacity_);
+    }
+
+    auto UploadBudget::reservePiece(std::size_t size) -> bool
+    {
+        assert(bytes_ + size <= capacity_);
+        if (bytes_ + size > 64U * 1024 * 1024)
+            return false;
+        bytes_ += size;
+        return true;
+    }
+
+    void UploadBudget::releasePiece(std::size_t size) noexcept
+    {
+        assert(bytes_ >= size);
         bytes_ -= size;
     }
 

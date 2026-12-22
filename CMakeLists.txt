@@ -301,6 +301,11 @@ if(BUILD_TESTING)
                      $<TARGET_FILE:aria2_next_bt_single_file_tests> local)
             set_tests_properties(aria2_next_bt_single_file_peer_tests PROPERTIES TIMEOUT 120)
             find_program(ARIA2_NEXT_REFERENCE_ARIA2 NAMES aria2c)
+            add_test(NAME aria2_next_bt_metadata_upload_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataUploadTest.py" $<TARGET_FILE:aria2-next>
+                     "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>"
+                     $<TARGET_FILE:aria2_next_bt_metadata_download_tests>)
+            set_tests_properties(aria2_next_bt_metadata_upload_tests PROPERTIES TIMEOUT 120)
             add_test(NAME aria2_next_bt_backend_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtBackendTest.py" $<TARGET_FILE:aria2-next>
                      "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")

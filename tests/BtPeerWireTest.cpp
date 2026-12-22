@@ -265,8 +265,9 @@ namespace
         co_await sendBytes(seed, reply);
         validateHandshake(co_await wire.readHandshake(), local.info_hash_, local.peer_id_);
         BOOST_REQUIRE(wire.extensionsNegotiated());
-        co_await wire.startExtensions(7);
-        co_await expectBytes(seed, extended(0, "d1:md11:ut_metadatai7eee"));
+        BOOST_CHECK_THROW(co_await wire.startExtensions(0, 16385), ProtocolError);
+        co_await wire.startExtensions(7, 16385);
+        co_await expectBytes(seed, extended(0, "d1:md11:ut_metadatai7ee13:metadata_sizei16385ee"));
         BOOST_CHECK_THROW(co_await wire.writeMetadataMessage(octets("test")), ProtocolError);
 
         auto incoming = wire.readMessage();
@@ -275,6 +276,13 @@ namespace
         BOOST_CHECK(handshake.extension().id_ == 0 && wire.remoteMetadataId() == 249);
         co_await wire.writeMetadataMessage(octets("test"));
         co_await expectBytes(seed, extended(249, "test"));
+        co_await wire.writeMetadataMessage(octets("header"), octets("block"));
+        co_await expectBytes(seed, extended(249, "headerblock"));
+        const Bytes large(block_size + 1);
+        BOOST_CHECK_THROW(co_await wire.writeMetadataMessage(octets("header"), large),
+                          ProtocolError);
+        BOOST_CHECK_THROW(co_await wire.writeMetadataMessage(large, octets("block")),
+                          ProtocolError);
 
         // The remote ID is for sending only. Unknown extensions do not consume the next frame.
         auto messages = extended(249, "ignored");
