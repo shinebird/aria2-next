@@ -9,6 +9,8 @@
 #include "protocol/bt/native/SeedSource.hpp"
 #include "protocol/bt/native/SwarmDownload.hpp"
 #include "protocol/bt/native/TrackerReply.hpp"
+#include "protocol/bt/native/TrackerSession.hpp"
+#include "protocol/bt/native/UdpTracker.hpp"
 #include "protocol/bt/native/VerifiedPieces.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
 
@@ -585,6 +587,57 @@ BOOST_AUTO_TEST_CASE(g2Rebalances)
     BOOST_CHECK_EQUAL(scheduler.quota(1), 0U);
     scheduler.reset(0);
     BOOST_CHECK_EQUAL(scheduler.quota(0), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(udpTrackerUrls)
+{
+    const auto v6 = UdpTracker::parse("UDP://[::1]:1234/announce?p=a%2Fb");
+    BOOST_CHECK_EQUAL(v6.host_, "::1");
+    BOOST_CHECK_EQUAL(v6.service_, "1234");
+    const std::string path = "/announce?p=a%2Fb";
+    BOOST_REQUIRE_EQUAL(v6.options_.size(), path.size() + 2);
+    BOOST_CHECK_EQUAL(v6.options_[0], 2U);
+    BOOST_CHECK_EQUAL(v6.options_[1], path.size());
+    BOOST_CHECK(std::equal(path.begin(), path.end(), v6.options_.begin() + 2));
+    BOOST_CHECK(UdpTracker::parse("udp://localhost:80").options_.empty());
+    for (const auto* url :
+         {"udp://localhost", "udp://:80", "udp://localhost:0", "udp://localhost:65536",
+          "udp://u@localhost:1", "udp://localhost:1/a#b", "ws://localhost:1"})
+        BOOST_CHECK_THROW(static_cast<void>(UdpTracker::parse(url)), ProtocolError);
+    const std::array<std::string, 2> mixed{"udp://localhost:1", "http://localhost:2"};
+    BOOST_CHECK_THROW(TrackerSession::validate(mixed), ProtocolError);
+}
+
+BOOST_AUTO_TEST_CASE(udpCompactPeers)
+{
+    using namespace std::string_view_literals;
+    const auto v4 = "\x7f\0\0\1\x12\x34"sv;
+    const auto v6 = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\1\x12\x34"sv;
+    std::string compact(v6);
+    compact.append(v6);
+    compact.append("\0\0\0\0\0\0\0\0\0\0\xff\xff"sv);
+    compact.append(v4);
+    const auto response = decodeUdpPeers(compact, true, 45);
+    BOOST_REQUIRE_EQUAL(response.peers_.size(), 2U);
+    BOOST_CHECK_EQUAL(response.interval_.count(), 45);
+    BOOST_CHECK(response.peers_[0].address().is_v4());
+    BOOST_CHECK(response.peers_[1].address().is_v6());
+    for (const auto& peer : response.peers_)
+    {
+        BOOST_CHECK(peer.address().is_loopback());
+        BOOST_CHECK_EQUAL(peer.port(), 0x1234U);
+    }
+    compact = "\0\0\0\0\0\1\xe0\0\0\1\0\1\x7f\0\0\1\0\0"sv;
+    BOOST_CHECK(decodeUdpPeers(compact, false, 0).peers_.empty());
+    for (int i = 1; i <= 40; ++i)
+    {
+        compact.append(v4);
+        compact.back() = static_cast<char>(i);
+    }
+    BOOST_CHECK_EQUAL(decodeUdpPeers(compact, false, 1).peers_.size(), 32U);
+    BOOST_CHECK_THROW(static_cast<void>(decodeUdpPeers(v4, true, 1)), ProtocolError);
+    BOOST_CHECK_THROW(static_cast<void>(decodeUdpPeers("x", false, 1)), ProtocolError);
+    BOOST_CHECK_THROW(static_cast<void>(decodeUdpPeers("", false, 86401)), ProtocolError);
 }
 
 BOOST_AUTO_TEST_CASE(invalidInputs)

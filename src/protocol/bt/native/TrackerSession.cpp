@@ -1,5 +1,7 @@
 #include "protocol/bt/native/TrackerSession.hpp"
 
+#include "util/StringUtil.hpp"
+
 #include <algorithm>
 #include <exception>
 #include <random>
@@ -11,20 +13,51 @@ namespace aria2_next::bt::native
     namespace co = boost::cobalt;
     using namespace std::chrono_literals;
 
+    namespace
+    {
+        auto usesUdp(std::string_view url) -> bool
+        {
+            return util::iequalsAscii(url.substr(0, 4), "udp:");
+        }
+    } // namespace
+
+    auto TrackerSession::parse(bool udp, std::string_view url, const InfoHash& hash,
+                               const PeerId& id, std::uint16_t port, TrackerTls tls) -> Target
+    {
+        // A session accepts HTTP(S) tiers or UDP tiers. Never silently drop a URL.
+        if (udp != usesUdp(url))
+            throw ProtocolError("Mixed UDP and HTTP trackers");
+        if (udp)
+            return UdpTracker::parse(url);
+        return std::make_unique<HttpTracker>(url, hash, id, port, tls);
+    }
+
+    void TrackerSession::validate(std::span<const std::string> urls)
+    {
+        if (urls.empty())
+            throw ProtocolError("No tracker");
+        const bool udp = usesUdp(urls.front());
+        for (const auto& url : urls)
+            parse(udp, url, {}, {}, 1, {});
+    }
+
     TrackerSession::TrackerSession(std::span<const TrackerUrl> urls, const InfoHash& hash,
                                    const PeerId& id, std::uint16_t port,
                                    std::chrono::milliseconds timeout, TrackerTls tls)
         : timeout_(timeout)
     {
         if (urls.empty())
-            throw ProtocolError("No HTTP or HTTPS tracker");
+            throw ProtocolError("No tracker");
+        const bool udp = usesUdp(urls.front().url_);
+        if (udp)
+            udp_ = std::make_unique<UdpTracker>(hash, id, port);
         std::set<std::string_view> seen;
         for (const auto& [url, tier] : urls)
         {
             if (!seen.insert(url).second)
                 continue;
-            auto tracker = std::make_unique<HttpTracker>(url, hash, id, port, tls);
-            if (tracker->https() && !tls.context_)
+            auto tracker = parse(udp, url, hash, id, port, tls);
+            if (!udp && !tls.context_ && std::get<std::unique_ptr<HttpTracker>>(tracker)->https())
                 throw ProtocolError("Missing HTTPS tracker context");
             entries_.push_back({std::move(tracker), tier});
         }
@@ -48,6 +81,18 @@ namespace aria2_next::bt::native
         cancelled_ = true;
         if (active_)
             active_->cancel();
+        if (udp_)
+            udp_->cancel();
+    }
+
+    auto TrackerSession::request(Entry& entry, std::string_view event, AnnounceStats stats,
+                                 std::chrono::milliseconds timeout) -> co::promise<TrackerReply>
+    {
+        if (udp_)
+            return udp_->announce(std::get<UdpTracker::Target>(entry.tracker_), event, stats,
+                                  timeout);
+        active_ = std::get<std::unique_ptr<HttpTracker>>(entry.tracker_).get();
+        return active_->announce(event, stats.downloaded_, stats.left_, timeout, stats.uploaded_);
     }
 
     auto TrackerSession::announce(AnnounceStats stats) -> co::promise<TrackerReply>
@@ -61,12 +106,10 @@ namespace aria2_next::bt::native
                 first = it;
             if (Clock::now() < it->due_)
                 continue;
-            active_ = it->tracker_.get();
             TrackerReply reply;
             try
             {
-                reply = co_await active_->announce(it->started_ ? "" : "started", stats.downloaded_,
-                                                   stats.left_, timeout_, stats.uploaded_);
+                reply = co_await request(*it, it->started_ ? "" : "started", stats, timeout_);
             }
             catch (...)
             {
@@ -115,11 +158,9 @@ namespace aria2_next::bt::native
             if (budget <= 0ms || cancelled_)
                 co_return false;
             const auto bound = std::max(1ms, budget / static_cast<std::int64_t>(remaining--));
-            active_ = entry.tracker_.get();
             try
             {
-                const auto reply = co_await active_->announce(event, stats.downloaded_, stats.left_,
-                                                              bound, stats.uploaded_);
+                const auto reply = co_await request(entry, event, stats, bound);
                 if (event == "completed")
                 {
                     entry.due_ = Clock::now() + (reply.interval_ > 0s ? reply.interval_ : 30min);

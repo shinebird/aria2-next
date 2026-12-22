@@ -400,6 +400,21 @@ def fallback(root):
                 assert call("getOption", key) == before
                 assert status(call, key, "paused")["btBackend"] == "native"
             call("remove", key)
+        udp = "udp://127.0.0.1:12345/announce"
+        udp6 = "udp://[::1]:23456/announce"
+        for i, (url, extra, backend) in enumerate([
+                (udp, {}, "native"), (udp6, {"bt-tracker": udp}, "native"),
+                (udp, {"bt-tracker": job.url}, "libtorrent"),
+                (udp, {"bt-tracker": "https://[::1]:443/announce"}, "libtorrent"),
+                (udp, {"bt-backend": "libtorrent"}, "libtorrent"),
+                (udp, {"enable-peer-exchange": "true"}, "libtorrent"),
+                (job.url, {"bt-tracker": udp, "bt-exclude-tracker": "*"}, "native")]):
+            raw, _ = torrent(f"udp{i}", job.data, url)
+            opts = {"pause": "true", "bt-backend": "native", **extra}
+            gid = call("addTorrent", base64.b64encode(raw).decode(), [], opts)
+            selected = status(call, gid, "paused")
+            assert selected["btBackend"] == backend, (i, selected)
+            call("remove", gid)
         assert not job.events
         print("default, seed policy, PEX, trackers, layout and web seed fallback passed", flush=True)
 

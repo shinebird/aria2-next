@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol/bt/native/HttpTracker.hpp"
+#include "protocol/bt/native/UdpTracker.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include <boost/cobalt/promise.hpp>
@@ -31,6 +33,7 @@ namespace aria2_next::bt::native
     {
         public:
             using Clock = std::chrono::steady_clock;
+            static void validate(std::span<const std::string> urls);
             TrackerSession(std::span<const TrackerUrl> urls, const InfoHash& hash, const PeerId& id,
                            std::uint16_t port, std::chrono::milliseconds timeout,
                            TrackerTls tls = {});
@@ -43,14 +46,20 @@ namespace aria2_next::bt::native
             void cancel() noexcept;
 
         private:
+            using Target = std::variant<std::unique_ptr<HttpTracker>, UdpTracker::Target>;
+            static auto parse(bool udp, std::string_view url, const InfoHash& hash,
+                              const PeerId& id, std::uint16_t port, TrackerTls tls) -> Target;
             struct Entry
             {
-                    std::unique_ptr<HttpTracker> tracker_;
+                    Target tracker_;
                     int tier_;
                     Clock::time_point due_{};
                     bool started_{};
             };
+            auto request(Entry& entry, std::string_view event, AnnounceStats stats,
+                         std::chrono::milliseconds timeout) -> boost::cobalt::promise<TrackerReply>;
             std::vector<Entry> entries_;
+            std::unique_ptr<UdpTracker> udp_;
             std::chrono::milliseconds timeout_;
             Clock::time_point next_{}, discovery_{};
             std::chrono::seconds backoff_{1};

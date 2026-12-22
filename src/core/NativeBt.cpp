@@ -1,10 +1,10 @@
 #include "core/NativeBt.hpp"
 #include "core/BtCheckpoint.hpp"
 #include "net/TlsContextFactory.hpp"
-#include "protocol/bt/native/HttpTracker.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
+#include "protocol/bt/native/TrackerSession.hpp"
 #include "protocol/bt/native/VerifiedPieces.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
 #include "util/Log.hpp"
@@ -127,8 +127,7 @@ namespace aria2_next::core
         {
             // Use the transfer's URL parser and geometry limits before committing
             // to an output owner. Runtime failures never switch the writer.
-            for (const auto& url : st.trackers_)
-                native::HttpTracker check(url, {}, {}, 1);
+            native::TrackerSession::validate(st.trackers_);
             task.native_file_ = std::make_shared<const native::V1Payload>(bt::nativePayload(task));
             task.native_ = true;
         }

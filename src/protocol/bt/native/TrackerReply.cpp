@@ -32,7 +32,12 @@ namespace aria2_next::bt::native
                         return;
                     if (node.type() != lt::bdecode_node::string_t)
                         throw ProtocolError("Expected compact tracker addresses");
-                    const auto compact = node.string_value();
+                    const auto bytes = node.string_value();
+                    append({bytes.data(), bytes.size()}, width);
+                }
+
+                void append(std::string_view compact, std::size_t width)
+                {
                     const auto stride = width + 2;
                     if (compact.size() % stride)
                         throw ProtocolError("Invalid compact tracker length");
@@ -64,8 +69,30 @@ namespace aria2_next::bt::native
                             list.push_back(endpoint);
                     }
                 }
+                auto finish(std::int64_t wait) const -> TrackerReply
+                {
+                    TrackerReply reply;
+                    if (wait < 0 || wait > 86400)
+                        throw ProtocolError("Invalid tracker interval");
+                    reply.interval_ = std::chrono::seconds(wait);
+                    for (std::size_t i = 0; i < std::max(v4_.size(), v6_.size()); ++i)
+                    {
+                        if (i < v4_.size())
+                            reply.peers_.push_back(v4_[i]);
+                        if (i < v6_.size())
+                            reply.peers_.push_back(v6_[i]);
+                    }
+                    return reply;
+                }
         };
     } // namespace
+
+    auto decodeUdpPeers(std::string_view compact, bool ipv6, std::uint32_t interval) -> TrackerReply
+    {
+        Candidates candidates;
+        candidates.append(compact, ipv6 ? 16U : 4U);
+        return candidates.finish(interval);
+    }
 
     auto decodeTrackerReply(std::string_view body) -> TrackerReply
     {
@@ -77,19 +104,8 @@ namespace aria2_next::bt::native
         Candidates candidates;
         candidates.appendCompact(root, "peers", 4);
         candidates.appendCompact(root, "peers6", 16);
-        TrackerReply reply;
         const auto wait = std::max(root.dict_find_int_value("interval", 0),
                                    root.dict_find_int_value("min interval", 0));
-        if (wait < 0 || wait > 86400)
-            throw ProtocolError("Invalid tracker interval");
-        reply.interval_ = std::chrono::seconds(wait);
-        for (std::size_t i = 0; i < std::max(candidates.v4_.size(), candidates.v6_.size()); ++i)
-        {
-            if (i < candidates.v4_.size())
-                reply.peers_.push_back(candidates.v4_[i]);
-            if (i < candidates.v6_.size())
-                reply.peers_.push_back(candidates.v6_[i]);
-        }
-        return reply;
+        return candidates.finish(wait);
     }
 } // namespace aria2_next::bt::native
