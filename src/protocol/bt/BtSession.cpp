@@ -12,6 +12,8 @@
 #include <optional>
 #include <span>
 #include <sstream>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 
 #include <libtorrent/alert_types.hpp>
@@ -109,6 +111,32 @@ namespace aria2_next::bt
         {
             return (!expected.has_v1() || expected.v1 == actual.v1) &&
                    (!expected.has_v2() || expected.v2 == actual.v2);
+        }
+        // The cache and bt.torrent contain the original metainfo, which may
+        // omit sources from the magnet URI. Rebuild the same list on restore.
+        void mergeMagnetSources(lt::add_torrent_params& content, lt::add_torrent_params& link)
+        {
+            if (!link.trackers.empty())
+            {
+                // Freeze the vector capacity before taking views of its strings.
+                content.trackers.reserve(content.trackers.size() + link.trackers.size());
+                content.tracker_tiers.resize(content.trackers.size(), 0);
+                std::unordered_set<std::string_view> seen(content.trackers.begin(),
+                                                          content.trackers.end());
+                int tier = content.tracker_tiers.empty() ? 0 : content.tracker_tiers.back() + 1;
+                for (auto& url : link.trackers)
+                {
+                    if (seen.contains(url))
+                        continue;
+                    content.trackers.push_back(std::move(url));
+                    seen.insert(content.trackers.back());
+                    content.tracker_tiers.push_back(tier++);
+                }
+            }
+            for (auto& url : link.url_seeds)
+                if (!std::ranges::contains(content.url_seeds, url))
+                    content.url_seeds.push_back(std::move(url));
+            content.peers = std::move(link.peers);
         }
         auto split(std::string_view value) -> std::vector<std::string>
         {
@@ -264,22 +292,30 @@ namespace aria2_next::bt
         auto& p = task->source_->params;
         auto& st = task->status_;
         task->location_ = std::move(location);
-        if (bytes.empty() && task->location_.starts_with("magnet:"))
+        const bool magnet = task->location_.starts_with("magnet:");
+        if (magnet)
         {
             lt::error_code ec;
-            p = lt::parse_magnet_uri(task->location_, ec);
-            if (ec || (!p.info_hashes.has_v1() && !p.info_hashes.has_v2()))
+            auto link = lt::parse_magnet_uri(task->location_, ec);
+            if (ec || (!link.info_hashes.has_v1() && !link.info_hashes.has_v2()))
                 throw Error(ExitCode::magnet_parse_error, "Invalid magnet URI");
-            if (opts.getBool(PrefId::bt_load_saved_metadata))
+            if (!bytes.empty())
             {
-                auto saved = directory(opts) / (hexHash(p.info_hashes) + ".torrent");
+                p = decode(bytes);
+                if (!matches(link.info_hashes, p.ti->info_hashes()))
+                    throw Error(ExitCode::bittorrent_parse_error, "Magnet info-hash mismatch");
+                task->torrent_ = bytes;
+            }
+            else if (opts.getBool(PrefId::bt_load_saved_metadata))
+            {
+                auto saved = directory(opts) / (hexHash(link.info_hashes) + ".torrent");
                 if (fs::is_regular_file(saved) && !fs::is_symlink(saved))
                 {
                     try
                     {
                         auto content = readTorrent(saved);
                         auto cached = decode(content);
-                        if (matches(p.info_hashes, cached.ti->info_hashes()))
+                        if (matches(link.info_hashes, cached.ti->info_hashes()))
                         {
                             if (opts.getBool(PrefId::bt_metadata_only))
                             {
@@ -289,8 +325,6 @@ namespace aria2_next::bt
                             }
                             else
                             {
-                                cached.trackers.insert(cached.trackers.end(), p.trackers.begin(),
-                                                       p.trackers.end());
                                 task->torrent_ = std::move(content);
                                 p = std::move(cached);
                             }
@@ -301,6 +335,10 @@ namespace aria2_next::bt
                     }
                 }
             }
+            if (p.ti)
+                mergeMagnetSources(p, link);
+            else
+                p = std::move(link);
         }
         else
         {
@@ -320,8 +358,7 @@ namespace aria2_next::bt
         else
             st.name_ = p.name;
         auto excluded = split(opts.getView(PrefId::bt_exclude_tracker));
-        // Keep native tier indices aligned with the filtered URLs. The compatibility
-        // backend and RPC retain their existing flat tracker lists.
+        // Keep tier indices aligned with the filtered URLs for native BT and RPC.
         const auto appended = split(opts.getView(PrefId::bt_tracker));
         auto& tiers = task->tracker_tiers_;
         tiers.reserve(p.trackers.size() + appended.size());
@@ -339,6 +376,9 @@ namespace aria2_next::bt
         const int extra_tier = tiers.empty() ? 0 : tiers.back() + 1;
         for (const auto& url : appended)
         {
+            // A metadata parent may already have exported an option-supplied tracker.
+            if (magnet && std::ranges::contains(p.trackers, url))
+                continue;
             p.trackers.push_back(url);
             tiers.push_back(extra_tier);
         }
@@ -360,6 +400,8 @@ namespace aria2_next::bt
     }
     auto nativePayload(const Task& task) -> native::V1Payload
     {
+        if (!task.source_->params.peers.empty())
+            throw native::ProtocolError("Explicit magnet peers require libtorrent");
         const auto& info = *task.source_->params.ti;
         const auto& layout = info.layout();
         const auto& st = task.status_;

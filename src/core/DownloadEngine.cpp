@@ -492,7 +492,11 @@ namespace aria2_next::core
             }
 #if defined(ARIA2_NEXT_ENABLE_BT)
             if (const auto& task = item.request_.torrent_;
-                task && task->native_ && !nativePolicy(opts))
+                task && task->native_ &&
+                (!nativePolicy(opts) ||
+                 (opts.getView(PrefId::seed_time) !=
+                      item.request_.options_.getView(PrefId::seed_time) &&
+                  magnetPortConflict(*task, opts, bt_session_ || impl_->demand.legacy_active))))
                 throw std::invalid_argument("Re-add the torrent to change native backend policy");
 #endif
             if (item.state_ == State::active)
@@ -750,6 +754,15 @@ namespace aria2_next::core
                 }
                 while (impl_->gids.contains(id) || id == "0000000000000000");
             opts.put(PrefId::gid, id);
+            // Decide on the engine executor, before the first checkpoint. Restored
+            // tasks retain the owner chosen from their checkpoint instead.
+            if (task->native_ &&
+                magnetPortConflict(*task, opts, bt_session_ || impl_->demand.legacy_active))
+            {
+                task->native_ = false;
+                task->native_file_.reset();
+                task->skipped_trackers_.clear();
+            }
             co_await saveBt(*task, opts,
                             opts.getBool(PrefId::pause) ? storage::PersistedTaskState::paused
                                                         : storage::PersistedTaskState::waiting,

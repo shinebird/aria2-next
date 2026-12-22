@@ -294,6 +294,10 @@ if(BUILD_TESTING)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtBackendTest.py" $<TARGET_FILE:aria2-next>
                      "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
             set_tests_properties(aria2_next_bt_backend_tests PROPERTIES TIMEOUT 150)
+            add_test(NAME aria2_next_bt_metadata_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataTest.py" $<TARGET_FILE:aria2-next>
+                     "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
+            set_tests_properties(aria2_next_bt_metadata_tests PROPERTIES TIMEOUT 120)
             add_test(NAME aria2_next_bt_https_tracker_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHttpsTrackerTest.py" $<TARGET_FILE:aria2-next> local)
             set_tests_properties(aria2_next_bt_https_tracker_tests PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)

@@ -117,11 +117,21 @@ namespace aria2_next::core
         return ports && ports->size() == 1;
     }
 
+    // The metadata parent may have left the shared libtorrent session
+    // listening on the only configured port. Downloads alone need no listener.
+    auto magnetPortConflict(const bt::Task& task, const OptionStore& opts, bool legacy) -> bool
+    {
+        if (!legacy || !task.location_.starts_with("magnet:") || SeedPolicy(opts).limit_ == 0)
+            return false;
+        const auto ports = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
+        return ports && ports->size() == 1 && ports->front().first == ports->front().second;
+    }
+
     void prepareNative(bt::Task& task, const OptionStore& opts)
     {
         const auto& st = task.status_;
         if (!nativePolicy(opts) || st.metadata_ || !st.hash_v2_.empty() || st.files_.empty() ||
-            task.has_web_seeds_ || st.trackers_.empty() || task.location_.starts_with("magnet:"))
+            task.has_web_seeds_ || st.trackers_.empty())
             return;
         try
         {
