@@ -25,6 +25,7 @@ namespace aria2_next::bt::native
 {
     class SeedSource;
     class SeedListener;
+    class VerifiedPieces;
     struct TrackerHandoff
     {
             std::uint64_t downloaded_{};
@@ -50,16 +51,17 @@ namespace aria2_next::bt::native
             std::chrono::milliseconds peer_timeout_{30000}, tracker_timeout_{5000};
     };
 
-    // One complete torrent, one executor. The caller keeps the source alive until run drains.
+    // One torrent, one executor. The caller keeps the source alive until run drains.
     class SeedSession
     {
         public:
             SeedSession(const SeedSource& source, SeedOptions options);
             ~SeedSession();
             auto run() -> boost::cobalt::promise<std::uint64_t>;
-            // Files are already verified or flushed by SwarmDownload. The listener
-            // and its port lease must outlive the final stopped announcement.
-            auto runCommitted(SeedListener& listener, TrackerHandoff handoff)
+            // SwarmDownload has drained all writes. Keep the verified map and
+            // listener alive through the last peer and stopped announcement.
+            auto runCommitted(SeedListener& listener, TrackerHandoff handoff,
+                              const VerifiedPieces& verified)
                 -> boost::cobalt::promise<std::uint64_t>;
             void sample(std::chrono::steady_clock::time_point now);
             void cancel() noexcept;

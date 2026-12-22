@@ -174,9 +174,10 @@ def selected(root):
         print("selected upload bitmap, withheld boundary, full hash retry and tracker left", flush=True)
 
 
-def padded_exchange(root):
-    folder = root / "padded-exchange"
-    with tracker() as (server, url), engine(folder, *LOCAL, "--seed-time=0",
+def padded_exchange(root, continuing=False):
+    folder = root / ("padded-handoff" if continuing else "padded-exchange")
+    limit = "--seed-time=1" if continuing else "--seed-time=0"
+    with tracker() as (server, url), engine(folder, *LOCAL, limit,
                                            listen=server.seed_port) as (call, _):
         data, info = many_info([b"abc", 2, b"x" * (BLOCK - 5), BLOCK, BLOCK - 4,
                                 b"last", b"y" * BLOCK])
@@ -201,14 +202,32 @@ def padded_exchange(root):
             send_piece(sock, 3, 0, data[3 * BLOCK:])
             assert message(sock) == have(3)
             closed(sock)
-        final = wait(lambda: status(call, gid, "complete"))
+        uploaded = 2 * BLOCK
+        if continuing:
+            serving(call, gid, 2 * BLOCK - 1)
+            # The new connection sees the same withheld boundary, the two
+            # reconstructed pieces and the last piece written before handoff.
+            with peer(server.seed_port, digest, bits=b"\x70") as sock:
+                sock.sendall(req(0))
+                for i in (2, 1, 3):
+                    block(sock, data, i)
+                    uploaded += BLOCK
+            call("remove", gid)
+        final = wait(lambda: status(call, gid, "removed" if continuing else "complete"))
         assert int(final["completedLength"]) == 2 * BLOCK - 1
+        assert int(final["uploadLength"]) == uploaded
+        assert len({r[2] for r in server.history}) == 1
         assert [r[3:] for r in server.history] == [
-            ("started", 0, 2 * BLOCK, 0), ("stopped", 2 * BLOCK, BLOCK, 2 * BLOCK)]
+            ("started", 0, 2 * BLOCK, 0), ("stopped", 2 * BLOCK, BLOCK, uploaded)], server.history
         verify(base / "2", b"x" * (BLOCK - 5))
         verify(base / "6", b"y" * BLOCK)
         assert not (base / "0").exists() and not (base / ".pad").exists()
     print("padded partial bitmap, reconstructed uploads and withheld shared piece", flush=True)
+
+
+def padded_handoff(root):
+    padded_exchange(root, continuing=True)
+    print("partial handoff retained peer ID, uploaded bytes, bitmap and left", flush=True)
 
 
 def padded_seed(root):
@@ -492,6 +511,6 @@ def windows(root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         for case in (pair, windows, peers, legacy, reference, pipeline, limits, changed, duplex, selected,
-                     padded_exchange, padded_seed):
+                     padded_exchange, padded_handoff, padded_seed):
             if not sys.argv[3:] or case.__name__ in sys.argv[3:]:
                 case(Path(tmp))

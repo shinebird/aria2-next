@@ -18,6 +18,8 @@ namespace aria2_next::bt::native
             explicit VerifiedPieces(const V1Payload& file);
             auto count() const noexcept -> std::uint32_t { return count_; }
             auto bytes() const noexcept -> std::uint64_t { return bytes_; }
+            // Virtual-only pieces count towards availability, but cannot sustain a seed job.
+            auto hasUploadableData() const noexcept -> bool { return uploadable_; }
             auto prefixBytes() const noexcept -> std::uint64_t;
             auto bitmap() const noexcept -> std::span<const std::byte> { return bits_; }
             auto has(std::uint32_t index) const -> bool;
@@ -41,5 +43,6 @@ namespace aria2_next::bt::native
             std::uint32_t size_, count_, prefix_{};
             std::shared_ptr<const FileSelection> selection_;
             std::vector<std::byte> bits_, written_;
+            bool uploadable_{};
     };
 } // namespace aria2_next::bt::native

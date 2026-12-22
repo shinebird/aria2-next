@@ -239,15 +239,14 @@ def fallback(root):
             options["pause"] = "true"
             key = call("addTorrent", base64.b64encode(raw).decode(), links, options)
             selected = call("tellStatus", key, ["btBackend"])
-            assert selected == {"btBackend": "native" if i in (1, 6, 8, 11) else "libtorrent"}, (i, selected)
-            if i == 6:
+            assert selected == {"btBackend": "native" if i in (1, 6, 8, 10, 11) else "libtorrent"}, (i, selected)
+            if i in (6, 11):
+                assert call("changeOption", key, {"seed-time": "1"}) == "OK"
                 before = call("getOption", key)
-                call("changeOption", key, {"seed-time": "1"}, error=True)
+                assert float(before["seed-time"]) == 1
+                call("changeOption", key, {"bt-tracker-interval": "60"}, error=True)
                 assert call("getOption", key) == before
                 assert status(call, key, "paused")["btBackend"] == "native"
-            if i == 11:
-                assert call("changeOption", key, {"seed-time": "1"}) == "OK"
-                assert float(call("getOption", key)["seed-time"]) == 1
             call("remove", key)
         assert not job.events
         print("default, seed policy, PEX, trackers, layout and web seed fallback passed", flush=True)
@@ -475,7 +474,8 @@ def padding_resume(root):
             wait(lambda: len(seed.requests) >= 3 and int(status(call, gid)["completedLength"]) == done)
             call("pause", gid)
             check(call)
-            call("changeOption", gid, {"seed-time": "1"}, error=True)
+            assert call("changeOption", gid, {"seed-time": "1"}) == "OK"
+            assert call("changeOption", gid, {"seed-time": "0"}) == "OK"
             seed.commands.put("disconnect")
         seed.requests.clear()
         with engine(folder, *NATIVE, restore=(gid,)) as (call, _):
@@ -588,6 +588,23 @@ def selected_resume(root):
         verify(target, TAIL)
         assert not (folder / "bundle").exists()
     print("selected progress on pause, cross-file re-fetch and reuse of complete pieces", flush=True)
+
+
+def no_uploadable_data(root):
+    # Unlimited seed time must not keep a task alive solely for virtual pieces.
+    for padding in (False, True):
+        folder = root / ("boundary-pad" if padding else "boundary")
+        with source(folder) as job, engine(folder, "--bt-backend=native") as (call, _):
+            parts = [b"abc", b"x" * (BLOCK - 3)]
+            many_source(job, parts + ([BLOCK] if padding else []))
+            gid = job.add(call, **{"select-file": "1"})
+            final = wait(lambda: status(call, gid, "complete"), 8)
+            assert final["btBackend"] == "native" and final["seeder"] == "false", final
+            assert int(final["completedLength"]) == 3
+            assert job.events == [("started", 0, BLOCK), ("stopped", BLOCK, BLOCK)], job.events
+            verify(folder / "many/0", b"abc")
+            assert {p.name for p in (folder / "many").iterdir()} == {"0"}
+    print("no sustained upload for discarded boundaries or virtual-only availability", flush=True)
 
 
 def selected_first(root):
@@ -1074,7 +1091,7 @@ def mixed(root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         cases = [cli, multi_resume, sparse, holes, multi_layout, multi_collision,
-                 selected, selected_first, selected_resume, padding, padding_resume, bad_padding,
+                 selected, selected_first, selected_resume, no_uploadable_data, padding, padding_resume, bad_padding,
                  peer_rates, stopped_rates,
                  failed_transfer, fallback, recovery, restart, ownership,
                  cancel, unlimit, limits, local_check, same_process, queued_resume, direct]

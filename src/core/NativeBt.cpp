@@ -92,7 +92,7 @@ namespace aria2_next::core
         return true;
     }
 
-    auto nativePolicy(const OptionStore& opts, const bt::Task& task) -> bool
+    auto nativePolicy(const OptionStore& opts) -> bool
     {
         if (opts.getView(PrefId::bt_backend) != "native" ||
             opts.getView(PrefId::bt_min_crypto_level) != "plain" ||
@@ -112,16 +112,6 @@ namespace aria2_next::core
                          PrefId::https_proxy, PrefId::bt_udp_socks_proxy})
             if (!opts.isBlank(key))
                 return false;
-        // A continuing seed session advertises the entire torrent. Apply the
-        // same constraint at admission and before accepting RPC option changes.
-        if (SeedPolicy(opts).limit_ != 0)
-        {
-            const bool partial =
-                task.native_file_ ? task.native_file_->partial()
-                                  : !std::ranges::all_of(task.status_.files_, &bt::File::selected_);
-            if (partial)
-                return false;
-        }
         auto ports = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
         return ports && ports->size() == 1;
     }
@@ -129,8 +119,8 @@ namespace aria2_next::core
     void prepareNative(bt::Task& task, const OptionStore& opts)
     {
         const auto& st = task.status_;
-        if (!nativePolicy(opts, task) || st.metadata_ || !st.hash_v2_.empty() ||
-            st.files_.empty() || task.has_web_seeds_ || st.trackers_.size() != 1 ||
+        if (!nativePolicy(opts) || st.metadata_ || !st.hash_v2_.empty() || st.files_.empty() ||
+            task.has_web_seeds_ || st.trackers_.size() != 1 ||
             task.location_.starts_with("magnet:"))
             return;
         try
@@ -353,9 +343,6 @@ namespace aria2_next::core
         auto swarm = swarmOptions(task, opts);
         const SeedPolicy policy(opts);
         const bool continuing = policy.limit_ != 0;
-        if (continuing && task.native_file_->partial())
-            throw bt::Error(ExitCode::option_error,
-                            "Partial native transfers require --seed-time=0");
         native::TrackerHandoff handoff;
         native::SeedSource source(root, st.files_, *task.native_file_, pool);
         native::SeedOptions seed;
@@ -445,7 +432,10 @@ namespace aria2_next::core
                 const auto result =
                     co_await op.runShared(task.native_file_, std::move(swarm), std::move(disk));
                 if (continuing &&
-                    (!task.verified_ || task.verified_->bytes() != task.native_file_->length_))
+                    (!task.verified_ ||
+                     task.verified_->completedBytes() != task.native_file_->targetLength() ||
+                     (!task.native_file_->partial() &&
+                      task.verified_->bytes() != task.native_file_->length_)))
                     throw native::ProtocolError("Incomplete native seed");
                 task.local_completion_ = result.received_ == 0 && !was_download;
             }
@@ -497,7 +487,8 @@ namespace aria2_next::core
         result.output_path_ = rt.output_path_;
         if (!failure && !timed_out && !cancelled())
         {
-            if (continuing && !policy.reached(task))
+            // A selection made entirely of discarded boundaries cannot serve any real data.
+            if (continuing && task.verified_->hasUploadableData() && !policy.reached(task))
             {
                 st.seeding_ = true;
                 task.seed_start_ = Clock::now();
@@ -532,7 +523,7 @@ namespace aria2_next::core
             {
                 try
                 {
-                    co_await session.runCommitted(shared.listener_, handoff);
+                    co_await session.runCommitted(shared.listener_, handoff, *task.verified_);
                 }
                 catch (...)
                 {

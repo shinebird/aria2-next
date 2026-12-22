@@ -133,8 +133,7 @@ namespace aria2_next::bt::native
             const auto r = message.request();
             if (!validRequest(r, swarm_.source_.pieceLength(r.piece_)))
                 throw ProtocolError("Invalid seed request");
-            if (!interested_ || !unchoked_ ||
-                (swarm_.verified_ && !swarm_.verified_->has(r.piece_)))
+            if (!interested_ || !unchoked_ || !swarm_.verified_->has(r.piece_))
                 return false;
             if (queue_.size() + current_.has_value() >= capacity)
                 throw ProtocolError("Too many seed requests");
@@ -246,7 +245,7 @@ namespace aria2_next::bt::native
         if (!bytes_)
             bytes_ = std::make_unique_for_overwrite<std::byte[]>(source.payload().piece_size_);
         const std::span piece(bytes_.get(), source.pieceLength(r.piece_));
-        if (swarm_.verified_)
+        if (swarm_.growing_)
             co_await source.readVerifiedRange(r.piece_, piece);
         else
             co_await source.readVerified(r.piece_, piece);
@@ -257,7 +256,7 @@ namespace aria2_next::bt::native
     auto UploadQueue::write(PeerWire& wire) -> co::promise<std::uint32_t>
     {
         const auto r = *current_;
-        if (swarm_.verified_ && !swarm_.verified_->has(r.piece_))
+        if (!swarm_.verified_->has(r.piece_))
         {
             current_.reset();
             co_return 0;
@@ -316,7 +315,7 @@ namespace aria2_next::bt::native
             const auto& hash = swarm_.source_.payload().info_hash_;
             const auto& id = swarm_.options_.peer_id_;
             co_await wire_->writeHandshake({{}, hash, id});
-            co_await wire_->writeBitfield(swarm_.bits_);
+            co_await wire_->writeBitfield(swarm_.verified_->bitmap());
             reader.emplace(read());
             co_await write();
         }

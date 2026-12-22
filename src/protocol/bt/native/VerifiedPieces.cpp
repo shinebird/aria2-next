@@ -95,6 +95,8 @@ namespace aria2_next::bt::native
             return;
         bits_[i / 8] |= mask(i);
         bytes_ += size;
+        if (wanted)
+            uploadable_ = true;
         if (i == prefix_)
             while (has(prefix_))
                 ++prefix_;

@@ -219,7 +219,11 @@ namespace aria2_next::bt::native
                     const bool complete = committed_ && verified_->bytes() == file_.length_;
                     if (complete && started_)
                         result_.completed_sent_ = co_await report("completed");
-                    if (complete && started_ && options_.handoff_)
+                    // A committed selection can keep its tracker session without
+                    // declaring the whole torrent complete.
+                    if (committed_ && started_ && options_.handoff_ &&
+                        verified_->completedBytes() == file_.targetLength() &&
+                        verified_->hasUploadableData())
                         *options_.handoff_ = {result_.received_, next_announce_, true, uploaded()};
                     else if (started_)
                         result_.stopped_sent_ = co_await report("stopped");
@@ -368,6 +372,7 @@ namespace aria2_next::bt::native
                         uploads_->budget_ = &config->listener_.uploads_;
                     }
                     uploads_->verified_ = verified_.get();
+                    uploads_->growing_ = true;
                     if (!config->listening_ || !config->listener_.port())
                         return;
                     config->listener_.attach(

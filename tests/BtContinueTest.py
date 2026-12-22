@@ -13,7 +13,7 @@ import urllib.parse
 
 from BitTorrentTransferTest import (ARIA, BODY, DATA, EXE, TAIL, Tracker, client, free_port,
                                     notifications, seeder, torrent, wait)
-from BtBackendTest import FLAGS, engine, row, status, verify
+from BtBackendTest import FLAGS, encode, engine, many_info, many_source, row, source, status, verify
 from BtResumeTest import PAYLOAD, seeding
 from BtSingleFileTest import frame, read
 
@@ -110,12 +110,15 @@ def hello(digest):
 
 
 @contextmanager
-def peer(port, digest, host="127.0.0.1"):
+def peer(port, digest, host="127.0.0.1", bits=None):
     with socket.create_connection((host, port), timeout=8) as sock:
         sock.sendall(hello(digest))
         assert read(sock, 68)[:20] == b"\x13BitTorrent protocol"
         size = int.from_bytes(read(sock, 4), "big")
-        assert read(sock, size)[0] == 5
+        message = read(sock, size)
+        assert message[0] == 5
+        if bits is not None:
+            assert message[1:] == bits, message
         sock.sendall(frame(2))
         assert read(sock, 5) == frame(1)
         yield sock
@@ -149,6 +152,86 @@ def closed(sock):
         assert sock.recv(1) == b""
     except ConnectionError:
         pass
+
+
+def selective_relay(root):
+    folder = root / "selective-relay"
+    src, out = folder / "origin", folder / "consumer"
+    (src / "many").mkdir(parents=True)
+    out.mkdir()
+    parts = [b"x" * (2 * BLOCK), b"y" * (5 * BLOCK)]
+    for i, part in enumerate(parts):
+        (src / "many" / str(i)).write_bytes(part)
+    with tracker() as (server, url):
+        data, info = many_info(parts)
+        raw = encode({b"info": info, b"announce": url.encode()})
+        path = folder / "input.torrent"
+        path.write_bytes(raw)
+        port = free_port()
+        with engine(folder, NATIVE, listen=port) as (call, _):
+            with seeder(src, path, server):
+                gid = add(call, raw, **{"select-file": "2", "index-out": "2=selected.bin"})
+                serving(call, gid, len(parts[1]))
+            # Only the native partial source remains. The consumer also selects file 2.
+            server.seed_port = port
+            got = subprocess.run(client(ARIA, "--quiet=true", "--select-file=2", "-T", path),
+                                 cwd=out, timeout=27)
+            assert got.returncode == 0
+            verify(out / "many/1", parts[1])
+            verify(folder / "selected.bin", parts[1])
+            assert not (folder / "many").exists()
+            serving(call, gid, len(parts[1]))
+            call("remove", gid)
+            wait(lambda: status(call, gid, "removed"))
+            history = [r for r in server.history if r[0] == port]
+            assert len({r[2] for r in history}) == 1
+            assert [r[3:] for r in history] == [
+                ("started", 0, len(data), 0),
+                ("stopped", len(parts[1]), len(parts[0]), len(parts[1]))], history
+    print("aria2c -> selective native seed -> aria2c, unchanged tracker session", flush=True)
+
+
+def selective_restart(root):
+    folder = root / "selective-restart"
+    port = free_port()
+    with source(folder) as job:
+        payload = BODY[:5 * BLOCK]
+        many_source(job, [b"x" * (2 * BLOCK), payload])
+        target = folder / "many/1"
+        digest = job.digest.hex()
+        with engine(folder, NATIVE, listen=port) as (call, _):
+            gid = job.add(call, **{"select-file": "2"})
+            serving(call, gid, len(payload))
+            assert job.seeds[0].requests == [(i, 0) for i in range(2, 7)]
+            with peer(port, digest, bits=b"\x3e") as sock:
+                request(sock, job.data, 0)
+                block(sock, job.data, 2)
+            wait(lambda: ("update", len(payload), 2 * BLOCK) in job.events, 8)
+            call("pause", gid)
+            wait(lambda: status(call, gid, "paused"))
+        assert [e[0] for e in job.events if e[0] != "update"] == ["started", "stopped"]
+        assert job.events[-1] == ("stopped", len(payload), 2 * BLOCK)
+        job.seeds[0].requests.clear()
+        job.events.clear()
+        target.write_bytes(payload[:BLOCK] + b"!" + payload[BLOCK + 1:])
+        with engine(folder, NATIVE, listen=port, restore=(gid,)) as (call, _):
+            assert int(status(call, gid, "paused")["uploadLength"]) == BLOCK
+            assert call("changeOption", gid, {"seed-ratio": "0.5"}) == "OK"
+            call("unpause", gid)
+            serving(call, gid, len(payload))
+            assert job.seeds[0].requests == [(3, 0)], job.seeds[0].requests
+            verify(target, payload)
+            # Three blocks including the one before restart reach half of five, not seven.
+            with peer(port, digest, bits=b"\x3e") as sock:
+                block(sock, job.data, 3)
+                block(sock, job.data, 6)
+            final = wait(lambda: status(call, gid, "complete"), 8)
+            assert int(final["uploadLength"]) == 3 * BLOCK
+            assert job.events[0] == ("started", 0, 3 * BLOCK)
+            assert job.events[-1] == ("stopped", BLOCK, 2 * BLOCK)
+            assert not any(e[0] == "completed" for e in job.events)
+        assert not (folder / "many/0").exists()
+    print("partial seed bitmap, periodic left, repair and cumulative selected ratio", flush=True)
 
 
 def shared(root):
@@ -484,6 +567,8 @@ if __name__ == "__main__":
         root = Path(tmp)
         relay(root, False)
         relay(root, True)
+        selective_relay(root)
+        selective_restart(root)
         shared(root)
         restart(root)
         cli(root)

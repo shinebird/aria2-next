@@ -389,6 +389,38 @@ BOOST_AUTO_TEST_CASE(virtualBlocks)
     BOOST_CHECK(!file.partial());
 }
 
+BOOST_AUTO_TEST_CASE(uploadableSelection)
+{
+    V1Payload file;
+    file.length_ = 10;
+    file.piece_size_ = 4;
+    file.piece_hashes_.resize(3);
+    auto selection = std::make_shared<FileSelection>();
+    selection->wanted_ = {1, 0, 1};
+    selection->total_ = 2;
+    selection->pad_bytes_ = {1, 4, 1};
+    selection->padding_ = {
+        {3,  8},
+        {9, 10}
+    };
+    selection->offsets_ = {0, 1, 8, 10};
+    file.selection_ = selection;
+    VerifiedPieces pieces(file);
+    // A discarded boundary and a virtual piece alone cannot keep a session alive.
+    pieces.mark(0);
+    pieces.mark(1);
+    BOOST_CHECK(!pieces.hasUploadableData());
+    BOOST_CHECK_EQUAL(pieces.bytes(), 4);
+    BOOST_CHECK_EQUAL(pieces.completedBytes(), 1);
+    BOOST_CHECK(pieces.bitmap().front() == std::byte{0x40});
+    pieces.mark(2);
+    BOOST_CHECK(pieces.hasUploadableData());
+    BOOST_CHECK_EQUAL(pieces.bytes(), 6);
+    BOOST_CHECK_EQUAL(pieces.completedBytes(), 2);
+    BOOST_CHECK(pieces.bitmap().front() == std::byte{0x60});
+    BOOST_CHECK(pieces.progressMap().front() == std::byte{0xe0});
+}
+
 BOOST_AUTO_TEST_CASE(partialSelection)
 {
     V1Payload file;

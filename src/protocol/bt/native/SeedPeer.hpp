@@ -13,7 +13,6 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <vector>
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/promise.hpp>
@@ -30,9 +29,9 @@ namespace aria2_next::bt::native
             core::TokenBucket local_rate_{options_.upload_rate_};
             core::TokenBucket& rate_ = options_.task_upload_ ? *options_.task_upload_ : local_rate_;
             std::deque<boost::asio::steady_timer*> waiters_;
-            std::vector<std::byte> bits_;
             std::uint64_t uploaded_{};
             const VerifiedPieces* verified_{};
+            bool growing_{};
     };
 
     // A connection owns one read buffer. Disk and token waits never own the wire.

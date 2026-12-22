@@ -3,6 +3,7 @@
 #include "protocol/bt/native/HttpTracker.hpp"
 #include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SeedPeer.hpp"
+#include "protocol/bt/native/VerifiedPieces.hpp"
 
 #include <algorithm>
 #include <array>
@@ -137,7 +138,7 @@ namespace aria2_next::bt::native
                 }
             }
 
-            auto announce(TrackerHandoff handoff) -> co::promise<void>
+            auto announce(TrackerHandoff handoff, std::uint64_t left) -> co::promise<void>
             {
                 using namespace std::chrono_literals;
                 auto next = handoff.next_;
@@ -151,19 +152,20 @@ namespace aria2_next::bt::native
                         if (ec || stopping_)
                             break;
                     }
-                    const auto reply =
-                        co_await tracker_->announce(started ? "" : "started", handoff.downloaded_,
-                                                    0, options_.tracker_timeout_, swarm_.uploaded_);
+                    const auto reply = co_await tracker_->announce(
+                        started ? "" : "started", handoff.downloaded_, left,
+                        options_.tracker_timeout_, swarm_.uploaded_);
                     started = true;
                     next = Clock::now() + (reply.interval_.count() > 0 ? reply.interval_ : 30min);
                 }
             }
 
-            auto runCommitted(SeedListener& listener, TrackerHandoff handoff)
-                -> co::promise<std::uint64_t>
+            auto runCommitted(SeedListener& listener, TrackerHandoff handoff,
+                              const VerifiedPieces& verified) -> co::promise<std::uint64_t>
             {
                 const auto& file = swarm_.source_.payload();
-                const auto count = file.piece_hashes_.size();
+                const auto left = file.length_ - verified.bytes();
+                swarm_.verified_ = &verified;
                 swarm_.budget_ = &listener.uploads_;
                 previous_ = swarm_.uploaded_ = handoff.uploaded_;
                 tracker_.emplace(options_.tracker_, file.info_hash_, options_.peer_id_,
@@ -173,9 +175,6 @@ namespace aria2_next::bt::native
                 {
                     if (!stopping_)
                     {
-                        swarm_.bits_.assign((count + 7) / 8, std::byte{0xff});
-                        if (count % 8)
-                            swarm_.bits_.back() <<= 8 - count % 8;
                         listener.attach(
                             file.info_hash_,
                             [this](std::unique_ptr<PeerWire> wire, const Handshake& hello,
@@ -184,7 +183,7 @@ namespace aria2_next::bt::native
                             [this] { return freeSlot() != nullptr; }, swarm_.fail_);
                         attached = true;
                         since_ = Clock::now();
-                        co_await announce(handoff);
+                        co_await announce(handoff, left);
                     }
                 }
                 catch (...)
@@ -203,7 +202,7 @@ namespace aria2_next::bt::native
                     try
                     {
                         co_await tracker_->announce(
-                            "stopped", handoff.downloaded_, 0,
+                            "stopped", handoff.downloaded_, left,
                             std::min(options_.tracker_timeout_, std::chrono::milliseconds(1000)),
                             swarm_.uploaded_);
                     }
@@ -221,12 +220,16 @@ namespace aria2_next::bt::native
                 co_await swarm_.source_.verify(stopping_);
                 if (stopping_)
                     co_return 0;
+                // Standalone sessions verify the entire source before opening a port.
+                VerifiedPieces verified(swarm_.source_.payload());
+                for (std::uint32_t i = 0; i < verified.count(); ++i)
+                    verified.mark(i);
                 SeedListener listener;
                 listener.open(options_);
                 std::exception_ptr error;
                 try
                 {
-                    co_await runCommitted(listener, {});
+                    co_await runCommitted(listener, {}, verified);
                 }
                 catch (...)
                 {
@@ -250,12 +253,12 @@ namespace aria2_next::bt::native
             throw std::logic_error("Seed session already used");
         return impl_->run();
     }
-    auto SeedSession::runCommitted(SeedListener& listener, TrackerHandoff handoff)
-        -> co::promise<std::uint64_t>
+    auto SeedSession::runCommitted(SeedListener& listener, TrackerHandoff handoff,
+                                   const VerifiedPieces& verified) -> co::promise<std::uint64_t>
     {
         if (std::exchange(impl_->used_, true))
             throw std::logic_error("Seed session already used");
-        return impl_->runCommitted(listener, handoff);
+        return impl_->runCommitted(listener, handoff, verified);
     }
     void SeedSession::sample(Clock::time_point now) { impl_->sample(now); }
     void SeedSession::cancel() noexcept { impl_->stop(); }
