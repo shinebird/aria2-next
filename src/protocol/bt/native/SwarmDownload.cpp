@@ -953,10 +953,8 @@ namespace aria2_next::bt::native
                     try
                     {
                         peer.endpoint_ = endpoint;
-                        Handshake hello{};
-                        hello.info_hash_ = file_.info_hash_;
-                        hello.peer_id_ = options_.peer_id_;
-                        if (!peer.wire_)
+                        const bool outbound = !peer.wire_;
+                        if (outbound)
                         {
                             co_await peer.socket_.async_connect(endpoint, co::use_op);
                             if (!peer.alive_)
@@ -964,16 +962,18 @@ namespace aria2_next::bt::native
                             peer.socket_.set_option(asio::ip::tcp::no_delay(true));
                             peer.wire_ = std::make_unique<PeerWire>(
                                 net::wrapTcpSocket(std::move(peer.socket_)));
-                            co_await peer.wire_->writeHandshake(hello);
-                            remote = co_await peer.wire_->readHandshake();
-                            validateHandshake(remote, hello.info_hash_, hello.peer_id_);
                         }
                         else
-                        {
                             peer.state_.incoming_ = true;
-                            co_await peer.wire_->writeHandshake(hello);
-                        }
                         auto& wire = *peer.wire_;
+                        co_await wire.writeHandshake(file_.info_hash_, options_.peer_id_);
+                        if (outbound)
+                        {
+                            remote = co_await wire.readHandshake();
+                            validateHandshake(remote, file_.info_hash_, options_.peer_id_);
+                        }
+                        if (wire.extensionsNegotiated())
+                            co_await wire.startExtensions();
                         if (!peer.alive_)
                             co_return;
                         if (options_.peer_changed_)

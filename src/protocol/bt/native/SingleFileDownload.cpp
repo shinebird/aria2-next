@@ -171,11 +171,10 @@ namespace aria2_next::bt::native
         if (!file.valid() || !disk)
             throw std::invalid_argument("Invalid single-file transfer");
 
-        Handshake hello{};
-        hello.info_hash_ = file.info_hash_;
-        hello.peer_id_ = local;
-        co_await peer_.writeHandshake(hello);
+        co_await peer_.writeHandshake(file.info_hash_, local);
         validateHandshake(co_await peer_.readHandshake(), file.info_hash_, local);
+        if (peer_.extensionsNegotiated())
+            co_await peer_.startExtensions();
         co_await peer_.writeControl(MessageId::interested);
         check();
         co_await disk->openOrCreate(file.length_, true);

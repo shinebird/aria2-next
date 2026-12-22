@@ -205,6 +205,32 @@ def protocol():
         print("dual-stack, handshake, interest, offsets, bounds", s.total, flush=True)
 
 
+def extensions():
+    with seed() as s:
+        def greeting(tag):
+            h = bytearray(hello(s.digest, tag))
+            h[25] = 0x10
+            return h
+
+        with socket.create_connection((HOST, s.port), timeout=6) as sock:
+            mapping = frame(20, b"\0" + encode({b"m": {b"ut_metadata": 7}}))
+            sock.sendall(greeting(b"E") + mapping)
+            assert read(sock, 68) == greeting(b"S")
+            expected = frame(20, b"\0d1:mdee") + frame(5, b"\xe0")
+            assert read(sock, len(expected)) == expected
+            # An incremental update, an unknown ID and a disable must not break uploads.
+            update = frame(20, b"\0" + encode({b"m": {b"ut_pex": 3}}))
+            disable = frame(20, b"\0" + encode({b"m": {b"ut_metadata": 0}}))
+            sock.sendall(update + frame(20, b"\x07ignored") + disable + frame(2))
+            assert read(sock, 5) == frame(1)
+            sock.sendall(req(0))
+            receive(s, sock, 0)
+        with peer(s) as legacy:
+            legacy.sendall(mapping)
+            closed(legacy)
+        print("extended seed handshake and legacy rejection", s.total, flush=True)
+
+
 def cancel_and_rate():
     with seed(rate=2 * BLOCK) as s, peer(s) as a, peer(s, tag=b"B") as b:
         start = time.monotonic()
@@ -294,6 +320,7 @@ if __name__ == "__main__":
         raise RuntimeError("These interop fixtures require Python assertions")
     if sys.argv[2] == "local":
         protocol()
+        extensions()
         cancel_and_rate()
         slots()
         damaged()

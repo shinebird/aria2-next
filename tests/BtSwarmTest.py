@@ -76,7 +76,17 @@ class Seed:
             if self.serves(i):
                 bits[i // 8] |= 0x80 >> (i % 8)
         response = hello[:20] + bytes(8) + job.digest + bytes([self.port % 64]) * 20
-        conn.sendall(response + frame(5, bits))
+        if self.role == "extensions":
+            assert hello[25] & 0x10, hello
+            response = response[:25] + b"\x10" + response[26:]
+            mapping = frame(20, b"\0" + encode({b"m": {b"ut_metadata": 17}, b"v": b"fixture"}))
+            conn.sendall(response + mapping[:7])
+            expected = frame(20, b"\0d1:mdee")
+            assert read(conn, len(expected)) == expected
+            # Our advertised ID is not one the downloader has enabled locally.
+            conn.sendall(mapping[7:] + frame(20, b"\x11ignored") + frame(5, bits))
+        else:
+            conn.sendall(response + frame(5, bits))
         first = read(conn, 5)
         if job.exchange and first[4] == 5:
             assert int.from_bytes(first[:4], "big") == 1 + len(bits)
@@ -155,6 +165,7 @@ class Job:
         if case in ("full-slot", "rotate"):
             self.mode = case
         choices = {
+            "extensions": [(4, "extensions")],
             "rotate": [(4, "first"), (4, "none"), (4, "odd"), (4, "plain")],
             "full-slot": [(4, "none"), (4, "plain")],
             "no-pieces": [(4, "none"), (4, "plain")],
@@ -399,7 +410,7 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("These interop fixtures require Python assertions")
     if sys.argv[2] == "local":
-        for scenario in ("plain", "v6", "dual", "four", "mixed", "swap", "recover", "stall", "corrupt",
+        for scenario in ("plain", "extensions", "v6", "dual", "four", "mixed", "swap", "recover", "stall", "corrupt",
                          "no-pieces", "first-only", "full-slot", "rotate",
                          "invalid", "empty", "timeout", "tracker-cancel", "cancel", "write", "sync", "lost-ack"):
             exercise([scenario], ipv6=scenario in ("v6", "dual", "swap", "tracker-cancel"))

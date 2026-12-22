@@ -13,6 +13,7 @@ namespace aria2_next::bt::native
     using InfoHash = std::array<std::byte, 20>;
     using PeerId = std::array<std::byte, 20>;
     inline constexpr std::uint32_t block_size = 16 * 1024;
+    inline constexpr std::size_t max_extension_bytes = 32 * 1024;
     inline constexpr std::size_t max_bitfield_bytes = 1024 * 1024;
 
     struct ProtocolError : std::runtime_error
@@ -25,6 +26,12 @@ namespace aria2_next::bt::native
             std::array<std::byte, 8> reserved_{};
             InfoHash info_hash_{};
             PeerId peer_id_{};
+
+            [[nodiscard]] auto supportsExtensions() const noexcept -> bool
+            {
+                return (reserved_[5] & std::byte{0x10}) != std::byte{};
+            }
+            void enableExtensions() noexcept { reserved_[5] |= std::byte{0x10}; }
     };
 
     struct BlockRequest
@@ -46,7 +53,14 @@ namespace aria2_next::bt::native
         bitfield = 5,
         request = 6,
         piece = 7,
-        cancel = 8
+        cancel = 8,
+        extended = 20
+    };
+
+    struct ExtensionView
+    {
+            std::uint8_t id_{};
+            std::span<const std::byte> body_;
     };
 
     struct MessageView
@@ -55,6 +69,7 @@ namespace aria2_next::bt::native
             std::span<const std::byte> payload_;
 
             [[nodiscard]] auto keepAlive() const noexcept -> bool { return !id_; }
+            [[nodiscard]] auto extension() const -> ExtensionView;
             [[nodiscard]] auto haveIndex() const -> std::uint32_t;
             [[nodiscard]] auto request() const -> BlockRequest;
             [[nodiscard]] auto pieceData(BlockRequest expected) const -> std::span<const std::byte>;
@@ -73,6 +88,7 @@ namespace aria2_next::bt::native
     auto encodeControl(MessageId id) -> std::array<std::byte, 5>;
     auto encodeHave(std::uint32_t piece) -> std::array<std::byte, 9>;
     auto encodeBitfieldHeader(std::size_t size) -> std::array<std::byte, 5>;
+    auto encodeExtensionHeader(std::uint8_t id, std::size_t size) -> std::array<std::byte, 6>;
     auto encodeRequest(MessageId id, BlockRequest request) -> std::array<std::byte, 17>;
     auto encodePieceHeader(BlockRequest request, std::size_t size) -> std::array<std::byte, 13>;
 } // namespace aria2_next::bt::native

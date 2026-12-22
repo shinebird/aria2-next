@@ -35,6 +35,8 @@ namespace aria2_next::bt::native
             case MessageId::interested:
             case MessageId::not_interested:
                 return payload == 0;
+            case MessageId::extended:
+                return payload >= 1 && payload <= 1 + max_extension_bytes;
             case MessageId::have:
                 return payload == 4;
             case MessageId::bitfield:
@@ -92,6 +94,13 @@ namespace aria2_next::bt::native
         std::ranges::copy(bytes.subspan<28, 20>(), hello.info_hash_.begin());
         std::ranges::copy(bytes.subspan<48, 20>(), hello.peer_id_.begin());
         return hello;
+    }
+
+    auto MessageView::extension() const -> ExtensionView
+    {
+        if (id_ != MessageId::extended || payload_.empty())
+            throw ProtocolError("Expected extended message");
+        return {std::to_integer<std::uint8_t>(payload_.front()), payload_.subspan(1)};
     }
 
     auto MessageView::haveIndex() const -> std::uint32_t
@@ -168,6 +177,17 @@ namespace aria2_next::bt::native
         std::array<std::byte, 5> bytes{};
         writeWord(bytes.data(), 1 + static_cast<std::uint32_t>(size));
         bytes[4] = static_cast<std::byte>(MessageId::bitfield);
+        return bytes;
+    }
+
+    auto encodeExtensionHeader(std::uint8_t id, std::size_t size) -> std::array<std::byte, 6>
+    {
+        if (size > max_extension_bytes)
+            throw ProtocolError("Extension message too large");
+        std::array<std::byte, 6> bytes{};
+        writeWord(bytes.data(), 2 + static_cast<std::uint32_t>(size));
+        bytes[4] = static_cast<std::byte>(MessageId::extended);
+        bytes[5] = static_cast<std::byte>(id);
         return bytes;
     }
 

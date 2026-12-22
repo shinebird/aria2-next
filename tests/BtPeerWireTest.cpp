@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -85,6 +86,77 @@ BOOST_AUTO_TEST_CASE(handshakeAndIdentity)
     wire[0] = std::byte{19};
     wire[10] = std::byte{};
     BOOST_CHECK_THROW(decodeHandshake(wire), ProtocolError);
+}
+
+namespace
+{
+    auto octets(std::string_view bytes) -> View { return std::as_bytes(std::span(bytes)); }
+
+    auto extended(std::uint8_t id, std::string_view body) -> Bytes
+    {
+        const auto length = body.size() + 2;
+        auto packet = raw({0, 0, static_cast<unsigned char>(length >> 8),
+                           static_cast<unsigned char>(length), 20, id});
+        packet.append_range(octets(body));
+        return packet;
+    }
+} // namespace
+
+BOOST_AUTO_TEST_CASE(extensionFraming)
+{
+    auto h = hello(seedId);
+    h.reserved_[5] = std::byte{0x81};
+    BOOST_CHECK(!h.supportsExtensions());
+    h.enableExtensions();
+    BOOST_CHECK(h.supportsExtensions());
+    BOOST_CHECK(h.reserved_[5] == std::byte{0x91});
+
+    const auto packet = extended(0, "d1:mdee");
+    for (std::size_t i = 0; i < packet.size(); ++i)
+    {
+        const auto parsed = decodeMessage(View(packet).first(i));
+        BOOST_REQUIRE(std::holds_alternative<std::size_t>(parsed));
+        BOOST_CHECK_GT(std::get<std::size_t>(parsed), i);
+    }
+    const auto handshake = std::get<MessageView>(decodeMessage(packet)).extension();
+    BOOST_CHECK(handshake.id_ == 0);
+    BOOST_CHECK(handshake.body_.data() == packet.data() + 6);
+    BOOST_CHECK(std::ranges::equal(handshake.body_, octets("d1:mdee")));
+
+    const auto full = extended(255, std::string(32768, 'x'));
+    BOOST_CHECK(
+        std::ranges::equal(encodeExtensionHeader(255, max_extension_bytes), View(full).first(6)));
+    const auto data = std::get<MessageView>(decodeMessage(full)).extension();
+    BOOST_CHECK(data.id_ == 255 && data.body_.size() == max_extension_bytes);
+    BOOST_CHECK_THROW(encodeExtensionHeader(0, max_extension_bytes + 1), ProtocolError);
+    BOOST_CHECK_THROW(decodeMessage(raw({0, 0, 128, 3, 20})), ProtocolError);
+    BOOST_CHECK_THROW(decodeMessage(raw({0, 0, 0, 1, 20})), ProtocolError);
+    BOOST_CHECK_THROW(encodeControl(MessageId::extended), ProtocolError);
+    BOOST_CHECK_THROW((void)MessageView{}.extension(), ProtocolError);
+}
+
+BOOST_AUTO_TEST_CASE(extensionMappingIsPerPeer)
+{
+    PeerExtensions a{7}, b{42};
+    const auto update = [](PeerExtensions& peer, std::string_view body)
+    { return peer.receive({0, octets(body)}); };
+    BOOST_CHECK(update(a, "d1:md11:ut_metadatai42eee"));
+    BOOST_CHECK(update(b, "d1:md11:ut_metadatai255eee"));
+    BOOST_CHECK(update(a, "d1:md6:ut_pexi5ee1:v4:teste"));
+    BOOST_CHECK(update(a, "de"));
+    BOOST_CHECK(a.remote_metadata_ == 42 && b.remote_metadata_ == 255);
+    BOOST_CHECK(a.receive({7, {}}) && !a.receive({42, {}}));
+    BOOST_CHECK(b.receive({42, {}}) && !b.receive({7, {}}));
+    for (const auto* bad :
+         {"", "le", "deX", "d1:mi1ee", "d1:mde1:mdee", "d1:md11:ut_metadatai-1eee",
+          "d1:md11:ut_metadatai256eee", "d1:md11:ut_metadata1:1ee", "d1:md11:ut_metadatai1ee",
+          "d1:md11:ut_metadatai0e11:ut_metadatai3eee"})
+    {
+        BOOST_CHECK_THROW(update(a, bad), ProtocolError);
+        BOOST_CHECK(a.remote_metadata_ == 42);
+    }
+    BOOST_CHECK(update(a, "d1:md11:ut_metadatai0eee"));
+    BOOST_CHECK(a.remote_metadata_ == 0 && b.remote_metadata_ == 255);
 }
 
 BOOST_AUTO_TEST_CASE(requestFieldsAndFragments)
@@ -172,6 +244,100 @@ namespace
         Bytes received(expected.size());
         co_await asio::async_read(socket, asio::buffer(received), co::use_op);
         BOOST_REQUIRE(std::ranges::equal(received, expected));
+    }
+
+    auto negotiatedExtensions() -> co::task<void>
+    {
+        Loopback link;
+        co_await link.connect();
+        PeerWire wire(wrapTcpSocket(std::move(link.client)));
+        auto& seed = link.server;
+        const auto local = hello(clientId);
+        co_await wire.writeHandshake(local.info_hash_, local.peer_id_);
+        auto ours = rawHello(clientId);
+        ours[25] = std::byte{0x10};
+        co_await expectBytes(seed, ours);
+        BOOST_CHECK(!wire.extensionsNegotiated());
+        auto reply = rawHello(seedId);
+        reply[25] = std::byte{0x10};
+        const auto mapping = extended(0, "d1:md11:ut_metadatai249eee");
+        reply.append_range(View(mapping).first(7));
+        co_await sendBytes(seed, reply);
+        validateHandshake(co_await wire.readHandshake(), local.info_hash_, local.peer_id_);
+        BOOST_REQUIRE(wire.extensionsNegotiated());
+        co_await wire.startExtensions(7);
+        co_await expectBytes(seed, extended(0, "d1:md11:ut_metadatai7eee"));
+        BOOST_CHECK_THROW(co_await wire.writeMetadataMessage(octets("test")), ProtocolError);
+
+        auto incoming = wire.readMessage();
+        co_await sendBytes(seed, View(mapping).subspan(7));
+        const auto handshake = co_await incoming;
+        BOOST_CHECK(handshake.extension().id_ == 0 && wire.remoteMetadataId() == 249);
+        co_await wire.writeMetadataMessage(octets("test"));
+        co_await expectBytes(seed, extended(249, "test"));
+
+        // The remote ID is for sending only. Unknown extensions do not consume the next frame.
+        auto messages = extended(249, "ignored");
+        messages.append_range(extended(7, "accepted"));
+        messages.append_range(extended(0, "d1:md11:ut_metadatai3eee"));
+        messages.append_range(extended(0, "d1:md11:ut_metadatai0eee"));
+        messages.append_range(raw({0, 0, 0, 5, 4, 0, 0, 0, 9}));
+        co_await sendBytes(seed, messages);
+        const auto payload = (co_await wire.readMessage()).extension();
+        BOOST_REQUIRE(payload.id_ == 7);
+        BOOST_CHECK(std::ranges::equal(payload.body_, octets("accepted")));
+        BOOST_CHECK((co_await wire.readMessage()).extension().id_ == 0);
+        co_await wire.writeMetadataMessage(octets("remapped"));
+        co_await expectBytes(seed, extended(3, "remapped"));
+        BOOST_CHECK((co_await wire.readMessage()).extension().id_ == 0);
+        BOOST_CHECK(wire.remoteMetadataId() == 0);
+        BOOST_CHECK_THROW(co_await wire.writeMetadataMessage(octets("disabled")), ProtocolError);
+        BOOST_CHECK_EQUAL((co_await wire.readMessage()).haveIndex(), 9U);
+
+        co_await wire.startExtensions(255);
+        co_await expectBytes(seed, extended(0, "d1:md11:ut_metadatai255eee"));
+        auto update = extended(7, "old");
+        update.append_range(extended(255, "new"));
+        co_await sendBytes(seed, update);
+        BOOST_CHECK((co_await wire.readMessage()).extension().id_ == 255);
+        co_await wire.startExtensions(0);
+        const auto disabled = extended(0, "d1:md11:ut_metadatai0eee");
+        co_await expectBytes(seed, View(disabled).first(6));
+        co_await expectBytes(seed, View(disabled).subspan(6));
+        update = extended(255, "disabled");
+        update.append_range(raw({0, 0, 0, 0}));
+        co_await sendBytes(seed, update);
+        BOOST_CHECK((co_await wire.readMessage()).keepAlive());
+
+        auto pending = wire.readMessage();
+        co_await sendBytes(seed, View(mapping).first(8));
+        wire.cancel();
+        BOOST_CHECK_THROW(co_await pending, boost::system::system_error);
+    }
+
+    auto extensionErrors() -> co::task<void>
+    {
+        for (const bool supported : {false, true})
+        {
+            Loopback link;
+            co_await link.connect();
+            PeerWire wire(wrapTcpSocket(std::move(link.server)));
+            auto remote = rawHello(clientId);
+            if (supported)
+                remote[25] = std::byte{0x10};
+            co_await sendBytes(link.client, remote);
+            const auto local = hello(seedId);
+            validateHandshake(co_await wire.readHandshake(), local.info_hash_, local.peer_id_);
+            co_await wire.writeHandshake(local.info_hash_, local.peer_id_);
+            BOOST_CHECK(wire.extensionsNegotiated() == supported);
+            if (supported)
+                co_await wire.startExtensions();
+            else
+                BOOST_CHECK_THROW(co_await wire.startExtensions(), ProtocolError);
+            co_await sendBytes(link.client, extended(0, supported ? "bad" : "de"));
+            BOOST_CHECK_THROW(co_await wire.readMessage(), ProtocolError);
+            BOOST_CHECK_THROW(co_await wire.writeKeepAlive(), boost::system::system_error);
+        }
     }
 
     auto downloadBlock() -> co::task<void>
@@ -367,6 +533,8 @@ namespace
     }
 } // namespace
 
+BOOST_AUTO_TEST_CASE(extendedLoopback) { co::run(negotiatedExtensions()); }
+BOOST_AUTO_TEST_CASE(rejectUnexpectedExtensions) { co::run(extensionErrors()); }
 BOOST_AUTO_TEST_CASE(downloadFromRawSeed) { co::run(downloadBlock()); }
 BOOST_AUTO_TEST_CASE(uploadToRawPeer) { co::run(uploadTail()); }
 BOOST_AUTO_TEST_CASE(concurrentReadAndWrite) { co::run(fullDuplex()); }

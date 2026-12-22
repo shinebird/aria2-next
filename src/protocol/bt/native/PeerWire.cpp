@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #include <boost/asio/error.hpp>
@@ -65,6 +66,7 @@ namespace aria2_next::bt::native
             constexpr auto size = HandshakeBytes{}.size();
             co_await fillInput(size);
             const auto hello = decodeHandshake(std::span(input_).subspan(begin_).first<size>());
+            remote_extensions_ = hello.supportsExtensions();
             begin_ += size;
             co_return hello;
         }
@@ -87,6 +89,13 @@ namespace aria2_next::bt::native
                 if (auto* msg = std::get_if<MessageView>(&parsed))
                 {
                     begin_ += msg->keepAlive() ? 4 : 5 + msg->payload_.size();
+                    if (msg->id_ == MessageId::extended)
+                    {
+                        if (!extensionsNegotiated())
+                            throw ProtocolError("Unnegotiated extension message");
+                        if (!extensions_.receive(msg->extension()))
+                            continue;
+                    }
                     co_return *msg;
                 }
                 co_await fillInput(std::get<std::size_t>(parsed));
@@ -120,6 +129,49 @@ namespace aria2_next::bt::native
     {
         const auto bytes = encodeHandshake(hello);
         co_await writeFrame(bytes);
+        local_extensions_ = hello.supportsExtensions();
+    }
+
+    auto PeerWire::writeHandshake(const InfoHash& hash, const PeerId& id)
+        -> boost::cobalt::promise<void>
+    {
+        Handshake hello{{}, hash, id};
+        if (remote_extensions_.value_or(true))
+            hello.enableExtensions();
+        return writeHandshake(hello);
+    }
+
+    auto PeerWire::startExtensions(std::uint8_t metadata_id) -> boost::cobalt::promise<void>
+    {
+        if (!extensionsNegotiated())
+            throw ProtocolError("Extensions not negotiated");
+
+        // Send the small handshake in a single write. Production peers currently
+        // announce an empty dictionary until they can handle metadata requests.
+        std::string packet(6, '\0');
+        packet += "d1:md";
+        // An omitted mapping preserves the previous ID. Withdraw it explicitly.
+        if (metadata_id || extensions_.local_metadata_)
+        {
+            packet += "11:ut_metadatai";
+            packet += std::to_string(metadata_id);
+            packet += 'e';
+        }
+        packet += "ee";
+        const auto header = encodeExtensionHeader(0, packet.size() - 6);
+        std::memcpy(packet.data(), header.data(), header.size());
+        co_await writeFrame(std::as_bytes(std::span(packet)));
+        extensions_.local_metadata_ = metadata_id;
+    }
+
+    auto PeerWire::writeMetadataMessage(std::span<const std::byte> body)
+        -> boost::cobalt::promise<void>
+    {
+        if (!extensionsNegotiated() || !extensions_.local_metadata_ ||
+            !extensions_.remote_metadata_)
+            throw ProtocolError("Metadata exchange not enabled");
+        const auto header = encodeExtensionHeader(extensions_.remote_metadata_, body.size());
+        co_await writeFrame(header, body);
     }
 
     auto PeerWire::writeKeepAlive() -> boost::cobalt::promise<void>

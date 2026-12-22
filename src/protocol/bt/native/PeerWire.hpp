@@ -1,10 +1,12 @@
 #pragma once
 
 #include "net/AnyStream.hpp"
+#include "protocol/bt/native/PeerExtensions.hpp"
 #include "protocol/bt/native/PeerProtocol.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -25,6 +27,24 @@ namespace aria2_next::bt::native
             auto readHandshake() -> boost::cobalt::promise<Handshake>;
             auto writeHandshake(Handshake handshake) -> boost::cobalt::promise<void>;
 
+            // Offer BEP 10 on outbound connections and reply in kind on inbound ones.
+            auto writeHandshake(const InfoHash& hash, const PeerId& id)
+                -> boost::cobalt::promise<void>;
+            [[nodiscard]] auto extensionsNegotiated() const noexcept -> bool
+            {
+                return local_extensions_ && remote_extensions_.value_or(false);
+            }
+
+            // Call after checking the remote identity, before starting the regular writer.
+            auto startExtensions(std::uint8_t metadata_id = 0) -> boost::cobalt::promise<void>;
+            [[nodiscard]] auto remoteMetadataId() const noexcept -> std::uint8_t
+            {
+                return extensions_.remote_metadata_;
+            }
+            auto writeMetadataMessage(std::span<const std::byte> body)
+                -> boost::cobalt::promise<void>;
+
+            // Extended messages expose handshake updates (ID zero) or locally enabled metadata.
             // The returned view borrows the receive buffer until the next read.
             auto readMessage() -> boost::cobalt::promise<MessageView>;
             auto writeKeepAlive() -> boost::cobalt::promise<void>;
@@ -49,6 +69,9 @@ namespace aria2_next::bt::native
             std::vector<std::byte> input_;
             std::size_t begin_{};
             std::size_t end_{};
+            PeerExtensions extensions_;
+            std::optional<bool> remote_extensions_;
+            bool local_extensions_{};
             bool reading_{};
             bool writing_{};
             bool closed_{};

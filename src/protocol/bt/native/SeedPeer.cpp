@@ -314,7 +314,9 @@ namespace aria2_next::bt::native
         {
             const auto& hash = swarm_.source_.payload().info_hash_;
             const auto& id = swarm_.options_.peer_id_;
-            co_await wire_->writeHandshake({{}, hash, id});
+            co_await wire_->writeHandshake(hash, id);
+            if (wire_->extensionsNegotiated())
+                co_await wire_->startExtensions();
             co_await wire_->writeBitfield(swarm_.verified_->bitmap());
             reader.emplace(read());
             co_await write();

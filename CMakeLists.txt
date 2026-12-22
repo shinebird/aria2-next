@@ -130,8 +130,11 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/PeerWire.cpp
         src/protocol/bt/native/SingleFileDownload.cpp
     )
-    # Keep libtorrent's bdecode definitions confined to the tracker reply parser.
-    add_library(aria2next_tracker_reply STATIC src/protocol/bt/native/TrackerReply.cpp)
+    # Keep libtorrent's bdecode definitions confined to the protocol parsers.
+    add_library(aria2next_tracker_reply STATIC
+        src/protocol/bt/native/TrackerReply.cpp
+        src/protocol/bt/native/PeerExtensions.cpp
+    )
     target_include_directories(aria2next_tracker_reply PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(aria2next_tracker_reply PRIVATE LibtorrentRasterbar::torrent-rasterbar)
     target_sources(aria2next_core PRIVATE
