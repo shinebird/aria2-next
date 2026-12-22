@@ -134,6 +134,7 @@ if(ARIA2_NEXT_ENABLE_BT)
     add_library(aria2next_tracker_reply STATIC
         src/protocol/bt/native/TrackerReply.cpp
         src/protocol/bt/native/PeerExtensions.cpp
+        src/protocol/bt/native/MetadataProtocol.cpp
     )
     target_include_directories(aria2next_tracker_reply PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(aria2next_tracker_reply PRIVATE LibtorrentRasterbar::torrent-rasterbar)
@@ -141,6 +142,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/core/NativeBt.cpp
         src/protocol/bt/native/MultiFileDisk.cpp
         src/protocol/bt/native/BudgetSlot.cpp
+        src/protocol/bt/native/MetadataDownload.cpp
         src/protocol/bt/native/G2Scheduler.cpp
         src/protocol/bt/native/HttpTracker.cpp
         src/protocol/bt/native/TrackerSession.cpp
@@ -271,6 +273,8 @@ if(BUILD_TESTING)
     if(ARIA2_NEXT_ENABLE_BT)
         aria2_next_add_test(aria2_next_bt_peer_wire_tests tests/BtPeerWireTest.cpp)
         set_tests_properties(aria2_next_bt_peer_wire_tests PROPERTIES TIMEOUT 30)
+        aria2_next_add_test(aria2_next_bt_metadata_download_tests tests/BtMetadataDownloadTest.cpp)
+        set_tests_properties(aria2_next_bt_metadata_download_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_single_file_tests tests/BtSingleFileTest.cpp)
         set_tests_properties(aria2_next_bt_single_file_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_swarm_tests tests/BtSwarmTest.cpp)
@@ -288,6 +292,10 @@ if(BUILD_TESTING)
                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/TorrentTest.py" $<TARGET_FILE:aria2-next>
                  $<BOOL:${ARIA2_NEXT_ENABLE_BT}>)
         if(ARIA2_NEXT_ENABLE_BT)
+            add_test(NAME aria2_next_bt_metadata_download_peer_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataDownloadTest.py"
+                     $<TARGET_FILE:aria2_next_bt_metadata_download_tests> local)
+            set_tests_properties(aria2_next_bt_metadata_download_peer_tests PROPERTIES TIMEOUT 120)
             add_test(NAME aria2_next_bt_single_file_peer_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSingleFileTest.py"
                      $<TARGET_FILE:aria2_next_bt_single_file_tests> local)
@@ -335,6 +343,10 @@ if(BUILD_TESTING)
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSwarmTest.py"
                          $<TARGET_FILE:aria2_next_bt_swarm_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")
                 set_tests_properties(aria2_next_bt_swarm_aria2_tests PROPERTIES TIMEOUT 90)
+                add_test(NAME aria2_next_bt_metadata_download_aria2_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataDownloadTest.py"
+                         $<TARGET_FILE:aria2_next_bt_metadata_download_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")
+                set_tests_properties(aria2_next_bt_metadata_download_aria2_tests PROPERTIES TIMEOUT 90)
                 add_test(NAME aria2_next_bt_single_file_aria2_tests COMMAND Python3::Interpreter -B
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSingleFileTest.py"
                          $<TARGET_FILE:aria2_next_bt_single_file_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")

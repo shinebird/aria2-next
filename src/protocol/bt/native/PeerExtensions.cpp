@@ -1,32 +1,14 @@
 #include "protocol/bt/native/PeerExtensions.hpp"
 
-#include <charconv>
+#include "protocol/bt/native/MetadataProtocol.hpp"
+
 #include <cstddef>
 #include <optional>
-#include <system_error>
 
 #include <libtorrent/bdecode.hpp>
 
 namespace aria2_next::bt::native
 {
-    namespace
-    {
-        auto metadataId(const lt::bdecode_node& node) -> std::uint8_t
-        {
-            if (node.type() != lt::bdecode_node::int_t)
-                throw ProtocolError("Invalid metadata extension ID");
-            // Parse directly into one byte. An overflowing integer must not
-            // turn into zero (a valid request to disable this extension).
-            const auto raw = node.data_section();
-            const auto* end = raw.data() + raw.size() - 1;
-            std::uint8_t id{};
-            const auto parsed = std::from_chars(raw.data() + 1, end, id);
-            if (parsed.ec != std::errc{} || parsed.ptr != end)
-                throw ProtocolError("Invalid metadata extension ID");
-            return id;
-        }
-    } // namespace
-
     auto PeerExtensions::receive(ExtensionView message) -> bool
     {
         if (message.id_ != 0)
@@ -44,9 +26,17 @@ namespace aria2_next::bt::native
 
         // BEP 10 updates are additive. A missing key leaves its old ID intact.
         std::optional<std::uint8_t> next;
+        std::optional<std::uint32_t> size;
         bool mapped = false;
         for (const auto& [key, mapping] : root.dict_items())
         {
+            if (local_metadata_ && key == "metadata_size")
+            {
+                const auto bytes = metadataInteger(mapping.data_section());
+                if (size || !bytes || (remote_metadata_size_ && remote_metadata_size_ != bytes))
+                    throw ProtocolError("Invalid metadata size");
+                size = bytes;
+            }
             if (key != "m")
                 continue;
             if (mapped || mapping.type() != lt::bdecode_node::dict_t)
@@ -58,9 +48,14 @@ namespace aria2_next::bt::native
                     continue;
                 if (next)
                     throw ProtocolError("Duplicate metadata extension ID");
-                next = metadataId(value);
+                const auto id = metadataInteger(value.data_section());
+                if (id > 255)
+                    throw ProtocolError("Invalid metadata extension ID");
+                next = static_cast<std::uint8_t>(id);
             }
         }
+        if (size)
+            remote_metadata_size_ = *size;
         if (next)
             remote_metadata_ = *next;
         return true;

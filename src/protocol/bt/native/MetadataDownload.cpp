@@ -1,0 +1,272 @@
+#include "protocol/bt/native/MetadataDownload.hpp"
+
+#include "checksum/DigestEngine.hpp"
+#include "core/BlockingPool.hpp"
+#include "protocol/bt/native/BudgetSlot.hpp"
+#include "protocol/bt/native/MetadataProtocol.hpp"
+#include "protocol/bt/native/PeerWire.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <exception>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+#include <boost/asio/error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/cobalt/op.hpp>
+#include <boost/cobalt/this_thread.hpp>
+#include <boost/scope/scope_exit.hpp>
+#include <boost/system/system_error.hpp>
+
+namespace aria2_next::bt::native
+{
+    namespace
+    {
+        namespace co = boost::cobalt;
+        namespace asio = boost::asio;
+        using Endpoint = asio::ip::tcp::endpoint;
+        using Clock = std::chrono::steady_clock;
+        constexpr std::string_view prefix = "d4:info";
+        constexpr auto overhead = prefix.size() + 1;
+        constexpr std::uint32_t max_torrent = 10000000;
+
+        void verify(std::string_view torrent, const InfoHash& hash)
+        {
+            const auto info = torrent.substr(prefix.size(), torrent.size() - overhead);
+            auto digest = checksum::DigestEngine::create("sha-1");
+            if (!digest)
+                throw std::runtime_error("SHA-1 unavailable");
+            digest->update(std::as_bytes(std::span(info)));
+            if (!std::ranges::equal(digest->finalizeBytes(), hash))
+                throw ProtocolError("Metadata info-hash mismatch");
+            validateMetadataTorrent(torrent, hash);
+        }
+    } // namespace
+
+    struct MetadataDownload::Attempt
+    {
+            BudgetSlot& slot_;
+            std::uint32_t limit_;
+            std::chrono::milliseconds timeout_;
+            net::CobaltTcpSocket socket_{co::this_thread::get_executor()};
+            std::optional<PeerWire> wire_{};
+            asio::steady_timer timer_{co::this_thread::get_executor()};
+            Clock::time_point deadline_{Clock::now() + timeout_};
+            bool done_{}, expired_{};
+
+            void close() noexcept
+            {
+                if (wire_)
+                    wire_->cancel();
+                else
+                {
+                    boost::system::error_code ignored;
+                    socket_.close(ignored);
+                }
+            }
+
+            auto watch() -> co::promise<void>
+            {
+                while (!done_)
+                {
+                    timer_.expires_at(deadline_);
+                    const auto [ec] = co_await co::as_tuple(timer_.async_wait(co::use_op));
+                    if (done_ || ec)
+                        co_return;
+                    if (Clock::now() >= deadline_)
+                    {
+                        expired_ = true;
+                        close();
+                        co_return;
+                    }
+                }
+            }
+
+            auto receive(const Endpoint& endpoint, const InfoHash& hash, const PeerId& local)
+                -> co::promise<std::string>
+            {
+                co_await socket_.async_connect(endpoint, co::use_op);
+                auto& wire = wire_.emplace(net::wrapTcpSocket(std::move(socket_)));
+                co_await wire.writeHandshake(hash, local);
+                validateHandshake(co_await wire.readHandshake(), hash, local);
+                if (!wire.extensionsNegotiated())
+                    throw ProtocolError("Peer lacks extensions");
+                co_await wire.startExtensions(1);
+
+                std::string torrent;
+                std::array<std::uint32_t, 4> pending{};
+                const auto window = std::min(slot_.limits().requests_, 4U);
+                std::uint32_t next = 0, size = 0;
+                const auto setSize = [&](std::uint32_t bytes)
+                {
+                    if (bytes > limit_ || (size && bytes != size))
+                        throw ProtocolError("Invalid metadata size");
+                    size = bytes;
+                };
+                for (;;)
+                {
+                    // Without metadata_size only piece zero can establish the size.
+                    const auto count = size ? (size + block_size - 1) / block_size : 1U;
+                    while (wire.remoteMetadataId() && next < count && slot_.pending() < window)
+                    {
+                        const auto header = encodeMetadataHeader(MetadataType::request, next);
+                        pending[slot_.pending()] = next++;
+                        slot_.request();
+                        co_await wire.writeMetadataMessage(header.bytes());
+                    }
+                    if (next == count && !slot_.pending())
+                        co_return torrent;
+
+                    const auto message = co_await wire.readMessage();
+                    if (Clock::now() >= deadline_)
+                        throw ProtocolError("Metadata peer timed out");
+                    if (message.id_ != MessageId::extended)
+                        continue;
+                    const auto extension = message.extension();
+                    if (!extension.id_)
+                    {
+                        if (!wire.remoteMetadataId())
+                            throw ProtocolError("Peer lacks metadata extension");
+                        if (wire.remoteMetadataSize())
+                            setSize(wire.remoteMetadataSize());
+                        continue;
+                    }
+                    const auto view = decodeMetadata(extension.body_);
+                    if (!view)
+                        continue;
+                    if (view->type_ == MetadataType::request)
+                    {
+                        const auto reject =
+                            encodeMetadataHeader(MetadataType::reject, view->piece_);
+                        co_await wire.writeMetadataMessage(reject.bytes());
+                        continue;
+                    }
+
+                    auto outstanding = std::span(pending).first(slot_.pending());
+                    const auto match = std::ranges::find(outstanding, view->piece_);
+                    if (match == outstanding.end())
+                        throw ProtocolError("Unrequested metadata piece");
+                    if (view->type_ == MetadataType::reject)
+                        throw ProtocolError("Metadata request rejected");
+                    setSize(view->total_);
+                    if (torrent.empty())
+                    {
+                        torrent.resize(size + overhead);
+                        std::memcpy(torrent.data(), prefix.data(), prefix.size());
+                        torrent.back() = 'e';
+                    }
+                    // The codec has checked both the index and the exact tail length.
+                    std::memcpy(torrent.data() + prefix.size() + view->piece_ * block_size,
+                                view->block_.data(), view->block_.size());
+                    *match = outstanding.back();
+                    slot_.release(1);
+                    deadline_ = Clock::now() + timeout_;
+                }
+            }
+
+            auto fetch(const Endpoint& endpoint, const InfoHash& hash, const PeerId& local)
+                -> co::promise<std::string>
+            {
+                slot_.openPeer();
+                const boost::scope::scope_exit release(
+                    [&]
+                    {
+                        slot_.release(slot_.pending());
+                        slot_.closePeer();
+                    });
+                auto watchdog = watch();
+                std::string result;
+                std::exception_ptr failure;
+                try
+                {
+                    result = co_await receive(endpoint, hash, local);
+                }
+                catch (...)
+                {
+                    failure = std::current_exception();
+                }
+                done_ = true;
+                close();
+                timer_.cancel();
+                co_await watchdog;
+                if (expired_)
+                    throw ProtocolError("Metadata peer timed out");
+                if (failure)
+                    std::rethrow_exception(failure);
+                co_return result;
+            }
+    };
+
+    MetadataDownload::MetadataDownload(SessionBudget& budget, core::BlockingPool& pool)
+        : budget_(budget), pool_(pool)
+    {
+    }
+
+    void MetadataDownload::cancel() noexcept
+    {
+        cancelled_ = true;
+        if (slot_)
+            slot_->wake();
+        if (active_)
+            active_->close();
+    }
+
+    auto MetadataDownload::run(InfoHash hash, PeerId local, std::vector<Endpoint> peers,
+                               std::chrono::milliseconds timeout) -> co::promise<std::string>
+    {
+        if (std::exchange(started_, true) || timeout.count() <= 0)
+            throw std::invalid_argument("Invalid metadata download");
+        BudgetSlot slot(budget_);
+        const auto bytes = std::min<std::uint64_t>(slot.limits().piece_bytes_, max_torrent);
+        if (bytes <= overhead)
+            throw std::length_error("Insufficient metadata budget");
+        slot_ = &slot;
+        const boost::scope::scope_exit reset([&] { slot_ = nullptr; });
+        co_await slot.acquire(bytes, cancelled_);
+
+        std::array<Endpoint, 4> tried;
+        std::size_t attempts = 0;
+        std::exception_ptr last;
+        for (const auto& endpoint : peers)
+        {
+            if (cancelled_ || attempts == tried.size())
+                break;
+            if (std::ranges::contains(std::span(tried).first(attempts), endpoint))
+                continue;
+            tried[attempts++] = endpoint;
+            try
+            {
+                std::string torrent;
+                {
+                    Attempt peer{slot, static_cast<std::uint32_t>(bytes - overhead), timeout};
+                    active_ = &peer;
+                    const boost::scope::scope_exit clear([&] { active_ = nullptr; });
+                    torrent = co_await peer.fetch(endpoint, hash, local);
+                }
+                if (cancelled_)
+                    break;
+                co_await pool_.asyncRun([&] { verify(torrent, hash); });
+                if (!cancelled_)
+                    co_return torrent;
+            }
+            catch (const ProtocolError&)
+            {
+                last = std::current_exception();
+            }
+            catch (const boost::system::system_error&)
+            {
+                last = std::current_exception();
+            }
+        }
+        if (cancelled_)
+            throw boost::system::system_error(asio::error::operation_aborted);
+        if (last)
+            std::rethrow_exception(last);
+        throw ProtocolError("No metadata peers");
+    }
+} // namespace aria2_next::bt::native

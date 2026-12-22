@@ -41,6 +41,10 @@ namespace aria2_next::bt::native
             {
                 return extensions_.remote_metadata_;
             }
+            [[nodiscard]] auto remoteMetadataSize() const noexcept -> std::uint32_t
+            {
+                return extensions_.remote_metadata_size_;
+            }
             auto writeMetadataMessage(std::span<const std::byte> body)
                 -> boost::cobalt::promise<void>;
 
