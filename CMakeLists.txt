@@ -265,6 +265,12 @@ if(BUILD_TESTING)
         set_tests_properties(aria2_next_bt_single_file_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_swarm_tests tests/BtSwarmTest.cpp)
         set_tests_properties(aria2_next_bt_swarm_tests PROPERTIES TIMEOUT 30)
+        aria2_next_add_test(aria2_next_bt_seed_tests tests/BtSeedTest.cpp)
+        target_sources(aria2_next_bt_seed_tests PRIVATE
+                       src/protocol/bt/native/SeedSource.cpp
+                       src/protocol/bt/native/SeedPeer.cpp
+                       src/protocol/bt/native/SeedSession.cpp)
+        set_tests_properties(aria2_next_bt_seed_tests PROPERTIES TIMEOUT 30)
         # Exercise the allocator boundary with the same build flags as the BT target.
         aria2_next_add_test(aria2_next_bt_disk_buffer_tests tests/BtDiskBufferTest.cpp
                             LibtorrentRasterbar::torrent-rasterbar)
@@ -289,7 +295,15 @@ if(BUILD_TESTING)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSwarmTest.py"
                      $<TARGET_FILE:aria2_next_bt_swarm_tests> local)
             set_tests_properties(aria2_next_bt_swarm_peer_tests PROPERTIES TIMEOUT 120)
+            add_test(NAME aria2_next_bt_seed_peer_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSeedTest.py"
+                     $<TARGET_FILE:aria2_next_bt_seed_tests> local)
+            set_tests_properties(aria2_next_bt_seed_peer_tests PROPERTIES TIMEOUT 90)
             if(ARIA2_NEXT_REFERENCE_ARIA2)
+                add_test(NAME aria2_next_bt_seed_aria2_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSeedTest.py"
+                         $<TARGET_FILE:aria2_next_bt_seed_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")
+                set_tests_properties(aria2_next_bt_seed_aria2_tests PROPERTIES TIMEOUT 90)
                 add_test(NAME aria2_next_bt_swarm_aria2_tests COMMAND Python3::Interpreter -B
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSwarmTest.py"
                          $<TARGET_FILE:aria2_next_bt_swarm_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")

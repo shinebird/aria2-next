@@ -101,7 +101,7 @@ namespace aria2_next::bt::native
         if (!parsed->encoded_query().empty())
             target_ += std::string(parsed->encoded_query()) + "&";
         target_ += "info_hash=" + escape(hash) + "&peer_id=" + escape(id) +
-                   "&port=" + std::to_string(port) + "&compact=1&uploaded=0&numwant=64";
+                   "&port=" + std::to_string(port) + "&compact=1&numwant=64";
     }
     HttpTracker::~HttpTracker() = default;
     void HttpTracker::cancel() noexcept
@@ -110,12 +110,13 @@ namespace aria2_next::bt::native
             active_->stop();
     }
     auto HttpTracker::announce(std::string_view event, std::uint64_t downloaded, std::uint64_t left,
-                               std::chrono::milliseconds timeout) -> co::promise<TrackerReply>
+                               std::chrono::milliseconds timeout, std::uint64_t uploaded)
+        -> co::promise<TrackerReply>
     {
         if (active_)
             throw std::logic_error("Overlapping tracker requests");
-        auto target =
-            target_ + "&downloaded=" + std::to_string(downloaded) + "&left=" + std::to_string(left);
+        auto target = target_ + "&uploaded=" + std::to_string(uploaded) +
+                      "&downloaded=" + std::to_string(downloaded) + "&left=" + std::to_string(left);
         if (!event.empty())
             target += "&event=" + std::string(event);
         active_ = std::make_unique<Exchange>();

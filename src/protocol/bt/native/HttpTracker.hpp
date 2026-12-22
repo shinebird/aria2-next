@@ -24,7 +24,7 @@ namespace aria2_next::bt::native
             auto operator=(const HttpTracker&) -> HttpTracker& = delete;
 
             auto announce(std::string_view event, std::uint64_t downloaded, std::uint64_t left,
-                          std::chrono::milliseconds timeout)
+                          std::chrono::milliseconds timeout, std::uint64_t uploaded = 0)
                 -> boost::cobalt::promise<TrackerReply>;
             void cancel() noexcept;
 

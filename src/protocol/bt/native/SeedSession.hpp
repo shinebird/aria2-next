@@ -1,0 +1,42 @@
+#pragma once
+
+#include "protocol/bt/native/PeerProtocol.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include <boost/asio/ip/address.hpp>
+#include <boost/cobalt/promise.hpp>
+
+namespace aria2_next::bt::native
+{
+    class SeedSource;
+
+    struct SeedOptions
+    {
+            std::string tracker_;
+            PeerId peer_id_{};
+            boost::asio::ip::address_v4 address_ = boost::asio::ip::address_v4::loopback();
+            bool ipv6_{};
+            boost::asio::ip::address_v6 address6_ = boost::asio::ip::address_v6::loopback();
+            std::uint16_t port_{};
+            std::uint64_t upload_rate_{};
+            std::chrono::milliseconds peer_timeout_{30000}, tracker_timeout_{5000};
+    };
+
+    // One complete torrent, one executor. The caller keeps the source alive until run drains.
+    class SeedSession
+    {
+        public:
+            SeedSession(const SeedSource& source, SeedOptions options);
+            ~SeedSession();
+            auto run() -> boost::cobalt::promise<std::uint64_t>;
+            void cancel() noexcept;
+
+        private:
+            struct Impl;
+            std::unique_ptr<Impl> impl_;
+    };
+} // namespace aria2_next::bt::native
