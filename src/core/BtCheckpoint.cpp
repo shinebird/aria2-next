@@ -86,15 +86,25 @@ namespace aria2_next::core
         // Never reinterpret libtorrent state as a verified native prefix.
         std::uint64_t prefix = 0;
         std::span<const std::byte> bits;
+        const bool partial = task->native_ && task->native_file_->selection_;
         if (task->native_)
         {
             bool legacy = false, marker = false;
             for (const auto& ext : r.proto_extensions_)
             {
-                if (ext.proto_ns_ == "bt.cobalt.pieces" && ext.ext_version_ == 1)
-                    bits = ext.payload_blob_;
                 if (ext.proto_ns_ == "bt.resume")
                     legacy = true;
+                if (partial)
+                {
+                    if (ext.proto_ns_ == "bt.cobalt.selection" && ext.ext_version_ == 1)
+                    {
+                        marker = true;
+                        bits = ext.payload_blob_;
+                    }
+                    continue;
+                }
+                if (ext.proto_ns_ == "bt.cobalt.pieces" && ext.ext_version_ == 1)
+                    bits = ext.payload_blob_;
                 if (ext.proto_ns_ != "bt.cobalt" || ext.ext_version_ != 1 ||
                     ext.payload_blob_.size() != 8)
                     continue;
@@ -117,11 +127,11 @@ namespace aria2_next::core
             st.restored_ && r.state_ == State::paused && !opts.getBool(PrefId::check_integrity);
         // Never use a cached bitmap to skip the read-only scan on unpause.
         std::shared_ptr<bt::native::VerifiedPieces> sparse;
-        if (clean && task->native_ && (prefix != r.downloaded_bytes_ || !bits.empty()))
+        if (clean && task->native_ && (partial || prefix != r.downloaded_bytes_ || !bits.empty()))
         {
             sparse = std::make_shared<bt::native::VerifiedPieces>(*task->native_file_);
-            clean = sparse->restore(bits) && sparse->bytes() == r.downloaded_bytes_ &&
-                    sparse->prefixBytes() == prefix;
+            clean = sparse->restore(bits) && sparse->completedBytes() == r.downloaded_bytes_ &&
+                    (partial || sparse->prefixBytes() == prefix);
         }
         auto root = fs::u8path(r.base_dir_);
         // All files must use the same collision suffix from the original reservation.
@@ -145,10 +155,10 @@ namespace aria2_next::core
                 (!st.restored_ || utf8(torrentPath(st, file, attempt)) == saved.rel_path_));
             file.path_ = saved.rel_path_;
             const auto end = offset + saved.length_;
-            const auto covered = !clean || !task->native_ ? 0
-                                 : sparse                 ? sparse->requiredSize(offset, end)
-                                 : prefix > offset        ? std::min(prefix, end) - offset
-                                                          : 0;
+            const auto covered = !clean || !task->native_ || !file.selected_ ? 0
+                                 : sparse          ? sparse->requiredSize(offset, end)
+                                 : prefix > offset ? std::min(prefix, end) - offset
+                                                   : 0;
             offset = end;
             if (clean && (task->native_ ? covered != 0 : (file.selected_ || saved.mtime_ns_)))
             {
@@ -204,7 +214,19 @@ namespace aria2_next::core
         r.total_length_ = st.total_;
         r.downloaded_bytes_ = st.completed_;
         r.uploaded_bytes_ = st.uploaded_;
-        if (t.native_)
+        if (t.native_ && t.native_file_->selection_)
+        {
+            // Selection progress is not a prefix or a claim of complete pieces.
+            auto& ext = r.proto_extensions_.emplace_back();
+            ext.proto_ns_ = "bt.cobalt.selection";
+            ext.ext_version_ = 1;
+            if (t.verified_)
+            {
+                const auto bits = t.verified_->progressMap();
+                ext.payload_blob_.assign(bits.begin(), bits.end());
+            }
+        }
+        else if (t.native_)
         {
             auto& marker = r.proto_extensions_.emplace_back();
             marker.proto_ns_ = "bt.cobalt";
@@ -262,7 +284,8 @@ namespace aria2_next::core
                     f.abs_path_ = utf8(path);
                     f.length_ = file.length_;
                     f.selected_ = file.selected_;
-                    if (state == State::paused && (data || (t.native_ && r.downloaded_bytes_ != 0)))
+                    if (state == State::paused &&
+                        (data || (t.native_ && file.selected_ && r.downloaded_bytes_ != 0)))
                     {
                         std::uint64_t size{};
                         f.mtime_ns_ = stamp(path, size);

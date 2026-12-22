@@ -179,10 +179,10 @@ namespace
     {
         BlockingPool pool(2);
         const std::vector<aria2_next::bt::File> files{
-            {0,     "a", 3},
-            {1, "empty", 0},
-            {2, "sub/b", 4},
-            {3,     "c", 1}
+            {0,     "a", 3, 0, true},
+            {1, "empty", 0, 0, true},
+            {2, "sub/b", 4, 0, true},
+            {3,     "c", 1, 0, true}
         };
         MultiFileDisk disk(root, files, pool, [] { return false; });
         co_await disk.openOrCreate(8, true);
@@ -208,8 +208,8 @@ namespace
         // Cancel at the switch, after closing the first member but before opening the next.
         std::size_t checks = 0;
         const std::vector<aria2_next::bt::File> pair{
-            {0,  "first", 3},
-            {1, "second", 5}
+            {0,  "first", 3, 0, true},
+            {1, "second", 5, 0, true}
         };
         MultiFileDisk interrupted(root, pair, pool, [&] { return ++checks == 2; });
         co_await interrupted.openOrCreate(8, true);
@@ -329,6 +329,60 @@ BOOST_AUTO_TEST_CASE(sparsePieces)
     BOOST_CHECK_EQUAL(restored.prefixBytes(), file.length_);
     BOOST_CHECK(!window.pick(0, peer));
     BOOST_CHECK(window.front().empty());
+}
+
+BOOST_AUTO_TEST_CASE(partialSelection)
+{
+    V1Payload file;
+    file.piece_size_ = 4;
+    file.length_ = 14;
+    file.piece_hashes_.resize(4);
+    file.selection_ = std::make_shared<const FileSelection>(FileSelection{
+        {2, 0, 4, 2},
+        8
+    });
+    VerifiedPieces pieces(file);
+    pieces.mark(2);
+    PieceWindow window(file, 32);
+    window.allocate(pieces);
+    const std::array peer{std::byte{0xf0}};
+    for (auto index : {0u, 3u})
+    {
+        const auto request = window.pick(0, peer);
+        BOOST_REQUIRE(request);
+        BOOST_CHECK_EQUAL(request->piece_, index);
+        BOOST_CHECK_EQUAL(request->length_, index ? 2U : 4U);
+    }
+    BOOST_CHECK(!window.pick(0, peer));
+    pieces.mark(0);
+    pieces.mark(0);
+    pieces.mark(3);
+    BOOST_CHECK_EQUAL(pieces.completedBytes(), 8);
+    BOOST_CHECK_EQUAL(pieces.bytes(), 6);
+    BOOST_CHECK_EQUAL(pieces.prefixBytes(), 0);
+    BOOST_CHECK(pieces.bitmap().front() == std::byte{0x30});
+    BOOST_CHECK(pieces.progressMap().front() == std::byte{0xb0});
+    VerifiedPieces restored(file);
+    BOOST_REQUIRE(restored.restore(pieces.progressMap()));
+    BOOST_CHECK(!restored.has(0));
+    BOOST_CHECK_EQUAL(restored.requiredSize(0, 2), 2);
+    VerifiedPieces invalid(file);
+    BOOST_CHECK(!invalid.restore(std::array{std::byte{0x40}}));
+
+    aria2_next::bt::Status st;
+    st.piece_length_ = 4;
+    st.total_ = 8;
+    st.files_ = {
+        {0, "first", 2, 0, true},
+        {1, "skip", 6},
+        {2, "tail", 6, 0, true}
+    };
+    aria2_next::core::NativeProgress progress(st);
+    progress.restore(restored);
+    BOOST_CHECK_EQUAL(st.completed_, 8);
+    BOOST_CHECK_EQUAL(st.files_[0].completed_, 2);
+    BOOST_CHECK_EQUAL(st.files_[1].completed_, 0);
+    BOOST_CHECK_EQUAL(st.files_[2].completed_, 6);
 }
 
 BOOST_AUTO_TEST_CASE(nativeProgressRecheck)

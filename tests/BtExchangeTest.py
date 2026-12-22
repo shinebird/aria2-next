@@ -129,6 +129,49 @@ def duplex(root):
         print("IPv6, withheld pieces, bad data retry, HAVE and tracker handoff", flush=True)
 
 
+def selected(root):
+    folder = root / "selected"
+    with tracker() as (server, url), engine(folder, *LOCAL, "--seed-time=0",
+                                           listen=server.seed_port) as (call, _):
+        raw, digest = torrent("bundle", BODY, url, True)
+        # Even an intact unselected file is not part of the native upload source.
+        first = folder / "bundle/first.dat"
+        first.parent.mkdir()
+        first.write_bytes(DATA)
+        stamp = first.stat().st_mtime_ns
+        out = folder / "chosen.bin"
+        out.write_bytes(bytes(BLOCK - len(DATA)) + BODY[BLOCK:2 * BLOCK])
+        gid = add(call, raw, **{"select-file": "2", "index-out": "2=chosen.bin"})
+        assert server.ready.wait(8)
+        with connect(server.seed_port, digest, bits=0x40, remote=0xbf) as sock:
+            sock.sendall(frame(1))
+            missing = (0, 2, 3, 4, 5, 6, 7)
+            assert [message(sock) for _ in missing] == [req(i)[4:] for i in missing]
+            # Corrupt only the skipped part. The entire piece must still pass its hash.
+            send_piece(sock, 0, 0, bytes(len(DATA)) + BODY[len(DATA):BLOCK])
+            assert message(sock) == req(0)[4:]
+            assert int(call("tellStatus", gid)["completedLength"]) == BLOCK
+            send_piece(sock, 0, 0, BODY[:BLOCK])
+            wait(lambda: int(call("tellStatus", gid)["completedLength"]) == 2 * BLOCK - len(DATA))
+            # No HAVE for the boundary and no upload of any range from that piece.
+            sock.sendall(req(0) + req(1))
+            assert message(sock) == piece(1)
+            for i in missing[1:]:
+                send_piece(sock, i, 0, BODY[i * BLOCK:(i + 1) * BLOCK])
+                assert message(sock) == have(i)
+            closed(sock)
+        final = wait(lambda: status(call, gid, "complete"))
+        assert final["btBackend"] == "native" and final["seeder"] == "false", final
+        assert int(final["uploadLength"]) == BLOCK and int(final["completedLength"]) == len(TAIL)
+        assert [r[3:] for r in server.history] == [
+            ("started", 0, len(BODY) - BLOCK, 0),
+            ("stopped", len(BODY), BLOCK, BLOCK)], server.history
+        verify(out, TAIL)
+        verify(first, DATA)
+        assert first.stat().st_mtime_ns == stamp
+        print("selected upload bitmap, withheld boundary, full hash retry and tracker left", flush=True)
+
+
 def limits(root):
     folder = root / "limits"
     with tracker() as (server, url):
@@ -373,6 +416,6 @@ def windows(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        for case in (pair, windows, peers, legacy, reference, pipeline, limits, changed, duplex):
+        for case in (pair, windows, peers, legacy, reference, pipeline, limits, changed, duplex, selected):
             if not sys.argv[3:] or case.__name__ in sys.argv[3:]:
                 case(Path(tmp))

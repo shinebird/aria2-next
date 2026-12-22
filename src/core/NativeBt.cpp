@@ -92,7 +92,7 @@ namespace aria2_next::core
         return true;
     }
 
-    auto nativePolicy(const OptionStore& opts) -> bool
+    auto nativePolicy(const OptionStore& opts, const bt::Task& task) -> bool
     {
         if (opts.getView(PrefId::bt_backend) != "native" ||
             opts.getView(PrefId::bt_min_crypto_level) != "plain" ||
@@ -112,6 +112,16 @@ namespace aria2_next::core
                          PrefId::https_proxy, PrefId::bt_udp_socks_proxy})
             if (!opts.isBlank(key))
                 return false;
+        // A continuing seed session advertises the entire torrent. Apply the
+        // same constraint at admission and before accepting RPC option changes.
+        if (SeedPolicy(opts).limit_ != 0)
+        {
+            const bool partial =
+                task.native_file_ ? bool(task.native_file_->selection_)
+                                  : !std::ranges::all_of(task.status_.files_, &bt::File::selected_);
+            if (partial)
+                return false;
+        }
         auto ports = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
         return ports && ports->size() == 1;
     }
@@ -119,8 +129,8 @@ namespace aria2_next::core
     void prepareNative(bt::Task& task, const OptionStore& opts)
     {
         const auto& st = task.status_;
-        if (!nativePolicy(opts) || st.metadata_ || !st.hash_v2_.empty() || st.files_.empty() ||
-            task.has_web_seeds_ || st.trackers_.size() != 1 ||
+        if (!nativePolicy(opts, task) || st.metadata_ || !st.hash_v2_.empty() ||
+            st.files_.empty() || task.has_web_seeds_ || st.trackers_.size() != 1 ||
             task.location_.starts_with("magnet:"))
             return;
         try
@@ -286,7 +296,8 @@ namespace aria2_next::core
     void NativeProgress::addPiece(std::uint32_t index)
     {
         const auto offset = std::int64_t(index) * status_.piece_length_;
-        const auto end = std::min(status_.total_, offset + status_.piece_length_);
+        // Torrent offsets include unselected members, status_.total_ does not.
+        const auto end = offset + status_.piece_length_;
         // After scanning the old bytes, the first repair may be in an earlier file.
         if (offset < begin_)
         {
@@ -297,25 +308,28 @@ namespace aria2_next::core
         {
             auto& file = status_.files_[index_];
             const auto next = begin_ + file.length_;
-            if (next > offset)
-                file.completed_ += std::min(next, end) - std::max(begin_, offset);
+            if (file.selected_ && next > offset)
+            {
+                const auto n = std::min(next, end) - std::max(begin_, offset);
+                file.completed_ += n;
+                status_.completed_ += n;
+            }
             if (next > end)
                 break;
             begin_ = next;
             ++index_;
         }
-        status_.completed_ += end - offset;
     }
 
     void NativeProgress::restore(const native::VerifiedPieces& verified)
     {
         set(0);
         set(verified.prefixBytes());
-        if (verified.prefixBytes() == verified.bytes())
+        if (verified.prefixBytes() == verified.completedBytes())
             return;
         for (auto i = static_cast<std::uint32_t>(verified.prefixBytes() / status_.piece_length_);
              i < verified.count(); ++i)
-            if (verified.has(i))
+            if (verified.completed(i))
                 addPiece(i);
     }
 
@@ -333,6 +347,9 @@ namespace aria2_next::core
         auto swarm = swarmOptions(task, opts);
         const SeedPolicy policy(opts);
         const bool continuing = policy.limit_ != 0;
+        if (continuing && task.native_file_->selection_)
+            throw bt::Error(ExitCode::option_error,
+                            "Partial native transfers require --seed-time=0");
         native::TrackerHandoff handoff;
         native::SeedSource source(root, st.files_, *task.native_file_, pool);
         native::SeedOptions seed;
@@ -375,7 +392,7 @@ namespace aria2_next::core
                 co_await db.asyncMarkActive(task.db_id_);
             task.verified_ = std::move(verified);
             progress.restore(*task.verified_);
-            rt.bytes_ = task.verified_->bytes();
+            rt.bytes_ = task.verified_->completedBytes();
             checking = false;
             last = Clock::now();
         };

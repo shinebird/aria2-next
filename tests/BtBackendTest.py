@@ -227,16 +227,27 @@ def fallback(root):
         # Distinct info hashes let all the selection decisions be inspected before startup.
         for i, options in enumerate([{}, {"seed-time": "1"}, {"enable-peer-exchange": "true"},
                                      {"bt-tracker": job.url + "x"}, {"bt-seed-unverified": "true"},
-                                     {}, {"select-file": "2"}, {}, {}, {"hash-check-only": "true"}]):
-            raw, _ = torrent(f"test{i}", BODY if i == 6 else job.data,
-                             job.url if i != 5 else "https://[::1]/announce", multi=i == 6)
+                                     {}, {"select-file": "2"}, {}, {}, {"hash-check-only": "true"},
+                                     {"select-file": "2", "seed-time": "1"},
+                                     {"select-file": "1-2"}]):
+            multi = "select-file" in options
+            raw, _ = torrent(f"test{i}", BODY if multi else job.data,
+                             job.url if i != 5 else "https://[::1]/announce", multi=multi)
             links = [job.url] if i == 7 else []
             if i:
                 options["bt-backend"] = "native"
             options["pause"] = "true"
             key = call("addTorrent", base64.b64encode(raw).decode(), links, options)
             selected = call("tellStatus", key, ["btBackend"])
-            assert selected == {"btBackend": "native" if i in (1, 8) else "libtorrent"}, (i, selected)
+            assert selected == {"btBackend": "native" if i in (1, 6, 8, 11) else "libtorrent"}, (i, selected)
+            if i == 6:
+                before = call("getOption", key)
+                call("changeOption", key, {"seed-time": "1"}, error=True)
+                assert call("getOption", key) == before
+                assert status(call, key, "paused")["btBackend"] == "native"
+            if i == 11:
+                assert call("changeOption", key, {"seed-time": "1"}) == "OK"
+                assert float(call("getOption", key)["seed-time"]) == 1
             call("remove", key)
         assert not job.events
         print("default, seed policy, PEX, trackers, layout and web seed fallback passed", flush=True)
@@ -396,6 +407,104 @@ def many_source(job, parts):
     path = job.prefix.with_suffix(".torrent")
     path.write_bytes(encode({b"announce": job.url.encode(), b"info": info}))
     return path, info
+
+
+def selected(root):
+    # Multiple selected members share a piece with skipped bytes. A whole
+    # unselected piece in the middle must never be requested.
+    parts = [b"abc", b"", b"x" * (BLOCK - 5), b"de", b"z" * BLOCK, b"", b"tail"]
+    folder = root / "selected"
+    with source(folder) as job, engine(folder, *NATIVE, "--allow-overwrite=true") as (call, _):
+        many_source(job, parts)
+        base = folder / "many"
+        base.mkdir()
+        sentinel = base / "2"
+        sentinel.write_bytes(b"unchanged")
+        stamp = sentinel.stat().st_mtime_ns
+        gid = job.add(call, **{"select-file": "1,4,6-7", "index-out": "7=chosen.bin"})
+        final = wait(lambda: status(call, gid, "complete"))
+        assert final["btBackend"] == "native" and final["seeder"] == "false", final
+        assert final["totalLength"] == final["completedLength"] == "9", final
+        files = call("getFiles", gid)
+        assert [int(f["index"]) for f in files] == list(range(1, 8))
+        assert [f["selected"] for f in files] == ["true", "false", "false", "true",
+                                                 "false", "true", "true"]
+        assert [int(f["completedLength"]) for f in files] == [3, 0, 0, 2, 0, 0, 4]
+        assert job.seeds[0].requests == [(0, 0), (2, 0)], job.seeds[0].requests
+        assert job.events == [("started", 0, len(job.data)), ("stopped", BLOCK + 4, 2 * BLOCK)]
+        assert {p.name for p in base.iterdir()} == {"0", "2", "3", "5"}
+        verify(sentinel, b"unchanged")
+        assert sentinel.stat().st_mtime_ns == stamp
+        for i in (0, 3, 5):
+            verify(base / str(i), parts[i])
+        verify(folder / "chosen.bin", b"tail")
+        assert not list(folder.glob("*.parts"))
+    print("noncontiguous selection, shared boundary, skipped files and renamed tail", flush=True)
+
+
+def selected_resume(root):
+    folder = root / "selected-resume"
+    with source(folder, "empty") as job:
+        multi_source(job)
+        seed = MeteredSeed(job, "127.0.0.1", "plain")
+        job.seeds.append(seed)
+        done = 2 * BLOCK - len(DATA)
+        target = folder / "out.bin"
+
+        def check(call):
+            paused = wait(lambda: status(call, gid, "paused"))
+            assert paused["btBackend"] == "native" and int(paused["completedLength"]) == done
+            assert int(paused["totalLength"]) == len(TAIL)
+            files = call("getFiles", gid)
+            assert [int(f["completedLength"]) for f in files] == [0, done]
+            assert Path(files[1]["path"]).name == target.name
+            assert row(folder, "SELECT downloaded_bytes,payload_blob FROM tasks JOIN task_proto_ext "
+                       "USING(task_id) WHERE proto_ns='bt.cobalt.selection'") == (done, b"\xc0")
+
+        with engine(folder, *NATIVE) as (call, _):
+            gid = job.add(call, **{"select-file": "2", "index-out": "2=out.bin"})
+            for _ in range(2):
+                seed.commands.put("block")
+            wait(lambda: len(seed.requests) >= 3 and int(status(call, gid)["completedLength"]) == done)
+            call("pause", gid)
+            check(call)
+            seed.commands.put("disconnect")
+        verify(target, TAIL[:done])
+        seed.requests.clear()
+        with engine(folder, *NATIVE, restore=(gid,)) as (call, _):
+            check(call)
+            assert not seed.requests
+            call("unpause", gid)
+            wait(lambda: seed.requests)
+            # Only piece 1 survives a fresh read, even though both were credited on pause.
+            assert int(status(call, gid)["completedLength"]) == BLOCK
+            seed.commands.put("finish")
+            final = wait(lambda: status(call, gid, "complete"))
+            assert final["btBackend"] == "native" and int(final["completedLength"]) == len(TAIL)
+            assert sorted(seed.requests) == [(i, 0) for i in range(job.count) if i != 1]
+            assert job.events[-1] == ("stopped", len(BODY) - BLOCK, BLOCK), job.events
+        verify(target, TAIL)
+        assert not (folder / "bundle").exists()
+    print("selected progress on pause, cross-file re-fetch and reuse of complete pieces", flush=True)
+
+
+def selected_first(root):
+    folder = root / "selected-first"
+    with source(folder) as job, engine(folder, *NATIVE) as (call, _):
+        multi_source(job)
+        target = folder / "chosen.bin"
+        target.write_bytes(b"reserved")
+        gid = job.add(call, **{"select-file": "1", "index-out": "1=chosen.bin"})
+        final = wait(lambda: status(call, gid, "complete"))
+        assert final["btBackend"] == "native" and final["completedLength"] == str(len(DATA))
+        assert job.seeds[0].requests == [(0, 0)]
+        assert job.events == [("started", 0, len(BODY)), ("stopped", BLOCK, len(BODY))]
+        renamed = "chosen." + job.digest.hex()[:10] + ".bin"
+        assert Path(final["files"][0]["path"]).name == renamed
+        verify(folder / renamed, DATA)
+        verify(target, b"reserved")
+        assert not (folder / "bundle").exists()
+    print("only a boundary piece, collision suffix and no unselected output", flush=True)
 
 
 def holes(root):
@@ -863,6 +972,7 @@ def mixed(root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         cases = [cli, multi_resume, sparse, holes, multi_layout, multi_collision,
+                 selected, selected_first, selected_resume,
                  peer_rates, stopped_rates,
                  failed_transfer, fallback, recovery, restart, ownership,
                  cancel, unlimit, limits, local_check, same_process, queued_resume, direct]

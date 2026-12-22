@@ -141,19 +141,20 @@ namespace aria2_next::bt::native
                                 missingEmpty = co_await existing->scan(*verified_, cancelled_);
                                 check();
                             }
-                            result_.written_ = verified_->bytes();
+                            result_.written_ = verified_->completedBytes();
                             if (options_.ready_)
                             {
                                 co_await options_.ready_(verified_);
                                 check();
                             }
-                            if (missingEmpty || (existing && result_.written_ < file_.length_))
+                            if (missingEmpty ||
+                                (existing && result_.written_ < file_.targetLength()))
                             {
                                 co_await disk_->openOrCreate(file_.length_, false);
                                 opened = true;
                                 check();
                             }
-                            if (result_.written_ == file_.length_)
+                            if (result_.written_ == file_.targetLength())
                             {
                                 // A repaired transfer already synced and closed before scanning.
                                 committed_ = repair && !opened;
@@ -209,9 +210,10 @@ namespace aria2_next::bt::native
                             failure = std::current_exception();
                         }
                     }
-                    if (committed_ && started_)
+                    const bool complete = committed_ && verified_->bytes() == file_.length_;
+                    if (complete && started_)
                         result_.completed_sent_ = co_await report("completed");
-                    if (committed_ && started_ && options_.handoff_)
+                    if (complete && started_ && options_.handoff_)
                         *options_.handoff_ = {result_.received_, next_announce_, true, uploaded()};
                     else if (started_)
                         result_.stopped_sent_ = co_await report("stopped");
@@ -267,7 +269,7 @@ namespace aria2_next::bt::native
                         const auto bound =
                             std::min(options_.tracker_timeout_, std::chrono::milliseconds(1000));
                         const auto reply = co_await tracker_.announce(
-                            event, result_.received_, file_.length_ - result_.written_, bound,
+                            event, result_.received_, file_.length_ - verified_->bytes(), bound,
                             uploaded());
                         next_announce_ = Clock::now() + (reply.interval_.count() > 0
                                                              ? reply.interval_
@@ -307,7 +309,7 @@ namespace aria2_next::bt::native
                         {
                             auto reply = co_await tracker_.announce(
                                 started_ ? "" : "started", result_.received_,
-                                file_.length_ - result_.written_, options_.tracker_timeout_,
+                                file_.length_ - verified_->bytes(), options_.tracker_timeout_,
                                 uploaded());
                             started_ = true;
                             next_announce_ =
@@ -486,6 +488,9 @@ namespace aria2_next::bt::native
                     while (peer.next_have_ < peer.end_have_)
                     {
                         const auto i = peer.next_have_++;
+                        // Pending HAVEs can span unselected gaps.
+                        if (!verified_->has(i))
+                            continue;
                         if (peer.initial_.empty() ||
                             (peer.initial_[i / 8] & std::byte(0x80U >> (i % 8))) == std::byte{})
                             return i;
@@ -878,7 +883,7 @@ namespace aria2_next::bt::native
                 auto collect() -> co::promise<void>
                 {
                     std::uint32_t attempt = 0;
-                    while (!stale_ && result_.written_ < file_.length_)
+                    while (!stale_ && result_.written_ < file_.targetLength())
                     {
                         check();
                         const auto bytes = pieces_.front();
@@ -894,7 +899,8 @@ namespace aria2_next::bt::native
                             }
                             else
                             {
-                                if (uploads_ && result_.written_ + bytes.size() == file_.length_)
+                                if (uploads_ && !file_.selection_ &&
+                                    result_.written_ + bytes.size() == file_.length_)
                                 {
                                     co_await settleExchange();
                                     if (stale_)
@@ -904,8 +910,9 @@ namespace aria2_next::bt::native
                                                         bytes);
                                 check();
                                 verified_->mark(index);
-                                queueHave(index);
-                                result_.written_ = verified_->bytes();
+                                if (verified_->has(index))
+                                    queueHave(index);
+                                result_.written_ = verified_->completedBytes();
                                 if (options_.piece_written_)
                                     options_.piece_written_(index);
                                 progress();

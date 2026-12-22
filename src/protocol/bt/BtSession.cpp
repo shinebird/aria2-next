@@ -8,6 +8,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -348,18 +349,44 @@ namespace aria2_next::bt
         const auto& info = *task.source_->params.ti;
         const auto& layout = info.layout();
         const auto& st = task.status_;
-        // selectFiles omits pad files. Require every original slot, including empty members.
-        if (st.files_.size() != static_cast<std::size_t>(info.num_files()) ||
-            st.total_ != info.total_size())
-            throw native::ProtocolError("Expected an unpadded v1 layout");
+        // RPC indices exclude padding. Keep the original slot and byte offset until
+        // the native reader can reconstruct virtual padding too.
+        if (st.files_.size() != static_cast<std::size_t>(info.num_files()) || st.total_ <= 0)
+            throw native::ProtocolError("Expected non-empty selection without padding");
+        auto payload = pieces(info);
+        std::shared_ptr<native::FileSelection> selection;
+        if (std::ranges::any_of(st.files_, [](const File& f) { return !f.selected_; }))
+        {
+            selection = std::make_shared<native::FileSelection>();
+            selection->wanted_.resize(payload.piece_hashes_.size());
+        }
+        std::uint64_t offset = 0;
         for (auto idx : layout.file_range())
         {
             const auto slot = static_cast<int>(idx);
             const auto& file = st.files_[slot];
-            if (!file.selected_ || file.slot_ != slot || file.length_ != layout.file_size(idx))
-                throw native::ProtocolError("Expected all v1 files in order");
+            if (file.slot_ != slot || file.length_ != layout.file_size(idx) ||
+                offset != static_cast<std::uint64_t>(layout.file_offset(idx)))
+                throw native::ProtocolError("Inconsistent v1 file order");
+            const auto end = offset + file.length_;
+            if (selection && file.selected_)
+            {
+                selection->total_ += file.length_;
+                while (offset < end)
+                {
+                    const auto piece = offset / payload.piece_size_;
+                    const auto next = std::min(end, (piece + 1) * payload.piece_size_);
+                    selection->wanted_[piece] += static_cast<std::uint32_t>(next - offset);
+                    offset = next;
+                }
+            }
+            offset = end;
         }
-        return pieces(info);
+        payload.selection_ = std::move(selection);
+        if (offset != payload.length_ ||
+            payload.targetLength() != static_cast<std::uint64_t>(st.total_))
+            throw native::ProtocolError("Inconsistent v1 selection");
+        return payload;
     }
     auto native::parseSingleFileV1(std::span<const std::byte> torrent) -> V1Payload
     {

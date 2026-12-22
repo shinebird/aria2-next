@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -20,14 +21,23 @@ namespace aria2_next::bt::native
             auto prefixBytes() const noexcept -> std::uint64_t;
             auto bitmap() const noexcept -> std::span<const std::byte> { return bits_; }
             auto has(std::uint32_t index) const -> bool;
-            // Minimum file size needed to cover verified bytes in [begin,end).
+            // A cross-file piece may contribute to the selection without being
+            // reproducible for another peer. Only bitmap() and has() go on the wire.
+            auto completedBytes() const noexcept -> std::uint64_t { return completed_; }
+            auto completed(std::uint32_t index) const -> bool;
+            auto progressMap() const noexcept -> std::span<const std::byte>
+            {
+                return selection_ ? std::span<const std::byte>(written_) : bitmap();
+            }
+            // Minimum selected file size needed to cover committed bytes in [begin,end).
             auto requiredSize(std::uint64_t begin, std::uint64_t end) const -> std::uint64_t;
             void mark(std::uint32_t index);
             auto restore(std::span<const std::byte> bits) -> bool;
 
         private:
-            std::uint64_t length_, bytes_{};
+            std::uint64_t length_, bytes_{}, completed_{};
             std::uint32_t size_, count_, prefix_{};
-            std::vector<std::byte> bits_;
+            std::shared_ptr<const FileSelection> selection_;
+            std::vector<std::byte> bits_, written_;
     };
 } // namespace aria2_next::bt::native

@@ -35,7 +35,8 @@ namespace aria2_next::bt::native
     }
     void PieceWindow::fill(Piece& slot)
     {
-        while (verified_->has(next_))
+        while (next_ < file_.piece_hashes_.size() &&
+               (verified_->has(next_) || (file_.selection_ && !file_.selection_->wanted_[next_])))
             ++next_;
         if (next_ == file_.piece_hashes_.size())
         {

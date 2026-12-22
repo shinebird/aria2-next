@@ -50,7 +50,7 @@ namespace aria2_next::bt::native
         truncate_.assign(files_.size(), truncate);
         // No piece will ever touch an empty member, including trailing empty files.
         for (std::size_t i = 0; i < files_.size(); ++i)
-            if (!files_[i].length_)
+            if (files_[i].selected_ && !files_[i].length_)
             {
                 co_await select(i);
                 co_await flushAndClose();
@@ -87,6 +87,8 @@ namespace aria2_next::bt::native
         while (!buffer.empty() && offset < layout_.size())
         {
             const auto i = member(offset);
+            if (!files_[i].selected_)
+                break;
             if (!disk_ || i != current_)
                 co_await select(i);
             const auto length = std::min<std::uint64_t>(buffer.size(), layout_.end(i) - offset);
@@ -108,10 +110,13 @@ namespace aria2_next::bt::native
         while (!data.empty())
         {
             const auto i = member(offset);
-            if (!disk_ || i != current_)
-                co_await select(i);
             const auto length = std::min<std::uint64_t>(data.size(), layout_.end(i) - offset);
-            co_await disk_->writeAt(offset - layout_.begin(i), data.first(length));
+            if (files_[i].selected_)
+            {
+                if (!disk_ || i != current_)
+                    co_await select(i);
+                co_await disk_->writeAt(offset - layout_.begin(i), data.first(length));
+            }
             data = data.subspan(length);
             offset += length;
         }

@@ -20,7 +20,10 @@ namespace aria2_next::bt::native
             throw ProtocolError("Invalid seed layout");
         paths_.reserve(files.size());
         for (const auto& file : files)
-            paths_.push_back(root / fs::u8path(file.path_));
+            if (payload.selection_ && !file.selected_)
+                paths_.emplace_back();
+            else
+                paths_.push_back(root / fs::u8path(file.path_));
     }
 
     auto SeedSource::pieceLength(std::uint32_t index) const -> std::uint32_t
@@ -64,6 +67,12 @@ namespace aria2_next::bt::native
                     for (auto i = base; i < end; ++i)
                     {
                         const auto length = layout_.end(i) - layout_.begin(i);
+                        // Unselected ranges remain holes even when a file already exists.
+                        if (paths_[i].empty())
+                        {
+                            ends[i] = layout_.begin(i);
+                            continue;
+                        }
                         const bool present = fs::exists(paths_[i]);
                         const auto size = present ? fs::file_size(paths_[i]) : 0;
                         if (size > length)
@@ -129,6 +138,8 @@ namespace aria2_next::bt::native
                     const auto i = layout_.locate(offset);
                     const auto count =
                         std::min<std::uint64_t>(remaining.size(), layout_.end(i) - offset);
+                    if (paths_[i].empty())
+                        throw ProtocolError("Unselected seed range");
                     std::ifstream in(paths_[i], std::ios::binary | std::ios::ate);
                     const auto length =
                         static_cast<std::streamoff>(layout_.end(i) - layout_.begin(i));

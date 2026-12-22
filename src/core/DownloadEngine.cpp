@@ -491,7 +491,8 @@ namespace aria2_next::core
                 }
             }
 #if defined(ARIA2_NEXT_ENABLE_BT)
-            if (item.request_.torrent_ && item.request_.torrent_->native_ && !nativePolicy(opts))
+            if (const auto& task = item.request_.torrent_;
+                task && task->native_ && !nativePolicy(opts, *task))
                 throw std::invalid_argument("Re-add the torrent to change native backend policy");
 #endif
             if (item.state_ == State::active)

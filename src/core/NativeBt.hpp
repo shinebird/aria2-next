@@ -78,7 +78,7 @@ namespace aria2_next::core
 
     auto openNativePort(const option::OptionStore&, NativeResources&, bool legacy) -> bool;
 
-    auto nativePolicy(const option::OptionStore&) -> bool;
+    auto nativePolicy(const option::OptionStore&, const bt::Task&) -> bool;
     void prepareNative(bt::Task&, const option::OptionStore&);
     auto runNative(DownloadItem&, const option::OptionStore&, NativeResources&, BlockingPool&,
                    storage::ResumeDatabase&, const std::atomic<bool>& stop, bool resume,
