@@ -152,9 +152,10 @@ class Job:
             return
         if case in ("no-pieces", "first-only"):
             self.mode = "fallback"
-        if case == "full-slot":
+        if case in ("full-slot", "rotate"):
             self.mode = case
         choices = {
+            "rotate": [(4, "first"), (4, "none"), (4, "odd"), (4, "plain")],
             "full-slot": [(4, "none"), (4, "plain")],
             "no-pieces": [(4, "none"), (4, "plain")],
             "first-only": [(4, "first"), (4, "plain")],
@@ -325,11 +326,16 @@ def verify(job, output, tight):
     assert 0 < peak <= (4 if tight else 64), row
     assert stopped == 1 and completed == int(case != "lost-ack")
     if job.mode in ("fallback", "full-slot"):
-        assert discoveries == 1 and drops == int(case == "full-slot"), row
+        assert discoveries == 1 and drops == 0, row
         assert events == ["started"] * 2 + ["completed"] * 2 + ["stopped"] * 2, events
         first, backup = job.seeds
         assert len(first.requests) == (job.size // BLOCK if case == "first-only" else 0)
         assert not set(first.requests).intersection(backup.requests), backup.requests
+    elif case == "rotate":
+        assert discoveries == 1 and drops == reclaimed == 0, row
+        assert events == ["started", "completed", "stopped"], events
+        assert [len(s.requests) for s in job.seeds] == [16, 0, 32, 17]
+        assert len({block for s in job.seeds for block in s.requests}) == sum(blocks)
     else:
         initial = {"recover": ["started", "update"], "timeout": ["started", "started"]}.get(case, ["started"])
         assert events == initial + ["completed", "stopped"] and discoveries == len(initial), (row, events)
@@ -380,6 +386,8 @@ def exercise(cases, ipv6=False, tight=False):
         for job in server.jobs:
             verify(job, output, tight)
         peak = tuple(map(int, output.split("PEAK ")[1].splitlines()[0].split()))
+        if cases in (["full-slot"], ["rotate"]):
+            assert peak[1] == 1, (cases, peak)
         if len(cases) >= 3:
             assert peak == (2, 2, 8, 131072), (cases, output)
             if cases[-1] == "plain":
@@ -392,7 +400,7 @@ if __name__ == "__main__":
         raise RuntimeError("These interop fixtures require Python assertions")
     if sys.argv[2] == "local":
         for scenario in ("plain", "v6", "dual", "four", "mixed", "swap", "recover", "stall", "corrupt",
-                         "no-pieces", "first-only", "full-slot",
+                         "no-pieces", "first-only", "full-slot", "rotate",
                          "invalid", "empty", "timeout", "tracker-cancel", "cancel", "write", "sync", "lost-ack"):
             exercise([scenario], ipv6=scenario in ("v6", "dual", "swap", "tracker-cancel"))
         exercise(["oversize"], tight=True)

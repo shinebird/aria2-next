@@ -322,13 +322,31 @@ namespace aria2_next::bt::native
                     const auto count = std::min(fresh.size(), limit - candidates_.size());
                     candidates_.insert(candidates_.end(), fresh.begin(),
                                        fresh.begin() + static_cast<std::ptrdiff_t>(count));
-                    if (canStartPeer())
+                    if (count && (canStartPeer() || probe_after_ != Clock::time_point::max()))
                         event_.cancel();
+                }
+
+                // An idle writer has no frame in flight. Keep incoming connections and
+                // peers we have unchoked, even between two requests from the same peer.
+                auto idleOutbound() const -> Peer*
+                {
+                    Peer* best = nullptr;
+                    for (const auto& p : peers_)
+                    {
+                        if (!p || !p->alive_ || p->state_.incoming_ || !p->waiting_ || p->pacing_ ||
+                            p->pending_ || p->preparing_ || !p->state_.am_choking_ ||
+                            (p->upload_ && (p->upload_->pending() || p->upload_->controlPending())))
+                            continue;
+                        if (!best || p->state_.received_ < best->state_.received_)
+                            best = p.get();
+                    }
+                    return best;
                 }
 
                 auto needsSource() -> bool
                 {
-                    if (!live_ || !available() || canStartPeer() || slot_.pending() ||
+                    if (!live_ || cancelled_ || stale_ || settling_ || finishing_ ||
+                        !incoming_.empty() || canStartPeer() || slot_.pending() ||
                         !pieces_.front().empty() || result_.written_ == file_.targetLength())
                         return false;
                     for (const auto& p : peers_)
@@ -342,9 +360,23 @@ namespace aria2_next::bt::native
                 // tracker may become eligible again only after its request has unwound.
                 auto probeAt() const -> Clock::time_point
                 {
-                    if (probe_after_ == Clock::time_point::max())
-                        return probe_after_;
+                    if (probe_after_ == Clock::time_point::max() || cursor_ < candidates_.size() ||
+                        (live_ == capacity() && !idleOutbound()))
+                        return Clock::time_point::max();
                     return std::max(probe_after_, tracker_->nextUntried());
+                }
+
+                // A queued address needs only the collector. Otherwise let the regular
+                // announce loop probe a due tracker without giving up a live peer.
+                void scheduleProbe()
+                {
+                    if (cursor_ < candidates_.size())
+                    {
+                        if (waiting_ && probe_after_ < event_.expiry() && idleOutbound())
+                            event_.cancel();
+                    }
+                    else if (probeAt() < refresh_timer_.expiry())
+                        refresh_timer_.cancel();
                 }
 
                 void updateProbe()
@@ -361,13 +393,13 @@ namespace aria2_next::bt::native
                         return;
                     }
                     // Unrelated HAVE messages must not keep moving the deadline.
-                    if (probe_after_ != Clock::time_point::max())
-                        return;
-                    const auto grace =
-                        std::min(std::chrono::milliseconds(2000), options_.peer_timeout_ / 3);
-                    probe_after_ = Clock::now() + grace;
-                    if (probeAt() < refresh_timer_.expiry())
-                        refresh_timer_.cancel();
+                    if (probe_after_ == Clock::time_point::max())
+                    {
+                        const auto grace =
+                            std::min(std::chrono::milliseconds(2000), options_.peer_timeout_ / 3);
+                        probe_after_ = Clock::now() + grace;
+                    }
+                    scheduleProbe();
                 }
 
                 auto refresh() -> co::promise<void>
@@ -796,6 +828,10 @@ namespace aria2_next::bt::native
                             if (!peer.pacing_)
                                 peer.wake_.expires_at(Clock::time_point::max());
                             peer.waiting_ = true;
+                            // The last writer may have been busy sending a HAVE when
+                            // the collector first observed a gap in the window.
+                            if (probe_after_ != Clock::time_point::max() && live_ == capacity())
+                                scheduleProbe();
                             co_await co::as_tuple(peer.wake_.async_wait(co::use_op));
                             peer.waiting_ = false;
                         }
@@ -834,6 +870,9 @@ namespace aria2_next::bt::native
                         if (peer.upload_ && peer.upload_->receive(message))
                         {
                             peer.notify();
+                            if (message.id_ == MessageId::interested && live_ == capacity() &&
+                                probe_after_ != Clock::time_point::max() && !idleOutbound())
+                                tracker_->interruptProbe();
                             if (finishing_ || settling_)
                                 event_.cancel();
                         }
@@ -1154,6 +1193,22 @@ namespace aria2_next::bt::native
                         {
                             updateProbe();
                             deadline = last_data_ + options_.peer_timeout_;
+                            if (live_ == capacity() && cursor_ < candidates_.size() &&
+                                probe_after_ != Clock::time_point::max())
+                            {
+                                if (auto* peer = idleOutbound())
+                                {
+                                    if (now >= probe_after_)
+                                    {
+                                        // Rotate one slot only. startPeers waits for the old
+                                        // reader and writer to settle before reusing it.
+                                        probe_after_ = Clock::time_point::max();
+                                        drop(*peer, false);
+                                        continue;
+                                    }
+                                    deadline = std::min(deadline, probe_after_);
+                                }
+                            }
                             if (now >= deadline)
                             {
                                 for (auto& p : peers_)

@@ -477,6 +477,102 @@ def live_shortage(root, role):
                   flush=True)
 
 
+def rotate_peer(root, mode):
+    # A full swarm can already have another candidate, or learn one later.
+    folder = root / ("rotate-" + mode)
+    limit = {"queue": 4, "refresh": 2, "udp": 1}[mode]
+    options = [] if limit == 4 else [f"--bt-max-peers={limit}"]
+    with source(folder, "empty") as job, tracker(job, "expiry", "::1") as udp, tracker(job) as unused:
+        first = IdleSeed(job, "127.0.0.1", "odd" if mode == "refresh" else "first")
+        first.commands.put("finish")
+        old = [first] + [IdleSeed(job, "127.0.0.1", "none") for _ in range(limit - 1)]
+        backup = MeteredSeed(job, "::1" if mode == "udp" else "127.0.0.1", "plain")
+        job.seeds.extend([*old, backup])
+        original, history = job.announce, []
+
+        def announce(values, server):
+            original(values, server)
+            history.append((job.events[-1][0], time.monotonic()))
+            peers = b"".join(p.address for p in old)
+            if mode == "queue" or (mode == "refresh" and history[-1][0] == "update"):
+                peers += backup.address
+            return {b"interval": 1 if mode == "refresh" else 120, b"peers": peers}
+
+        job.announce = announce
+        with engine(folder, *NATIVE, *options) as (call, _):
+            gid = start(job, call, [[job.url], [udp.url], [unused.url]])
+            wait(lambda: backup.requests, 7)
+            assert time.monotonic() - history[0][1] >= 1.95
+            ports = {int(p["port"]) for p in call("getPeers", gid)}
+            assert len(ports) == limit and backup.port in ports, ports
+            if limit > 1:
+                assert first.port in ports and not udp.connects, ports
+            else:
+                assert udp.events == [("started", job.size, len(job.data) - job.size)], udp.events
+            if mode == "refresh":
+                assert any(event == "update" for event, _ in history)
+            backup.commands.put("finish")
+            wait(lambda: status(call, gid, "complete"), 6)
+            verify(folder / "source.bin", job.data)
+            assert all(p.connections == 1 for p in job.seeds) and not unused.connects
+            assert len(first.requests) == (32 if mode == "refresh" else 16)
+            assert not set(first.requests).intersection(backup.requests)
+            assert len(first.requests) + len(backup.requests) == (len(job.data) + BLOCK - 1) // BLOCK
+            assert [ev for ev, _ in history if ev != "update"] == ["started", "completed", "stopped"]
+            if mode == "udp":
+                assert udp.events[1:] == [("completed", len(job.data), 0), ("stopped", len(job.data), 0)]
+            print("rotated one idle peer", mode, len(first.requests), len(backup.requests), flush=True)
+
+
+def keep_exchange(root):
+    # A late HAVE supplies the first piece. The same peer then downloads from
+    # us, pausing between requests longer than the rotation grace period.
+    folder = root / "keep-exchange"
+    with source(folder, "empty") as job, tracker(job) as unused:
+        first = IdleSeed(job, "127.0.0.1", "none")
+        backup = MeteredSeed(job, "127.0.0.1", "plain")
+        job.seeds.extend((first, backup))
+        backup.commands.put("finish")
+        release = threading.Event()
+
+        def serve(conn):
+            greeting = read(conn, 68)
+            conn.sendall(greeting[:20] + bytes(8) + job.digest + b"R" * 20 + frame(5, bytes(1)) + frame(1))
+            assert read(conn, 5) == frame(2)
+            if not release.wait(6):
+                return
+            conn.sendall(frame(4, bytes(4)))
+            for _ in range(job.size // BLOCK):
+                index, offset, length = request(conn)
+                assert index == 0 and offset + length <= job.size
+                send_piece(conn, index, offset, job.data[offset:offset + length])
+            assert read(conn, 9) == frame(4, bytes(4))
+            conn.sendall(frame(2))
+            assert read(conn, 5) == frame(1)
+            for offset in (0, BLOCK):
+                if offset:
+                    time.sleep(2.5)
+                conn.sendall(frame(6, struct.pack("!III", 0, offset, BLOCK)))
+                expected = frame(7, struct.pack("!II", 0, offset) + job.data[offset:offset + BLOCK])
+                assert read(conn, len(expected)) == expected
+            assert not backup.connections
+            conn.sendall(frame(3))
+            assert read(conn, 5) == frame(0)
+            job.done.wait(8)
+
+        first.serve = serve
+        with engine(folder, *NATIVE, "--bt-max-peers=1") as (call, _):
+            gid = start(job, call, [[job.url], [unused.url]])
+            wait(lambda: call("getPeers", gid), 5)
+            release.set()
+            final = wait(lambda: status(call, gid, "complete"), 10)
+            verify(folder / "source.bin", job.data)
+            assert int(final["uploadLength"]) == 2 * BLOCK, final
+            assert first.connections == backup.connections == 1 and not unused.connects
+            assert backup.requests and all(i != 0 for i, _ in backup.requests)
+            print("preserved reciprocal peer until not interested", flush=True)
+
+
 def resume_probe(root, case):
     # Re-arm after a useful piece runs out or a choke ends. The old request
     # may still be unwinding when both control messages arrive together.
@@ -543,7 +639,7 @@ def interrupt_probe(root, action, mode):
         original, http = job.announce, []
         peers = b""
         if mode != "probe":
-            seed = IdleSeed(job, "127.0.0.1", "none" if mode == "live" else "plain")
+            seed = IdleSeed(job, "127.0.0.1", "plain" if mode == "spent" else "none")
             job.seeds.append(seed)
             if mode == "spent":
                 seed.commands.put("disconnect")
@@ -552,12 +648,19 @@ def interrupt_probe(root, action, mode):
         def announce(values, server):
             original(values, server)
             http.append(job.events[-1])
-            return {b"interval": 1800, b"peers": peers}
+            return {b"interval": 1800, b"peers": b"" if values["fixture"] == ["empty"] else peers}
 
         job.announce = announce
-        with engine(folder, *NATIVE, "--bt-tracker-timeout=30", listen=port) as (call, _):
-            gid = start(job, call, [[job.url], [held.url], [unused.url]])
+        tiers = [[job.url], [held.url], [unused.url]]
+        options = []
+        if mode == "full":
+            options.append("--bt-max-peers=1")
+            tiers[1:1] = [[job.url.replace("fixture=643", "fixture=" + tag)] for tag in ("empty", "duplicate")]
+        with engine(folder, *NATIVE, *options, "--bt-tracker-timeout=30", listen=port) as (call, _):
+            gid = start(job, call, tiers)
             wait(lambda: held.announces, 5)
+            if mode == "full":
+                assert [int(p["port"]) for p in call("getPeers", gid)] == [seed.port]
             size = len(job.data)
             if action == "incoming":
                 # A verified incoming handshake must unblock discovery before the probe times out.
@@ -576,7 +679,8 @@ def interrupt_probe(root, action, mode):
                     assert not (folder / "source.bin").exists()
             if mode != "probe":
                 assert seed.connections == 1 and bool(seed.requests) == (mode == "spent")
-            assert http == [("started", 0, size), ("stopped", 0, size)], http
+            registrations = 3 if mode == "full" else 1
+            assert http == [("started", 0, size)] * registrations + [("stopped", 0, size)] * registrations, http
             assert held.events == [("started", 0, size)] and not unused.connects, held.events
             print(folder.name, "during stalled backup probe", flush=True)
 
@@ -815,12 +919,17 @@ if __name__ == "__main__":
         discovery_limit(root)
         for role in ("none", "first", "odd"):
             live_shortage(root, role)
+        for mode in ("queue", "refresh", "udp"):
+            rotate_peer(root, mode)
+        keep_exchange(root)
         for case in ("late-have", "choke-unchoke"):
             resume_probe(root, case)
         paced_source(root)
         for action in ("incoming", "pause", "remove"):
             for mode in ("probe", "spent", "live"):
                 interrupt_probe(root, action, mode)
+            if action != "incoming":
+                interrupt_probe(root, action, "full")
         timeout(root)
         cancel(root, "pause")
         cancel(root, "remove")
