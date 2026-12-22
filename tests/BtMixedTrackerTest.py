@@ -255,6 +255,74 @@ def exhausted_batch(root, case):
             print("exhausted peers", case, flush=True)
 
 
+def refill(root, case):
+    folder = root / ("refill-" + case)
+    limit = 4 if case == "default" else 2
+    options = [] if limit == 4 else ["--bt-max-peers=2"]
+    with source(folder, "empty") as job, tracker(job) as unused, socket.socket() as refused:
+        class Source(MeteredSeed):
+            def serve(self, conn):
+                # Idle peers must outlive the refill deadline, even on a slow connect failure.
+                conn.settimeout(20)
+                super().serve(conn)
+
+        def seed(role):
+            peer = Source(job, "127.0.0.1", role)
+            job.seeds.append(peer)
+            return peer
+
+        # Keep the first piece's sources connected while the remaining slot turns over.
+        staying = [seed("first") for _ in range(limit - 1)]
+        for peer in staying:
+            peer.commands.put("finish")
+        departing, replacement, last = seed("odd"), seed("plain"), seed("plain")
+        peers = b"".join(s.address for s in staying) + departing.address
+        if case == "refused":
+            refused.bind(("127.0.0.1", 0))
+            peers += socket.inet_aton("127.0.0.1") + struct.pack("!H", refused.getsockname()[1])
+        peers += replacement.address + last.address
+        original = job.announce
+
+        def announce(values, server):
+            original(values, server)
+            return {b"interval": 120, b"peers": peers}
+
+        job.announce = announce
+        with engine(folder, *NATIVE, *options) as (call, _):
+            gid = start(job, call, [[job.url], [unused.url]])
+
+            def ready(peer):
+                if not peer.requests:
+                    return False
+                ports = sorted(int(p["port"]) for p in call("getPeers", gid))
+                assert len(ports) <= limit, ports
+                return (ports == sorted(s.port for s in [*staying, peer]) and
+                        int(call("tellStatus", gid, ["completedLength"])["completedLength"]) == job.size)
+
+            wait(lambda: ready(departing), 6)
+            assert not replacement.connections and not last.connections
+            departing.commands.put("disconnect")
+            wait(lambda: ready(replacement), 6)
+            assert not last.connections
+            if case in ("pause", "remove"):
+                call(case, gid)
+                wait(lambda: status(call, gid, "paused" if case == "pause" else "removed"), 4)
+                assert not last.connections and not call("getPeers", gid)
+                assert [ev for ev, _, _ in job.events] == ["started", "stopped"], job.events
+            else:
+                replacement.commands.put("disconnect")
+                wait(lambda: ready(last), 6)
+                last.commands.put("finish")
+                wait(lambda: status(call, gid, "complete"), 6)
+                verify(folder / "source.bin", job.data)
+                assert last.connections == 1
+                assert all(i != 0 for s in (replacement, last) for i, _ in s.requests)
+                assert len(last.requests) == (len(job.data) - job.size + BLOCK - 1) // BLOCK
+                assert [ev for ev, _, _ in job.events] == ["started", "completed", "stopped"], job.events
+            assert not unused.connects and all(s.connections == 1 for s in job.seeds if s is not last)
+            print("refilled peer slot", case, flush=True)
+
+
 def repeated_endpoint(root):
     # Keep a second connection alive while a refresh repeats the failed first address.
     folder = root / "repeated-endpoint"
@@ -633,6 +701,8 @@ if __name__ == "__main__":
         empty_promotion(root)
         for case in ("refused", "same-list", "zero-cut", "udp-cut"):
             exhausted_batch(root, case)
+        for case in ("default", "refused", "pause", "remove"):
+            refill(root, case)
         repeated_endpoint(root)
         full_batch(root)
         discovery_limit(root)

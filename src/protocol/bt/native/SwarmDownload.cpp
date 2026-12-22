@@ -26,6 +26,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/this_thread.hpp>
+#include <boost/scope/scope_exit.hpp>
 #include <boost/system/system_error.hpp>
 
 namespace aria2_next::bt::native
@@ -321,11 +322,8 @@ namespace aria2_next::bt::native
                     const auto count = std::min(fresh.size(), limit - candidates_.size());
                     candidates_.insert(candidates_.end(), fresh.begin(),
                                        fresh.begin() + static_cast<std::ptrdiff_t>(count));
-                    if (cursor_ < candidates_.size() && live_ < capacity())
-                    {
-                        fresh_ = true;
+                    if (canStartPeer())
                         event_.cancel();
-                    }
                 }
 
                 auto refresh() -> co::promise<void>
@@ -426,6 +424,20 @@ namespace aria2_next::bt::native
                 auto capacity() const -> std::size_t
                 {
                     return std::min(slot_.limits().peers_, options_.max_peers_);
+                }
+
+                auto canStartPeer() const -> bool
+                {
+                    return live_ < capacity() &&
+                           (!incoming_.empty() || cursor_ < candidates_.size());
+                }
+
+                // drop() wakes collect before the old slot is necessarily reusable.
+                // Check again as each outstanding operation leaves the slot.
+                void wakeRefill(const Peer& peer)
+                {
+                    if (!peer.alive_ && waiting_ && canStartPeer())
+                        event_.cancel();
                 }
 
                 auto available() const -> bool
@@ -564,8 +576,7 @@ namespace aria2_next::bt::native
                         event_.cancel();
                     }
                     peer.notify();
-                    if (!peer.alive_ && !incoming_.empty())
-                        event_.cancel();
+                    wakeRefill(peer);
                 }
 
                 void queueHave(std::uint32_t index)
@@ -650,6 +661,7 @@ namespace aria2_next::bt::native
 
                 auto send(Peer& peer) -> co::promise<void>
                 {
+                    const boost::scope::scope_exit leave([&] { wakeRefill(peer); });
                     try
                     {
                         auto& wire = *peer.wire_;
@@ -828,6 +840,7 @@ namespace aria2_next::bt::native
                 auto receive(Peer& peer, Endpoint endpoint, Handshake remote = {})
                     -> co::promise<void>
                 {
+                    const boost::scope::scope_exit leave([&] { wakeRefill(peer); });
                     try
                     {
                         peer.endpoint_ = endpoint;
@@ -898,11 +911,11 @@ namespace aria2_next::bt::native
                     }
                 }
 
-                void startPeers(bool outbound)
+                void startPeers()
                 {
                     for (std::uint8_t i = 0; i < capacity(); ++i)
                     {
-                        if (incoming_.empty() && (!outbound || cursor_ == candidates_.size()))
+                        if (incoming_.empty() && cursor_ == candidates_.size())
                             break;
                         auto& p = peers_[i];
                         if (p && !p->settled())
@@ -940,7 +953,7 @@ namespace aria2_next::bt::native
                     }
                     check();
                     last_data_ = Clock::now();
-                    startPeers(true);
+                    startPeers();
                 }
 
                 // The other downloader may still be advancing its eight-piece window.
@@ -1034,8 +1047,8 @@ namespace aria2_next::bt::native
                             co_await startBatch();
                             continue;
                         }
-                        if (fresh_ || !incoming_.empty())
-                            startPeers(std::exchange(fresh_, false));
+                        if (canStartPeer())
+                            startPeers();
                         const auto now = Clock::now();
                         // Only time out owners of outstanding work or incomplete handshakes.
                         // Other peers may simply be waiting for those blocks to be reclaimed.
@@ -1098,7 +1111,7 @@ namespace aria2_next::bt::native
                 std::unique_ptr<TrackerSession> tracker_;
                 asio::steady_timer refresh_timer_{co::this_thread::get_executor()};
                 std::optional<co::promise<void>> refresh_;
-                bool refreshing_{}, fresh_{};
+                bool refreshing_{};
                 asio::steady_timer event_{co::this_thread::get_executor()};
                 std::array<std::unique_ptr<Peer>, G2Scheduler::max_peers> peers_;
                 std::vector<Endpoint> candidates_, previous_batch_;
