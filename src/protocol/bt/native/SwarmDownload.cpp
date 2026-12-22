@@ -290,27 +290,38 @@ namespace aria2_next::bt::native
                     return {result_.received_, file_.length_ - verified_->bytes(), uploaded()};
                 }
 
-                // A refresh can run while peers are active or the disk is busy. Keep
-                // only untried addresses and never grow past one compact peer list.
-                void replenish(const TrackerReply& reply)
+                // Filter before reclaiming space. On overflow remember one batch of
+                // tried endpoints so later refreshes cannot immediately requeue them.
+                void replenish(TrackerReply& reply)
                 {
-                    if (reply.peers_.empty())
+                    auto& fresh = reply.peers_;
+                    if (fresh.empty())
                         return;
-                    candidates_.erase(candidates_.begin(),
-                                      candidates_.begin() + static_cast<std::ptrdiff_t>(cursor_));
-                    cursor_ = 0;
-                    for (const auto& ep : reply.peers_)
+                    std::erase_if(
+                        fresh,
+                        [&](const auto& ep)
+                        {
+                            return std::ranges::find(candidates_, ep) != candidates_.end() ||
+                                   std::ranges::find(previous_batch_, ep) !=
+                                       previous_batch_.end() ||
+                                   std::ranges::any_of(
+                                       peers_, [&](const auto& peer)
+                                       { return peer && peer->alive_ && peer->endpoint_ == ep; });
+                        });
+                    constexpr std::size_t limit = 64;
+                    if (cursor_ && candidates_.size() + fresh.size() > limit)
                     {
-                        if (candidates_.size() >= 64)
-                            break;
-                        if (std::ranges::find(candidates_, ep) != candidates_.end() ||
-                            std::ranges::any_of(
-                                peers_, [&](const auto& peer)
-                                { return peer && peer->alive_ && peer->endpoint_ == ep; }))
-                            continue;
-                        candidates_.push_back(ep);
+                        previous_batch_.swap(candidates_);
+                        candidates_.assign(previous_batch_.begin() +
+                                               static_cast<std::ptrdiff_t>(cursor_),
+                                           previous_batch_.end());
+                        previous_batch_.resize(cursor_);
+                        cursor_ = 0;
                     }
-                    if (!candidates_.empty() && live_ < capacity())
+                    const auto count = std::min(fresh.size(), limit - candidates_.size());
+                    candidates_.insert(candidates_.end(), fresh.begin(),
+                                       fresh.begin() + static_cast<std::ptrdiff_t>(count));
+                    if (cursor_ < candidates_.size() && live_ < capacity())
                     {
                         fresh_ = true;
                         event_.cancel();
@@ -369,25 +380,33 @@ namespace aria2_next::bt::native
                     check();
                 }
 
-                auto discover() -> co::promise<void>
+                auto discover(bool resumeRound = false) -> co::promise<void>
                 {
+                    using Mode = TrackerSession::Mode;
                     candidates_.clear();
+                    previous_batch_.clear();
                     cursor_ = 0;
                     auto next = tracker_->discovery();
-                    while (result_.discoveries_ < options_.max_discoveries_)
+                    while (resumeRound || result_.discoveries_ < options_.max_discoveries_)
                     {
                         check();
                         if (tracker_->started() && !incoming_.empty())
                             co_return;
-                        if (Clock::now() < next)
+                        if (!resumeRound && Clock::now() < next)
                         {
                             co_await waitUntil(next);
                             continue;
                         }
-                        ++result_.discoveries_;
+                        auto mode = Mode::resume;
+                        if (!resumeRound)
+                        {
+                            ++result_.discoveries_;
+                            mode = incoming_.empty() ? Mode::discover : Mode::refresh;
+                        }
+                        resumeRound = false;
                         try
                         {
-                            auto reply = co_await tracker_->announce(stats(), incoming_.empty());
+                            auto reply = co_await tracker_->announce(stats(), mode);
                             candidates_ = std::move(reply.peers_);
                             if (!candidates_.empty() || !incoming_.empty())
                                 co_return;
@@ -915,7 +934,7 @@ namespace aria2_next::bt::native
                         co_await endRefresh(false);
                         check();
                         if (cursor_ == candidates_.size() && incoming_.empty())
-                            co_await discover();
+                            co_await discover(/*resumeRound=*/true);
                         check();
                         startRefresh();
                     }
@@ -1082,7 +1101,7 @@ namespace aria2_next::bt::native
                 bool refreshing_{}, fresh_{};
                 asio::steady_timer event_{co::this_thread::get_executor()};
                 std::array<std::unique_ptr<Peer>, G2Scheduler::max_peers> peers_;
-                std::vector<Endpoint> candidates_;
+                std::vector<Endpoint> candidates_, previous_batch_;
                 std::size_t cursor_{}, live_{};
                 Clock::time_point last_data_{};
                 SwarmResult result_;

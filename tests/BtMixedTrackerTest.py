@@ -1,6 +1,7 @@
 """Mixed native tracker tiers, failover and final events on loopback."""
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
+import select
 import shutil
 import socket
 import struct
@@ -201,15 +202,182 @@ def empty_promotion(root):
             print("empty periodic replies during download and seeding, preferred", preferred, flush=True)
 
 
-def interrupt_probe(root, action):
-    folder, port = root / ("probe-" + action), free_port()
-    with source(folder, "empty") as job, tracker(job, "hold") as held, tracker(job) as unused:
+def exhausted_batch(root, case):
+    folder = root / case
+    same = case == "same-list"
+    udp_first = case == "udp-cut"
+    with source(folder, "dual") as job, socket.socket() as refused, \
+            tracker(job, "expiry", "127.0.0.1" if udp_first else "::1") as udp, tracker(job) as unused:
+        first, backup = job.seeds
+        first.role, backup.role = "cut", "plain"
+        # Reserve a loopback port without listening so the connect must fail.
+        refused.bind(("127.0.0.1", 0))
+        dead = socket.inet_aton("127.0.0.1") + struct.pack("!H", refused.getsockname()[1])
         original, http = job.announce, []
 
         def announce(values, server):
             original(values, server)
             http.append(job.events[-1])
-            return {b"interval": 1800, b"peers": b""}
+            reply = {b"interval": 0 if case == "zero-cut" else 120,
+                     b"peers": dead if case == "refused" else first.address}
+            if udp_first or same:
+                reply[b"peers6"] = backup.address
+            if udp_first:
+                reply[b"peers"] = b""
+            return reply
+
+        job.announce = announce
+        tiers = [[udp.url], [job.url]] if udp_first else [[job.url], [udp.url]]
+        tiers.append([unused.url])
+        seed = case == "udp-cut"
+        with engine(folder, "--bt-backend=native", "--bt-max-peers=1",
+                    "--seed-time=2" if seed else "--seed-time=0") as (call, _):
+            gid = start(job, call, tiers)
+            if seed:
+                wait(lambda: resume.seeding(call, gid), 10)
+                call("pause", gid)
+            wait(lambda: status(call, gid, "paused" if seed else "complete"), 10)
+            verify(folder / "source.bin", job.data)
+            size = len(job.data)
+            end = [("completed", size, 0), ("stopped", size, 0)]
+            primary, secondary = (udp.events, http) if udp_first else (http, udp.events)
+            assert primary == [("started", 0, size), *end], primary
+            if same:
+                assert not udp.connects
+            else:
+                prior = 0 if case == "refused" else BLOCK
+                assert secondary == [("started", prior, size), *end], secondary
+            if case != "refused":
+                assert first.connections == 1 and len(first.requests) == 2
+                assert first.requests[0] not in backup.requests and first.requests[1] in backup.requests
+            assert backup.connections == 1 and not unused.connects
+            check_list(call, gid, tiers)
+            print("exhausted peers", case, flush=True)
+
+
+def repeated_endpoint(root):
+    # Keep a second connection alive while a refresh repeats the failed first address.
+    folder = root / "repeated-endpoint"
+    with source(folder, "empty") as job, tracker(job, "expiry", "::1") as udp:
+        first, second, backup = [MeteredSeed(job, host, "plain") for host in ("127.0.0.1", "127.0.0.1", "::1")]
+        job.seeds.extend((first, second, backup))
+        first.commands.put("disconnect")
+        backup.commands.put("finish")
+        original, updates = job.announce, []
+
+        def announce(values, server):
+            original(values, server)
+            event = job.events[-1][0]
+            if event == "update":
+                updates.append(time.monotonic())
+            peers = first.address + second.address if event == "started" else first.address
+            return {b"interval": 1, b"peers": peers}
+
+        job.announce = announce
+        with engine(folder, *NATIVE, "--bt-max-peers=1") as (call, _):
+            gid = start(job, call, [[job.url], [udp.url]])
+            wait(lambda: second.requests and len(updates) >= 2, 8)
+            assert not udp.connects
+            second.commands.put("disconnect")
+            wait(lambda: status(call, gid, "complete"), 8)
+            verify(folder / "source.bin", job.data)
+            assert all(s.connections == 1 for s in job.seeds)
+            assert udp.events[0] == ("started", 0, len(job.data))
+            print("periodic replies did not requeue failed endpoint", flush=True)
+
+
+def full_batch(root):
+    # Fill both address families without starting a thread per failed connection.
+    folder = root / "full-batch"
+    with source(folder) as job, ExitStack() as sockets:
+        listeners, addresses, updates = [], [], []
+        for i in range(65):
+            family, host = (socket.AF_INET6, "::1") if i % 2 else (socket.AF_INET, "127.0.0.1")
+            listener = sockets.enter_context(socket.socket(family))
+            listener.bind((host, 0))
+            listener.listen()
+            listener.settimeout(6)
+            listeners.append(listener)
+            addresses.append(socket.inet_pton(family, host) + struct.pack("!H", listener.getsockname()[1]))
+        original = job.announce
+        backup = job.url.replace("fixture=643", "fixture=backup")
+
+        def announce(values, server):
+            reply = original(values, server)
+            if values["fixture"] == ["backup"]:
+                return reply
+            if "event" not in values:
+                updates.append(time.monotonic())
+                return {b"interval": 1, b"peers": addresses[64] + addresses[0]}
+            return {b"interval": 1, b"peers": b"".join(addresses[:64:2]),
+                    b"peers6": b"".join(addresses[1:64:2])}
+
+        job.announce = announce
+        with engine(folder, *NATIVE, "--bt-max-peers=1") as (call, _):
+            gid = start(job, call, [[job.url], [backup]])
+            for i, listener in enumerate(listeners):
+                with listener.accept()[0] as conn:
+                    conn.settimeout(5)
+                    read(conn, 68)
+                    if i == 63:
+                        wait(lambda: len(updates) >= 2, 8)
+
+            def completed():
+                assert not select.select([listeners[0]], [], [], 0)[0], "requeued first address"
+                return status(call, gid, "complete")
+
+            wait(completed, 8)
+            verify(folder / "source.bin", job.data)
+            assert job.seeds[0].connections == 1
+            print("full batch accepted a fresh peer without retrying a failed address", flush=True)
+
+
+def discovery_limit(root):
+    folder = root / "discovery-limit"
+    with source(folder, "empty") as job:
+        for _ in range(2):
+            seed = MeteredSeed(job, "127.0.0.1", "plain")
+            job.seeds.append(seed)
+            for _ in range(3):
+                seed.commands.put("disconnect")
+        original, history = job.announce, []
+        urls = [job.url.replace("fixture=643", f"fixture={i}") for i in range(2)]
+
+        def announce(values, server):
+            original(values, server)
+            i = int(values["fixture"][0])
+            history.append((i, job.events[-1][0], time.monotonic()))
+            return {b"interval": 0, b"peers": job.seeds[i].address}
+
+        job.announce = announce
+        with engine(folder, *NATIVE) as (call, proc):
+            gid = start(job, call, [[url] for url in urls])
+            wait(lambda: call("tellStatus", gid, ["status"])["status"] == "error", 8)
+            final = call("tellStatus", gid)
+            assert final["errorCode"] == "1" and "Tracker discovery exhausted" in final["errorMessage"], final
+            assert [(i, event) for i, event, _ in history] == [
+                (i, event) for event in ("started", "update", "update", "stopped") for i in range(2)], history
+            assert all(history[i][2] - history[i - 1][2] >= .24 for i in (2, 4)), history
+            assert all(s.connections == 3 for s in job.seeds)
+            assert call("shutdown") == "OK" and proc.wait(15) == 1
+            print("two failed batches in each of three discovery rounds", flush=True)
+
+
+def interrupt_probe(root, action, exhausted=False):
+    folder, port = root / (("spent-" if exhausted else "probe-") + action), free_port()
+    with source(folder, "empty") as job, tracker(job, "hold") as held, tracker(job) as unused:
+        original, http = job.announce, []
+        peers = b""
+        if exhausted:
+            seed = MeteredSeed(job, "127.0.0.1", "plain")
+            job.seeds.append(seed)
+            seed.commands.put("disconnect")
+            peers = seed.address
+
+        def announce(values, server):
+            original(values, server)
+            http.append(job.events[-1])
+            return {b"interval": 1800, b"peers": peers}
 
         job.announce = announce
         with engine(folder, *NATIVE, "--bt-tracker-timeout=30", listen=port) as (call, _):
@@ -229,10 +397,13 @@ def interrupt_probe(root, action):
             else:
                 call(action, gid)
                 wait(lambda: status(call, gid, "paused" if action == "pause" else "removed"), 4)
-                assert not (folder / "source.bin").exists()
+                if not exhausted:
+                    assert not (folder / "source.bin").exists()
+            if exhausted:
+                assert seed.connections == 1 and seed.requests
             assert http == [("started", 0, size), ("stopped", 0, size)], http
             assert held.events == [("started", 0, size)] and not unused.connects, held.events
-            print(action, "during stalled backup probe", flush=True)
+            print(folder.name, "during stalled backup probe", flush=True)
 
 
 def timeout(root):
@@ -460,8 +631,14 @@ if __name__ == "__main__":
         empty_intervals(root, False)
         empty_intervals(root, True)
         empty_promotion(root)
+        for case in ("refused", "same-list", "zero-cut", "udp-cut"):
+            exhausted_batch(root, case)
+        repeated_endpoint(root)
+        full_batch(root)
+        discovery_limit(root)
         for action in ("incoming", "pause", "remove"):
             interrupt_probe(root, action)
+            interrupt_probe(root, action, exhausted=True)
         timeout(root)
         cancel(root, "pause")
         cancel(root, "remove")

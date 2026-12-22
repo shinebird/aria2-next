@@ -114,26 +114,35 @@ namespace aria2_next::bt::native
         return active_->announce(event, stats.downloaded_, stats.left_, timeout, stats.uploaded_);
     }
 
-    auto TrackerSession::announce(AnnounceStats stats, bool discover) -> co::promise<TrackerReply>
+    auto TrackerSession::announce(AnnounceStats stats, Mode mode) -> co::promise<TrackerReply>
     {
         cancelled_ = incoming_ = false;
         std::exception_ptr failure;
         TrackerReply reply;
-        bool haveEmpty = false;
-        auto earliest = Clock::time_point::max();
+        if (mode == Mode::discover)
+            for (auto& entry : entries_)
+                entry.tried_ = false;
+        // After the last batch runs out, its source is still registered. Later
+        // failures do not invalidate it, and an incoming peer can end the search.
+        const bool resume = mode == Mode::resume;
+        bool registered = resume;
+        auto earliest = resume ? discovery_ : Clock::time_point::max();
         auto first = entries_.begin();
         for (auto it = first; it != entries_.end(); ++it)
         {
-            if (haveEmpty && (incoming_ || cancelled_))
+            if (registered && (incoming_ || cancelled_))
                 break;
             if (it->tier_ != first->tier_)
                 first = it;
-            if (Clock::now() < it->due_)
+            if ((resume && it->tried_) || Clock::now() < it->due_)
             {
-                earliest = std::min(earliest, it->due_);
+                if (it->started_)
+                    earliest = std::min(earliest, it->due_);
                 continue;
             }
-            probing_ = haveEmpty;
+            // Keep the marker on the entry across tier promotion and periodic updates.
+            it->tried_ = true;
+            probing_ = registered;
             try
             {
                 reply = co_await request(*it, it->started_ ? "" : "started", stats, timeout_);
@@ -159,12 +168,12 @@ namespace aria2_next::bt::native
             // Missing/zero intervals permit on-demand rediscovery, never a busy refresh loop.
             const auto refresh = reply.interval_ > 0s ? it->due_ : now + 30min;
             backoff_ = 1s;
-            if (discover && reply.peers_.empty())
+            if (mode != Mode::refresh && reply.peers_.empty())
             {
                 // Keep this registration for final events. Only promote a peer source.
                 earliest = std::min(earliest, it->due_);
-                next_ = haveEmpty ? std::min(next_, refresh) : refresh;
-                haveEmpty = true;
+                next_ = registered ? std::min(next_, refresh) : refresh;
+                registered = true;
                 continue;
             }
             discovery_ = it->due_;
@@ -172,7 +181,7 @@ namespace aria2_next::bt::native
             std::rotate(first, it, it + 1);
             co_return reply;
         }
-        if (haveEmpty)
+        if (registered)
         {
             // A later failure cannot undo a successful announce. Previously skipped
             // URLs may become eligible before the ones that answered this round.

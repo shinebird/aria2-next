@@ -42,8 +42,14 @@ namespace aria2_next::bt::native
             [[nodiscard]] auto started() const -> bool { return started_ != 0; }
             [[nodiscard]] auto next() const -> Clock::time_point { return next_; }
             [[nodiscard]] auto discovery() const -> Clock::time_point { return discovery_; }
-            // Only a download without peers should look past a successful empty reply.
-            auto announce(AnnounceStats stats, bool discover = false)
+            // A discovery round can yield several batches before a new round is due.
+            enum class Mode
+            {
+                refresh,
+                discover,
+                resume
+            };
+            auto announce(AnnounceStats stats, Mode mode = Mode::refresh)
                 -> boost::cobalt::promise<TrackerReply>;
             void peerArrived() noexcept;
             auto report(std::string_view event, AnnounceStats stats)
@@ -59,7 +65,7 @@ namespace aria2_next::bt::native
                     Target tracker_;
                     int tier_;
                     Clock::time_point due_{};
-                    bool started_{};
+                    bool started_{}, tried_{};
             };
             void stopRequest() noexcept;
             auto request(Entry& entry, std::string_view event, AnnounceStats stats,

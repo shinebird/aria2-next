@@ -56,6 +56,10 @@ class Seed:
     def serves(self, piece):
         if self.role.startswith("stripe"):
             return piece % 4 == int(self.role[-1])
+        if self.role == "none":
+            return False
+        if self.role == "first":
+            return piece == 0
         if self.role == "even":
             return piece % 2 == 0
         if self.role == "odd":
@@ -146,7 +150,11 @@ class Job:
             "cancel" if case in ("cancel", "tracker-cancel") else "normal")
         if case in ("reference", "reference6", "empty", "invalid", "queued", "oversize", "tracker-cancel"):
             return
+        if case in ("no-pieces", "first-only"):
+            self.mode = "fallback"
         choices = {
+            "no-pieces": [(4, "none"), (4, "plain")],
+            "first-only": [(4, "first"), (4, "plain")],
             "dual": [(4, "even"), (6, "odd")],
             "four": [(4, "stripe0"), (6, "stripe1"), (4, "stripe2"), (6, "stripe3"), (4, "spare")],
             "v6": [(6, "plain")],
@@ -182,7 +190,8 @@ class Job:
         left = int(values["left"][0])
         self.events.append((event, downloaded, left))
         if event == "started":
-            assert (downloaded, left) == (0, len(self.data))
+            prior = self.size if self.case == "first-only" and "backup" in values else 0
+            assert (downloaded, left) == (prior, len(self.data) - prior)
         if event == "completed":
             assert self.prefix.with_suffix(".flushed").is_file()
             assert left == 0 and downloaded >= len(self.data)
@@ -198,6 +207,9 @@ class Job:
             return {b"peers": socket.inet_aton("127.0.0.1") + struct.pack("!H", server.seed_port)}
         if self.case == "reference6":
             return {b"peers6": socket.inet_pton(socket.AF_INET6, "::1") + struct.pack("!H", server.seed_port)}
+        if self.mode == "fallback":
+            seed = self.seeds[1 if "backup" in values else 0]
+            return {b"interval": 120, b"peers": seed.address}
         active = self.seeds
         if self.case == "recover":
             active = self.seeds[:1] if event == "started" else self.seeds[1:]
@@ -309,8 +321,15 @@ def verify(job, output, tight):
     assert sum(blocks) == (received + BLOCK - 1) // BLOCK, row
     assert 0 < peak <= (4 if tight else 64), row
     assert stopped == 1 and completed == int(case != "lost-ack")
-    initial = {"recover": ["started", "update"], "timeout": ["started", "started"]}.get(case, ["started"])
-    assert events == initial + ["completed", "stopped"] and discoveries == len(initial), (row, events)
+    if job.mode == "fallback":
+        assert discoveries == 1 and drops == 1, row
+        assert events == ["started"] * 2 + ["completed"] * 2 + ["stopped"] * 2, events
+        first, backup = job.seeds
+        assert len(first.requests) == (job.size // BLOCK if case == "first-only" else 0)
+        assert not set(first.requests).intersection(backup.requests), backup.requests
+    else:
+        initial = {"recover": ["started", "update"], "timeout": ["started", "started"]}.get(case, ["started"])
+        assert events == initial + ["completed", "stopped"] and discoveries == len(initial), (row, events)
     assert all(s.connections == int(s.role != "spare") for s in job.seeds), (case, [s.connections for s in job.seeds])
     if case == "four":
         assert all(blocks), row
@@ -370,6 +389,7 @@ if __name__ == "__main__":
         raise RuntimeError("These interop fixtures require Python assertions")
     if sys.argv[2] == "local":
         for scenario in ("plain", "v6", "dual", "four", "mixed", "swap", "recover", "stall", "corrupt",
+                         "no-pieces", "first-only",
                          "invalid", "empty", "timeout", "tracker-cancel", "cancel", "write", "sync", "lost-ack"):
             exercise([scenario], ipv6=scenario in ("v6", "dual", "swap", "tracker-cancel"))
         exercise(["oversize"], tight=True)

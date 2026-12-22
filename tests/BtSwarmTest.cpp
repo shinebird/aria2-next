@@ -102,6 +102,11 @@ namespace
         SwarmDownload op(budget, pool);
         SwarmOptions options;
         options.trackers_.push_back({std::move(url), 0});
+        if (mode == "fallback")
+        {
+            options.trackers_.push_back({options.trackers_.front().url_ + "&backup=1", 1});
+            options.max_discoveries_ = 1;
+        }
         options.announce_port_ = static_cast<std::uint16_t>(42000 + index);
         options.peer_id_.fill(std::byte(0x50 + index));
         options.peer_timeout_ = mode == "cancel" ? 3000ms : 1200ms;
