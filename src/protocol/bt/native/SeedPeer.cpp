@@ -1,5 +1,7 @@
 #include "protocol/bt/native/SeedPeer.hpp"
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <span>
 #include <utility>
@@ -11,12 +13,36 @@
 namespace aria2_next::bt::native
 {
     namespace co = boost::cobalt;
+    namespace asio = boost::asio;
 
-    SeedPeer::SeedPeer(SeedSwarm& swarm, net::CobaltTcpSocket socket)
-        : swarm_(swarm), wire_(net::wrapTcpSocket(std::move(socket))),
-          wake_(co::this_thread::get_executor()), timeout_(co::this_thread::get_executor()),
+    SeedPeer::SeedPeer(SeedSwarm& swarm, std::unique_ptr<PeerWire> wire, const Handshake& hello,
+                       const asio::ip::tcp::endpoint& endpoint)
+        : swarm_(swarm), wire_(std::move(wire)), wake_(co::this_thread::get_executor()),
+          timeout_(co::this_thread::get_executor()),
           deadline_(Clock::now() + swarm.options_.peer_timeout_)
     {
+        stats_.address_ = endpoint.address().to_string();
+        stats_.port_ = endpoint.port();
+        stats_.incoming_ = stats_.am_choking_ = stats_.peer_choking_ = true;
+        constexpr char digits[] = "0123456789abcdef";
+        stats_.id_.reserve(40);
+        for (auto b : hello.peer_id_)
+        {
+            const auto n = std::to_integer<unsigned>(b);
+            stats_.id_ += digits[n >> 4];
+            stats_.id_ += digits[n & 15];
+        }
+    }
+
+    void SeedPeer::sample(Clock::time_point now)
+    {
+        if (now <= since_)
+            return;
+        const auto rate =
+            static_cast<double>(sent_) / std::chrono::duration<double>(now - since_).count();
+        stats_.up_ = static_cast<int>(std::min<double>(std::numeric_limits<int>::max(), rate));
+        sent_ = 0;
+        since_ = now;
     }
 
     void SeedPeer::discard() noexcept
@@ -31,7 +57,7 @@ namespace aria2_next::bt::native
         if (!std::exchange(stopped_, true))
         {
             discard();
-            wire_.cancel();
+            wire_->cancel();
             timeout_.cancel();
         }
     }
@@ -57,6 +83,11 @@ namespace aria2_next::bt::native
             return;
         switch (*message.id_)
         {
+        case MessageId::choke:
+        case MessageId::unchoke:
+            stats_.peer_choking_ = *message.id_ == MessageId::choke;
+            swarm_.changed_();
+            break;
         case MessageId::interested:
             if (!std::exchange(interested_, true))
                 wake_.cancel();
@@ -103,7 +134,7 @@ namespace aria2_next::bt::native
         try
         {
             while (!stopped_)
-                receive(co_await wire_.readMessage());
+                receive(co_await wire_->readMessage());
         }
         catch (const ProtocolError&)
         {
@@ -120,32 +151,56 @@ namespace aria2_next::bt::native
 
     auto SeedPeer::pace() -> co::promise<void>
     {
-        // A single FIFO for all peers. Only the head has a timed wait. Cancelling
-        // a request before transmission neither spends tokens nor leaves a debt.
+        // Only the task head competes for shared tokens. A slow task waits
+        // outside the shared FIFO, without borrowing credit for a cancelled frame.
         auto& rate = swarm_.rate_;
-        auto& waiters = swarm_.waiters_;
-        waiters.push_back(&wake_);
+        auto& local = swarm_.waiters_;
+        auto& budget = *swarm_.budget_;
+        auto& global = budget.waiters_;
+        local.push_back(&wake_);
         pacing_ = true;
+        bool queued = false;
         while (current_)
         {
-            if (waiters.front() == &wake_)
+            wake_.expires_at(Clock::time_point::max());
+            if (local.front() == &wake_)
             {
-                const auto delay = rate.availableIn(current_->length_);
-                if (delay.count() <= 0)
+                const auto n = current_->length_;
+                const auto delay = rate.availableIn(n);
+                if (delay.count() > 0)
+                    wake_.expires_after(delay);
+                else
                 {
-                    (void)rate.reserve(current_->length_);
-                    break;
+                    if (!queued)
+                    {
+                        global.push_back(&wake_);
+                        queued = true;
+                    }
+                    if (global.front() == &wake_ && !budget.blocked_)
+                    {
+                        auto wait = budget.rate_.availableIn(n);
+                        if (wait.count() <= 0)
+                        {
+                            (void)rate.reserve(n);
+                            (void)budget.rate_.reserve(n);
+                            break;
+                        }
+                        wake_.expires_after(wait);
+                    }
                 }
-                wake_.expires_after(delay);
             }
-            else
-                wake_.expires_at(Clock::time_point::max());
             co_await co::as_tuple(wake_.async_wait(co::use_op));
         }
-        const bool head = waiters.front() == &wake_;
-        std::erase(waiters, &wake_);
-        if (head && !waiters.empty())
-            waiters.front()->cancel();
+        auto leave = [&](std::deque<asio::steady_timer*>& list)
+        {
+            const bool first = list.front() == &wake_;
+            std::erase(list, &wake_);
+            if (first && !list.empty())
+                list.front()->cancel();
+        };
+        if (queued)
+            leave(global);
+        leave(local);
         pacing_ = false;
         deadline_ = Clock::now() + swarm_.options_.peer_timeout_;
     }
@@ -160,7 +215,9 @@ namespace aria2_next::bt::native
             if (unchoked_ != interested_)
             {
                 unchoked_ = interested_;
-                co_await wire_.writeControl(unchoked_ ? MessageId::unchoke : MessageId::choke);
+                stats_.am_choking_ = !unchoked_;
+                swarm_.changed_();
+                co_await wire_->writeControl(unchoked_ ? MessageId::unchoke : MessageId::choke);
                 continue;
             }
             if (queue_.empty())
@@ -191,14 +248,20 @@ namespace aria2_next::bt::native
                 }
                 cached = r.piece_;
             }
-            if (current_ && !swarm_.rate_.unlimited())
+            if (current_ && (!swarm_.rate_.unlimited() || !swarm_.budget_->rate_.unlimited() ||
+                             swarm_.budget_->blocked_))
                 co_await pace();
             if (!current_)
                 continue;
             // A started frame must finish or the connection must close. The buffer
             // belongs to this writer and cannot be recycled by the reader.
-            co_await wire_.writePiece(r, {bytes.get() + r.offset_, r.length_});
+            co_await wire_->writePiece(r, {bytes.get() + r.offset_, r.length_});
             swarm_.uploaded_ += r.length_;
+            sent_ += r.length_;
+            if (auto* status = swarm_.options_.status_)
+                status->uploaded_ += r.length_;
+            if (swarm_.options_.goal_reached_ && swarm_.options_.goal_reached_())
+                swarm_.fail_(nullptr);
             current_.reset();
             deadline_ = Clock::now() + swarm_.options_.peer_timeout_;
         }
@@ -212,9 +275,8 @@ namespace aria2_next::bt::native
         {
             const auto& hash = swarm_.source_.payload().info_hash_;
             const auto& id = swarm_.options_.peer_id_;
-            validateHandshake(co_await wire_.readHandshake(), hash, id);
-            co_await wire_.writeHandshake({{}, hash, id});
-            co_await wire_.writeBitfield(swarm_.bits_);
+            co_await wire_->writeHandshake({{}, hash, id});
+            co_await wire_->writeBitfield(swarm_.bits_);
             reader.emplace(read());
             co_await write();
         }

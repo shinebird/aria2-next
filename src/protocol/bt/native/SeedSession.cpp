@@ -1,17 +1,18 @@
 #include "protocol/bt/native/SeedSession.hpp"
 
 #include "protocol/bt/native/HttpTracker.hpp"
+#include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SeedPeer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <exception>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <utility>
 
-#include <boost/asio/ip/tcp.hpp>
-#include <boost/asio/ip/v6_only.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/this_thread.hpp>
@@ -20,7 +21,7 @@ namespace aria2_next::bt::native
 {
     namespace co = boost::cobalt;
     namespace asio = boost::asio;
-    using asio::ip::tcp;
+    using Clock = std::chrono::steady_clock;
 
     struct SeedSession::Impl
     {
@@ -29,23 +30,52 @@ namespace aria2_next::bt::native
                     std::optional<SeedPeer> peer_;
                     std::optional<co::promise<void>> task_;
             };
-
             SeedOptions options_;
             SeedSwarm swarm_;
             std::array<Slot, 4> slots_;
-            tcp::acceptor v4_{co::this_thread::get_executor()},
-                v6_{co::this_thread::get_executor()};
             asio::steady_timer update_{co::this_thread::get_executor()};
             std::optional<HttpTracker> tracker_;
             std::exception_ptr failure_;
+            Clock::time_point since_{Clock::now()};
+            std::uint64_t previous_{};
             bool used_{}, stopping_{};
 
             Impl(const SeedSource& source, SeedOptions options)
                 : options_(std::move(options)),
-                  swarm_{source, options_, [this](std::exception_ptr e) { stop(e); }}
+                  swarm_{source, options_, [this](std::exception_ptr e) { stop(e); },
+                         [this] { publish(); }}
             {
-                if (options_.peer_timeout_.count() <= 0 || options_.tracker_timeout_.count() <= 0)
-                    throw std::invalid_argument("Invalid seed timeout");
+                if (options_.peer_timeout_.count() <= 0 || options_.tracker_timeout_.count() <= 0 ||
+                    !options_.max_peers_)
+                    throw std::invalid_argument("Invalid seed options");
+            }
+
+            void publish()
+            {
+                auto* status = options_.status_;
+                if (!status)
+                    return;
+                status->peers_.clear();
+                for (auto& slot : slots_)
+                    if (slot.peer_ && slot.peer_->active())
+                        status->peers_.push_back(slot.peer_->stats_);
+                status->connections_ = static_cast<int>(status->peers_.size());
+            }
+
+            void sample(Clock::time_point now)
+            {
+                if (!options_.status_ || now <= since_)
+                    return;
+                for (auto& slot : slots_)
+                    if (slot.peer_)
+                        slot.peer_->sample(now);
+                publish();
+                const auto speed = static_cast<double>(swarm_.uploaded_ - previous_) /
+                                   std::chrono::duration<double>(now - since_).count();
+                options_.status_->upload_speed_ =
+                    static_cast<int>(std::min<double>(std::numeric_limits<int>::max(), speed));
+                since_ = now;
+                previous_ = swarm_.uploaded_;
             }
 
             void stop(std::exception_ptr failure = {}) noexcept
@@ -54,9 +84,6 @@ namespace aria2_next::bt::native
                     failure_ = failure;
                 if (std::exchange(stopping_, true))
                     return;
-                boost::system::error_code ignored;
-                v4_.close(ignored);
-                v6_.close(ignored);
                 update_.cancel();
                 if (tracker_)
                     tracker_->cancel();
@@ -65,27 +92,98 @@ namespace aria2_next::bt::native
                         slot.peer_->stop();
             }
 
-            auto accept(tcp::acceptor& listener) -> co::promise<void>
+            auto serve(SeedPeer& peer, std::size_t size) -> co::promise<void>
             {
                 try
                 {
-                    while (!stopping_)
+                    co_await peer.run();
+                }
+                catch (...)
+                {
+                    stop(std::current_exception());
+                }
+                swarm_.budget_->release(size);
+                publish();
+            }
+
+            auto freeSlot() -> Slot*
+            {
+                if (!stopping_)
+                    for (std::size_t i = 0;
+                         i < std::min<std::size_t>(slots_.size(), options_.max_peers_); ++i)
+                        if (!slots_[i].task_ || slots_[i].task_->ready())
+                            return &slots_[i];
+                return nullptr;
+            }
+
+            void accept(std::unique_ptr<PeerWire> wire, const Handshake& hello,
+                        const asio::ip::tcp::endpoint& remote)
+            {
+                const auto& file = swarm_.source_.payload();
+                validateHandshake(hello, file.info_hash_, options_.peer_id_);
+                auto* slot = freeSlot();
+                if (!slot || !swarm_.budget_->acquire(file.piece_size_))
+                    return;
+                try
+                {
+                    slot->peer_.emplace(swarm_, std::move(wire), hello, remote);
+                    publish();
+                    slot->task_.emplace(serve(*slot->peer_, file.piece_size_));
+                }
+                catch (...)
+                {
+                    swarm_.budget_->release(file.piece_size_);
+                    stop(std::current_exception());
+                }
+            }
+
+            auto announce(TrackerHandoff handoff) -> co::promise<void>
+            {
+                using namespace std::chrono_literals;
+                auto next = handoff.next_;
+                bool started = handoff.started_;
+                while (!stopping_)
+                {
+                    if (started)
                     {
-                        net::CobaltTcpSocket socket(co::this_thread::get_executor());
-                        co_await listener.async_accept(socket, co::use_op);
-                        if (stopping_)
+                        update_.expires_at(next);
+                        const auto [ec] = co_await co::as_tuple(update_.async_wait(co::use_op));
+                        if (ec || stopping_)
                             break;
-                        for (auto& slot : slots_)
-                        {
-                            if (slot.task_ && !slot.task_->ready())
-                                continue;
-                            if (slot.task_)
-                                co_await *slot.task_;
-                            slot.peer_.emplace(swarm_, std::move(socket));
-                            slot.task_.emplace(slot.peer_->run());
-                            break;
-                        }
-                        // An excess connection closes without allocating a wire or piece buffer.
+                    }
+                    const auto reply =
+                        co_await tracker_->announce(started ? "" : "started", handoff.downloaded_,
+                                                    0, options_.tracker_timeout_, swarm_.uploaded_);
+                    started = true;
+                    next = Clock::now() + (reply.interval_.count() > 0 ? reply.interval_ : 30min);
+                }
+            }
+
+            auto runCommitted(SeedListener& listener, TrackerHandoff handoff)
+                -> co::promise<std::uint64_t>
+            {
+                const auto& file = swarm_.source_.payload();
+                const auto count = file.piece_hashes_.size();
+                swarm_.budget_ = &listener.uploads_;
+                tracker_.emplace(options_.tracker_, file.info_hash_, options_.peer_id_,
+                                 listener.port());
+                bool attached = false;
+                try
+                {
+                    if (!stopping_)
+                    {
+                        swarm_.bits_.assign((count + 7) / 8, std::byte{0xff});
+                        if (count % 8)
+                            swarm_.bits_.back() <<= 8 - count % 8;
+                        listener.attach(
+                            file.info_hash_,
+                            [this](std::unique_ptr<PeerWire> wire, const Handshake& hello,
+                                   const asio::ip::tcp::endpoint& remote)
+                            { accept(std::move(wire), hello, remote); },
+                            [this] { return freeSlot() != nullptr; }, swarm_.fail_);
+                        attached = true;
+                        since_ = Clock::now();
+                        co_await announce(handoff);
                     }
                 }
                 catch (...)
@@ -93,93 +191,49 @@ namespace aria2_next::bt::native
                     if (!stopping_)
                         stop(std::current_exception());
                 }
-            }
-
-            void listen()
-            {
-                const auto& file = swarm_.source_.payload();
-                const auto count = file.piece_hashes_.size();
-                swarm_.bits_.assign((count + 7) / 8, std::byte{0xff});
-                if (count % 8)
-                    swarm_.bits_.back() <<= 8 - count % 8;
-                v4_.open(tcp::v4());
-                v4_.bind({options_.address_, options_.port_});
-                const auto port = v4_.local_endpoint().port();
-                if (options_.ipv6_)
+                if (attached)
+                    listener.detach(file.info_hash_);
+                stop();
+                for (auto& slot : slots_)
+                    if (slot.task_)
+                        co_await *slot.task_;
+                if (attached || handoff.started_)
                 {
-                    v6_.open(tcp::v6());
-                    v6_.set_option(asio::ip::v6_only(true));
-                    v6_.bind({options_.address6_, port});
-                    v6_.listen();
+                    try
+                    {
+                        co_await tracker_->announce(
+                            "stopped", handoff.downloaded_, 0,
+                            std::min(options_.tracker_timeout_, std::chrono::milliseconds(1000)),
+                            swarm_.uploaded_);
+                    }
+                    catch (...)
+                    {
+                    } // A lost final acknowledgement cannot invalidate committed data.
                 }
-                v4_.listen();
-                tracker_.emplace(options_.tracker_, file.info_hash_, options_.peer_id_, port);
-            }
-
-            auto announce() -> co::promise<void>
-            {
-                using namespace std::chrono_literals;
-                auto reply =
-                    co_await tracker_->announce("started", 0, 0, options_.tracker_timeout_);
-                while (!stopping_)
-                {
-                    update_.expires_after(reply.interval_ > 0s ? reply.interval_ : 30min);
-                    const auto [ec] = co_await co::as_tuple(update_.async_wait(co::use_op));
-                    if (ec || stopping_)
-                        break;
-                    reply = co_await tracker_->announce("", 0, 0, options_.tracker_timeout_,
-                                                        swarm_.uploaded_);
-                }
+                if (failure_)
+                    std::rethrow_exception(failure_);
+                co_return swarm_.uploaded_;
             }
 
             auto run() -> co::promise<std::uint64_t>
             {
-                if (std::exchange(used_, true))
-                    throw std::logic_error("Seed session already used");
                 co_await swarm_.source_.verify(stopping_);
                 if (stopping_)
                     co_return 0;
-
-                std::optional<co::promise<void>> accept4, accept6;
+                SeedListener listener;
+                listener.open(options_);
+                std::exception_ptr error;
                 try
                 {
-                    listen();
-                    accept4.emplace(accept(v4_));
-                    if (options_.ipv6_)
-                        accept6.emplace(accept(v6_));
-                    if (!stopping_)
-                        co_await announce();
+                    co_await runCommitted(listener, {});
                 }
                 catch (...)
                 {
-                    if (!stopping_)
-                        stop(std::current_exception());
+                    error = std::current_exception();
                 }
-                stop();
-                if (accept4)
-                    co_await *accept4;
-                if (accept6)
-                    co_await *accept6;
-                for (auto& slot : slots_)
-                    if (slot.task_)
-                        co_await *slot.task_;
-
-                // The final counter includes writes that settled during shutdown.
-                if (tracker_)
-                {
-                    try
-                    {
-                        co_await tracker_->announce("stopped", 0, 0, options_.tracker_timeout_,
-                                                    swarm_.uploaded_);
-                    }
-                    catch (...)
-                    {
-                        if (!failure_)
-                            throw;
-                    }
-                }
-                if (failure_)
-                    std::rethrow_exception(failure_);
+                co_await listener.close();
+                if (error)
+                    std::rethrow_exception(error);
                 co_return swarm_.uploaded_;
             }
     };
@@ -189,6 +243,19 @@ namespace aria2_next::bt::native
     {
     }
     SeedSession::~SeedSession() = default;
-    auto SeedSession::run() -> co::promise<std::uint64_t> { return impl_->run(); }
+    auto SeedSession::run() -> co::promise<std::uint64_t>
+    {
+        if (std::exchange(impl_->used_, true))
+            throw std::logic_error("Seed session already used");
+        return impl_->run();
+    }
+    auto SeedSession::runCommitted(SeedListener& listener, TrackerHandoff handoff)
+        -> co::promise<std::uint64_t>
+    {
+        if (std::exchange(impl_->used_, true))
+            throw std::logic_error("Seed session already used");
+        return impl_->runCommitted(listener, handoff);
+    }
+    void SeedSession::sample(Clock::time_point now) { impl_->sample(now); }
     void SeedSession::cancel() noexcept { impl_->stop(); }
 } // namespace aria2_next::bt::native

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/DownloadItem.hpp"
+#include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SwarmDownload.hpp"
 
 #include <array>
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 #include <boost/cobalt/task.hpp>
 
@@ -17,6 +19,7 @@ namespace aria2_next::core
     {
             bt::native::SessionBudget budget_{};
             TokenBucket shared_rate_{};
+            bt::native::SeedListener listener_;
     };
 
     // The task executor owns both the sampler and the RPC snapshot. A connection
@@ -53,9 +56,26 @@ namespace aria2_next::core
             std::int64_t begin_{};
     };
 
+    struct SeedPolicy
+    {
+            explicit SeedPolicy(const option::OptionStore& opts);
+            auto reached(const bt::Task& task) const -> bool;
+            auto deadline(const bt::Task& task) const -> std::chrono::steady_clock::time_point;
+            double limit_, ratio_;
+            bool seed_local_;
+    };
+
+    struct NativeEvents
+    {
+            std::function<boost::cobalt::promise<void>()> complete_;
+            std::function<void()> detach_;
+    };
+
+    auto openNativePort(const option::OptionStore&, NativeResources&, bool legacy) -> bool;
+
     auto nativePolicy(const option::OptionStore&) -> bool;
     void prepareNative(bt::Task&, const option::OptionStore&);
     auto runNative(DownloadItem&, const option::OptionStore&, NativeResources&, BlockingPool&,
-                   storage::ResumeDatabase&, const std::atomic<bool>& stop, bool resume)
-        -> boost::cobalt::task<void>;
+                   storage::ResumeDatabase&, const std::atomic<bool>& stop, bool resume,
+                   const NativeEvents& events) -> boost::cobalt::task<void>;
 } // namespace aria2_next::core

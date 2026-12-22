@@ -141,6 +141,10 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/G2Scheduler.cpp
         src/protocol/bt/native/HttpTracker.cpp
         src/protocol/bt/native/PieceWindow.cpp
+        src/protocol/bt/native/SeedListener.cpp
+        src/protocol/bt/native/SeedPeer.cpp
+        src/protocol/bt/native/SeedSession.cpp
+        src/protocol/bt/native/SeedSource.cpp
         src/protocol/bt/native/SwarmDownload.cpp
     )
     target_link_libraries(aria2next_core PRIVATE aria2next_tracker_reply)
@@ -266,10 +270,6 @@ if(BUILD_TESTING)
         aria2_next_add_test(aria2_next_bt_swarm_tests tests/BtSwarmTest.cpp)
         set_tests_properties(aria2_next_bt_swarm_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_seed_tests tests/BtSeedTest.cpp)
-        target_sources(aria2_next_bt_seed_tests PRIVATE
-                       src/protocol/bt/native/SeedSource.cpp
-                       src/protocol/bt/native/SeedPeer.cpp
-                       src/protocol/bt/native/SeedSession.cpp)
         set_tests_properties(aria2_next_bt_seed_tests PROPERTIES TIMEOUT 30)
         # Exercise the allocator boundary with the same build flags as the BT target.
         aria2_next_add_test(aria2_next_bt_disk_buffer_tests tests/BtDiskBufferTest.cpp
@@ -300,6 +300,10 @@ if(BUILD_TESTING)
                      $<TARGET_FILE:aria2_next_bt_seed_tests> local)
             set_tests_properties(aria2_next_bt_seed_peer_tests PROPERTIES TIMEOUT 90)
             if(ARIA2_NEXT_REFERENCE_ARIA2)
+                add_test(NAME aria2_next_bt_continue_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtContinueTest.py"
+                         $<TARGET_FILE:aria2-next> "${ARIA2_NEXT_REFERENCE_ARIA2}")
+                set_tests_properties(aria2_next_bt_continue_tests PROPERTIES TIMEOUT 150)
                 add_test(NAME aria2_next_bt_seed_aria2_tests COMMAND Python3::Interpreter -B
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSeedTest.py"
                          $<TARGET_FILE:aria2_next_bt_seed_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")

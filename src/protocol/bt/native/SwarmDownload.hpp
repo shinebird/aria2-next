@@ -51,6 +51,8 @@ namespace aria2_next::bt::native
             // Connection lifetime, independent of the scheduler slot and verified file progress.
             std::uint64_t received_{};
     };
+    class SeedSource;
+    struct TrackerHandoff;
     struct SwarmOptions
     {
             std::string tracker_;
@@ -63,6 +65,10 @@ namespace aria2_next::bt::native
             std::optional<std::uint64_t> recheck_bytes_;
             // Awaited once after the local scan, before discovery or new writes.
             std::function<boost::cobalt::promise<void>(std::uint64_t)> rechecked_;
+            // Both are borrowed until the operation settles. The caller continues
+            // a started announce sequence only after a successful final flush.
+            const SeedSource* existing_{};
+            TrackerHandoff* handoff_{};
             core::TokenBucket* shared_rate_{};
             std::uint64_t task_rate_{};
             std::function<void(std::uint64_t, std::uint64_t)> progress_;

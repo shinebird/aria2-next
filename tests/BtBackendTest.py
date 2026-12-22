@@ -223,7 +223,7 @@ def fallback(root):
         # Distinct info hashes let all the selection decisions be inspected before startup.
         for i, options in enumerate([{}, {"seed-time": "1"}, {"enable-peer-exchange": "true"},
                                      {"bt-tracker": job.url + "x"}, {"bt-seed-unverified": "true"},
-                                     {}, {"select-file": "2"}, {}, {}]):
+                                     {}, {"select-file": "2"}, {}, {}, {"hash-check-only": "true"}]):
             raw, _ = torrent(f"test{i}", BODY if i == 6 else job.data,
                              job.url if i != 5 else "https://[::1]/announce", multi=i == 6)
             links = [job.url] if i == 7 else []
@@ -232,7 +232,7 @@ def fallback(root):
             options["pause"] = "true"
             key = call("addTorrent", base64.b64encode(raw).decode(), links, options)
             selected = call("tellStatus", key, ["btBackend"])
-            assert selected == {"btBackend": "native" if i == 8 else "libtorrent"}, (i, selected)
+            assert selected == {"btBackend": "native" if i in (1, 8) else "libtorrent"}, (i, selected)
             call("remove", key)
         assert not job.events
         print("default, seed policy, PEX, trackers, layout and web seed fallback passed", flush=True)
@@ -560,7 +560,9 @@ def same_process(root):
         call("pause", gid)
         paused = wait(lambda: status(call, gid, "paused"))
         saved = int(paused["completedLength"])
-        call("changeOption", gid, {"seed-time": "1"}, error=True)
+        call("changeOption", gid, {"enable-peer-exchange": "true"}, error=True)
+        assert call("changeOption", gid, {"seed-time": "1"}) == "OK"
+        assert call("changeOption", gid, {"seed-time": "0"}) == "OK"
         job.seeds[0].requests.clear()
         call("unpause", gid)
         wait(lambda: status(call, gid, "complete"))

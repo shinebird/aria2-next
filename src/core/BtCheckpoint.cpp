@@ -163,6 +163,8 @@ namespace aria2_next::core
             std::chrono::seconds(r.seed_seconds_) +
             std::chrono::milliseconds(util::parseInt64(r.options_.at("seed-ms")).value_or(0));
         task->notified_ = r.options_.at("notified") == "1";
+        if (task->native_ && task->notified_)
+            task->local_completion_ = !r.options_.contains("native-downloaded");
         return task;
     }
     auto saveBt(bt::Task& t, const option::OptionStore& opts, State state, BlockingPool& pool,
@@ -192,6 +194,8 @@ namespace aria2_next::core
         r.seed_seconds_ = duration / 1000;
         r.options_["seed-ms"] = std::to_string(duration % 1000);
         r.options_["notified"] = t.notified_ ? "1" : "0";
+        if (t.native_ && t.notified_ && !t.local_completion_)
+            r.options_["native-downloaded"] = "1";
         r.options_["planned"] = t.planned_ ? "1" : "0";
         co_await pool.asyncRun(
             [&]

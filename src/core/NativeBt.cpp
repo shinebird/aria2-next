@@ -2,6 +2,8 @@
 #include "core/BtCheckpoint.hpp"
 #include "protocol/bt/native/HttpTracker.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
+#include "protocol/bt/native/SeedSession.hpp"
+#include "protocol/bt/native/SeedSource.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
 #include "util/Log.hpp"
 #include "util/StringUtil.hpp"
@@ -11,6 +13,7 @@
 #include <exception>
 #include <filesystem>
 #include <limits>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -28,10 +31,64 @@ namespace aria2_next::core
     using Clock = std::chrono::steady_clock;
     using Saved = storage::PersistedTaskState;
 
+    SeedPolicy::SeedPolicy(const OptionStore& opts)
+        : limit_(opts.isBlank(PrefId::seed_time) ? -1.0 : opts.getDouble(PrefId::seed_time) * 60),
+          ratio_(opts.getDouble(PrefId::seed_ratio)),
+          seed_local_(opts.getBool(PrefId::bt_hash_check_seed) &&
+                      !opts.getBool(PrefId::hash_check_only))
+    {
+    }
+
+    auto SeedPolicy::reached(const bt::Task& task) const -> bool
+    {
+        const auto& st = task.status_;
+        return (task.local_completion_ && !seed_local_) ||
+               (limit_ >= 0 &&
+                std::chrono::duration<double>(task.seedDuration()).count() >= limit_) ||
+               (ratio_ > 0 && st.uploaded_ >= ratio_ * st.completed_);
+    }
+
+    auto SeedPolicy::deadline(const bt::Task& task) const -> Clock::time_point
+    {
+        if (limit_ < 0)
+            return Clock::time_point::max();
+        const auto left = limit_ - std::chrono::duration<double>(task.seedDuration()).count();
+        // Wake at least once per day for very large, user-supplied limits.
+        return Clock::now() + std::chrono::ceil<std::chrono::milliseconds>(
+                                  std::chrono::duration<double>(std::clamp(left, 0.0, 86400.0)));
+    }
+
+    auto openNativePort(const OptionStore& opts, NativeResources& shared, bool legacy) -> bool
+    {
+        if (SeedPolicy(opts).limit_ == 0)
+            return false;
+        const auto ports = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
+        auto [first, last] = ports->front();
+        if (legacy && first == last)
+            throw bt::Error(ExitCode::network_problem, "BT listen port reserved by libtorrent");
+        native::SeedOptions config;
+        config.port_ = static_cast<std::uint16_t>(first);
+        config.last_port_ = static_cast<std::uint16_t>(last);
+        config.address_ = boost::asio::ip::address_v4::any();
+        config.address6_ = boost::asio::ip::address_v6::any();
+        config.ipv6_ = true;
+        config.peer_timeout_ =
+            std::chrono::seconds(std::min<std::int64_t>(10, opts.getInt64(PrefId::bt_timeout)));
+        try
+        {
+            shared.listener_.open(config);
+        }
+        catch (const std::exception& e)
+        {
+            throw bt::Error(ExitCode::network_problem,
+                            std::string("Native BT listen: ") + e.what());
+        }
+        return true;
+    }
+
     auto nativePolicy(const OptionStore& opts) -> bool
     {
-        if (opts.getView(PrefId::bt_backend) != "native" || opts.isBlank(PrefId::seed_time) ||
-            opts.getDouble(PrefId::seed_time) != 0 ||
+        if (opts.getView(PrefId::bt_backend) != "native" ||
             opts.getView(PrefId::bt_min_crypto_level) != "plain" ||
             opts.getInt64(PrefId::bt_tracker_interval) ||
             opts.getInt64(PrefId::bt_tracker_timeout) > 3600 ||
@@ -205,7 +262,7 @@ namespace aria2_next::core
 
     auto runNative(DownloadItem& item, const OptionStore& opts, NativeResources& shared,
                    BlockingPool& pool, storage::ResumeDatabase& db, const std::atomic<bool>& stop,
-                   bool resume) -> co::task<void>
+                   bool resume, const NativeEvents& events) -> co::task<void>
     {
         auto& task = *item.request_.torrent_;
         auto& st = task.status_;
@@ -215,6 +272,26 @@ namespace aria2_next::core
         const auto dir = opts.getView(PrefId::dir);
         const auto root = fs::u8path(dir.empty() ? "." : dir);
         auto swarm = swarmOptions(task, opts);
+        const SeedPolicy policy(opts);
+        const bool continuing = policy.limit_ != 0;
+        native::TrackerHandoff handoff;
+        std::optional<native::SeedSource> source;
+        native::SeedOptions seed;
+        if (continuing)
+        {
+            source.emplace(root, st.files_, *task.native_file_, pool);
+            swarm.announce_port_ = shared.listener_.port();
+            swarm.existing_ = &*source;
+            swarm.handoff_ = &handoff;
+            seed.tracker_ = swarm.tracker_;
+            seed.peer_id_ = swarm.peer_id_;
+            seed.max_peers_ = swarm.max_peers_;
+            seed.peer_timeout_ = swarm.peer_timeout_;
+            seed.tracker_timeout_ = swarm.tracker_timeout_;
+            seed.upload_rate_ = opts.getInt64(PrefId::max_upload_limit);
+            seed.status_ = &st;
+            seed.goal_reached_ = [&] { return policy.reached(task); };
+        }
         if (resume || opts.getBool(PrefId::check_integrity))
         {
             std::uint64_t length = 0;
@@ -257,7 +334,7 @@ namespace aria2_next::core
         };
         st.received_ = 0;
         NativePeerStats peers(st);
-        task.local_completion_ = false;
+        const bool was_download = task.notified_ && !task.local_completion_;
         swarm.shared_rate_ = &shared.shared_rate_;
         if (resume)
         {
@@ -309,7 +386,7 @@ namespace aria2_next::core
                               root, st.files_, pool, cancelled);
                 const auto result =
                     co_await op.runShared(task.native_file_, std::move(swarm), std::move(disk));
-                task.local_completion_ = result.received_ == 0;
+                task.local_completion_ = result.received_ == 0 && !was_download;
             }
             catch (...)
             {
@@ -360,8 +437,86 @@ namespace aria2_next::core
         result.total_bytes_ = st.total_;
         result.downloaded_bytes_ = st.completed_;
         result.output_path_ = rt.output_path_;
+        if (!failure && !timed_out && !cancelled())
+        {
+            if (continuing && !policy.reached(task))
+            {
+                st.seeding_ = true;
+                task.seed_start_ = Clock::now();
+            }
+            try
+            {
+                co_await events.complete_();
+            }
+            catch (...)
+            {
+                failure = std::current_exception();
+            }
+        }
+
+        // runShared has destroyed the piece window and released its budget slot.
+        // A committed tracker handoff must be retired even if a hook paused us.
+        if (continuing && (st.seeding_ || handoff.started_))
+        {
+            native::SeedSession session(*source, std::move(seed));
+            bool settled = false;
+            task.sample_peers_ = [&](Clock::time_point now) { session.sample(now); };
+            task.wake_ = [&]
+            {
+                session.cancel();
+                event.cancel();
+            };
+            if (failure || cancelled() || !st.seeding_ || policy.reached(task))
+                session.cancel();
+            else
+                events.detach_();
+            auto serve = [&]() -> co::promise<void>
+            {
+                try
+                {
+                    co_await session.runCommitted(shared.listener_, handoff);
+                }
+                catch (...)
+                {
+                    failure = std::current_exception();
+                }
+                settled = true;
+                event.cancel();
+            };
+            auto job = serve();
+            next = Clock::now();
+            while (!settled)
+            {
+                if (cancelled() || policy.reached(task))
+                {
+                    session.cancel();
+                    break;
+                }
+                if (Clock::now() >= next)
+                {
+                    try
+                    {
+                        co_await saveBt(task, opts, Saved::seeding, pool, db);
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        A2_LOG_ERROR("[{}] BT seed checkpoint: {}", item.gid_, ex.what());
+                    }
+                    next = interval.count() ? Clock::now() + interval : Clock::time_point::max();
+                    continue;
+                }
+                event.expires_at(std::min(next, policy.deadline(task)));
+                co_await co::as_tuple(event.async_wait(co::use_op));
+            }
+            co_await job;
+            task.sample_peers_ = {};
+            task.wake_ = {};
+            task.seeded_ = task.seedDuration();
+            st.seeding_ = false;
+            st.upload_speed_ = 0;
+        }
         if (!checking && item.pending_ != TaskAction::remove &&
-            (cancelled() || failure || timed_out))
+            (cancelled() || failure || timed_out || opts.getBool(PrefId::force_save)))
             co_await saveBt(task, opts, Saved::paused, pool, db);
         if (cancelled())
             result.exit_code_ = ExitCode::in_progress;

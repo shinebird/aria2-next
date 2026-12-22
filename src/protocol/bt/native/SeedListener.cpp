@@ -1,0 +1,247 @@
+#include "protocol/bt/native/SeedListener.hpp"
+
+#include "protocol/bt/native/SeedSession.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <map>
+#include <optional>
+#include <utility>
+
+#include <boost/asio/ip/v6_only.hpp>
+#include <boost/cobalt/op.hpp>
+#include <boost/cobalt/this_thread.hpp>
+#include <boost/system/system_error.hpp>
+
+namespace aria2_next::bt::native
+{
+    namespace asio = boost::asio;
+    namespace co = boost::cobalt;
+    using asio::ip::tcp;
+
+    void UploadBudget::setRate(std::uint64_t rate, bool blocked)
+    {
+        if (rate_.rate() == rate && blocked_ == blocked)
+            return;
+        rate_.setRate(rate);
+        blocked_ = blocked;
+        if (!waiters_.empty())
+            waiters_.front()->cancel();
+    }
+
+    auto UploadBudget::acquire(std::size_t size) -> bool
+    {
+        if (connections_ >= 16 || bytes_ + size > 64U * 1024 * 1024)
+            return false;
+        ++connections_;
+        bytes_ += size;
+        return true;
+    }
+
+    void UploadBudget::release(std::size_t size) noexcept
+    {
+        --connections_;
+        bytes_ -= size;
+    }
+
+    struct SeedListener::Impl
+    {
+            struct Route
+            {
+                    std::uint64_t generation_;
+                    Accept accept_;
+                    std::function<bool()> available_;
+                    std::function<void(std::exception_ptr)> fail_;
+            };
+            struct Pending
+            {
+                    std::unique_ptr<PeerWire> wire_;
+                    asio::steady_timer timer_{co::this_thread::get_executor()};
+                    std::optional<co::promise<void>> job_;
+
+                    auto deadline() -> co::promise<void>
+                    {
+                        const auto [ec] = co_await co::as_tuple(timer_.async_wait(co::use_op));
+                        if (!ec && wire_)
+                            wire_->cancel();
+                    }
+            };
+            tcp::acceptor v4_{co::this_thread::get_executor()},
+                v6_{co::this_thread::get_executor()};
+            std::optional<co::promise<void>> accept4_, accept6_;
+            std::array<Pending, 8> pending_;
+            std::map<InfoHash, Route> routes_;
+            std::chrono::milliseconds timeout_;
+            std::exception_ptr failure_;
+            std::uint64_t generation_{};
+            std::uint16_t port_{};
+            unsigned users_{};
+            bool closing_{};
+
+            auto handshake(Pending& p, tcp::endpoint endpoint, std::uint64_t generation)
+                -> co::promise<void>
+            {
+                p.timer_.expires_after(timeout_);
+                auto timer = p.deadline();
+                try
+                {
+                    const auto hello = co_await p.wire_->readHandshake();
+                    auto pos = routes_.find(hello.info_hash_);
+                    // A paused GID can re-register while an old handshake is still in flight.
+                    if (!closing_ && pos != routes_.end() && pos->second.generation_ <= generation)
+                        pos->second.accept_(std::move(p.wire_), hello, endpoint);
+                }
+                catch (const ProtocolError&)
+                {
+                }
+                catch (const boost::system::system_error&)
+                {
+                }
+                catch (...)
+                {
+                    fail(std::current_exception());
+                }
+                p.timer_.cancel();
+                co_await timer;
+                p.wire_.reset();
+            }
+
+            void shutdown() noexcept
+            {
+                closing_ = true;
+                boost::system::error_code ignored;
+                v4_.close(ignored);
+                v6_.close(ignored);
+                for (auto& p : pending_)
+                    if (p.wire_)
+                        p.wire_->cancel();
+            }
+
+            void fail(std::exception_ptr failure)
+            {
+                if (closing_)
+                    return;
+                failure_ = failure;
+                shutdown();
+                for (auto& [hash, route] : routes_)
+                    route.fail_(failure);
+            }
+
+            auto accept(tcp::acceptor& listener) -> co::promise<void>
+            {
+                try
+                {
+                    while (!closing_)
+                    {
+                        net::CobaltTcpSocket socket(co::this_thread::get_executor());
+                        tcp::endpoint remote;
+                        co_await listener.async_accept(socket, remote, co::use_op);
+                        if (closing_ || std::ranges::none_of(routes_, [](const auto& entry)
+                                                             { return entry.second.available_(); }))
+                            continue;
+                        for (auto& p : pending_)
+                        {
+                            if (p.job_ && !p.job_->ready())
+                                continue;
+                            if (p.job_)
+                                co_await *p.job_;
+                            p.wire_ =
+                                std::make_unique<PeerWire>(net::wrapTcpSocket(std::move(socket)));
+                            p.job_.emplace(handshake(p, remote, generation_));
+                            break;
+                        }
+                    }
+                }
+                catch (...)
+                {
+                    fail(std::current_exception());
+                }
+            }
+
+            void bind(const SeedOptions& options)
+            {
+                timeout_ = options.peer_timeout_;
+                // Try the high end first. libtorrent starts at the low end.
+                for (unsigned n = options.last_port_ ? options.last_port_ : options.port_;; --n)
+                {
+                    try
+                    {
+                        v4_.open(tcp::v4());
+                        v4_.bind({options.address_, static_cast<std::uint16_t>(n)});
+                        port_ = v4_.local_endpoint().port();
+                        if (options.ipv6_)
+                        {
+                            v6_.open(tcp::v6());
+                            v6_.set_option(asio::ip::v6_only(true));
+                            v6_.bind({options.address6_, port_});
+                            v6_.listen();
+                        }
+                        v4_.listen();
+                        break;
+                    }
+                    catch (const boost::system::system_error& ex)
+                    {
+                        if (n <= options.port_ || (ex.code() != asio::error::address_in_use &&
+                                                   ex.code() != asio::error::access_denied))
+                            throw;
+                        boost::system::error_code ignored;
+                        v4_.close(ignored);
+                        v6_.close(ignored);
+                    }
+                }
+            }
+    };
+
+    SeedListener::SeedListener() = default;
+    SeedListener::~SeedListener() = default;
+    auto SeedListener::port() const noexcept -> std::uint16_t { return impl_ ? impl_->port_ : 0; }
+
+    auto SeedListener::open(const SeedOptions& options) -> std::uint16_t
+    {
+        if (!impl_)
+        {
+            auto state = std::make_unique<Impl>();
+            state->bind(options);
+            state->accept4_.emplace(state->accept(state->v4_));
+            if (options.ipv6_)
+                state->accept6_.emplace(state->accept(state->v6_));
+            impl_ = std::move(state);
+        }
+        if (impl_->failure_)
+            std::rethrow_exception(impl_->failure_);
+        if (options.port_ && (port() < options.port_ ||
+                              port() > (options.last_port_ ? options.last_port_ : options.port_)))
+            throw ProtocolError("Incompatible native listen port");
+        ++impl_->users_;
+        return port();
+    }
+
+    auto SeedListener::close() -> co::promise<void>
+    {
+        if (--impl_->users_)
+            co_return;
+        auto state = std::move(impl_);
+        state->shutdown();
+        if (state->accept4_)
+            co_await *state->accept4_;
+        if (state->accept6_)
+            co_await *state->accept6_;
+        for (auto& p : state->pending_)
+            if (p.job_)
+                co_await *p.job_;
+    }
+
+    void SeedListener::attach(const InfoHash& hash, Accept accept, std::function<bool()> available,
+                              std::function<void(std::exception_ptr)> fail)
+    {
+        if (impl_->failure_)
+            std::rethrow_exception(impl_->failure_);
+        if (!impl_->routes_
+                 .emplace(hash, Impl::Route{++impl_->generation_, std::move(accept),
+                                            std::move(available), std::move(fail)})
+                 .second)
+            throw ProtocolError("Duplicate native seed");
+    }
+    void SeedListener::detach(const InfoHash& hash) noexcept { impl_->routes_.erase(hash); }
+} // namespace aria2_next::bt::native

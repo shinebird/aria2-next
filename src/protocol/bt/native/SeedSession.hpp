@@ -4,15 +4,28 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
 #include <boost/asio/ip/address.hpp>
 #include <boost/cobalt/promise.hpp>
 
+namespace aria2_next::bt
+{
+    struct Status;
+}
+
 namespace aria2_next::bt::native
 {
     class SeedSource;
+    class SeedListener;
+    struct TrackerHandoff
+    {
+            std::uint64_t downloaded_{};
+            std::chrono::steady_clock::time_point next_{};
+            bool started_{};
+    };
 
     struct SeedOptions
     {
@@ -21,7 +34,10 @@ namespace aria2_next::bt::native
             boost::asio::ip::address_v4 address_ = boost::asio::ip::address_v4::loopback();
             bool ipv6_{};
             boost::asio::ip::address_v6 address6_ = boost::asio::ip::address_v6::loopback();
-            std::uint16_t port_{};
+            std::uint16_t port_{}, last_port_{};
+            std::uint32_t max_peers_{4};
+            Status* status_{};
+            std::function<bool()> goal_reached_;
             std::uint64_t upload_rate_{};
             std::chrono::milliseconds peer_timeout_{30000}, tracker_timeout_{5000};
     };
@@ -33,6 +49,11 @@ namespace aria2_next::bt::native
             SeedSession(const SeedSource& source, SeedOptions options);
             ~SeedSession();
             auto run() -> boost::cobalt::promise<std::uint64_t>;
+            // Files are already verified or flushed by SwarmDownload. The listener
+            // and its port lease must outlive the final stopped announcement.
+            auto runCommitted(SeedListener& listener, TrackerHandoff handoff)
+                -> boost::cobalt::promise<std::uint64_t>;
+            void sample(std::chrono::steady_clock::time_point now);
             void cancel() noexcept;
 
         private:

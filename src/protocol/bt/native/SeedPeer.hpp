@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/RateLimiter.hpp"
-#include "protocol/bt/native/PeerWire.hpp"
+#include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
 
@@ -11,6 +11,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -24,6 +25,8 @@ namespace aria2_next::bt::native
             const SeedSource& source_;
             const SeedOptions& options_;
             std::function<void(std::exception_ptr)> fail_;
+            std::function<void()> changed_;
+            UploadBudget* budget_{};
             core::TokenBucket rate_{options_.upload_rate_};
             std::deque<boost::asio::steady_timer*> waiters_;
             std::vector<std::byte> bits_;
@@ -33,7 +36,11 @@ namespace aria2_next::bt::native
     class SeedPeer
     {
         public:
-            SeedPeer(SeedSwarm& swarm, net::CobaltTcpSocket socket);
+            SeedPeer(SeedSwarm& swarm, std::unique_ptr<PeerWire> wire, const Handshake& hello,
+                     const boost::asio::ip::tcp::endpoint& endpoint);
+            Peer stats_{};
+            void sample(std::chrono::steady_clock::time_point now);
+            auto active() const noexcept -> bool { return !stopped_; }
             auto run() -> boost::cobalt::promise<void>;
             void stop() noexcept;
 
@@ -47,7 +54,9 @@ namespace aria2_next::bt::native
             void discard() noexcept;
 
             SeedSwarm& swarm_;
-            PeerWire wire_;
+            std::unique_ptr<PeerWire> wire_;
+            std::uint64_t sent_{};
+            Clock::time_point since_{Clock::now()};
             boost::asio::steady_timer wake_, timeout_;
             Clock::time_point deadline_;
             std::deque<BlockRequest> queue_;

@@ -6,6 +6,8 @@
 #include "protocol/bt/native/HttpTracker.hpp"
 #include "protocol/bt/native/PeerWire.hpp"
 #include "protocol/bt/native/PieceWindow.hpp"
+#include "protocol/bt/native/SeedSession.hpp"
+#include "protocol/bt/native/SeedSource.hpp"
 #include "protocol/bt/native/SingleFileDownload.hpp"
 
 #include <algorithm>
@@ -100,10 +102,30 @@ namespace aria2_next::bt::native
                     {
                         if (options_.recheck_bytes_)
                         {
-                            co_await disk_->openOrCreate(file_.length_, false);
-                            opened = true;
-                            check();
-                            co_await recheck(*options_.recheck_bytes_);
+                            // A complete source may be read-only. Charge the verification
+                            // buffer to this download slot, never open it for writing on success.
+                            if (options_.existing_ && *options_.recheck_bytes_ == file_.length_)
+                            {
+                                try
+                                {
+                                    co_await options_.existing_->verify(cancelled_);
+                                    check();
+                                    result_.written_ = file_.length_;
+                                    progress();
+                                }
+                                catch (const ProtocolError&)
+                                {
+                                    // A missing or corrupt member follows normal prefix repair.
+                                    check();
+                                }
+                            }
+                            if (result_.written_ != file_.length_)
+                            {
+                                co_await disk_->openOrCreate(file_.length_, false);
+                                opened = true;
+                                check();
+                                co_await recheck(*options_.recheck_bytes_);
+                            }
                             if (options_.rechecked_)
                             {
                                 co_await options_.rechecked_(result_.written_);
@@ -146,7 +168,9 @@ namespace aria2_next::bt::native
                     }
                     if (committed_ && started_)
                         result_.completed_sent_ = co_await report("completed");
-                    if (started_)
+                    if (committed_ && started_ && options_.handoff_)
+                        *options_.handoff_ = {result_.received_, next_announce_, true};
+                    else if (started_)
                         result_.stopped_sent_ = co_await report("stopped");
                     check();
                     if (failure)
@@ -222,8 +246,11 @@ namespace aria2_next::bt::native
                     {
                         const auto bound =
                             std::min(options_.tracker_timeout_, std::chrono::milliseconds(1000));
-                        static_cast<void>(co_await tracker_.announce(
-                            event, result_.received_, file_.length_ - result_.written_, bound));
+                        const auto reply = co_await tracker_.announce(
+                            event, result_.received_, file_.length_ - result_.written_, bound);
+                        next_announce_ = Clock::now() + (reply.interval_.count() > 0
+                                                             ? reply.interval_
+                                                             : std::chrono::seconds(1800));
                         co_return true;
                     }
                     catch (...)
