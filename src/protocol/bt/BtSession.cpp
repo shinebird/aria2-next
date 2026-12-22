@@ -320,14 +320,28 @@ namespace aria2_next::bt
         else
             st.name_ = p.name;
         auto excluded = split(opts.getView(PrefId::bt_exclude_tracker));
-        std::erase_if(p.trackers,
-                      [&](auto& url)
-                      {
-                          return std::ranges::find(excluded, "*") != excluded.end() ||
-                                 std::ranges::find(excluded, url) != excluded.end();
-                      });
-        for (auto& url : split(opts.getView(PrefId::bt_tracker)))
-            p.trackers.push_back(std::move(url));
+        // Keep native tier indices aligned with the filtered URLs. The compatibility
+        // backend and RPC retain their existing flat tracker lists.
+        const auto appended = split(opts.getView(PrefId::bt_tracker));
+        auto& tiers = task->tracker_tiers_;
+        tiers.reserve(p.trackers.size() + appended.size());
+        const bool exclude_all = std::ranges::find(excluded, "*") != excluded.end();
+        for (std::size_t i = 0; i < p.trackers.size(); ++i)
+        {
+            auto& url = p.trackers[i];
+            if (exclude_all || std::ranges::find(excluded, url) != excluded.end())
+                continue;
+            if (tiers.size() != i)
+                p.trackers[tiers.size()] = std::move(url);
+            tiers.push_back(i < p.tracker_tiers.size() ? p.tracker_tiers[i] : 0);
+        }
+        p.trackers.resize(tiers.size());
+        const int extra_tier = tiers.empty() ? 0 : tiers.back() + 1;
+        for (const auto& url : appended)
+        {
+            p.trackers.push_back(url);
+            tiers.push_back(extra_tier);
+        }
         p.tracker_tiers.clear();
         st.trackers_ = p.trackers;
         task->web_seeds_ = web_seeds;

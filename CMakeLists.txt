@@ -140,6 +140,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/BudgetSlot.cpp
         src/protocol/bt/native/G2Scheduler.cpp
         src/protocol/bt/native/HttpTracker.cpp
+        src/protocol/bt/native/TrackerSession.cpp
         src/protocol/bt/native/PieceWindow.cpp
         src/protocol/bt/native/VerifiedPieces.cpp
         src/protocol/bt/native/SeedListener.cpp

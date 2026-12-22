@@ -1,6 +1,5 @@
 #include "protocol/bt/native/SeedSession.hpp"
 
-#include "protocol/bt/native/HttpTracker.hpp"
 #include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SeedPeer.hpp"
 #include "protocol/bt/native/VerifiedPieces.hpp"
@@ -35,7 +34,7 @@ namespace aria2_next::bt::native
             SeedSwarm swarm_;
             std::array<Slot, 4> slots_;
             asio::steady_timer update_{co::this_thread::get_executor()};
-            std::optional<HttpTracker> tracker_;
+            std::unique_ptr<TrackerSession> tracker_;
             std::exception_ptr failure_;
             Clock::time_point since_{Clock::now()};
             std::uint64_t previous_{};
@@ -43,8 +42,11 @@ namespace aria2_next::bt::native
 
             Impl(const SeedSource& source, SeedOptions options)
                 : options_(std::move(options)),
-                  swarm_{source, options_, [this](std::exception_ptr e) { stop(e); },
-                         [this] { publish(); }}
+                  swarm_{.source_ = source,
+                         .options_ = options_,
+                         .fail_ = [this](std::exception_ptr e) { stop(e); },
+                         .changed_ = [this] { publish(); },
+                         .waiters_ = {}}
             {
                 if (options_.peer_timeout_.count() <= 0 || options_.tracker_timeout_.count() <= 0 ||
                     !options_.max_peers_)
@@ -138,25 +140,27 @@ namespace aria2_next::bt::native
                 }
             }
 
-            auto announce(TrackerHandoff handoff, std::uint64_t left) -> co::promise<void>
+            auto announce(std::uint64_t downloaded, std::uint64_t left) -> co::promise<void>
             {
-                using namespace std::chrono_literals;
-                auto next = handoff.next_;
-                bool started = handoff.started_;
                 while (!stopping_)
                 {
-                    if (started)
+                    if (tracker_->next() > Clock::now())
                     {
-                        update_.expires_at(next);
+                        update_.expires_at(tracker_->next());
                         const auto [ec] = co_await co::as_tuple(update_.async_wait(co::use_op));
                         if (ec || stopping_)
                             break;
                     }
-                    const auto reply = co_await tracker_->announce(
-                        started ? "" : "started", handoff.downloaded_, left,
-                        options_.tracker_timeout_, swarm_.uploaded_);
-                    started = true;
-                    next = Clock::now() + (reply.interval_.count() > 0 ? reply.interval_ : 30min);
+                    try
+                    {
+                        co_await tracker_->announce({downloaded, left, swarm_.uploaded_});
+                    }
+                    catch (...)
+                    {
+                        // Keep serving peers during an outage. The session sets the retry time.
+                        if (stopping_)
+                            break;
+                    }
                 }
             }
 
@@ -168,8 +172,16 @@ namespace aria2_next::bt::native
                 swarm_.verified_ = &verified;
                 swarm_.budget_ = &listener.uploads_;
                 previous_ = swarm_.uploaded_ = handoff.uploaded_;
-                tracker_.emplace(options_.tracker_, file.info_hash_, options_.peer_id_,
-                                 listener.port());
+                tracker_ = std::move(handoff.session_);
+                if (!tracker_)
+                {
+                    const std::array urls{
+                        TrackerUrl{options_.tracker_, 0}
+                    };
+                    tracker_ = std::make_unique<TrackerSession>(urls, file.info_hash_,
+                                                                options_.peer_id_, listener.port(),
+                                                                options_.tracker_timeout_);
+                }
                 bool attached = false;
                 try
                 {
@@ -183,7 +195,7 @@ namespace aria2_next::bt::native
                             [this] { return freeSlot() != nullptr; }, swarm_.fail_);
                         attached = true;
                         since_ = Clock::now();
-                        co_await announce(handoff, left);
+                        co_await announce(handoff.downloaded_, left);
                     }
                 }
                 catch (...)
@@ -197,19 +209,9 @@ namespace aria2_next::bt::native
                 for (auto& slot : slots_)
                     if (slot.task_)
                         co_await *slot.task_;
-                if (attached || handoff.started_)
-                {
-                    try
-                    {
-                        co_await tracker_->announce(
-                            "stopped", handoff.downloaded_, left,
-                            std::min(options_.tracker_timeout_, std::chrono::milliseconds(1000)),
-                            swarm_.uploaded_);
-                    }
-                    catch (...)
-                    {
-                    } // A lost final acknowledgement cannot invalidate committed data.
-                }
+                if (tracker_->started())
+                    co_await tracker_->report("stopped",
+                                              {handoff.downloaded_, left, swarm_.uploaded_});
                 if (failure_)
                     std::rethrow_exception(failure_);
                 co_return swarm_.uploaded_;
@@ -258,7 +260,7 @@ namespace aria2_next::bt::native
     {
         if (std::exchange(impl_->used_, true))
             throw std::logic_error("Seed session already used");
-        return impl_->runCommitted(listener, handoff, verified);
+        return impl_->runCommitted(listener, std::move(handoff), verified);
     }
     void SeedSession::sample(Clock::time_point now) { impl_->sample(now); }
     void SeedSession::cancel() noexcept { impl_->stop(); }

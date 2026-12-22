@@ -1,0 +1,137 @@
+#include "protocol/bt/native/TrackerSession.hpp"
+
+#include <algorithm>
+#include <exception>
+#include <random>
+#include <set>
+
+namespace aria2_next::bt::native
+{
+    namespace co = boost::cobalt;
+    using namespace std::chrono_literals;
+
+    TrackerSession::TrackerSession(std::span<const TrackerUrl> urls, const InfoHash& hash,
+                                   const PeerId& id, std::uint16_t port,
+                                   std::chrono::milliseconds timeout)
+        : timeout_(timeout)
+    {
+        if (urls.empty())
+            throw ProtocolError("No HTTP tracker");
+        std::set<std::string_view> seen;
+        for (const auto& [url, tier] : urls)
+        {
+            if (seen.insert(url).second)
+                entries_.push_back({std::make_unique<HttpTracker>(url, hash, id, port), tier});
+        }
+        // Metadata and appended options are already in tier order. Shuffle each
+        // tier just once, keeping the RPC and libtorrent lists in their original order.
+        for (auto first = entries_.begin(); first != entries_.end();)
+        {
+            auto last = std::find_if(first, entries_.end(),
+                                     [&](const Entry& e) { return e.tier_ != first->tier_; });
+            if (last - first > 1)
+            {
+                std::minstd_rand random(std::random_device{}());
+                std::shuffle(first, last, random);
+            }
+            first = last;
+        }
+    }
+
+    void TrackerSession::cancel() noexcept
+    {
+        cancelled_ = true;
+        if (active_)
+            active_->cancel();
+    }
+
+    auto TrackerSession::announce(AnnounceStats stats) -> co::promise<TrackerReply>
+    {
+        cancelled_ = false;
+        std::exception_ptr failure;
+        auto first = entries_.begin();
+        for (auto it = first; it != entries_.end(); ++it)
+        {
+            if (it->tier_ != first->tier_)
+                first = it;
+            if (Clock::now() < it->due_)
+                continue;
+            active_ = it->tracker_.get();
+            TrackerReply reply;
+            try
+            {
+                reply = co_await active_->announce(it->started_ ? "" : "started", stats.downloaded_,
+                                                   stats.left_, timeout_, stats.uploaded_);
+            }
+            catch (...)
+            {
+                active_ = nullptr;
+                if (cancelled_)
+                    throw;
+                failure = std::current_exception();
+                continue;
+            }
+            active_ = nullptr;
+            if (!it->started_)
+            {
+                it->started_ = true;
+                ++started_;
+            }
+            const auto now = Clock::now();
+            discovery_ = it->due_ = now + reply.interval_;
+            // Missing/zero intervals permit on-demand rediscovery, never a busy refresh loop.
+            next_ = reply.interval_ > 0s ? discovery_ : now + 30min;
+            backoff_ = 1s;
+            std::rotate(first, it, it + 1);
+            co_return reply;
+        }
+        next_ = Clock::now() + backoff_;
+        backoff_ = std::min(backoff_ * 2, 60s);
+        if (failure)
+            std::rethrow_exception(failure);
+        throw ProtocolError("No tracker due");
+    }
+
+    auto TrackerSession::report(std::string_view event, AnnounceStats stats) -> co::promise<bool>
+    {
+        // Share the existing one-second final-event budget across all registrations.
+        // A missing acknowledgement cannot revoke data already synced to disk.
+        const auto deadline = Clock::now() + std::min(timeout_, 1000ms);
+        auto remaining = started_;
+        bool success = remaining != 0;
+        bool scheduled = false;
+        cancelled_ = false;
+        for (auto& entry : entries_)
+        {
+            if (!entry.started_)
+                continue;
+            const auto budget =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+            if (budget <= 0ms || cancelled_)
+                co_return false;
+            const auto bound = std::max(1ms, budget / static_cast<std::int64_t>(remaining--));
+            active_ = entry.tracker_.get();
+            try
+            {
+                const auto reply = co_await active_->announce(event, stats.downloaded_, stats.left_,
+                                                              bound, stats.uploaded_);
+                if (event == "completed")
+                {
+                    entry.due_ = Clock::now() + (reply.interval_ > 0s ? reply.interval_ : 30min);
+                    // Lower-tier acknowledgements must not postpone the preferred URL.
+                    if (!scheduled)
+                    {
+                        next_ = entry.due_;
+                        scheduled = true;
+                    }
+                }
+            }
+            catch (...)
+            {
+                success = false;
+            }
+            active_ = nullptr;
+        }
+        co_return success;
+    }
+} // namespace aria2_next::bt::native

@@ -1,0 +1,60 @@
+#pragma once
+
+#include "protocol/bt/native/HttpTracker.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <boost/cobalt/promise.hpp>
+
+namespace aria2_next::bt::native
+{
+    struct TrackerUrl
+    {
+            std::string url_;
+            int tier_{};
+    };
+
+    struct AnnounceStats
+    {
+            std::uint64_t downloaded_, left_, uploaded_;
+    };
+
+    // Owned by the task executor. Discovery, periodic updates and final events
+    // share one request slot and the same per-URL history across the seed handoff.
+    class TrackerSession
+    {
+        public:
+            using Clock = std::chrono::steady_clock;
+            TrackerSession(std::span<const TrackerUrl> urls, const InfoHash& hash, const PeerId& id,
+                           std::uint16_t port, std::chrono::milliseconds timeout);
+            [[nodiscard]] auto started() const -> bool { return started_ != 0; }
+            [[nodiscard]] auto next() const -> Clock::time_point { return next_; }
+            [[nodiscard]] auto discovery() const -> Clock::time_point { return discovery_; }
+            auto announce(AnnounceStats stats) -> boost::cobalt::promise<TrackerReply>;
+            auto report(std::string_view event, AnnounceStats stats)
+                -> boost::cobalt::promise<bool>;
+            void cancel() noexcept;
+
+        private:
+            struct Entry
+            {
+                    std::unique_ptr<HttpTracker> tracker_;
+                    int tier_;
+                    Clock::time_point due_{};
+                    bool started_{};
+            };
+            std::vector<Entry> entries_;
+            std::chrono::milliseconds timeout_;
+            Clock::time_point next_{}, discovery_{};
+            std::chrono::seconds backoff_{1};
+            std::size_t started_{};
+            HttpTracker* active_{};
+            bool cancelled_{};
+    };
+} // namespace aria2_next::bt::native

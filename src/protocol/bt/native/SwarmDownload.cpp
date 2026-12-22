@@ -3,7 +3,6 @@
 #include "checksum/DigestEngine.hpp"
 #include "protocol/bt/native/BudgetSlot.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
-#include "protocol/bt/native/HttpTracker.hpp"
 #include "protocol/bt/native/PeerWire.hpp"
 #include "protocol/bt/native/PieceWindow.hpp"
 #include "protocol/bt/native/SeedPeer.hpp"
@@ -15,6 +14,7 @@
 #include <algorithm>
 #include <bit>
 #include <cassert>
+#include <cstddef>
 #include <deque>
 #include <exception>
 #include <optional>
@@ -85,6 +85,7 @@ namespace aria2_next::bt::native
                 asio::steady_timer wake_{co::this_thread::get_executor()};
                 Clock::time_point progress_ = Clock::now();
                 std::uint32_t pending_{};
+                Endpoint endpoint_;
                 SwarmPeer state_;
                 std::size_t available_{};
                 bool pacing_{};
@@ -100,8 +101,9 @@ namespace aria2_next::bt::native
                     : pool_(pool), file_(file), options_(options), disk_(disk), slot_(session),
                       task_rate_(options.task_rate_), pieces_(file, slot_.limits().piece_bytes_),
                       scheduler_(slot_.limits().requests_),
-                      tracker_(options.tracker_, file.info_hash_, options.peer_id_,
-                               options.announce_port_)
+                      tracker_(std::make_unique<TrackerSession>(
+                          options.trackers_, file.info_hash_, options.peer_id_,
+                          options.announce_port_, options.tracker_timeout_))
                 {
                     if (!disk || !options.max_peers_ || !options.max_discoveries_ ||
                         options.max_discoveries_ > 16 || options.peer_timeout_.count() <= 0 ||
@@ -118,7 +120,8 @@ namespace aria2_next::bt::native
                         return;
                     cancelled_ = true;
                     slot_.wake();
-                    tracker_.cancel();
+                    tracker_->cancel();
+                    refresh_timer_.cancel();
                     closeAll();
                     event_.cancel();
                 }
@@ -177,7 +180,9 @@ namespace aria2_next::bt::native
                                 opened = true;
                                 check();
                             }
+                            startRefresh();
                             co_await collect();
+                            co_await endRefresh(true);
                             detach();
                             co_await drain();
                             check();
@@ -202,6 +207,7 @@ namespace aria2_next::bt::native
                     }
 
                     // No worker or borrowed write buffer may outlive the transfer.
+                    co_await endRefresh(true);
                     detach();
                     co_await drain();
                     if (opened && ((!failure && !cancelled_) || options_.progress_))
@@ -217,16 +223,16 @@ namespace aria2_next::bt::native
                         }
                     }
                     const bool complete = committed_ && verified_->bytes() == file_.length_;
-                    if (complete && started_)
-                        result_.completed_sent_ = co_await report("completed");
-                    // A committed selection can keep its tracker session without
-                    // declaring the whole torrent complete.
-                    if (committed_ && started_ && options_.handoff_ &&
+                    if (complete && tracker_->started())
+                        result_.completed_sent_ = co_await tracker_->report("completed", stats());
+                    // Preserve the exact ordering and per-URL timers across the handoff.
+                    // A locally verified seed may not have sent its first announce yet.
+                    if (!failure && !cancelled_ && options_.handoff_ &&
                         verified_->completedBytes() == file_.targetLength() &&
                         verified_->hasUploadableData())
-                        *options_.handoff_ = {result_.received_, next_announce_, true, uploaded()};
-                    else if (started_)
-                        result_.stopped_sent_ = co_await report("stopped");
+                        *options_.handoff_ = {std::move(tracker_), result_.received_, uploaded()};
+                    else if (tracker_->started())
+                        result_.stopped_sent_ = co_await tracker_->report("stopped", stats());
                     check();
                     if (failure)
                         std::rethrow_exception(failure);
@@ -279,25 +285,79 @@ namespace aria2_next::bt::native
                     co_return valid;
                 }
 
-                auto report(std::string_view event) -> co::promise<bool>
+                auto stats() const -> AnnounceStats
                 {
-                    // A lost acknowledgement must not trigger a second file write.
-                    try
+                    return {result_.received_, file_.length_ - verified_->bytes(), uploaded()};
+                }
+
+                // A refresh can run while peers are active or the disk is busy. Keep
+                // only untried addresses and never grow past one compact peer list.
+                void replenish(const TrackerReply& reply)
+                {
+                    if (reply.peers_.empty())
+                        return;
+                    candidates_.erase(candidates_.begin(),
+                                      candidates_.begin() + static_cast<std::ptrdiff_t>(cursor_));
+                    cursor_ = 0;
+                    for (const auto& ep : reply.peers_)
                     {
-                        const auto bound =
-                            std::min(options_.tracker_timeout_, std::chrono::milliseconds(1000));
-                        const auto reply = co_await tracker_.announce(
-                            event, result_.received_, file_.length_ - verified_->bytes(), bound,
-                            uploaded());
-                        next_announce_ = Clock::now() + (reply.interval_.count() > 0
-                                                             ? reply.interval_
-                                                             : std::chrono::seconds(1800));
-                        co_return true;
+                        if (candidates_.size() >= 64)
+                            break;
+                        if (std::ranges::find(candidates_, ep) != candidates_.end() ||
+                            std::ranges::any_of(
+                                peers_, [&](const auto& peer)
+                                { return peer && peer->alive_ && peer->endpoint_ == ep; }))
+                            continue;
+                        candidates_.push_back(ep);
                     }
-                    catch (...)
+                    if (!candidates_.empty() && live_ < capacity())
                     {
-                        co_return false;
+                        fresh_ = true;
+                        event_.cancel();
                     }
+                }
+
+                auto refresh() -> co::promise<void>
+                {
+                    while (refreshing_ && !cancelled_)
+                    {
+                        refresh_timer_.expires_at(tracker_->next());
+                        const auto [ec] =
+                            co_await co::as_tuple(refresh_timer_.async_wait(co::use_op));
+                        if (ec || !refreshing_ || cancelled_ || stale_ ||
+                            result_.written_ == file_.targetLength())
+                            break;
+                        TrackerReply reply;
+                        try
+                        {
+                            reply = co_await tracker_->announce(stats());
+                        }
+                        catch (...)
+                        {
+                            // A failed round schedules a bounded backoff. Existing
+                            // connections do not consume the rediscovery retry budget.
+                            continue;
+                        }
+                        replenish(reply);
+                    }
+                }
+
+                void startRefresh()
+                {
+                    refreshing_ = true;
+                    refresh_.emplace(refresh());
+                }
+
+                auto endRefresh(bool abort) -> co::promise<void>
+                {
+                    if (!refresh_)
+                        co_return;
+                    refreshing_ = false;
+                    refresh_timer_.cancel();
+                    if (abort)
+                        tracker_->cancel();
+                    co_await *refresh_;
+                    refresh_.reset();
                 }
 
                 auto waitUntil(Clock::time_point deadline) -> co::promise<void>
@@ -313,28 +373,21 @@ namespace aria2_next::bt::native
                 {
                     candidates_.clear();
                     cursor_ = 0;
+                    auto next = tracker_->discovery();
                     while (result_.discoveries_ < options_.max_discoveries_)
                     {
                         check();
-                        if (started_ && !incoming_.empty())
+                        if (tracker_->started() && !incoming_.empty())
                             co_return;
-                        if (Clock::now() < next_announce_)
-                            co_await waitUntil(next_announce_);
-                        if (started_ && !incoming_.empty())
-                            co_return;
+                        if (Clock::now() < next)
+                        {
+                            co_await waitUntil(next);
+                            continue;
+                        }
                         ++result_.discoveries_;
                         try
                         {
-                            auto reply = co_await tracker_.announce(
-                                started_ ? "" : "started", result_.received_,
-                                file_.length_ - verified_->bytes(), options_.tracker_timeout_,
-                                uploaded());
-                            started_ = true;
-                            next_announce_ =
-                                Clock::now() +
-                                std::max(options_.retry_delay_,
-                                         std::chrono::duration_cast<std::chrono::milliseconds>(
-                                             reply.interval_));
+                            auto reply = co_await tracker_->announce(stats());
                             candidates_ = std::move(reply.peers_);
                             if (!candidates_.empty() || !incoming_.empty())
                                 co_return;
@@ -344,8 +397,9 @@ namespace aria2_next::bt::native
                             check();
                             if (result_.discoveries_ >= options_.max_discoveries_)
                                 throw;
-                            next_announce_ = Clock::now() + options_.retry_delay_;
                         }
+                        next =
+                            std::max(tracker_->discovery(), Clock::now() + options_.retry_delay_);
                     }
                     throw ProtocolError("Tracker discovery exhausted");
                 }
@@ -368,8 +422,12 @@ namespace aria2_next::bt::native
                         return;
                     if (!uploads_)
                     {
-                        uploads_.reset(new SeedSwarm{config->source_, config->options_, {}, {}});
-                        uploads_->budget_ = &config->listener_.uploads_;
+                        uploads_.reset(new SeedSwarm{.source_ = config->source_,
+                                                     .options_ = config->options_,
+                                                     .fail_ = {},
+                                                     .changed_ = {},
+                                                     .budget_ = &config->listener_.uploads_,
+                                                     .waiters_ = {}});
                     }
                     uploads_->verified_ = verified_.get();
                     uploads_->growing_ = true;
@@ -752,6 +810,7 @@ namespace aria2_next::bt::native
                 {
                     try
                     {
+                        peer.endpoint_ = endpoint;
                         Handshake hello{};
                         hello.info_hash_ = file_.info_hash_;
                         hello.peer_id_ = options_.peer_id_;
@@ -850,7 +909,15 @@ namespace aria2_next::bt::native
                     if (stale_)
                         co_return;
                     if (cursor_ == candidates_.size() && incoming_.empty())
-                        co_await discover();
+                    {
+                        // Consume an in-flight update before starting a discovery round.
+                        co_await endRefresh(false);
+                        check();
+                        if (cursor_ == candidates_.size() && incoming_.empty())
+                            co_await discover();
+                        check();
+                        startRefresh();
+                    }
                     check();
                     last_data_ = Clock::now();
                     startPeers(true);
@@ -947,8 +1014,8 @@ namespace aria2_next::bt::native
                             co_await startBatch();
                             continue;
                         }
-                        if (!incoming_.empty())
-                            startPeers(false);
+                        if (fresh_ || !incoming_.empty())
+                            startPeers(std::exchange(fresh_, false));
                         const auto now = Clock::now();
                         // Only time out owners of outstanding work or incomplete handshakes.
                         // Other peers may simply be waiting for those blocks to be reclaimed.
@@ -1008,14 +1075,17 @@ namespace aria2_next::bt::native
                 std::shared_ptr<VerifiedPieces> verified_;
                 PieceWindow pieces_;
                 G2Scheduler scheduler_;
-                HttpTracker tracker_;
+                std::unique_ptr<TrackerSession> tracker_;
+                asio::steady_timer refresh_timer_{co::this_thread::get_executor()};
+                std::optional<co::promise<void>> refresh_;
+                bool refreshing_{}, fresh_{};
                 asio::steady_timer event_{co::this_thread::get_executor()};
                 std::array<std::unique_ptr<Peer>, G2Scheduler::max_peers> peers_;
                 std::vector<Endpoint> candidates_;
                 std::size_t cursor_{}, live_{};
-                Clock::time_point last_data_{}, next_announce_{};
+                Clock::time_point last_data_{};
                 SwarmResult result_;
-                bool started_{}, cancelled_{}, committed_{}, waiting_{};
+                bool cancelled_{}, committed_{}, waiting_{};
         };
     } // namespace
 

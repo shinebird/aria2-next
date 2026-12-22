@@ -120,14 +120,14 @@ namespace aria2_next::core
     {
         const auto& st = task.status_;
         if (!nativePolicy(opts) || st.metadata_ || !st.hash_v2_.empty() || st.files_.empty() ||
-            task.has_web_seeds_ || st.trackers_.size() != 1 ||
-            task.location_.starts_with("magnet:"))
+            task.has_web_seeds_ || st.trackers_.empty() || task.location_.starts_with("magnet:"))
             return;
         try
         {
             // Use the transfer's URL parser and geometry limits before committing
             // to an output owner. Runtime failures never switch the writer.
-            native::HttpTracker check(st.trackers_.front(), {}, {}, 1);
+            for (const auto& url : st.trackers_)
+                native::HttpTracker check(url, {}, {}, 1);
             task.native_file_ = std::make_shared<const native::V1Payload>(bt::nativePayload(task));
             task.native_ = true;
         }
@@ -142,7 +142,9 @@ namespace aria2_next::core
         auto swarmOptions(const bt::Task& task, const OptionStore& opts) -> native::SwarmOptions
         {
             native::SwarmOptions swarm;
-            swarm.tracker_ = task.status_.trackers_.front();
+            swarm.trackers_.reserve(task.status_.trackers_.size());
+            for (std::size_t i = 0; i < task.status_.trackers_.size(); ++i)
+                swarm.trackers_.push_back({task.status_.trackers_[i], task.tracker_tiers_[i]});
             auto id =
                 std::string(opts.getView(PrefId::peer_id_prefix)) + generateGid() + generateGid();
             std::ranges::copy(std::as_bytes(std::span(id)).first(swarm.peer_id_.size()),
@@ -358,7 +360,6 @@ namespace aria2_next::core
         if (continuing)
         {
             swarm.handoff_ = &handoff;
-            seed.tracker_ = swarm.tracker_;
             seed.peer_id_ = swarm.peer_id_;
             seed.max_peers_ = swarm.max_peers_;
             seed.peer_timeout_ = swarm.peer_timeout_;
@@ -505,7 +506,7 @@ namespace aria2_next::core
 
         // runShared has destroyed the piece window and released its budget slot.
         // A committed tracker handoff must be retired even if a hook paused us.
-        if (continuing && (st.seeding_ || handoff.started_))
+        if (continuing && (st.seeding_ || (handoff.session_ && handoff.session_->started())))
         {
             native::SeedSession session(source, std::move(seed));
             bool settled = false;
@@ -523,7 +524,8 @@ namespace aria2_next::core
             {
                 try
                 {
-                    co_await session.runCommitted(shared.listener_, handoff, *task.verified_);
+                    co_await session.runCommitted(shared.listener_, std::move(handoff),
+                                                  *task.verified_);
                 }
                 catch (...)
                 {

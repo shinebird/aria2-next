@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol/bt/native/PeerProtocol.hpp"
+#include "protocol/bt/native/TrackerSession.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -28,10 +29,8 @@ namespace aria2_next::bt::native
     class VerifiedPieces;
     struct TrackerHandoff
     {
-            std::uint64_t downloaded_{};
-            std::chrono::steady_clock::time_point next_{};
-            bool started_{};
-            std::uint64_t uploaded_{};
+            std::unique_ptr<TrackerSession> session_;
+            std::uint64_t downloaded_{}, uploaded_{};
     };
 
     struct SeedOptions

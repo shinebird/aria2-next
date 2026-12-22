@@ -2,6 +2,7 @@
 
 #include "core/BlockingPool.hpp"
 #include "core/RateLimiter.hpp"
+#include "protocol/bt/native/TrackerSession.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
 #include "storage/DiskAdaptor.hpp"
 
@@ -11,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <boost/cobalt/promise.hpp>
 
@@ -65,7 +67,7 @@ namespace aria2_next::bt::native
     };
     struct SwarmOptions
     {
-            std::string tracker_;
+            std::vector<TrackerUrl> trackers_;
             PeerId peer_id_{};
             std::uint16_t announce_port_{};
             std::chrono::milliseconds tracker_timeout_{5000}, peer_timeout_{10000},

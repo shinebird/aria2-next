@@ -65,6 +65,7 @@ namespace aria2_next::bt
             std::shared_ptr<Resume> checkpoint_;
             std::string torrent_, checkpoint_error_;
             std::vector<std::string> web_seeds_;
+            std::vector<int> tracker_tiers_;
             std::int64_t db_id_{};
             std::chrono::milliseconds seeded_{};
             std::chrono::steady_clock::time_point seed_start_{};

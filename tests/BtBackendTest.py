@@ -42,6 +42,21 @@ class Download(Job):
                 b"peers": b"".join(s.address for s in self.seeds if s.family == socket.AF_INET),
                 b"peers6": b"".join(s.address for s in self.seeds if s.family == socket.AF_INET6)}
 
+    def check_transfer(self, initial, received=None, left=0, start=0):
+        # A slow or rate-limited transfer can span any number of announce intervals.
+        events = self.events[start:]
+        received = initial if received is None else received
+        assert events[0] == ("started", 0, initial), events
+        closing = [("stopped", received, left)]
+        if not left:
+            closing.insert(0, ("completed", received, 0))
+        assert events[-len(closing):] == closing, events
+        previous, remaining = 0, initial
+        for event, down, missing in events[1:-len(closing)]:
+            assert event == "update" and previous <= down <= received, events
+            assert left <= missing <= remaining, events
+            previous, remaining = down, missing
+
     def add(self, call, **options):
         raw = self.prefix.with_suffix(".torrent").read_bytes()
         return call("addTorrent", base64.b64encode(raw).decode(), [], options)
@@ -200,7 +215,7 @@ def cli(root):
         assert bad.returncode != 0 and not job.events
         result = subprocess.run([*args, *NATIVE], cwd=folder, capture_output=True, timeout=20)
         assert result.returncode == 0, (result, job.events)
-        assert [e[0] for e in job.events] == ["started", "completed", "stopped"], job.events
+        job.check_transfer(len(job.data))
         assert all(seed.requests for seed in job.seeds)
         verify(folder / "source.bin", job.data)
         print("CLI IPv6 tracker and split IPv4/IPv6 content passed", flush=True)
@@ -221,6 +236,140 @@ def failed_transfer(root):
         print("exhausted discovery retained native ownership and existing contents", flush=True)
 
 
+def announce_list(job, tiers):
+    path = job.prefix.with_suffix(".torrent")
+    raw = path.read_bytes()
+    urls = [[url.encode() for url in tier] for tier in tiers]
+    # Leave the original top-level announce in place to detect accidental use.
+    path.write_bytes(raw.replace(b"4:info", b"13:announce-list" + encode(urls) + b"4:info", 1))
+
+
+def tiers(root):
+    folder = root / "tiers"
+    with source(folder, "empty") as job, tracker(True) as (backup, base):
+        backup.jobs.append(job)
+        seed = MeteredSeed(job, "127.0.0.1", "plain")
+        job.seeds.append(seed)
+        a, b = (job.url.replace("fixture=643", "fixture=" + tag) for tag in ("a", "b"))
+        excluded = "https://[::1]/excluded"
+        announce_list(job, [[excluded], [a, b, a], [b]])
+        extra = base + "/announce/0?fixture=c"
+        history = []
+        identities = set()
+        original = job.announce
+
+        def announce(values, server):
+            tag = values["fixture"][0]
+            event = values.get("event", ["update"])[0]
+            identities.add((values["peer_id"][0], values["port"][0]))
+            history.append((tag, event, time.monotonic()))
+            reply = original(values, server)
+            # Both upper-tier URLs fail once. On the next round only the second
+            # succeeds, so it must become the preferred URL regardless of shuffle.
+            if tag != "c" and len(history) <= 4:
+                return {b"failure reason": b"retry"}
+            if tag == "c":
+                reply[b"min interval"] = 2 if event == "started" else 60
+            return reply
+
+        job.announce = announce
+        with engine(folder, "--bt-backend=native", "--seed-time=1") as (call, _):
+            gid = job.add(call, **{"bt-exclude-tracker": excluded, "bt-tracker": extra})
+            assert call("tellStatus", gid, ["btBackend"]) == {"btBackend": "native"}
+            wait(lambda: seed.requests)
+            seed.commands.put("block")
+            wait(lambda: len(history) >= 6, 9)
+            first, preferred = history[0][0], history[1][0]
+            assert {first, preferred} == {"a", "b"}, history
+            assert [(tag, event) for tag, event, _ in history[:6]] == [
+                (first, "started"), (preferred, "started"), ("c", "started"),
+                (first, "started"), (preferred, "started"), (preferred, "update")], history
+            assert history[3][2] - history[2][2] >= 1.95, history
+            assert history[5][2] - history[4][2] >= .95, history
+            assert job.events[5] == ("update", BLOCK, len(job.data)), job.events
+            assert seed.connections == 1
+            seed.commands.put("finish")
+            wait(lambda: resume.seeding(call, gid), 8)
+            wait(lambda: any(e == ("update", len(job.data), 0) for e in job.events), 6)
+            call("pause", gid)
+            wait(lambda: status(call, gid, "paused"), 4)
+            assert len(identities) == 1, history
+            for event in ("completed", "stopped"):
+                assert sorted(tag for tag, ev, _ in history if ev == event) == sorted([preferred, "c"]), history
+            completed = next(i for i, h in enumerate(history) if h[1] == "completed")
+            assert not any(ev == "started" for _, ev, _ in history[completed:]), history
+            assert all(left == 0 and down == len(job.data)
+                       for _, down, left in job.events[completed:]), job.events
+            verify(folder / "source.bin", job.data)
+        print("dual-stack tracker tiers, promotion, periodic updates and seed handoff", history, flush=True)
+
+
+def tracker_recovery(root):
+    folder = root / "tracker-recovery"
+    with source(folder, "dual") as job:
+        original = job.announce
+        failures, recovered = {}, {}
+
+        def announce(values, server):
+            reply = original(values, server)
+            event, _, left = job.events[-1]
+            if event == "started":
+                # The first source only has even pieces. A periodic update must
+                # supply the other source without replacing the existing peer.
+                reply.pop(b"peers6")
+            elif event == "update":
+                seeding = left == 0
+                if seeding not in failures:
+                    failures[seeding] = time.monotonic()
+                    return {b"failure reason": b"try later"}
+                recovered.setdefault(seeding, time.monotonic())
+            return reply
+
+        job.announce = announce
+        with engine(folder, "--bt-backend=native", "--seed-time=1") as (call, _):
+            gid = job.add(call)
+            wait(lambda: resume.seeding(call, gid), 9)
+            wait(lambda: True in recovered, 6)
+            assert resume.seeding(call, gid)
+            assert all(peer.connections == 1 and peer.requests for peer in job.seeds)
+            assert all(recovered[s] - failures[s] >= .95 for s in (False, True)), job.events
+            call("pause", gid)
+            wait(lambda: status(call, gid, "paused"), 4)
+            assert [event for event, _, _ in job.events if event != "update"] == [
+                "started", "completed", "stopped"], job.events
+            verify(folder / "source.bin", job.data)
+        print("tracker outage and recovery during download and seeding", job.events, flush=True)
+
+
+def tracker_cancel(root):
+    folder = root / "tracker-cancel"
+    with source(folder, "empty") as job:
+        seed = MeteredSeed(job, "127.0.0.1", "plain")
+        job.seeds.append(seed)
+        entered, release = threading.Event(), threading.Event()
+        original = job.announce
+
+        def announce(values, server):
+            reply = original(values, server)
+            if "event" not in values:
+                entered.set()
+                release.wait(10)
+            return reply
+
+        job.announce = announce
+        with engine(folder, *NATIVE, "--bt-tracker-timeout=20") as (call, _):
+            gid = job.add(call, **{"bt-tracker": job.url + "backup"})
+            try:
+                wait(lambda: seed.requests)
+                assert entered.wait(5), job.events
+                call("pause", gid)
+                wait(lambda: status(call, gid, "paused"), 3)
+                assert [e[0] for e in job.events] == ["started", "update", "stopped"], job.events
+            finally:
+                release.set()
+        print("paused during an in-flight refresh without starting a backup", flush=True)
+
+
 def fallback(root):
     folder = root / "fallback"
     with source(folder) as job, engine(folder, "--seed-time=0") as (call, _):
@@ -229,7 +378,10 @@ def fallback(root):
                                      {"bt-tracker": job.url + "x"}, {"bt-seed-unverified": "true"},
                                      {}, {"select-file": "2"}, {}, {}, {"hash-check-only": "true"},
                                      {"select-file": "2", "seed-time": "1"},
-                                     {"select-file": "1-2"}]):
+                                     {"select-file": "1-2"}, {"bt-tracker": "udp://127.0.0.1:1/announce"},
+                                     {"bt-tracker": "https://[::1]/announce"}, {"bt-exclude-tracker": "*"},
+                                     {"bt-tracker": "ws://127.0.0.1:1/announce"},
+                                     {"bt-tracker": "wss://127.0.0.1:1/announce"}]):
             multi = "select-file" in options
             raw, _ = torrent(f"test{i}", BODY if multi else job.data,
                              job.url if i != 5 else "https://[::1]/announce", multi=multi)
@@ -239,7 +391,7 @@ def fallback(root):
             options["pause"] = "true"
             key = call("addTorrent", base64.b64encode(raw).decode(), links, options)
             selected = call("tellStatus", key, ["btBackend"])
-            assert selected == {"btBackend": "native" if i in (1, 6, 8, 10, 11) else "libtorrent"}, (i, selected)
+            assert selected == {"btBackend": "native" if i in (1, 3, 6, 8, 10, 11) else "libtorrent"}, (i, selected)
             if i in (6, 11):
                 assert call("changeOption", key, {"seed-time": "1"}) == "OK"
                 before = call("getOption", key)
@@ -309,6 +461,7 @@ def multi_resume(root):
             seed.commands.put("disconnect")
         seed.requests.clear()
 
+        count = len(job.events)
         # Corrupt just the part of piece zero which lives in the second file.
         stamp = tail.stat()
         with tail.open("r+b") as f:
@@ -320,7 +473,7 @@ def multi_resume(root):
             call("unpause", gid)
             check(call, "complete", len(BODY))
             assert min(i for i, _ in seed.requests) == 0
-            assert job.events[-3] == ("started", 0, len(BODY)), job.events
+            job.check_transfer(len(BODY), start=count)
         verify(folder / "bundle/first.dat", DATA)
         verify(tail, TAIL)
         assert not checkpoint(folder)
@@ -387,8 +540,7 @@ def sparse(root):
                 final = wait(lambda: status(call, gid, "complete"))
                 assert int(final["completedLength"]) == len(BODY)
                 assert sorted(seed.requests) == [(i, 0) for i in sorted(missing)], seed.requests
-                assert job.events[count:] == [("started", 0, left), ("completed", left, 0),
-                                              ("stopped", left, 0)], job.events
+                job.check_transfer(left, start=count)
             verify(first, DATA)
             verify(tail, TAIL)
             print("sparse", parity, "verified", done, "requests", seed.requests, flush=True)
@@ -442,8 +594,7 @@ def padding(root):
         assert [(f["index"], int(f["completedLength"])) for f in call("getFiles", gid)] == [
             ("1", len(DATA)), ("2", 4)]
         assert job.seeds[0].requests == [(0, BLOCK), (2, 0)], job.seeds[0].requests
-        assert job.events == [("started", 0, 6 * BLOCK + 7), ("completed", 2 * BLOCK, 0),
-                              ("stopped", 2 * BLOCK, 0)], job.events
+        job.check_transfer(6 * BLOCK + 7, 2 * BLOCK)
         verify(base / "1", DATA)
         verify(folder / "chosen.bin", b"tail")
         verify(sentinel, b"keep")
@@ -533,7 +684,7 @@ def selected(root):
                                                  "false", "true", "true"]
         assert [int(f["completedLength"]) for f in files] == [3, 0, 0, 2, 0, 0, 4]
         assert job.seeds[0].requests == [(0, 0), (2, 0)], job.seeds[0].requests
-        assert job.events == [("started", 0, len(job.data)), ("stopped", BLOCK + 4, 2 * BLOCK)]
+        job.check_transfer(len(job.data), BLOCK + 4, 2 * BLOCK)
         assert {p.name for p in base.iterdir()} == {"0", "2", "3", "5"}
         verify(sentinel, b"unchanged")
         assert sentinel.stat().st_mtime_ns == stamp
@@ -601,7 +752,7 @@ def no_uploadable_data(root):
             final = wait(lambda: status(call, gid, "complete"), 8)
             assert final["btBackend"] == "native" and final["seeder"] == "false", final
             assert int(final["completedLength"]) == 3
-            assert job.events == [("started", 0, BLOCK), ("stopped", BLOCK, BLOCK)], job.events
+            job.check_transfer(BLOCK, BLOCK, BLOCK)
             verify(folder / "many/0", b"abc")
             assert {p.name for p in (folder / "many").iterdir()} == {"0"}
     print("no sustained upload for discarded boundaries or virtual-only availability", flush=True)
@@ -617,7 +768,7 @@ def selected_first(root):
         final = wait(lambda: status(call, gid, "complete"))
         assert final["btBackend"] == "native" and final["completedLength"] == str(len(DATA))
         assert job.seeds[0].requests == [(0, 0)]
-        assert job.events == [("started", 0, len(BODY)), ("stopped", BLOCK, len(BODY))]
+        job.check_transfer(len(BODY), BLOCK, len(BODY))
         renamed = "chosen." + job.digest.hex()[:10] + ".bin"
         assert Path(final["files"][0]["path"]).name == renamed
         verify(folder / renamed, DATA)
@@ -658,7 +809,7 @@ def multi_layout(root):
                 "-T", path]
         result = subprocess.run(args, cwd=folder, capture_output=True, timeout=20)
         assert result.returncode == 0, result
-        assert [e[0] for e in job.events] == ["started", "completed", "stopped"], job.events
+        job.check_transfer(len(job.data))
         for i, part in enumerate(parts):
             verify(folder / "many" / str(i), part)
         job.events.clear()
@@ -777,7 +928,7 @@ def recovery(root):
                 "aria2.onBtDownloadComplete", "aria2.onDownloadComplete"], seen
             missing = {1} | set(range(saved[1] // job.size, job.count))
             assert {i for i, _ in job.seeds[0].requests} == missing, job.seeds[0].requests
-            assert job.events[-3] == ("started", 0, len(job.data) - saved[1] + job.size), job.events
+            job.check_transfer(len(job.data) - saved[1] + job.size, start=announces)
         verify(target, job.data)
         assert not checkpoint(folder)
         print("same GID across restart, changed second piece, notifications and cleanup passed", flush=True)
@@ -1093,7 +1244,8 @@ if __name__ == "__main__":
         cases = [cli, multi_resume, sparse, holes, multi_layout, multi_collision,
                  selected, selected_first, selected_resume, no_uploadable_data, padding, padding_resume, bad_padding,
                  peer_rates, stopped_rates,
-                 failed_transfer, fallback, recovery, restart, ownership,
+                 failed_transfer, fallback, tiers, tracker_recovery, tracker_cancel,
+                 recovery, restart, ownership,
                  cancel, unlimit, limits, local_check, same_process, queued_resume, direct]
         if sys.argv[2] != "local":
             cases.extend([multi_reference, mixed])
