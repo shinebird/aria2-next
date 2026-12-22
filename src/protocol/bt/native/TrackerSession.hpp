@@ -4,6 +4,7 @@
 #include "protocol/bt/native/UdpTracker.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -33,7 +34,8 @@ namespace aria2_next::bt::native
     {
         public:
             using Clock = std::chrono::steady_clock;
-            static void validate(std::span<const std::string> urls);
+            // Return skipped WebSocket indices in configuration order.
+            static auto validate(std::span<const std::string> urls) -> std::vector<std::size_t>;
             TrackerSession(std::span<const TrackerUrl> urls, const InfoHash& hash, const PeerId& id,
                            std::uint16_t port, std::chrono::milliseconds timeout,
                            TrackerTls tls = {});

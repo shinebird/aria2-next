@@ -1,6 +1,7 @@
 """Mixed native tracker tiers, failover and final events on loopback."""
 from pathlib import Path
 import shutil
+import socket
 import struct
 import tempfile
 import threading
@@ -16,7 +17,13 @@ from BtUdpTrackerTest import tracker
 def check_list(call, gid, tiers):
     state = call("tellStatus", gid, ["btBackend", "bittorrent"])
     assert state["btBackend"] == "native", state
-    assert state["bittorrent"]["announceList"] == tiers, state
+    bt = state["bittorrent"]
+    assert bt["announceList"] == tiers, state
+    skipped = [url for tier in tiers for url in tier if url.startswith(("ws://", "wss://"))]
+    if skipped:
+        assert bt["skippedTrackers"] == skipped, bt
+    else:
+        assert "skippedTrackers" not in bt, bt
 
 
 def start(job, call, tiers):
@@ -38,6 +45,38 @@ def filtered(root):
         call("remove", gid)
         assert not job.events and not udp.connects
         print("filtered and appended RPC tiers", flush=True)
+
+
+def dictionaries(root, malformed):
+    folder = root / ("invalid-list" if malformed else "dual-list")
+    with source(folder, "plain" if malformed else "dual") as job, tracker(job) as udp:
+        original = job.announce
+
+        def announce(values, server):
+            original(values, server)
+            peers = [b"bad", {}, {b"port": 1}, {b"ip": b"127.0.0.1", b"port": 65536}]
+            if not malformed:
+                v4, v6 = job.seeds
+                peers.extend([{b"ip": b"::1", b"port": v6.port},
+                              {b"ip": b"127.0.0.1", b"port": v4.port,
+                               b"peer id": bytes([v4.port % 64]) * 20},
+                              {b"ip": b"::ffff:127.0.0.1", b"port": v4.port}])
+            return {b"interval": 1, b"peers": peers}
+
+        job.announce = announce
+        with engine(folder, *NATIVE) as (call, _):
+            gid = start(job, call, [[job.url], [udp.url]])
+            wait(lambda: status(call, gid, "complete"), 10)
+            verify(folder / "source.bin", job.data)
+            assert all(seed.connections == 1 and seed.requests for seed in job.seeds)
+            if malformed:
+                assert job.events[0] == ("started", 0, len(job.data))
+                assert job.events[1:] == udp.events and udp.events, job.events
+                job.check_transfer(len(job.data), start=1)
+            else:
+                assert not udp.connects
+                job.check_transfer(len(job.data))
+            print("dictionary peers", folder.name, flush=True)
 
 
 def timeout(root):
@@ -94,7 +133,11 @@ def handoff(root):
     # HTTP supplies the seed. Its first refresh fails, so UDP registers
     # mid-transfer. Keep both registrations across the handoff to seeding.
     folder, port = root / "handoff", free_port()
-    with source(folder, "empty") as job, tracker(job, host="::1") as udp:
+    with source(folder, "empty") as job, tracker(job, host="::1") as udp, socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        unused.listen()
+        server = f"127.0.0.1:{unused.getsockname()[1]}"
+        tiers = [[f"ws://{server}/first"], [job.url, f"wss://{server}/second"], [udp.url]]
         seed = MeteredSeed(job, "127.0.0.1", "plain")
         job.seeds.append(seed)
         original, http, identities = job.announce, [], set()
@@ -104,13 +147,15 @@ def handoff(root):
             identities.add((job.peer_id, int(values["port"][0])))
             event, down, left = job.events[-1]
             http.append((event, down, left, int(values["uploaded"][0])))
+            if event == "started":
+                return {b"interval": 1, b"peers": [{b"ip": b"127.0.0.1", b"port": seed.port}]}
             if event == "update" and (left or not udp.reported_upload.is_set()):
                 return {b"failure reason": b"busy"}
             return reply
 
         job.announce = announce
         with engine(folder, "--bt-backend=native", "--seed-time=2", listen=port) as (call, _):
-            gid = start(job, call, [[job.url], [udp.url]])
+            gid = start(job, call, tiers)
             wait(lambda: seed.requests, 6)
             seed.commands.put("block")
             size = len(job.data)
@@ -132,7 +177,19 @@ def handoff(root):
                 assert sum(e[0] == "started" for e in events) == 1, events
             assert udp.uploads[-1] == http[-1][3] == BLOCK
             verify(folder / "source.bin", job.data)
-            print("HTTP to UDP, seeding, HTTP recovery and shared identity", flush=True)
+            check_list(call, gid, tiers)
+        with engine(folder, "--bt-backend=native", "--seed-time=2", restore=(gid,)) as (call, _):
+            wait(lambda: status(call, gid, "paused"), 4)
+            check_list(call, gid, tiers)
+        unused.setblocking(False)
+        try:
+            conn, addr = unused.accept()
+        except BlockingIOError:
+            pass
+        else:
+            conn.close()
+            raise AssertionError(("unexpected WebSocket connection", addr))
+        print("HTTP to UDP, seeding and restore without WebSocket connections", flush=True)
 
 
 def lost_acks(root):
@@ -240,6 +297,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         filtered(root)
+        dictionaries(root, False)
+        dictionaries(root, True)
         timeout(root)
         cancel(root, "pause")
         cancel(root, "remove")

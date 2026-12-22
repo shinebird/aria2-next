@@ -66,6 +66,8 @@ namespace aria2_next::bt
             std::string torrent_, checkpoint_error_;
             std::vector<std::string> web_seeds_;
             std::vector<int> tracker_tiers_;
+            // Indices in status_.trackers_, used only while the native backend owns the task.
+            std::vector<std::size_t> skipped_trackers_;
             std::int64_t db_id_{};
             std::chrono::milliseconds seeded_{};
             std::chrono::steady_clock::time_point seed_start_{};

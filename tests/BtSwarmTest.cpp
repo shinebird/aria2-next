@@ -609,10 +609,72 @@ BOOST_AUTO_TEST_CASE(udpTrackerUrls)
     BOOST_CHECK_NO_THROW(TrackerSession::validate(mixed));
     std::ranges::reverse(mixed);
     BOOST_CHECK_NO_THROW(TrackerSession::validate(mixed));
-    mixed[1] = "ws://localhost:2";
-    BOOST_CHECK_THROW(TrackerSession::validate(mixed), ProtocolError);
     mixed[1] = "udp://localhost";
     BOOST_CHECK_THROW(TrackerSession::validate(mixed), ProtocolError);
+}
+
+BOOST_AUTO_TEST_CASE(webSocketTrackerSelection)
+{
+    std::array<std::string, 4> urls{"Ws://localhost", "https://localhost", "wSS://[::1]:8443/a?b=c",
+                                    "udp://127.0.0.1:1"};
+    const auto skipped = TrackerSession::validate(urls);
+    BOOST_REQUIRE_EQUAL(skipped.size(), 2U);
+    BOOST_CHECK_EQUAL(skipped[0], 0U);
+    BOOST_CHECK_EQUAL(skipped[1], 2U);
+    urls[1] = urls[0];
+    urls[3] = urls[2];
+    BOOST_CHECK_THROW(TrackerSession::validate(urls), ProtocolError);
+    urls[1] = "http://localhost";
+    for (const auto* invalid :
+         {"ws:///bad", "wss://u@localhost", "ws://localhost:0", "wss://localhost:65536",
+          "ws://localhost/path#frag", "ftp://localhost/announce", "udp://localhost"})
+    {
+        urls[3] = invalid;
+        BOOST_CHECK_THROW(TrackerSession::validate(urls), ProtocolError);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(dictionaryPeers)
+{
+    using namespace std::string_view_literals;
+    const auto peer = [](std::string_view address, int port)
+    {
+        return "d2:ip" + std::to_string(address.size()) + ":" + std::string(address) + "4:porti" +
+               std::to_string(port) + "ee";
+    };
+    const auto list = [](const std::string& entries)
+    { return "d8:intervali1e12:min intervali2e5:peersl" + entries + "ee"; };
+    const auto invalid = "i4ed2:ip3:::1ed2:ip3:::14:port1:1e" + peer("::", 1) +
+                         peer("224.0.0.1", 2) + peer("::ffff:0.0.0.0", 3) +
+                         peer("127.0.0.1\0extra"sv, 4) + peer("::1", 65536) + peer("::1", -1) +
+                         peer("::1", 0) + peer("127.0.0.999", 5) + peer("bad..host", 6) +
+                         peer("a-.test", 7) + peer("-bad", 8);
+    BOOST_CHECK_THROW(static_cast<void>(decodeTrackerReply(list(invalid))), ProtocolError);
+    BOOST_CHECK(decodeTrackerReply(list("")).peers_.empty());
+
+    std::vector<TrackerHost> hosts;
+    auto names = peer("LOCALHOST", 9) + peer("localhost", 9) + peer("localhost", 10);
+    for (int i = 0; i < 10; ++i)
+        names += peer("peer" + std::to_string(i) + ".test", i + 1);
+    BOOST_CHECK(decodeTrackerReply(list(invalid + names), &hosts).peers_.empty());
+    BOOST_REQUIRE_EQUAL(hosts.size(), 8U);
+    BOOST_CHECK_EQUAL(hosts.front().name_, "localhost");
+    BOOST_REQUIRE_EQUAL(hosts.front().ports_.size(), 2U);
+    BOOST_CHECK_EQUAL(hosts.front().ports_[1], 10U);
+
+    auto entries = invalid + names + peer("::ffff:127.0.0.1", 1);
+    for (int i = 1; i <= 40; ++i)
+        entries += peer("::1", i) + peer("127.0.0.1", i);
+    const auto reply = decodeTrackerReply(list(entries), &hosts);
+    BOOST_CHECK(hosts.empty());
+    BOOST_CHECK_EQUAL(reply.interval_.count(), 2);
+    BOOST_REQUIRE_EQUAL(reply.peers_.size(), 64U);
+    for (std::size_t i = 0; i < reply.peers_.size(); ++i)
+    {
+        BOOST_CHECK(reply.peers_[i].address().is_loopback());
+        BOOST_CHECK_EQUAL(reply.peers_[i].address().is_v6(), i % 2 == 1);
+        BOOST_CHECK_EQUAL(reply.peers_[i].port(), i / 2 + 1);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(udpCompactPeers)

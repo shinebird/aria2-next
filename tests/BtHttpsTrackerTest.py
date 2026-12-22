@@ -149,6 +149,29 @@ def transfer(root, pair, case, host="127.0.0.1"):
             print("HTTPS tracker", case, flush=True)
 
 
+def dictionary_names(root, pair):
+    folder = root / "dictionary-names"
+    with source(folder) as job, secure(job, pair, "::1") as server:
+        original = job.announce
+
+        def announce(values, tracker):
+            original(values, tracker)
+            port = job.seeds[0].port
+            return {b"interval": 1, b"peers": [{b"ip": b"localhost", b"port": port},
+                                               {b"ip": b"LOCALHOST", b"port": port}]}
+
+        job.announce = announce
+        with engine(folder, *NATIVE, f"--ca-certificate={pair[0]}") as (call, _):
+            gid = add(job, call, "wss://[::1]:1/unused", server.url)
+            state = wait(lambda: status(call, gid, "complete"), 10)
+            assert state["bittorrent"]["skippedTrackers"] == ["wss://[::1]:1/unused"]
+            assert job.seeds[0].connections == 1
+            check_requests(server, None)
+            job.check_transfer(len(job.data))
+            verify(folder / "source.bin", job.data)
+            print("HTTPS tracker with dictionary host names", flush=True)
+
+
 def stalled_response(root, pair):
     folder = root / "no-response"
     with source(folder) as job, secure(job, pair) as server:
@@ -220,6 +243,7 @@ if __name__ == "__main__":
         for case in ("ipv4", "untrusted", "tls-floor", "unchecked", "http-first"):
             transfer(root, pair, case)
         transfer(root, certificate(root, "dns", "DNS:localhost"), "name-mismatch")
+        dictionary_names(root, pair)
         stalled_response(root, pair)
         stalled(root, "pause", "record")
         stalled(root, "remove", "tcp")

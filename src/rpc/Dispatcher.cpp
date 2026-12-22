@@ -212,6 +212,13 @@ namespace aria2_next::rpc
                     json::object bt{
                         {"announceList", std::move(trackers)}
                     };
+                    if (s.torrent_->native_ && !s.torrent_->skipped_trackers_.empty())
+                    {
+                        json::array skipped;
+                        for (const auto i : s.torrent_->skipped_trackers_)
+                            skipped.emplace_back(st.trackers_[i]);
+                        bt["skippedTrackers"] = std::move(skipped);
+                    }
                     if (!st.metadata_)
                     {
                         bt["mode"] = st.multi_ ? "multi" : "single";

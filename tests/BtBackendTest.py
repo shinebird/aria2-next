@@ -379,9 +379,7 @@ def fallback(root):
                                      {}, {"select-file": "2"}, {}, {}, {"hash-check-only": "true"},
                                      {"select-file": "2", "seed-time": "1"},
                                      {"select-file": "1-2"}, {"bt-tracker": "udp://127.0.0.1:1/announce"},
-                                     {"bt-tracker": "https://[::1]/announce"}, {"bt-exclude-tracker": "*"},
-                                     {"bt-tracker": "ws://127.0.0.1:1/announce"},
-                                     {"bt-tracker": "wss://127.0.0.1:1/announce"}]):
+                                     {"bt-tracker": "https://[::1]/announce"}, {"bt-exclude-tracker": "*"}]):
             multi = "select-file" in options
             raw, _ = torrent(f"test{i}", BODY if multi else job.data,
                              job.url if i != 5 else "https://[::1]/announce", multi=multi)
@@ -402,12 +400,22 @@ def fallback(root):
             call("remove", key)
         udp = "udp://127.0.0.1:12345/announce"
         udp6 = "udp://[::1]:23456/announce"
+        ws = "ws://127.0.0.1:1/announce"
+        wss = "wss://[::1]:1/announce"
         for i, (url, extra, backend) in enumerate([
                 (udp, {}, "native"), (udp6, {"bt-tracker": udp}, "native"),
                 (udp, {"bt-tracker": job.url}, "native"),
                 (udp, {"bt-tracker": "https://[::1]:443/announce"}, "native"),
-                (udp, {"bt-tracker": "ws://127.0.0.1:1/announce"}, "libtorrent"),
-                (udp, {"bt-tracker": "wss://127.0.0.1:1/announce"}, "libtorrent"),
+                (udp, {"bt-tracker": ws}, "native"), (udp, {"bt-tracker": wss}, "native"),
+                (job.url, {"bt-tracker": ws}, "native"), (job.url, {"bt-tracker": wss}, "native"),
+                (ws, {"bt-tracker": udp}, "native"), (wss, {"bt-tracker": job.url}, "native"),
+                (ws, {}, "libtorrent"), (wss, {}, "libtorrent"),
+                (ws, {"bt-tracker": wss}, "libtorrent"),
+                (udp, {"bt-tracker": ws, "bt-exclude-tracker": "*"}, "libtorrent"),
+                (udp, {"bt-tracker": "ws://localhost:0"}, "libtorrent"),
+                (udp, {"bt-tracker": "ftp://localhost/announce"}, "libtorrent"),
+                (udp, {"bt-tracker": ws, "bt-backend": "libtorrent"}, "libtorrent"),
+                (udp, {"bt-tracker": ws, "enable-peer-exchange": "true"}, "libtorrent"),
                 (udp, {"bt-backend": "libtorrent"}, "libtorrent"),
                 (udp, {"enable-peer-exchange": "true"}, "libtorrent"),
                 (job.url, {"bt-tracker": udp, "bt-exclude-tracker": "*"}, "native")]):
@@ -416,6 +424,12 @@ def fallback(root):
             gid = call("addTorrent", base64.b64encode(raw).decode(), [], opts)
             selected = status(call, gid, "paused")
             assert selected["btBackend"] == backend, (i, selected)
+            skipped = [u for u in (url, extra.get("bt-tracker")) if u in (ws, wss)]
+            bt = selected["bittorrent"]
+            if backend == "native" and skipped:
+                assert bt["skippedTrackers"] == skipped, bt
+            else:
+                assert "skippedTrackers" not in bt, bt
             call("remove", gid)
         assert not job.events
         print("default, seed policy, PEX, trackers, layout and web seed fallback passed", flush=True)
@@ -993,16 +1007,22 @@ def restart(root):
 def ownership(root):
     folder = root / "ownership"
     with source(folder) as job:
+        ws = "ws://127.0.0.1:1/unused"
+        announce_list(job, [[ws], [job.url]])
         with engine(folder, *NATIVE, "--max-bt-download-limit=1") as (call, _):
             gid = job.add(call)
             wait(lambda: job.seeds[0].requests)
             call("pause", gid)
-            wait(lambda: status(call, gid, "paused"))
+            paused = wait(lambda: status(call, gid, "paused"))
+            assert paused["bittorrent"]["skippedTrackers"] == [ws], paused
         # A legacy namespace wins even when its payload cannot be decoded.
         row(folder, "INSERT INTO task_proto_ext SELECT task_id,'bt.resume',1,X'00','' "
                     "FROM tasks WHERE gid=?", gid)
         with engine(folder, *NATIVE, restore=(gid,)) as (call, _):
-            assert wait(lambda: status(call, gid, "paused"))["btBackend"] == "libtorrent"
+            paused = wait(lambda: status(call, gid, "paused"))
+            assert paused["btBackend"] == "libtorrent", paused
+            assert "skippedTrackers" not in paused["bittorrent"], paused
+            assert paused["bittorrent"]["announceList"] == [[ws], [job.url]]
             call("remove", gid)
         print("legacy checkpoint ownership passed", flush=True)
 

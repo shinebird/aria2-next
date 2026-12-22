@@ -8,6 +8,7 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -71,7 +72,7 @@ namespace aria2_next::bt::native
                 if (!ec)
                     stop();
             }
-            auto request(const HttpTracker& tracker, const std::string& target)
+            auto request(const HttpTracker& tracker, const std::string& target, bool discover)
                 -> co::promise<TrackerReply>
             {
                 asio::ssl::context* context = nullptr;
@@ -107,7 +108,29 @@ namespace aria2_next::bt::native
                 checkStopped();
                 if (!body)
                     throw ProtocolError("Tracker HTTP error");
-                co_return decodeTrackerReply(*body);
+                std::vector<TrackerHost> hosts;
+                auto reply = decodeTrackerReply(*body, discover ? &hosts : nullptr);
+                if (hosts.empty())
+                    co_return reply;
+
+                // DNS shares the original deadline and cancellation with the HTTP exchange.
+                TrackerPeers peers;
+                for (const auto& host : hosts)
+                {
+                    checkStopped();
+                    const auto [ec, results] =
+                        co_await co::as_tuple(resolver_.async_resolve(host.name_, "0", co::use_op));
+                    checkStopped();
+                    if (ec)
+                        continue;
+                    for (const auto& endpoint : results)
+                        for (const auto port : host.ports_)
+                            peers.add(endpoint.endpoint().address(), port);
+                }
+                reply = peers.finish(reply.interval_.count());
+                if (reply.peers_.empty())
+                    throw ProtocolError("No resolved tracker addresses");
+                co_return reply;
             }
     };
 
@@ -158,7 +181,7 @@ namespace aria2_next::bt::native
         std::exception_ptr error;
         try
         {
-            result = co_await active_->request(*this, target);
+            result = co_await active_->request(*this, target, event.empty() || event == "started");
         }
         catch (...)
         {

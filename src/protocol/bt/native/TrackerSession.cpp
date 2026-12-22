@@ -8,6 +8,8 @@
 #include <set>
 #include <utility>
 
+#include <boost/url/parse.hpp>
+
 namespace aria2_next::bt::native
 {
     namespace co = boost::cobalt;
@@ -21,12 +23,27 @@ namespace aria2_next::bt::native
         return std::make_unique<HttpTracker>(url, hash, id, port, tls);
     }
 
-    void TrackerSession::validate(std::span<const std::string> urls)
+    auto TrackerSession::validate(std::span<const std::string> urls) -> std::vector<std::size_t>
     {
-        if (urls.empty())
-            throw ProtocolError("No tracker");
-        for (const auto& url : urls)
+        std::vector<std::size_t> skipped;
+        for (std::size_t i = 0; i < urls.size(); ++i)
+        {
+            const std::string_view url = urls[i];
+            if (util::iequalsAscii(url.substr(0, 3), "ws:") ||
+                util::iequalsAscii(url.substr(0, 4), "wss:"))
+            {
+                const auto uri = boost::urls::parse_uri(url);
+                if (!uri || !uri->has_authority() || uri->has_userinfo() || uri->has_fragment() ||
+                    uri->host_address().empty() || (uri->has_port() && !uri->port_number()))
+                    throw ProtocolError("Invalid WebSocket tracker URL");
+                skipped.push_back(i);
+                continue;
+            }
             parse(url, {}, {}, 1, {});
+        }
+        if (skipped.size() == urls.size())
+            throw ProtocolError("No native tracker");
+        return skipped;
     }
 
     TrackerSession::TrackerSession(std::span<const TrackerUrl> urls, const InfoHash& hash,

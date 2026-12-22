@@ -127,8 +127,9 @@ namespace aria2_next::core
         {
             // Use the transfer's URL parser and geometry limits before committing
             // to an output owner. Runtime failures never switch the writer.
-            native::TrackerSession::validate(st.trackers_);
+            auto skipped = native::TrackerSession::validate(st.trackers_);
             task.native_file_ = std::make_shared<const native::V1Payload>(bt::nativePayload(task));
+            task.skipped_trackers_ = std::move(skipped);
             task.native_ = true;
         }
         catch (const native::ProtocolError&)
@@ -142,9 +143,20 @@ namespace aria2_next::core
         auto swarmOptions(const bt::Task& task, const OptionStore& opts) -> native::SwarmOptions
         {
             native::SwarmOptions swarm;
-            swarm.trackers_.reserve(task.status_.trackers_.size());
+            const auto& skipped = task.skipped_trackers_;
+            if (!skipped.empty())
+                A2_LOG_WARN("Native BT skipped {} WebSocket tracker(s)", skipped.size());
+            swarm.trackers_.reserve(task.status_.trackers_.size() - skipped.size());
+            auto next = skipped.begin();
             for (std::size_t i = 0; i < task.status_.trackers_.size(); ++i)
+            {
+                if (next != skipped.end() && *next == i)
+                {
+                    ++next;
+                    continue;
+                }
                 swarm.trackers_.push_back({task.status_.trackers_[i], task.tracker_tiers_[i]});
+            }
             auto id =
                 std::string(opts.getView(PrefId::peer_id_prefix)) + generateGid() + generateGid();
             std::ranges::copy(std::as_bytes(std::span(id)).first(swarm.peer_id_.size()),
