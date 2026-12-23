@@ -1,0 +1,37 @@
+#pragma once
+
+#include "protocol/bt/native/DhtProtocol.hpp"
+
+#include <chrono>
+#include <initializer_list>
+#include <memory>
+#include <optional>
+
+#include <boost/cobalt/promise.hpp>
+
+namespace aria2_next::bt::native
+{
+    // Use on one serialized Cobalt executor. Bind at most one socket per family.
+    class DhtRpc
+    {
+        public:
+            explicit DhtRpc(std::initializer_list<DhtNode> local);
+            ~DhtRpc();
+            DhtRpc(const DhtRpc&) = delete;
+            auto operator=(const DhtRpc&) -> DhtRpc& = delete;
+
+            [[nodiscard]] auto localEndpoint(boost::asio::ip::udp family) const
+                -> boost::asio::ip::udp::endpoint;
+
+            // Cancel a single operation via its promise. A KRPC error is a valid reply.
+            auto query(boost::asio::ip::udp::endpoint remote, DhtQuery request,
+                       std::chrono::milliseconds timeout, std::optional<NodeId> expected = {})
+                -> boost::cobalt::promise<DhtReply>;
+            // Abort and drain both families before releasing their ports.
+            auto shutdown() -> boost::cobalt::promise<void>;
+
+        private:
+            struct Impl;
+            std::shared_ptr<Impl> impl_;
+    };
+} // namespace aria2_next::bt::native

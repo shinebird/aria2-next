@@ -135,6 +135,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/TrackerReply.cpp
         src/protocol/bt/native/PeerExtensions.cpp
         src/protocol/bt/native/PeerExchange.cpp
+        src/protocol/bt/native/DhtProtocol.cpp
         src/protocol/bt/native/MetadataProtocol.cpp
     )
     target_include_directories(aria2next_tracker_reply PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -149,6 +150,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/HttpTracker.cpp
         src/protocol/bt/native/TrackerSession.cpp
         src/protocol/bt/native/UdpTracker.cpp
+        src/protocol/bt/native/DhtRpc.cpp
         src/protocol/bt/native/PieceWindow.cpp
         src/protocol/bt/native/VerifiedPieces.cpp
         src/protocol/bt/native/SeedListener.cpp
@@ -277,6 +279,8 @@ if(BUILD_TESTING)
         set_tests_properties(aria2_next_bt_peer_wire_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_pex_tests tests/BtPexTest.cpp)
         set_tests_properties(aria2_next_bt_pex_tests PROPERTIES TIMEOUT 30)
+        aria2_next_add_test(aria2_next_bt_dht_rpc_tests tests/BtDhtRpcTest.cpp)
+        set_tests_properties(aria2_next_bt_dht_rpc_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_metadata_download_tests tests/BtMetadataDownloadTest.cpp)
         set_tests_properties(aria2_next_bt_metadata_download_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_single_file_tests tests/BtSingleFileTest.cpp)
@@ -364,6 +368,10 @@ if(BUILD_TESTING)
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataDownloadTest.py"
                          $<TARGET_FILE:aria2_next_bt_metadata_download_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")
                 set_tests_properties(aria2_next_bt_metadata_download_aria2_tests PROPERTIES TIMEOUT 90)
+                add_test(NAME aria2_next_bt_dht_rpc_aria2_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtDhtRpcTest.py"
+                         $<TARGET_FILE:aria2_next_bt_dht_rpc_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")
+                set_tests_properties(aria2_next_bt_dht_rpc_aria2_tests PROPERTIES TIMEOUT 60)
                 add_test(NAME aria2_next_bt_single_file_aria2_tests COMMAND Python3::Interpreter -B
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSingleFileTest.py"
                          $<TARGET_FILE:aria2_next_bt_single_file_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")
