@@ -25,8 +25,8 @@ namespace aria2_next::bt::native
     } // namespace
 
     MetadataSession::MetadataSession(SessionBudget& budget, core::BlockingPool& pool, InfoHash hash,
-                                     const SwarmOptions& options)
-        : budget_(budget), pool_(pool), hash_(hash), options_(options),
+                                     const SwarmOptions& options, V2Transfer* v2)
+        : budget_(budget), pool_(pool), hash_(hash), options_(options), v2_(v2),
           retry_(co::this_thread::get_executor()), event_(co::this_thread::get_executor()),
           timer_(co::this_thread::get_executor())
     {
@@ -198,7 +198,7 @@ namespace aria2_next::bt::native
             try
             {
                 co_return co_await fetch.run(hash_, options_.peer_id_, std::move(peers),
-                                             options_.peer_timeout_);
+                                             options_.peer_timeout_, v2_);
             }
             catch (const ProtocolError&)
             {

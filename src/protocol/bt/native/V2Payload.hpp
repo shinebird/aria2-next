@@ -10,6 +10,10 @@
 
 namespace aria2_next::bt::native
 {
+    // Verify a cached layer before reusing it during magnet completion.
+    [[nodiscard]] auto verifyPieceLayer(const V2Hash& root, std::uint32_t pieceSize,
+                                        std::span<const std::byte> bytes) -> bool;
+
     struct V2Piece
     {
             std::uint32_t slot_;   // Original file slot, including empty and padding entries.

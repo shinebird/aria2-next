@@ -110,6 +110,19 @@ namespace aria2_next::bt::native
         }
     } // namespace
 
+    auto verifyPieceLayer(const V2Hash& root, std::uint32_t pieceSize,
+                          std::span<const std::byte> bytes) -> bool
+    {
+        const auto count = bytes.size() / root.size();
+        if (count < 2 || count > V1Payload::max_pieces || bytes.size() % root.size())
+            return false;
+        Merkle tree;
+        for (; !bytes.empty(); bytes = bytes.subspan(root.size()))
+            tree.append(asHash(reinterpret_cast<const char*>(bytes.data())));
+        return tree.finish(std::bit_ceil(static_cast<std::uint32_t>(count)),
+                           pieceSize / block_size) == root;
+    }
+
     auto verifyHashProof(const HashRequest& request, const HashAnchor& anchor,
                          std::span<const std::byte> hashes) -> bool
     {

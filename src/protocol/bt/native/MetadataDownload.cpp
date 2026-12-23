@@ -92,13 +92,52 @@ namespace aria2_next::bt::native
                 }
             }
 
-            auto receive(const Endpoint& endpoint, const InfoHash& hash, const PeerId& local)
-                -> co::promise<std::string>
+            auto limited() const -> bool
             {
-                co_await socket_.async_connect(endpoint, co::use_op);
-                auto& wire = wire_.emplace(net::wrapTcpSocket(std::move(socket_)));
-                co_await wire.writeHandshake(hash, local);
-                validateHandshake(co_await wire.readHandshake(), hash, local);
+                return flow_ && (!flow_->task_.unlimited() ||
+                                 (flow_->shared_ && !flow_->shared_->unlimited()));
+            }
+
+            auto reserve(std::size_t bytes) -> co::promise<bool>
+            {
+                while (limited())
+                {
+                    auto wait = flow_->task_.availableIn(bytes);
+                    if (flow_->shared_)
+                        wait = std::max(wait, flow_->shared_->availableIn(bytes));
+                    if (wait.count() <= 0)
+                    {
+                        (void)flow_->task_.reserve(bytes);
+                        if (flow_->shared_)
+                            (void)flow_->shared_->reserve(bytes);
+                        break;
+                    }
+                    // Drain outstanding replies before sleeping for the next quota.
+                    if (slot_.pending())
+                        co_return false;
+                    if (!pacing_)
+                        pacing_.emplace(co::this_thread::get_executor());
+                    const auto delay =
+                        std::min(wait, std::chrono::nanoseconds(std::chrono::milliseconds(250)));
+                    deadline_ = Clock::now() + timeout_ + delay;
+                    pacing_->expires_after(delay);
+                    co_await pacing_->async_wait(co::use_op);
+                    if (closed_)
+                        throw boost::system::system_error(asio::error::operation_aborted);
+                }
+                co_return true;
+            }
+
+            void received(std::size_t bytes)
+            {
+                slot_.release(1);
+                if (flow_ && flow_->received_)
+                    flow_->received_(bytes);
+                deadline_ = Clock::now() + timeout_;
+            }
+
+            auto readInfo(PeerWire& wire) -> co::promise<std::string>
+            {
                 if (!wire.extensionsNegotiated())
                     throw ProtocolError("Peer lacks extensions");
                 co_await wire.startExtensions(1);
@@ -119,37 +158,11 @@ namespace aria2_next::bt::native
                     const auto count = size ? (size + block_size - 1) / block_size : 1U;
                     while (wire.remoteMetadataId() && next < count && slot_.pending() < window)
                     {
-                        if (flow_ && (!flow_->task_.unlimited() ||
-                                      (flow_->shared_ && !flow_->shared_->unlimited())))
-                        {
-                            // Drain outstanding replies before sleeping for the next quota.
-                            // If the peer omitted metadata_size, reserve one full first block.
-                            const auto bytes =
-                                size ? std::min(block_size, size - next * block_size) : block_size;
-                            auto wait = flow_->task_.availableIn(bytes);
-                            if (flow_->shared_)
-                                wait = std::max(wait, flow_->shared_->availableIn(bytes));
-                            if (wait.count() > 0)
-                            {
-                                if (slot_.pending())
-                                    break;
-                                if (!pacing_)
-                                    pacing_.emplace(co::this_thread::get_executor());
-                                // The shared rate can change while the task is waiting.
-                                const auto delay = std::min(
-                                    wait, std::chrono::nanoseconds(std::chrono::milliseconds(250)));
-                                deadline_ = Clock::now() + timeout_ + delay;
-                                pacing_->expires_after(delay);
-                                co_await pacing_->async_wait(co::use_op);
-                                if (closed_)
-                                    throw boost::system::system_error(
-                                        asio::error::operation_aborted);
-                                continue;
-                            }
-                            (void)flow_->task_.reserve(bytes);
-                            if (flow_->shared_)
-                                (void)flow_->shared_->reserve(bytes);
-                        }
+                        // Without metadata_size, reserve a full first block.
+                        if (limited() &&
+                            !(co_await reserve(size ? std::min(block_size, size - next * block_size)
+                                                    : block_size)))
+                            break;
                         const auto header = encodeMetadataHeader(MetadataType::request, next);
                         pending[slot_.pending()] = next++;
                         slot_.request();
@@ -200,15 +213,69 @@ namespace aria2_next::bt::native
                     std::memcpy(torrent.data() + prefix.size() + view->piece_ * block_size,
                                 view->block_.data(), view->block_.size());
                     *match = outstanding.back();
-                    slot_.release(1);
-                    if (flow_ && flow_->received_)
-                        flow_->received_(view->block_.size());
-                    deadline_ = Clock::now() + timeout_;
+                    received(view->block_.size());
                 }
             }
 
-            auto fetch(const Endpoint& endpoint, const InfoHash& hash, const PeerId& local)
-                -> co::promise<std::string>
+            auto receive(const Endpoint& endpoint, const InfoHash& hash, const PeerId& local,
+                         V2Metadata* v2, core::BlockingPool& pool) -> co::promise<std::string>
+            {
+                co_await socket_.async_connect(endpoint, co::use_op);
+                auto& wire = wire_.emplace(net::wrapTcpSocket(std::move(socket_)));
+                if (!v2)
+                {
+                    co_await wire.writeHandshake(hash, local);
+                    validateHandshake(co_await wire.readHandshake(), hash, local);
+                    co_return co_await readInfo(wire);
+                }
+
+                co_await wire.initiateV2(v2->identity_, local, V2Mode::direct);
+                if (!v2->ready())
+                {
+                    const auto raw = co_await readInfo(wire);
+                    co_await pool.asyncRun([&] { v2->prepare(raw, limit_ + overhead, false); });
+                    if (closed_)
+                        throw boost::system::system_error(asio::error::operation_aborted);
+                }
+                // Hash requests are independent of ut_metadata and of the choke state.
+                // A replacement peer need only supply the remaining verified ranges.
+                while (v2->pending())
+                {
+                    const auto req = v2->request();
+                    if (limited())
+                    {
+                        // A 512-hash reply plus siblings can exceed the minimum burst.
+                        auto left = req.responseCount() * sizeof(V2Hash);
+                        while (left)
+                        {
+                            const auto chunk = std::min<std::size_t>(left, block_size);
+                            co_await reserve(chunk);
+                            left -= chunk;
+                        }
+                    }
+                    slot_.request();
+                    const HashAnchor root{req.root_, req.base_ + req.proof_layers_ + 1, 0};
+                    co_await wire.writeHashRequest(req, root, pool);
+                    for (;;)
+                    {
+                        const auto msg = co_await wire.readMessage();
+                        if (Clock::now() >= deadline_)
+                            throw ProtocolError("V2 hash request timed out");
+                        if (msg.id_ == MessageId::hash_reject)
+                            throw ProtocolError("V2 hash request rejected");
+                        if (msg.id_ != MessageId::hashes)
+                            continue;
+                        const auto hashes = msg.payload_.subspan(hash_fields_size);
+                        v2->accept(hashes);
+                        received(hashes.size());
+                        break;
+                    }
+                }
+                co_return std::string{};
+            }
+
+            auto fetch(const Endpoint& endpoint, const InfoHash& hash, const PeerId& local,
+                       V2Metadata* v2, core::BlockingPool& pool) -> co::promise<std::string>
             {
                 slot_.openPeer();
                 const boost::scope::scope_exit release(
@@ -222,7 +289,7 @@ namespace aria2_next::bt::native
                 std::exception_ptr failure;
                 try
                 {
-                    result = co_await receive(endpoint, hash, local);
+                    result = co_await receive(endpoint, hash, local, v2, pool);
                 }
                 catch (...)
                 {
@@ -256,17 +323,33 @@ namespace aria2_next::bt::native
     }
 
     auto MetadataDownload::run(InfoHash hash, PeerId local, std::vector<Endpoint> peers,
-                               std::chrono::milliseconds timeout) -> co::promise<std::string>
+                               std::chrono::milliseconds timeout, V2Transfer* transfer)
+        -> co::promise<std::string>
     {
         if (std::exchange(started_, true) || timeout.count() <= 0)
             throw std::invalid_argument("Invalid metadata download");
-        BudgetSlot slot(budget_);
+        std::optional<BudgetSlot> single;
+        auto* v2 = transfer ? &transfer->metadata_ : nullptr;
+        auto& lease = transfer ? transfer->lease_ : single;
+        const bool fresh = !lease;
+        if (fresh)
+            lease.emplace(budget_);
+        auto& slot = *lease;
         const auto bytes = std::min<std::uint64_t>(slot.limits().piece_bytes_, max_torrent);
         if (bytes <= overhead)
             throw std::length_error("Insufficient metadata budget");
         slot_ = &slot;
         const boost::scope::scope_exit reset([&] { slot_ = nullptr; });
-        co_await slot.acquire(bytes, cancelled_);
+        if (fresh)
+        {
+            co_await slot.acquire(bytes, cancelled_);
+            if (v2 && !v2->cached_.empty())
+            {
+                co_await pool_.asyncRun([&] { v2->prepare(v2->cached_, bytes, true); });
+                if (cancelled_)
+                    throw boost::system::system_error(asio::error::operation_aborted);
+            }
+        }
 
         std::array<Endpoint, 4> tried;
         std::size_t attempts = 0;
@@ -286,11 +369,18 @@ namespace aria2_next::bt::native
                                  flow_};
                     active_ = &peer;
                     const boost::scope::scope_exit clear([&] { active_ = nullptr; });
-                    torrent = co_await peer.fetch(endpoint, hash, local);
+                    torrent = co_await peer.fetch(endpoint, hash, local, v2, pool_);
                 }
                 if (cancelled_)
                     break;
-                co_await pool_.asyncRun([&] { verify(torrent, hash); });
+                co_await pool_.asyncRun(
+                    [&]
+                    {
+                        if (v2)
+                            torrent = v2->finish();
+                        else
+                            verify(torrent, hash);
+                    });
                 if (!cancelled_)
                     co_return torrent;
             }

@@ -1,0 +1,46 @@
+#pragma once
+
+#include "protocol/bt/native/V2PeerProtocol.hpp"
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace aria2_next::bt::native
+{
+    // One parent owns the same verified ranges across candidate batches.
+    class V2Metadata
+    {
+        public:
+            V2Metadata(V2Hash hash, std::string_view cached) : cached_(cached), identity_{hash, {}}
+            {
+            }
+            const std::string_view cached_;
+            const V2Identity identity_;
+
+            // Only publish the plan after validating the exact, original info bytes.
+            void prepare(std::string_view torrent, std::size_t limit, bool cached);
+            [[nodiscard]] auto ready() const noexcept -> bool { return !torrent_.empty(); }
+            [[nodiscard]] auto pending() const noexcept -> bool
+            {
+                return cursor_ < missing_.size();
+            }
+            [[nodiscard]] auto request() const -> HashRequest;
+            void accept(std::span<const std::byte> hashes);
+            auto finish() -> std::string;
+
+        private:
+            struct Layer
+            {
+                    V2Hash root_;
+                    std::uint32_t count_, height_;
+                    std::size_t offset_;
+            };
+            std::string torrent_;
+            std::vector<Layer> missing_;
+            std::size_t cursor_{};
+            std::uint32_t base_{}, first_{};
+    };
+} // namespace aria2_next::bt::native

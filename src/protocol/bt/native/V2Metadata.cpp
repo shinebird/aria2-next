@@ -1,0 +1,156 @@
+#include "protocol/bt/native/V2Metadata.hpp"
+#include "protocol/bt/native/V1Payload.hpp"
+#include "protocol/bt/native/V2Payload.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <map>
+#include <utility>
+
+#include <libtorrent/bdecode.hpp>
+#include <libtorrent/hasher.hpp>
+#include <libtorrent/torrent_info.hpp>
+
+namespace aria2_next::bt::native
+{
+    void V2Metadata::prepare(std::string_view torrent, std::size_t limit, bool cached)
+    {
+        lt::load_torrent_limits limits;
+        limits.max_pieces = static_cast<int>(V1Payload::max_pieces);
+        lt::error_code ec;
+        const lt::span<const char> bytes(torrent.data(),
+                                         static_cast<std::ptrdiff_t>(torrent.size()));
+        const auto top =
+            lt::bdecode(bytes, ec, nullptr, limits.max_decode_depth, limits.max_decode_tokens);
+        if (ec || top.type() != lt::bdecode_node::dict_t ||
+            top.data_section().size() != bytes.size())
+            throw ProtocolError("Invalid v2 metadata");
+        const auto section = top.dict_find_dict("info");
+        if (!section || (!cached && top.dict_size() != 1))
+            throw ProtocolError("Invalid v2 info section");
+        const auto raw = section.data_section();
+        if (std::memcmp(lt::hasher256(raw).final().data(), identity_.hash_.data(), sizeof(V2Hash)))
+            throw ProtocolError("Metadata info-hash mismatch");
+        const lt::torrent_info info(section, ec, limits, lt::from_info_section);
+        if (ec || info.info_hashes().has_v1() || !info.info_hashes().has_v2() ||
+            info.num_pieces() <= 0 || info.num_pieces() > limits.max_pieces ||
+            info.piece_length() < static_cast<int>(block_size) ||
+            info.piece_length() > static_cast<int>(V1Payload::max_piece_size) ||
+            !std::has_single_bit(static_cast<unsigned>(info.piece_length())))
+            throw ProtocolError("Expected pure v2 metadata");
+
+        const auto size = static_cast<std::uint32_t>(info.piece_length());
+        std::map<V2Hash, std::uint64_t> roots;
+        const auto& layout = info.layout();
+        for (auto slot : layout.file_range())
+        {
+            if (layout.file_flags(slot) & lt::file_storage::flag_symlink)
+                throw ProtocolError("Unsupported v2 symlink");
+            if (layout.pad_file_at(slot) || layout.file_size(slot) <= info.piece_length())
+                continue;
+            V2Hash root;
+            std::memcpy(root.data(), layout.root(slot).data(), root.size());
+            const auto length = static_cast<std::uint64_t>(layout.file_size(slot));
+            if (roots.try_emplace(root, length).first->second != length)
+                throw ProtocolError("Inconsistent shared v2 root");
+        }
+
+        // The cache has already passed load_torrent_buffer. Check each reused layer
+        // independently before treating it as complete. Views expire before return.
+        std::map<std::string_view, std::string_view> saved;
+        if (const auto layers = top.dict_find_dict("piece layers"))
+            for (const auto& [key, value] : layers.dict_items())
+                if (value.type() != lt::bdecode_node::string_t ||
+                    !saved.emplace(key, value.string_value()).second)
+                    throw ProtocolError("Invalid cached v2 layer");
+
+        // Compute the complete encoded size before allocating or issuing any queries.
+        // The sorted keys let replies go directly into their final byte ranges.
+        const auto suffix = top.dict_find("url-list");
+        constexpr std::string_view prefix = "d4:info", header = "12:piece layersd";
+        auto total = prefix.size() + static_cast<std::size_t>(raw.size()) + header.size() + 2;
+        if (suffix)
+            total += 10 + static_cast<std::size_t>(suffix.data_section().size());
+        for (const auto& [root, length] : roots)
+        {
+            const auto n = ((length - 1) / size + 1) * sizeof(V2Hash);
+            if (n > limit || total > limit)
+                throw ProtocolError("V2 piece layers exceed metadata budget");
+            total += 3 + root.size() + std::to_string(n).size() + 1 + n;
+        }
+        if (total > limit)
+            throw ProtocolError("V2 metadata exceeds budget");
+
+        std::string result;
+        result.reserve(total);
+        result += prefix;
+        result.append(raw.data(), raw.size());
+        result += header;
+        std::vector<Layer> missing;
+        const auto base = std::bit_width(size / block_size) - 1U;
+        for (const auto& [root, length] : roots)
+        {
+            const auto count = static_cast<std::uint32_t>((length - 1) / size + 1);
+            const auto n = count * root.size();
+            const std::string_view key(reinterpret_cast<const char*>(root.data()), root.size());
+            result += "32:";
+            result += key;
+            result += std::to_string(n);
+            result += ':';
+            const auto it = saved.find(key);
+            if (it != saved.end() && it->second.size() == n &&
+                verifyPieceLayer(root, size, std::as_bytes(std::span(it->second))))
+                result += it->second;
+            else
+            {
+                missing.push_back({root, count, base + std::bit_width(count - 1U), result.size()});
+                result.resize(result.size() + n);
+            }
+        }
+        result += 'e';
+        if (suffix)
+        {
+            result += "8:url-list";
+            result.append(suffix.data_section().data(), suffix.data_section().size());
+        }
+        result += 'e';
+        base_ = base;
+        missing_ = std::move(missing);
+        torrent_ = std::move(result);
+    }
+
+    auto V2Metadata::request() const -> HashRequest
+    {
+        const auto& layer = missing_[cursor_];
+        const auto remaining = std::min(layer.count_ - first_, max_hash_request);
+        const auto count = std::bit_ceil(std::max(2U, remaining));
+        return {layer.root_, base_, first_, count, layer.height_ - base_ - 1};
+    }
+
+    void V2Metadata::accept(std::span<const std::byte> hashes)
+    {
+        // PeerWire has matched the request and verified the proof against the file root.
+        const auto& layer = missing_[cursor_];
+        const auto n = std::min(layer.count_ - first_, max_hash_request);
+        std::memcpy(torrent_.data() + layer.offset_ + first_ * sizeof(V2Hash), hashes.data(),
+                    n * sizeof(V2Hash));
+        first_ += n;
+        if (first_ == layer.count_)
+        {
+            first_ = 0;
+            ++cursor_;
+        }
+    }
+
+    auto V2Metadata::finish() -> std::string
+    {
+        if (!ready() || pending())
+            throw ProtocolError("Incomplete v2 metadata");
+        // Recheck canonical padding, file coverage and the final serialized layers.
+        const V2Payload payload(std::as_bytes(std::span(torrent_)));
+        if (payload.infoHash() != identity_.hash_ || payload.v1Hash())
+            throw ProtocolError("Unexpected v2 metadata identity");
+        return std::move(torrent_);
+    }
+} // namespace aria2_next::bt::native

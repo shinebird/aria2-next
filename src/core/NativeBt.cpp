@@ -134,10 +134,13 @@ namespace aria2_next::core
         const auto& st = task.status_;
         const bool discovery =
             !st.trackers_.empty() || useNativeDht(st, opts) || useNativeLpd(st, opts);
-        if (task.has_web_seeds_ ? task.native_web_seeds_.empty() : !discovery)
+        const bool v2Parent = task.repair_layers_ || (st.metadata_ && !st.hash_v2_.empty());
+        // ws= is a content source, never a source of info or hash proofs.
+        if (v2Parent ? (st.trackers_.empty() && !useNativeDht(st, opts))
+                     : (task.has_web_seeds_ ? task.native_web_seeds_.empty() : !discovery))
             return false;
         if (opts.getView(PrefId::bt_backend) != "native" ||
-            (!st.metadata_ && opts.getBool(PrefId::bt_metadata_only)) ||
+            (!st.metadata_ && !v2Parent && opts.getBool(PrefId::bt_metadata_only)) ||
             opts.getView(PrefId::bt_min_crypto_level) != "plain" ||
             opts.getInt64(PrefId::bt_tracker_interval) ||
             opts.getInt64(PrefId::bt_tracker_timeout) > 3600 ||
@@ -172,8 +175,8 @@ namespace aria2_next::core
     void prepareNative(bt::Task& task, const OptionStore& opts)
     {
         const auto& st = task.status_;
-        if (!nativePolicy(opts, task) || (st.metadata_ && !st.hash_v2_.empty()) ||
-            task.cached_metadata_ || (!st.metadata_ && st.files_.empty()))
+        if (!nativePolicy(opts, task) || task.cached_metadata_ ||
+            (!st.metadata_ && st.files_.empty()))
             return;
         try
         {
@@ -188,8 +191,8 @@ namespace aria2_next::core
             }
             if (!st.trackers_.empty())
                 skipped = native::TrackerSession::validate(st.trackers_);
-            if (st.metadata_)
-                task.native_hash_ = bt::nativeMagnetHash(task);
+            if (st.metadata_ || task.repair_layers_)
+                bt::prepareMagnet(task);
             else
                 task.native_file_ =
                     std::make_shared<const native::V1Payload>(bt::nativePayload(task));
@@ -471,7 +474,11 @@ namespace aria2_next::core
             shared.dht_.start(pool, opts);
             lookup.emplace(shared.dht_, task.dht_nodes_, task.native_hash_);
         }
-        native::MetadataSession session(shared.budget_, pool, task.native_hash_, swarm);
+        std::optional<native::V2Transfer> v2;
+        if (!task.status_.hash_v2_.empty())
+            v2.emplace(std::nullopt, native::V2Metadata(task.native_v2_hash_, task.torrent_));
+        native::MetadataSession session(shared.budget_, pool, task.native_hash_, swarm,
+                                        v2 ? &*v2 : nullptr);
         std::exception_ptr failure;
         {
             task.wake_ = [&] { session.cancel(); };

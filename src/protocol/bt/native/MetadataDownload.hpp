@@ -1,10 +1,12 @@
 #pragma once
 
-#include "protocol/bt/native/PeerProtocol.hpp"
+#include "protocol/bt/native/BudgetSlot.hpp"
+#include "protocol/bt/native/V2Metadata.hpp"
 
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,8 +21,11 @@ namespace aria2_next::core
 
 namespace aria2_next::bt::native
 {
-    class BudgetSlot;
-    class SessionBudget;
+    struct V2Transfer
+    {
+            std::optional<BudgetSlot> lease_;
+            V2Metadata metadata_;
+    };
 
     // Borrowed across the batches of one online magnet, including failed peers.
     struct MetadataFlow
@@ -31,7 +36,7 @@ namespace aria2_next::bt::native
     };
 
     // Single use, owned by the budget's executor. Keep this operation, the pool and
-    // the budget alive until run settles. The result is a minimal v1 torrent.
+    // the budget alive until run settles. A v2 parent retains its verified layers across batches.
     class MetadataDownload
     {
         public:
@@ -40,8 +45,8 @@ namespace aria2_next::bt::native
             MetadataDownload(const MetadataDownload&) = delete;
             auto operator=(const MetadataDownload&) -> MetadataDownload& = delete;
             auto run(InfoHash hash, PeerId local, std::vector<boost::asio::ip::tcp::endpoint> peers,
-                     std::chrono::milliseconds timeout = std::chrono::seconds(10))
-                -> boost::cobalt::promise<std::string>;
+                     std::chrono::milliseconds timeout = std::chrono::seconds(10),
+                     V2Transfer* transfer = nullptr) -> boost::cobalt::promise<std::string>;
             void cancel() noexcept;
 
         private:

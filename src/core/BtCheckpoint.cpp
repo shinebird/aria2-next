@@ -79,7 +79,7 @@ namespace aria2_next::core
             {
                 auto online = opts;
                 online.put(PrefId::bt_load_saved_metadata, "false");
-                task = bt::load(online, origin, bytes, seeds);
+                task = bt::load(online, origin, bytes, seeds, !bytes.empty());
             }
             else
                 task = bt::load(opts, origin, bytes, seeds);

@@ -71,7 +71,7 @@ def admission(root):
                 (folder / (digest(meta).hex() + ".torrent")).write_bytes(encode(meta))
             gid = call("addUri", [uri], {"pause": "true", "bt-load-saved-metadata": "true"})
             s = wait(lambda: status(call, gid, "paused"))
-            assert bool(s["files"]) == cached and s["btBackend"] == ("native" if cached else "libtorrent"), s
+            assert bool(s["files"]) == cached and s["btBackend"] == "native", s
             remove(call, gid)
         gid = add(call, meta, pause="true")
         assert wait(lambda: status(call, gid, "paused"))["btBackend"] == "native"

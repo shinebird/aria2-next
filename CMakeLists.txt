@@ -140,6 +140,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/DhtProtocol.cpp
         src/protocol/bt/native/MetadataProtocol.cpp
         src/protocol/bt/native/V2Payload.cpp
+        src/protocol/bt/native/V2Metadata.cpp
     )
     target_include_directories(aria2next_tracker_reply PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(aria2next_tracker_reply PRIVATE LibtorrentRasterbar::torrent-rasterbar)
@@ -329,6 +330,10 @@ if(BUILD_TESTING)
                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/TorrentTest.py" $<TARGET_FILE:aria2-next>
                  $<BOOL:${ARIA2_NEXT_ENABLE_BT}>)
         if(ARIA2_NEXT_ENABLE_BT)
+            add_test(NAME aria2_next_bt_v2_metadata_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2MetadataTest.py"
+                     $<TARGET_FILE:aria2-next> local)
+            set_tests_properties(aria2_next_bt_v2_metadata_tests PROPERTIES TIMEOUT 150)
             add_test(NAME aria2_next_bt_v2_web_seed_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2WebSeedTest.py"
                      $<TARGET_FILE:aria2-next> local)

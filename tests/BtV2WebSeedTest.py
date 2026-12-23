@@ -54,6 +54,13 @@ def admission(root):
             assert s["btBackend"] == "libtorrent" and bool(s["files"]) == hit, s
             remove(call, gid)
 
+        # ws= can supply content, but the parent still needs a peer for layers.
+        cache.write_bytes(encode(missing))
+        gid = call("addUri", [uri + "&tr=" + quote(TRACKER, safe="")], opts)
+        s = status(call, gid, "paused")
+        assert s["btBackend"] == "native" and not s["files"], s
+        remove(call, gid)
+
         # A network prefix match cannot authenticate the last 12 bytes of a v2 magnet.
         key = digest(meta)
         wrong = (key[:-1] + bytes([key[-1] ^ 1])).hex()

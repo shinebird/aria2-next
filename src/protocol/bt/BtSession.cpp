@@ -131,6 +131,29 @@ namespace aria2_next::bt
                             ec ? ec.message() : "Missing torrent info");
             return params;
         }
+        // An info-only export is a valid magnet cache entry, but is not yet a
+        // complete v2 torrent. Check the on-disk dictionary, not synthesized hashes.
+        auto missingLayers(const lt::torrent_info& info, std::string_view torrent) -> bool
+        {
+            lt::error_code ec;
+            const auto top = lt::bdecode(
+                lt::span<const char>(torrent.data(), static_cast<std::ptrdiff_t>(torrent.size())),
+                ec);
+            if (ec || top.type() != lt::bdecode_node::dict_t)
+                return true;
+            std::unordered_set<std::string_view> roots;
+            if (const auto layers = top.dict_find_dict("piece layers"))
+                for (const auto& [key, value] : layers.dict_items())
+                    if (value.type() == lt::bdecode_node::string_t)
+                        roots.insert(key);
+            const auto& layout = info.layout();
+            for (auto slot : layout.file_range())
+                if (!layout.pad_file_at(slot) && layout.file_size(slot) > info.piece_length() &&
+                    !roots.contains(std::string_view(layout.root(slot).data(), 32)))
+                    return true;
+            return false;
+        }
+
         auto hexHash(const lt::info_hash_t& hashes) -> std::string
         {
             if (hashes.has_v1())
@@ -513,7 +536,8 @@ namespace aria2_next::bt
         }
     } // namespace
     auto load(const OptionStore& opts, std::string location, const std::string& bytes,
-              const std::vector<std::string>& web_seeds) -> std::shared_ptr<Task>
+              const std::vector<std::string>& web_seeds, bool restoreLayers)
+        -> std::shared_ptr<Task>
     {
         checkNetwork(opts, true);
         auto task = std::make_shared<Task>();
@@ -534,6 +558,7 @@ namespace aria2_next::bt
                 if (!matches(link.info_hashes, p.ti->info_hashes()))
                     throw Error(ExitCode::bittorrent_parse_error, "Magnet info-hash mismatch");
                 task->torrent_ = bytes;
+                task->repair_layers_ = restoreLayers;
             }
             else if (opts.getBool(PrefId::bt_load_saved_metadata))
             {
@@ -546,7 +571,12 @@ namespace aria2_next::bt
                         auto cached = decode(content);
                         if (matches(link.info_hashes, cached.ti->info_hashes()))
                         {
-                            if (opts.getBool(PrefId::bt_metadata_only))
+                            task->repair_layers_ =
+                                opts.getView(PrefId::bt_backend) == "native" &&
+                                link.info_hashes.has_v2() && !link.info_hashes.has_v1() &&
+                                !cached.ti->info_hashes().has_v1() && link.peers.empty() &&
+                                missingLayers(*cached.ti, content);
+                            if (opts.getBool(PrefId::bt_metadata_only) && !task->repair_layers_)
                             {
                                 task->cached_metadata_ = true;
                                 st.completed_ = st.total_ =
@@ -565,7 +595,15 @@ namespace aria2_next::bt
                 }
             }
             if (p.ti)
+            {
                 mergeMagnetSources(p, link);
+                if (task->repair_layers_ && opts.getBool(PrefId::bt_metadata_only))
+                {
+                    st.private_ = p.ti->priv();
+                    p.info_hashes = link.info_hashes;
+                    p.ti.reset();
+                }
+            }
             else
                 p = std::move(link);
         }
@@ -639,14 +677,33 @@ namespace aria2_next::bt
         p.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
         return task;
     }
-    auto nativeMagnetHash(const Task& task) -> native::InfoHash
+    void prepareMagnet(Task& task)
     {
         const auto& link = task.source_->params;
-        if (!link.peers.empty() || !link.info_hashes.has_v1() || link.info_hashes.has_v2())
-            throw native::ProtocolError("Expected a v1 magnet without explicit peers");
-        native::InfoHash hash;
-        std::memcpy(hash.data(), link.info_hashes.v1.data(), hash.size());
-        return hash;
+        const auto hashes = link.ti ? link.ti->info_hashes() : link.info_hashes;
+        if (!link.peers.empty() || hashes.has_v1() == hashes.has_v2())
+            throw native::ProtocolError("Expected a single magnet identity without explicit peers");
+        if (hashes.has_v2())
+        {
+            auto& full = task.native_v2_hash_;
+            std::memcpy(full.data(), hashes.v2.data(), full.size());
+            std::copy_n(full.begin(), task.native_hash_.size(), task.native_hash_.begin());
+        }
+        else
+            std::memcpy(task.native_hash_.data(), hashes.v1.data(), task.native_hash_.size());
+
+        if (task.repair_layers_)
+        {
+            // Keep the original cache bytes as input, never a partially downloaded layer.
+            auto& st = task.status_;
+            st.metadata_ = true;
+            st.multi_ = false;
+            st.files_.clear();
+            st.piece_length_ = st.pieces_ = 0;
+            st.total_ = st.completed_ = 0;
+            task.native_web_seeds_.clear();
+            task.native_web_paths_.clear();
+        }
     }
 
     auto nativePayload(const Task& task) -> native::V1Payload

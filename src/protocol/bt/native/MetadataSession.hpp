@@ -22,7 +22,8 @@ namespace aria2_next::bt::native
     class MetadataSession
     {
         public:
-            MetadataSession(SessionBudget&, core::BlockingPool&, InfoHash, const SwarmOptions&);
+            MetadataSession(SessionBudget&, core::BlockingPool&, InfoHash, const SwarmOptions&,
+                            V2Transfer* v2 = nullptr);
             MetadataSession(const MetadataSession&) = delete;
             auto operator=(const MetadataSession&) -> MetadataSession& = delete;
             auto run(std::chrono::seconds stall, DhtAnnounce* lookup)
@@ -42,6 +43,7 @@ namespace aria2_next::bt::native
             core::BlockingPool& pool_;
             InfoHash hash_;
             const SwarmOptions& options_;
+            V2Transfer* v2_;
             std::optional<TrackerSession> trackers_;
             std::optional<boost::cobalt::promise<void>> tracking_, dht_;
             std::vector<boost::asio::ip::tcp::endpoint> candidates_;
