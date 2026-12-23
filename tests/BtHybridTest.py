@@ -48,7 +48,8 @@ def admission(root):
         for t, opts, expected in (
                 (meta, {}, "libtorrent"),
                 (meta, {"bt-backend": "native"}, "native"),
-                (pure, {"bt-backend": "native"}, "libtorrent"),
+                (pure, {}, "libtorrent"),
+                (pure, {"bt-backend": "native"}, "native"),
                 (missing, {"bt-backend": "native"}, "libtorrent"),
                 ({**missing, b"piece layers": {}}, {"bt-backend": "native"}, "libtorrent"),
                 (hybrid(), {"bt-backend": "native"}, "libtorrent")):

@@ -501,6 +501,43 @@ BOOST_AUTO_TEST_CASE(sparsePieces)
     BOOST_CHECK(window.front().empty());
 }
 
+BOOST_AUTO_TEST_CASE(pureV2ShortTail)
+{
+    const std::string torrent =
+        "d4:infod9:file treed1:ad0:d6:lengthi16387e11:pieces root32:"
+        "01234567890123456789012345678901eee12:meta versioni2e4:name1:a12:piece lengthi65536eee";
+    V1Payload file;
+    file.v2_ = std::make_shared<const V2Payload>(std::as_bytes(std::span(torrent)));
+    file.info_hash_ = file.identity().prefix();
+    file.piece_size_ = file.v2_->pieceSize();
+    file.length_ = file.v2_->wireLength();
+    auto selection = std::make_shared<FileSelection>();
+    selection->total_ = block_size + 3;
+    selection->wanted_ = {block_size + 3};
+    selection->partial_ = false;
+    selection->pad_bytes_ = {static_cast<std::uint32_t>(file.length_ - selection->total_)};
+    file.selection_ = selection;
+    BOOST_REQUIRE(file.pureV2() && file.valid());
+    BOOST_CHECK(file.pieceHashes().empty());
+    BOOST_CHECK_EQUAL(file.pieceCount(), 1U);
+    VerifiedPieces verified(file);
+    PieceWindow window(file, file.piece_size_);
+    window.allocate(verified);
+    const std::array peer{std::byte{0x80}};
+    const BlockRequest tail{0, block_size, 3};
+    BOOST_REQUIRE(window.pick(0, peer));
+    BOOST_REQUIRE(window.pick(0, peer) == tail);
+    BOOST_CHECK(!window.pick(0, peer));
+    BOOST_CHECK(!window.release(0, {0, block_size, block_size}));
+    BOOST_REQUIRE(window.release(0, tail));
+    BOOST_CHECK(window.pick(1, peer) == tail);
+    verified.mark(0);
+    BOOST_CHECK_EQUAL(verified.bytes(), file.length_);
+    BOOST_CHECK_EQUAL(verified.completedBytes(), block_size + 3);
+    file.info_hash_[0] ^= std::byte{1};
+    BOOST_CHECK(!file.valid());
+}
+
 BOOST_AUTO_TEST_CASE(rejectOneBlock)
 {
     V1Payload file;

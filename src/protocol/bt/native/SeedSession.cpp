@@ -215,9 +215,8 @@ namespace aria2_next::bt::native
                 {
                     if (!stopping_)
                     {
-                        if (swarm_.source_.hashes())
-                            swarm_.alias_ =
-                                V2Identity{file.hybrid_->infoHash(), file.info_hash_}.prefix();
+                        if (swarm_.source_.hashes() && !file.pureV2())
+                            swarm_.alias_ = file.identity().prefix();
                         listener.attachSeed(
                             file.info_hash_, swarm_.alias_,
                             [this](std::unique_ptr<PeerWire> wire, const Handshake& hello,

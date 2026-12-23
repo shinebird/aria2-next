@@ -54,13 +54,14 @@ namespace aria2_next::bt
             using native::ProtocolError;
             using native::V1Payload;
             const auto hashes = info.info_hashes();
-            if (!hashes.has_v1() || (hashes.has_v2() && torrent.empty()) ||
+            if ((!hashes.has_v1() && !hashes.has_v2()) || (hashes.has_v2() && torrent.empty()) ||
                 info.total_size() <= 0 || info.piece_length() <= 0 || info.num_pieces() <= 0 ||
                 static_cast<std::size_t>(info.num_pieces()) > V1Payload::max_pieces)
-                throw ProtocolError("Expected a non-empty v1 torrent");
+                throw ProtocolError("Expected a non-empty torrent with complete metadata");
 
             V1Payload file;
-            std::memcpy(file.info_hash_.data(), hashes.v1.data(), file.info_hash_.size());
+            if (hashes.has_v1())
+                std::memcpy(file.info_hash_.data(), hashes.v1.data(), file.info_hash_.size());
             file.length_ = static_cast<std::uint64_t>(info.total_size());
             file.piece_size_ = static_cast<std::uint32_t>(info.piece_length());
             const auto count = static_cast<std::size_t>(info.num_pieces());
@@ -70,12 +71,15 @@ namespace aria2_next::bt
                 throw ProtocolError("Invalid info section");
             if (hashes.has_v2())
             {
-                // Only join the v1 swarm. Both hashes must identify this exact layout.
-                file.hybrid_ = std::make_shared<const native::V2Payload>(torrent);
-                const auto& v2 = file.hybrid_->infoHash();
-                if (file.hybrid_->pieceCount() != count ||
+                // Hybrids discover via v1. Pure v2 uses the 20-byte prefix on the wire.
+                file.v2_ = std::make_shared<const native::V2Payload>(torrent);
+                const auto& v2 = file.v2_->infoHash();
+                if (file.v2_->v1Hash().has_value() != hashes.has_v1() ||
+                    file.pieceCount() != count ||
                     std::memcmp(v2.data(), hashes.v2.data(), v2.size()) != 0)
-                    throw ProtocolError("Inconsistent hybrid torrent");
+                    throw ProtocolError("Inconsistent v2 torrent");
+                if (file.pureV2())
+                    file.info_hash_ = file.identity().prefix();
             }
             else
             {
@@ -594,6 +598,8 @@ namespace aria2_next::bt
         if (!task.source_->params.peers.empty())
             throw native::ProtocolError("Explicit magnet peers require libtorrent");
         const auto& info = *task.source_->params.ti;
+        if (!info.info_hashes().has_v1() && task.location_.starts_with("magnet:"))
+            throw native::ProtocolError("Pure v2 magnets require libtorrent");
         const auto& layout = info.layout();
         const auto& st = task.status_;
         if (st.total_ <= 0)
@@ -606,10 +612,10 @@ namespace aria2_next::bt
         {
             selection = std::make_shared<native::FileSelection>();
             selection->partial_ = partial;
-            selection->wanted_.resize(payload.pieceHashes().size());
+            selection->wanted_.resize(payload.pieceCount());
             if (padded)
             {
-                selection->pad_bytes_.resize(payload.pieceHashes().size());
+                selection->pad_bytes_.resize(payload.pieceCount());
                 selection->offsets_.reserve(st.files_.size() + 1);
             }
         }
@@ -620,13 +626,13 @@ namespace aria2_next::bt
             const auto length = static_cast<std::uint64_t>(layout.file_size(idx));
             if (offset != static_cast<std::uint64_t>(layout.file_offset(idx)) ||
                 length > payload.length_ - offset)
-                throw native::ProtocolError("Inconsistent v1 file range");
+                throw native::ProtocolError("Inconsistent torrent file range");
             const auto end = offset + length;
             const bool pad = layout.pad_file_at(idx);
             if (pad)
             {
                 if (!padded)
-                    throw native::ProtocolError("Unexpected v1 padding");
+                    throw native::ProtocolError("Unexpected torrent padding");
                 auto& ranges = selection->padding_;
                 if (length && !ranges.empty() && ranges.back().end_ == offset)
                     ranges.back().end_ = end;
@@ -636,20 +642,20 @@ namespace aria2_next::bt
             else
             {
                 if (visible >= st.files_.size())
-                    throw native::ProtocolError("Missing v1 file");
+                    throw native::ProtocolError("Missing torrent file");
                 const auto& file = st.files_[visible++];
                 if (file.slot_ != static_cast<int>(idx) || file.length_ != layout.file_size(idx))
-                    throw native::ProtocolError("Inconsistent v1 file order");
-                // Each non-empty hybrid member starts on a piece boundary. Its
+                    throw native::ProtocolError("Inconsistent torrent file order");
+                // Each non-empty v2 member starts on a piece boundary. Its
                 // final real byte must precede exactly the same gap in both views.
-                if (payload.hybrid_ && length)
+                if (payload.v2_ && length)
                 {
                     const auto last = static_cast<std::uint32_t>((end - 1) / payload.piece_size_);
-                    const auto piece = payload.hybrid_->piece(last);
+                    const auto piece = payload.v2_->piece(last);
                     if (offset % payload.piece_size_ ||
                         piece.slot_ != static_cast<std::uint32_t>(file.slot_) ||
                         piece.offset_ + piece.size_ != length)
-                        throw native::ProtocolError("Inconsistent hybrid member");
+                        throw native::ProtocolError("Inconsistent v2 member");
                 }
                 if (padded)
                     selection->offsets_.push_back(offset);
@@ -674,7 +680,7 @@ namespace aria2_next::bt
         payload.selection_ = std::move(selection);
         if (visible != st.files_.size() || offset != payload.length_ ||
             payload.targetLength() != static_cast<std::uint64_t>(st.total_))
-            throw native::ProtocolError("Inconsistent v1 selection");
+            throw native::ProtocolError("Inconsistent torrent selection");
         return payload;
     }
     auto native::parseSingleFileV1(std::span<const std::byte> torrent) -> V1Payload

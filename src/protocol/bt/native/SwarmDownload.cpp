@@ -179,8 +179,8 @@ namespace aria2_next::bt::native
                         for (unsigned repair = 0;; ++repair)
                         {
                             verified_ = std::make_shared<VerifiedPieces>(file_);
-                            // Hybrid alignment gaps only occupy tails of real pieces.
-                            if (!file_.hybrid_ && !file_.offsets().empty())
+                            // V2 alignment gaps only occupy tails of real pieces.
+                            if (!file_.v2_ && !file_.offsets().empty())
                             {
                                 co_await pool_.asyncRun(
                                     [&] { verified_->verifyPadding(file_.pieceHashes()); });
@@ -767,9 +767,8 @@ namespace aria2_next::bt::native
                     }
                     uploads_->verified_ = verified_.get();
                     uploads_->growing_ = true;
-                    if (config->source_.hashes())
-                        uploads_->alias_ =
-                            V2Identity{file_.hybrid_->infoHash(), file_.info_hash_}.prefix();
+                    if (config->source_.hashes() && !file_.pureV2())
+                        uploads_->alias_ = file_.identity().prefix();
                     if (!config->listening_ || !config->listener_.port())
                         return;
                     config->listener_.attachSeed(
@@ -997,7 +996,7 @@ namespace aria2_next::bt::native
                     // still goes through its normal pacing and choke checks.
                     Peer* next = nullptr;
                     const auto i = block.piece_;
-                    if (i < file_.pieceHashes().size())
+                    if (i < file_.pieceCount())
                         for (const auto& other : peers_)
                         {
                             if (!other || other.get() == &peer || !other->alive_ ||
@@ -1149,7 +1148,7 @@ namespace aria2_next::bt::native
                 {
                     if (message.keepAlive())
                         return;
-                    const auto count = file_.pieceHashes().size();
+                    const auto count = file_.pieceCount();
                     auto& state = peer.state_;
                     const bool seed = state.seed_, choked = state.choked_;
                     switch (*message.id_)
@@ -1329,14 +1328,15 @@ namespace aria2_next::bt::native
                         else
                             peer.state_.incoming_ = true;
                         auto& wire = *peer.wire_;
-                        if (uploads_ && uploads_->alias_)
+                        if (file_.pureV2() || (uploads_ && uploads_->alias_))
                         {
-                            const V2Identity id{file_.hybrid_->infoHash(), file_.info_hash_};
+                            const auto id = file_.identity();
+                            const auto mode = id.v1_ ? V2Mode::offer_upgrade : V2Mode::direct;
                             if (outbound)
-                                remote = co_await wire.initiateV2(id, options_.peer_id_,
-                                                                  V2Mode::offer_upgrade);
+                                remote = co_await wire.initiateV2(id, options_.peer_id_, mode);
                             else
-                                co_await wire.acceptV2(id, options_.peer_id_, remote, true);
+                                co_await wire.acceptV2(id, options_.peer_id_, remote,
+                                                       id.v1_.has_value());
                         }
                         else
                         {
@@ -1425,7 +1425,7 @@ namespace aria2_next::bt::native
                         auto& p = peers_[i];
                         if (p && !p->settled())
                             continue;
-                        p = std::make_unique<Peer>(i, file_.pieceHashes().size());
+                        p = std::make_unique<Peer>(i, file_.pieceCount());
                         slot_.openPeer();
                         ++live_;
                         if (incoming_.empty())
@@ -1711,7 +1711,7 @@ namespace aria2_next::bt::native
                             else
                             {
                                 if (uploads_ && !file_.partial() &&
-                                    verified_->bytes() + bytes.size() == file_.length_)
+                                    verified_->bytes() + file_.slotLength(index) == file_.length_)
                                 {
                                     co_await settleExchange();
                                     if (stale_)

@@ -2,6 +2,7 @@
 
 #include "protocol/bt/native/PeerProtocol.hpp"
 #include "protocol/bt/native/V2Payload.hpp"
+#include "protocol/bt/native/V2PeerProtocol.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -17,7 +18,7 @@ namespace aria2_next::bt::native
             std::uint64_t begin_, end_;
     };
 
-    // Partial and padded tasks project the v1 stream onto visible files.
+    // Partial and padded tasks project the aligned stream onto visible files.
     struct FileSelection
     {
             std::vector<std::uint32_t> wanted_;
@@ -34,7 +35,7 @@ namespace aria2_next::bt::native
             }
     };
 
-    // The v1 piece stream is contiguous even when a piece spans several files.
+    // Shared transfer layout. Only v1 pieces may span multiple real files.
     struct V1Payload
     {
             InfoHash info_hash_{};
@@ -48,11 +49,26 @@ namespace aria2_next::bt::native
             std::shared_ptr<const std::byte[]> info_{};
             std::uint32_t info_size_{};
 
-            // Hybrid torrents keep their sole v1 hash table beside the v2 layers.
-            std::shared_ptr<const V2Payload> hybrid_{};
+            // Pure v2 has no v1 hash table. Hybrids keep it beside the v2 layers.
+            std::shared_ptr<const V2Payload> v2_{};
+            [[nodiscard]] auto pureV2() const noexcept -> bool { return v2_ && !v2_->v1Hash(); }
+            [[nodiscard]] auto identity() const -> V2Identity
+            {
+                return {v2_->infoHash(), v2_->v1Hash()};
+            }
+            [[nodiscard]] auto pieceCount() const noexcept -> std::size_t
+            {
+                return v2_ ? v2_->pieceCount() : piece_hashes_.size();
+            }
+            [[nodiscard]] auto slotLength(std::uint32_t index) const noexcept -> std::uint32_t
+            {
+                const auto offset = std::uint64_t(index) * piece_size_;
+                return static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(piece_size_, length_ - offset));
+            }
             [[nodiscard]] auto pieceHashes() const noexcept -> std::span<const InfoHash>
             {
-                return hybrid_ ? hybrid_->v1Pieces() : std::span<const InfoHash>(piece_hashes_);
+                return v2_ ? v2_->v1Pieces() : std::span<const InfoHash>(piece_hashes_);
             }
             [[nodiscard]] auto verifyPiece(std::uint32_t index,
                                            std::span<const std::byte> data) const -> bool;
@@ -73,7 +89,8 @@ namespace aria2_next::bt::native
             }
             [[nodiscard]] auto paddingFor(std::uint32_t index) const -> std::span<const Padding>
             {
-                if (!selection_ || !selection_->paddingBytes(index))
+                // Pure v2 never requests or hashes the alignment gap.
+                if (pureV2() || !selection_ || !selection_->paddingBytes(index))
                     return {};
                 const auto begin = std::uint64_t(index) * piece_size_;
                 const auto& pads = selection_->padding_;
@@ -90,11 +107,13 @@ namespace aria2_next::bt::native
 
             [[nodiscard]] auto valid() const noexcept -> bool
             {
-                if (hybrid_ &&
-                    (!piece_hashes_.empty() || hybrid_->v1Hash() != info_hash_ ||
-                     hybrid_->pieceSize() != piece_size_ || hybrid_->wireLength() != length_))
+                if (v2_ && (!piece_hashes_.empty() ||
+                            (pureV2() ? !std::equal(info_hash_.begin(), info_hash_.end(),
+                                                    v2_->infoHash().begin())
+                                      : v2_->v1Hash() != info_hash_) ||
+                            v2_->pieceSize() != piece_size_ || v2_->wireLength() != length_))
                     return false;
-                const auto count = pieceHashes().size();
+                const auto count = pieceCount();
                 return (!selection_ || (selection_->wanted_.size() == count &&
                                         (selection_->pad_bytes_.empty() ||
                                          selection_->pad_bytes_.size() == count) &&

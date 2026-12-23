@@ -531,9 +531,8 @@ namespace aria2_next::bt::native
         {
             const auto& file = swarm_.source_.payload();
             const auto& id = swarm_.options_.peer_id_;
-            if (swarm_.alias_)
-                co_await wire_->acceptV2({file.hybrid_->infoHash(), file.info_hash_}, id, hello_,
-                                         true);
+            if (file.pureV2() || swarm_.alias_)
+                co_await wire_->acceptV2(file.identity(), id, hello_, !file.pureV2());
             else
                 co_await wire_->writeHandshake(file.info_hash_, id);
             if (wire_->extensionsNegotiated())

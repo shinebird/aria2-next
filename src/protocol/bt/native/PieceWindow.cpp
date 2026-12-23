@@ -17,10 +17,10 @@ namespace aria2_next::bt::native
     PieceWindow::PieceWindow(const V1Payload& file, std::uint64_t budget) : file_(file)
     {
         if (!file.valid())
-            throw std::invalid_argument("Invalid v1 piece layout");
+            throw std::invalid_argument("Invalid piece layout");
         size_ = static_cast<std::uint32_t>(std::min<std::uint64_t>(file.piece_size_, file.length_));
         count_ = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>({budget / size_, 8, file.pieceHashes().size()}));
+            std::min<std::uint64_t>({budget / size_, 8, file.pieceCount()}));
         if (!count_)
             throw std::length_error("Piece exceeds task budget");
     }
@@ -35,10 +35,10 @@ namespace aria2_next::bt::native
     }
     void PieceWindow::fill(Piece& slot)
     {
-        while (next_ < file_.pieceHashes().size() &&
+        while (next_ < file_.pieceCount() &&
                (verified_->has(next_) || (file_.selection_ && !file_.selection_->wanted_[next_])))
             ++next_;
-        if (next_ == file_.pieceHashes().size())
+        if (next_ == file_.pieceCount())
         {
             slot.index_ = next_;
             slot.owners_.clear();
@@ -51,7 +51,7 @@ namespace aria2_next::bt::native
         slot.index_ = index;
         const auto offset = std::uint64_t(index) * file_.piece_size_;
         const auto length =
-            static_cast<std::uint32_t>(std::min<std::uint64_t>(file_.length_ - offset, size_));
+            file_.pureV2() ? file_.v2_->piece(index).size_ : file_.slotLength(index);
         slot.data_.resize(length);
         slot.next_ = 0;
         slot.remaining_ = (length + block_size - 1) / block_size;
@@ -85,7 +85,7 @@ namespace aria2_next::bt::native
         for (const auto& slot : slots_)
         {
             const auto i = slot.index_;
-            if (i < file_.pieceHashes().size() && slot.remaining_ &&
+            if (i < file_.pieceCount() && slot.remaining_ &&
                 (available[i / 8] & std::byte(0x80U >> (i % 8))) != std::byte{})
                 return true;
         }
@@ -99,7 +99,7 @@ namespace aria2_next::bt::native
         {
             auto& slot = slots_[(head_ + n) % count_];
             const auto i = slot.index_;
-            if (i >= file_.pieceHashes().size())
+            if (i >= file_.pieceCount())
                 break;
             if ((available[i / 8] & std::byte(0x80U >> (i % 8))) == std::byte{})
                 continue;
@@ -179,7 +179,7 @@ namespace aria2_next::bt::native
     auto PieceWindow::index() const -> std::uint32_t { return slots_[head_].index_; }
     auto PieceWindow::front() -> std::span<std::byte>
     {
-        if (index() >= file_.pieceHashes().size())
+        if (index() >= file_.pieceCount())
             return {};
         auto& slot = slots_[head_];
         if (slot.remaining_)

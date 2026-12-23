@@ -49,21 +49,17 @@ namespace aria2_next::bt::native
     auto SeedSource::prepareHashes(const fs::path& root, std::span<const File> files)
         -> co::promise<void>
     {
-        if (payload_.hybrid_ && !hashes_)
+        if (payload_.v2_ && !hashes_)
             co_await pool_.asyncRun(
                 [&]
-                {
-                    hashes_ = std::make_unique<V2HashSource>(*payload_.hybrid_, root, files, true);
-                });
+                { hashes_ = std::make_unique<V2HashSource>(*payload_.v2_, root, files, true); });
     }
 
     auto SeedSource::pieceLength(std::uint32_t index) const -> std::uint32_t
     {
-        if (index >= payload_.pieceHashes().size())
+        if (index >= payload_.pieceCount())
             throw ProtocolError("Invalid seed piece");
-        const auto offset = static_cast<std::uint64_t>(index) * payload_.piece_size_;
-        return static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(payload_.piece_size_, layout_.size() - offset));
+        return payload_.slotLength(index);
     }
 
     auto SeedSource::verify(const bool& stopping) const -> co::promise<void>
@@ -80,7 +76,7 @@ namespace aria2_next::bt::native
                             throw ProtocolError("Missing or wrong-sized seed file");
                 });
         auto bytes = std::make_unique_for_overwrite<std::byte[]>(payload_.piece_size_);
-        for (std::uint32_t i = 0; i < payload_.pieceHashes().size() && !stopping; ++i)
+        for (std::uint32_t i = 0; i < payload_.pieceCount() && !stopping; ++i)
             co_await readVerified(i, {bytes.get(), pieceLength(i)});
     }
 
@@ -190,7 +186,10 @@ namespace aria2_next::bt::native
                     remaining = remaining.subspan(count);
                     offset += count;
                 }
-                matches = payload_.verifyPiece(index, buffer);
+                // Serve aligned requests with zeros, but only real bytes belong to a v2 file.
+                const auto data =
+                    payload_.pureV2() ? buffer.first(payload_.v2_->piece(index).size_) : buffer;
+                matches = payload_.verifyPiece(index, data);
             });
         co_return matches;
     }

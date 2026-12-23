@@ -543,7 +543,7 @@ namespace aria2_next::core
             seed.dht_ = &*announce;
         }
         // An exchanging downloader serves proofs even with zero seed time.
-        if (task.native_file_->hybrid_ &&
+        if (task.native_file_->v2_ &&
             (continuing || !swarm.trackers_.empty() || seed.dht_ || seed.lpd_))
             co_await source.prepareHashes(root, st.files_);
         native::SwarmUpload upload{source, shared.listener_, seed, events.listening_};

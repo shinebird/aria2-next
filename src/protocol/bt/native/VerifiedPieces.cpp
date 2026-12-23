@@ -14,10 +14,10 @@ namespace aria2_next::bt::native
     } // namespace
     VerifiedPieces::VerifiedPieces(const V1Payload& file)
         : length_(file.length_), size_(file.piece_size_),
-          count_(static_cast<std::uint32_t>(file.pieceHashes().size())), selection_(file.selection_)
+          count_(static_cast<std::uint32_t>(file.pieceCount())), selection_(file.selection_)
     {
         if (!file.valid())
-            throw std::invalid_argument("Invalid v1 piece layout");
+            throw std::invalid_argument("Invalid piece layout");
         bits_.resize((count_ + 7) / 8);
         if (selection_)
             written_.resize(bits_.size());
