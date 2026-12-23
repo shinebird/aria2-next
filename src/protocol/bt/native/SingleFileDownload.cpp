@@ -1,6 +1,7 @@
 #include "protocol/bt/native/SingleFileDownload.hpp"
 
 #include "checksum/DigestEngine.hpp"
+#include "protocol/bt/BtSession.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -134,16 +135,25 @@ namespace aria2_next::bt::native
                 ++complete;
             }
         }
-
-        auto matchesPiece(View bytes, const InfoHash& expected) -> bool
-        {
-            auto digest = checksum::DigestEngine::create("sha-1");
-            if (!digest)
-                throw std::runtime_error("Missing v1 piece digest");
-            digest->update(bytes);
-            return std::ranges::equal(digest->finalizeBytes(), expected);
-        }
     } // namespace
+
+    auto V1Payload::verifyPiece(std::uint32_t index, std::span<const std::byte> data) const -> bool
+    {
+        if (hybrid_)
+        {
+            const auto result = hybrid_->checkPiece(index, data);
+            if (result == V2Payload::Check::inconsistent)
+                throw Error(core::ExitCode::file_io_error, "Inconsistent v1 and v2 piece hashes");
+            return result == V2Payload::Check::valid;
+        }
+        if (index >= piece_hashes_.size())
+            return false;
+        auto digest = checksum::DigestEngine::create("sha-1");
+        if (!digest)
+            throw std::runtime_error("Missing v1 piece digest");
+        digest->update(data);
+        return std::ranges::equal(digest->finalizeBytes(), piece_hashes_[index]);
+    }
 
     void SingleFileDownload::cancel() noexcept
     {
@@ -180,13 +190,13 @@ namespace aria2_next::bt::native
         co_await disk->openOrCreate(file.length_, true);
         check();
 
-        Seed seed(file.piece_hashes_.size());
+        Seed seed(file.pieceHashes().size());
         FileTransferResult result{};
         const auto capacity =
             static_cast<std::size_t>(std::min<std::uint64_t>(file.length_, file.piece_size_));
         std::vector<std::byte> data(capacity);
         std::vector<BlockState> blocks((capacity + block_size - 1) / block_size);
-        for (std::uint32_t i = 0; i < file.piece_hashes_.size(); ++i)
+        for (std::uint32_t i = 0; i < file.pieceHashes().size(); ++i)
         {
             const auto n = static_cast<std::size_t>(
                 std::min<std::uint64_t>(file.length_ - result.written_, file.piece_size_));
@@ -197,8 +207,7 @@ namespace aria2_next::bt::native
                 co_await receivePiece(peer_, seed, i, current, states, result);
                 check();
                 bool valid = false;
-                co_await pool_.asyncRun([&]
-                                        { valid = matchesPiece(current, file.piece_hashes_[i]); });
+                co_await pool_.asyncRun([&] { valid = file.verifyPiece(i, current); });
                 check();
                 if (valid)
                     break;

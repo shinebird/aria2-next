@@ -20,7 +20,7 @@ namespace aria2_next::bt::native
             throw std::invalid_argument("Invalid v1 piece layout");
         size_ = static_cast<std::uint32_t>(std::min<std::uint64_t>(file.piece_size_, file.length_));
         count_ = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>({budget / size_, 8, file.piece_hashes_.size()}));
+            std::min<std::uint64_t>({budget / size_, 8, file.pieceHashes().size()}));
         if (!count_)
             throw std::length_error("Piece exceeds task budget");
     }
@@ -35,10 +35,10 @@ namespace aria2_next::bt::native
     }
     void PieceWindow::fill(Piece& slot)
     {
-        while (next_ < file_.piece_hashes_.size() &&
+        while (next_ < file_.pieceHashes().size() &&
                (verified_->has(next_) || (file_.selection_ && !file_.selection_->wanted_[next_])))
             ++next_;
-        if (next_ == file_.piece_hashes_.size())
+        if (next_ == file_.pieceHashes().size())
         {
             slot.index_ = next_;
             slot.owners_.clear();
@@ -85,7 +85,7 @@ namespace aria2_next::bt::native
         for (const auto& slot : slots_)
         {
             const auto i = slot.index_;
-            if (i < file_.piece_hashes_.size() && slot.remaining_ &&
+            if (i < file_.pieceHashes().size() && slot.remaining_ &&
                 (available[i / 8] & std::byte(0x80U >> (i % 8))) != std::byte{})
                 return true;
         }
@@ -99,7 +99,7 @@ namespace aria2_next::bt::native
         {
             auto& slot = slots_[(head_ + n) % count_];
             const auto i = slot.index_;
-            if (i >= file_.piece_hashes_.size())
+            if (i >= file_.pieceHashes().size())
                 break;
             if ((available[i / 8] & std::byte(0x80U >> (i % 8))) == std::byte{})
                 continue;
@@ -162,7 +162,7 @@ namespace aria2_next::bt::native
     auto PieceWindow::index() const -> std::uint32_t { return slots_[head_].index_; }
     auto PieceWindow::front() -> std::span<std::byte>
     {
-        if (index() >= file_.piece_hashes_.size())
+        if (index() >= file_.pieceHashes().size())
             return {};
         auto& slot = slots_[head_];
         if (slot.remaining_)

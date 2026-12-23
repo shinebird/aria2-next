@@ -172,8 +172,8 @@ namespace aria2_next::core
     void prepareNative(bt::Task& task, const OptionStore& opts)
     {
         const auto& st = task.status_;
-        if (!nativePolicy(opts, task) || !st.hash_v2_.empty() || task.cached_metadata_ ||
-            (!st.metadata_ && st.files_.empty()))
+        if (!nativePolicy(opts, task) || (st.metadata_ && !st.hash_v2_.empty()) ||
+            task.cached_metadata_ || (!st.metadata_ && st.files_.empty()))
             return;
         try
         {

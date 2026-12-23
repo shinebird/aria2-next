@@ -47,14 +47,15 @@ namespace aria2_next::bt
     };
     namespace
     {
-        auto pieces(const std::shared_ptr<const lt::torrent_info>& owner) -> native::V1Payload
+        auto pieces(const std::shared_ptr<const lt::torrent_info>& owner,
+                    std::span<const std::byte> torrent = {}) -> native::V1Payload
         {
             const auto& info = *owner;
             using native::ProtocolError;
             using native::V1Payload;
             const auto hashes = info.info_hashes();
-            if (!hashes.has_v1() || hashes.has_v2() || info.total_size() <= 0 ||
-                info.piece_length() <= 0 || info.num_pieces() <= 0 ||
+            if (!hashes.has_v1() || (hashes.has_v2() && torrent.empty()) ||
+                info.total_size() <= 0 || info.piece_length() <= 0 || info.num_pieces() <= 0 ||
                 static_cast<std::size_t>(info.num_pieces()) > V1Payload::max_pieces)
                 throw ProtocolError("Expected a non-empty v1 torrent");
 
@@ -62,18 +63,34 @@ namespace aria2_next::bt
             std::memcpy(file.info_hash_.data(), hashes.v1.data(), file.info_hash_.size());
             file.length_ = static_cast<std::uint64_t>(info.total_size());
             file.piece_size_ = static_cast<std::uint32_t>(info.piece_length());
-            file.piece_hashes_.resize(static_cast<std::size_t>(info.num_pieces()));
-            if (!file.valid())
-                throw ProtocolError("Unsupported piece geometry");
-            for (auto index : info.piece_range())
-            {
-                auto& hash = file.piece_hashes_[static_cast<std::size_t>(static_cast<int>(index))];
-                std::memcpy(hash.data(), info.hash_for_piece_ptr(index), hash.size());
-            }
+            const auto count = static_cast<std::size_t>(info.num_pieces());
             // Keep the original bytes rather than serializing a renamed or selected layout.
             const auto raw = info.info_section();
-            if (raw.empty() || raw.size() > 10000000 - 8 || lt::hasher(raw).final() != hashes.v1)
-                throw ProtocolError("Invalid v1 info section");
+            if (raw.empty() || raw.size() > 10000000 - 8)
+                throw ProtocolError("Invalid info section");
+            if (hashes.has_v2())
+            {
+                // Only join the v1 swarm. Both hashes must identify this exact layout.
+                file.hybrid_ = std::make_shared<const native::V2Payload>(torrent);
+                const auto& v2 = file.hybrid_->infoHash();
+                if (file.hybrid_->pieceCount() != count ||
+                    std::memcmp(v2.data(), hashes.v2.data(), v2.size()) != 0)
+                    throw ProtocolError("Inconsistent hybrid torrent");
+            }
+            else
+            {
+                if (lt::hasher(raw).final() != hashes.v1)
+                    throw ProtocolError("Invalid v1 info section");
+                file.piece_hashes_.resize(count);
+                for (auto index : info.piece_range())
+                {
+                    auto& hash =
+                        file.piece_hashes_[static_cast<std::size_t>(static_cast<int>(index))];
+                    std::memcpy(hash.data(), info.hash_for_piece_ptr(index), hash.size());
+                }
+            }
+            if (!file.valid())
+                throw ProtocolError("Unsupported piece geometry");
             file.info_ = std::shared_ptr<const std::byte[]>(
                 owner, reinterpret_cast<const std::byte*>(raw.data()));
             file.info_size_ = static_cast<std::uint32_t>(raw.size());
@@ -276,8 +293,9 @@ namespace aria2_next::bt
         {
             const auto& params = task.source_->params;
             const auto& st = task.status_;
-            if (!params.ti || st.private_ || !st.hash_v2_.empty() || params.url_seeds.empty() ||
-                !params.http_seeds.empty() || !params.ti->web_seeds().empty())
+            if (!params.ti || st.private_ || !params.ti->info_hashes().has_v1() ||
+                params.url_seeds.empty() || !params.http_seeds.empty() ||
+                !params.ti->web_seeds().empty())
                 return {};
 
             lt::error_code ec;
@@ -580,7 +598,7 @@ namespace aria2_next::bt
         const auto& st = task.status_;
         if (st.total_ <= 0)
             throw native::ProtocolError("Expected non-empty selection");
-        auto payload = pieces(task.source_->params.ti);
+        auto payload = pieces(task.source_->params.ti, std::as_bytes(std::span(task.torrent_)));
         const bool padded = st.files_.size() != static_cast<std::size_t>(info.num_files());
         const bool partial = !std::ranges::all_of(st.files_, &File::selected_);
         std::shared_ptr<native::FileSelection> selection;
@@ -588,10 +606,10 @@ namespace aria2_next::bt
         {
             selection = std::make_shared<native::FileSelection>();
             selection->partial_ = partial;
-            selection->wanted_.resize(payload.piece_hashes_.size());
+            selection->wanted_.resize(payload.pieceHashes().size());
             if (padded)
             {
-                selection->pad_bytes_.resize(payload.piece_hashes_.size());
+                selection->pad_bytes_.resize(payload.pieceHashes().size());
                 selection->offsets_.reserve(st.files_.size() + 1);
             }
         }
@@ -622,6 +640,17 @@ namespace aria2_next::bt
                 const auto& file = st.files_[visible++];
                 if (file.slot_ != static_cast<int>(idx) || file.length_ != layout.file_size(idx))
                     throw native::ProtocolError("Inconsistent v1 file order");
+                // Each non-empty hybrid member starts on a piece boundary. Its
+                // final real byte must precede exactly the same gap in both views.
+                if (payload.hybrid_ && length)
+                {
+                    const auto last = static_cast<std::uint32_t>((end - 1) / payload.piece_size_);
+                    const auto piece = payload.hybrid_->piece(last);
+                    if (offset % payload.piece_size_ ||
+                        piece.slot_ != static_cast<std::uint32_t>(file.slot_) ||
+                        piece.offset_ + piece.size_ != length)
+                        throw native::ProtocolError("Inconsistent hybrid member");
+                }
                 if (padded)
                     selection->offsets_.push_back(offset);
                 if (!selection || !file.selected_)

@@ -1,6 +1,5 @@
 #include "protocol/bt/native/SeedSource.hpp"
 
-#include "checksum/DigestEngine.hpp"
 #include "protocol/bt/native/VerifiedPieces.hpp"
 
 #include <algorithm>
@@ -28,7 +27,7 @@ namespace aria2_next::bt::native
 
     auto SeedSource::pieceLength(std::uint32_t index) const -> std::uint32_t
     {
-        if (index >= payload_.piece_hashes_.size())
+        if (index >= payload_.pieceHashes().size())
             throw ProtocolError("Invalid seed piece");
         const auto offset = static_cast<std::uint64_t>(index) * payload_.piece_size_;
         return static_cast<std::uint32_t>(
@@ -49,7 +48,7 @@ namespace aria2_next::bt::native
                             throw ProtocolError("Missing or wrong-sized seed file");
                 });
         auto bytes = std::make_unique_for_overwrite<std::byte[]>(payload_.piece_size_);
-        for (std::uint32_t i = 0; i < payload_.piece_hashes_.size() && !stopping; ++i)
+        for (std::uint32_t i = 0; i < payload_.pieceHashes().size() && !stopping; ++i)
             co_await readVerified(i, {bytes.get(), pieceLength(i)});
     }
 
@@ -167,12 +166,7 @@ namespace aria2_next::bt::native
                     remaining = remaining.subspan(count);
                     offset += count;
                 }
-                auto digest = checksum::DigestEngine::create("sha-1");
-                if (!digest)
-                    throw ProtocolError("Missing v1 piece digest");
-                digest->update(buffer);
-                matches =
-                    std::ranges::equal(digest->finalizeBytes(), payload_.piece_hashes_[index]);
+                matches = payload_.verifyPiece(index, buffer);
             });
         co_return matches;
     }

@@ -1,6 +1,5 @@
 #include "protocol/bt/native/SwarmDownload.hpp"
 
-#include "checksum/DigestEngine.hpp"
 #include "protocol/bt/native/BudgetSlot.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
 #include "protocol/bt/native/LpdSession.hpp"
@@ -180,10 +179,11 @@ namespace aria2_next::bt::native
                         for (unsigned repair = 0;; ++repair)
                         {
                             verified_ = std::make_shared<VerifiedPieces>(file_);
-                            if (!file_.offsets().empty())
+                            // Hybrid alignment gaps only occupy tails of real pieces.
+                            if (!file_.hybrid_ && !file_.offsets().empty())
                             {
                                 co_await pool_.asyncRun(
-                                    [&] { verified_->verifyPadding(file_.piece_hashes_); });
+                                    [&] { verified_->verifyPadding(file_.pieceHashes()); });
                                 check();
                             }
                             bool missingEmpty = false;
@@ -325,12 +325,7 @@ namespace aria2_next::bt::native
                                 std::ranges::fill(bytes.subspan(begin - offset, end - begin),
                                                   std::byte{});
                             }
-                            auto hash = checksum::DigestEngine::create("sha-1");
-                            if (!hash)
-                                throw std::runtime_error("Missing v1 piece digest");
-                            hash->update(bytes);
-                            valid = std::ranges::equal(hash->finalizeBytes(),
-                                                       file_.piece_hashes_[index]);
+                            valid = file_.verifyPiece(index, bytes);
                         });
                     check();
                     co_return valid;
@@ -1090,7 +1085,7 @@ namespace aria2_next::bt::native
                 {
                     if (message.keepAlive())
                         return;
-                    const auto count = file_.piece_hashes_.size();
+                    const auto count = file_.pieceHashes().size();
                     auto& state = peer.state_;
                     const bool seed = state.seed_, choked = state.choked_;
                     switch (*message.id_)
@@ -1321,7 +1316,7 @@ namespace aria2_next::bt::native
                         auto& p = peers_[i];
                         if (p && !p->settled())
                             continue;
-                        p = std::make_unique<Peer>(i, file_.piece_hashes_.size());
+                        p = std::make_unique<Peer>(i, file_.pieceHashes().size());
                         slot_.openPeer();
                         ++live_;
                         if (incoming_.empty())

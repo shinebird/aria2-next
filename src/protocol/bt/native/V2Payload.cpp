@@ -243,15 +243,15 @@ namespace aria2_next::bt::native
         return {file.slot_, offset, size, wire, blocks, hashes_[file.hashes_begin_ + local]};
     }
 
-    auto V2Payload::verifyPiece(std::uint32_t index, std::span<const std::byte> data) const -> bool
+    auto V2Payload::checkPiece(std::uint32_t index, std::span<const std::byte> data) const -> Check
     {
         if (index >= count_)
-            return false;
+            return Check::corrupt;
         const auto p = piece(index);
         if (data.size() != p.wire_size_ || data.size() < p.size_ ||
             std::ranges::any_of(data.subspan(p.size_),
                                 [](std::byte b) { return b != std::byte{}; }))
-            return false;
+            return Check::corrupt;
         Merkle tree;
         for (auto rest = data.first(p.size_); !rest.empty();)
         {
@@ -259,13 +259,18 @@ namespace aria2_next::bt::native
             tree.block(rest.first(n));
             rest = rest.subspan(n);
         }
-        if (tree.finish(p.tree_blocks_, 1) != p.hash_)
-            return false;
+        const bool v2 = tree.finish(p.tree_blocks_, 1) == p.hash_;
         if (!v1_hash_)
-            return true;
+            return v2 ? Check::valid : Check::corrupt;
+        // A single matching digest identifies contradictory metainfo, not a
+        // bad source. Evaluate v1 even when the file tree check failed.
         const auto digest =
             lt::hasher(reinterpret_cast<const char*>(data.data()), static_cast<int>(data.size()))
                 .final();
-        return std::memcmp(digest.data(), v1_pieces_[index].data(), InfoHash{}.size()) == 0;
+        const bool v1 =
+            std::memcmp(digest.data(), v1_pieces_[index].data(), InfoHash{}.size()) == 0;
+        if (v1 != v2)
+            return Check::inconsistent;
+        return v1 ? Check::valid : Check::corrupt;
     }
 } // namespace aria2_next::bt::native

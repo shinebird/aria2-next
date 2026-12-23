@@ -37,9 +37,26 @@ namespace aria2_next::bt::native
             [[nodiscard]] auto length() const noexcept -> std::uint64_t { return length_; }
             [[nodiscard]] auto piece(std::uint32_t index) const -> V2Piece;
 
+            [[nodiscard]] auto wireLength() const noexcept -> std::uint64_t { return wire_length_; }
+            [[nodiscard]] auto v1Pieces() const noexcept -> std::span<const InfoHash>
+            {
+                return v1_pieces_;
+            }
+
             // A hybrid caller supplies the v1 piece, including any virtual trailing zeros.
+            enum class Check
+            {
+                valid,
+                corrupt,
+                inconsistent
+            };
+            [[nodiscard]] auto checkPiece(std::uint32_t index,
+                                          std::span<const std::byte> data) const -> Check;
             [[nodiscard]] auto verifyPiece(std::uint32_t index,
-                                           std::span<const std::byte> data) const -> bool;
+                                           std::span<const std::byte> data) const -> bool
+            {
+                return checkPiece(index, data) == Check::valid;
+            }
 
         private:
             struct File

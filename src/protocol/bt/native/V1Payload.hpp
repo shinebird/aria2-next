@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol/bt/native/PeerProtocol.hpp"
+#include "protocol/bt/native/V2Payload.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -47,6 +48,15 @@ namespace aria2_next::bt::native
             std::shared_ptr<const std::byte[]> info_{};
             std::uint32_t info_size_{};
 
+            // Hybrid torrents keep their sole v1 hash table beside the v2 layers.
+            std::shared_ptr<const V2Payload> hybrid_{};
+            [[nodiscard]] auto pieceHashes() const noexcept -> std::span<const InfoHash>
+            {
+                return hybrid_ ? hybrid_->v1Pieces() : std::span<const InfoHash>(piece_hashes_);
+            }
+            [[nodiscard]] auto verifyPiece(std::uint32_t index,
+                                           std::span<const std::byte> data) const -> bool;
+
             [[nodiscard]] auto targetLength() const noexcept -> std::uint64_t
             {
                 return selection_ ? selection_->total_ : length_;
@@ -80,13 +90,17 @@ namespace aria2_next::bt::native
 
             [[nodiscard]] auto valid() const noexcept -> bool
             {
-                return (!selection_ || (selection_->wanted_.size() == piece_hashes_.size() &&
+                if (hybrid_ &&
+                    (!piece_hashes_.empty() || hybrid_->v1Hash() != info_hash_ ||
+                     hybrid_->pieceSize() != piece_size_ || hybrid_->wireLength() != length_))
+                    return false;
+                const auto count = pieceHashes().size();
+                return (!selection_ || (selection_->wanted_.size() == count &&
                                         (selection_->pad_bytes_.empty() ||
-                                         selection_->pad_bytes_.size() == piece_hashes_.size()) &&
+                                         selection_->pad_bytes_.size() == count) &&
                                         selection_->total_ && selection_->total_ <= length_)) &&
                        length_ && piece_size_ && piece_size_ <= max_piece_size &&
-                       piece_hashes_.size() <= max_pieces &&
-                       (length_ - 1) / piece_size_ + 1 == piece_hashes_.size();
+                       count <= max_pieces && (length_ - 1) / piece_size_ + 1 == count;
             }
     };
 
