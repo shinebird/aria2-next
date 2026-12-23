@@ -172,6 +172,8 @@ namespace
         }
         BOOST_REQUIRE_EQUAL(peers.size(), 1u);
         BOOST_CHECK(peers.front() == Peer(v4, 48801));
+        // A receive-only hash sorting before A must not take the first announce slot.
+        session.attach(InfoHash{}, {}, false);
         session.setPort(4242);
         wake.expires_after(8s);
         while (peers.size() < 3)

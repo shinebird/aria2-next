@@ -452,7 +452,7 @@ namespace aria2_next::core
         if (gid.empty())
         {
 #if defined(ARIA2_NEXT_ENABLE_BT)
-            checkDhtPolicy(opts, impl_->opts);
+            checkDiscoveryPolicy(opts, impl_->opts);
 #endif
             auto changed = [&](PrefId id) { return opts.getInt64(id) != impl_->opts.getInt64(id); };
             if (!bt_session_ && changed(PrefId::max_overall_download_limit))
@@ -495,10 +495,10 @@ namespace aria2_next::core
             }
 #if defined(ARIA2_NEXT_ENABLE_BT)
             if (item.request_.torrent_)
-                checkDhtPolicy(opts, impl_->opts);
+                checkDiscoveryPolicy(opts, impl_->opts);
             if (const auto& task = item.request_.torrent_;
                 task && task->native_ &&
-                (!nativePolicy(opts, task->status_.metadata_) ||
+                (!nativePolicy(opts, task->status_) ||
                  (opts.getView(PrefId::seed_time) !=
                       item.request_.options_.getView(PrefId::seed_time) &&
                   magnetPortConflict(*task, opts, bt_session_ || impl_->demand.legacy_active))))
@@ -670,18 +670,19 @@ namespace aria2_next::core
                                     std::string parent) -> boost::cobalt::promise<std::string>
     {
 #if defined(ARIA2_NEXT_ENABLE_BT)
-        checkDhtPolicy(opts, impl_->opts);
+        checkDiscoveryPolicy(opts, impl_->opts);
         if (bytes.size() > 10000000)
             throw bt::Error(ExitCode::bittorrent_parse_error, "Torrent exceeds metadata limit");
-        for (auto key : {PrefId::bt_require_crypto, PrefId::bt_force_encryption,
-                         PrefId::bt_min_crypto_level, PrefId::interface_addr, PrefId::listen_port,
-                         PrefId::bt_enable_lpd, PrefId::disable_ipv6})
+        for (auto key :
+             {PrefId::bt_require_crypto, PrefId::bt_force_encryption, PrefId::bt_min_crypto_level,
+              PrefId::interface_addr, PrefId::listen_port, PrefId::disable_ipv6})
         {
             if (opts.getView(key) != impl_->opts.getView(key))
                 throw bt::Error(ExitCode::option_error,
                                 "BitTorrent network policy must match the shared session");
         }
         std::shared_ptr<bt::Task> task;
+        const bool shared_lpd = impl_->opts.getBool(PrefId::bt_enable_lpd);
         const bool upload =
             origin.empty() && parent.empty() && opts.getBool(PrefId::rpc_save_upload_metadata);
         co_await impl_->pool.asyncRun(
@@ -698,7 +699,10 @@ namespace aria2_next::core
                 }
                 task = bt::load(opts, origin, bytes, web_seeds);
                 prepareNative(*task, opts);
-                checkDhtBinding(*task, opts);
+                if (!task->native_ && opts.getBool(PrefId::bt_enable_lpd) != shared_lpd)
+                    throw bt::Error(ExitCode::option_error,
+                                    "LPD must match the shared libtorrent session");
+                checkDiscoveryBinding(*task, opts);
                 if (upload)
                     origin = bt::saveMetadata(opts, digest, bytes);
             });
@@ -750,7 +754,7 @@ namespace aria2_next::core
             if (!localFile)
                 throw bt::Error(ExitCode::duplicate_download, "GID already stored");
             co_await impl_->pool.asyncRun([&] { task = restoreBt(*prior, opts, task); });
-            checkDhtBinding(*task, opts);
+            checkDiscoveryBinding(*task, opts);
         }
         else
         {
@@ -769,7 +773,7 @@ namespace aria2_next::core
                 task->native_ = false;
                 task->native_file_.reset();
                 task->skipped_trackers_.clear();
-                checkDhtBinding(*task, opts);
+                checkDiscoveryBinding(*task, opts);
             }
             co_await saveBt(*task, opts,
                             opts.getBool(PrefId::pause) ? storage::PersistedTaskState::paused
@@ -908,8 +912,8 @@ namespace aria2_next::core
                         throw std::invalid_argument("Missing or mismatched BitTorrent checkpoint");
                     co_await pool.asyncRun(
                         [&] { request->torrent_ = restoreBt(*saved, request->options_); });
-                    checkDhtBinding(*request->torrent_, request->options_);
-                    checkDhtPolicy(request->options_, opts);
+                    checkDiscoveryBinding(*request->torrent_, request->options_);
+                    checkDiscoveryPolicy(request->options_, opts);
                     request->uris_.clear();
                     if (!request->torrent_->location_.empty())
                         request->uris_.push_back(request->torrent_->location_);
@@ -1579,6 +1583,7 @@ namespace aria2_next::core
             failure = std::current_exception();
         }
 #if defined(ARIA2_NEXT_ENABLE_BT)
+        co_await demand.native.lpd_.shutdown();
         co_await demand.native.dht_.shutdown();
         if (bt_session_ || startup)
         {

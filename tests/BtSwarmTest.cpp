@@ -3,6 +3,7 @@
 #include "core/BlockingPool.hpp"
 #include "core/NativeBt.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
+#include "protocol/bt/native/LpdSession.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
 #include "protocol/bt/native/NativeDht.hpp"
 #include "protocol/bt/native/PieceWindow.hpp"
@@ -186,6 +187,42 @@ namespace
         if (cancel)
             co_await *cancel;
     }
+    auto releasePort() -> co::task<void>
+    {
+        BlockingPool pool(1);
+        SessionBudget budget{};
+        SeedListener listener;
+        SeedOptions seed;
+        LpdSession lpd({{asio::ip::address_v4::loopback()}}, 16771);
+        seed.lpd_ = &lpd;
+        const auto port = listener.open(seed, false);
+        auto file = std::make_shared<V1Payload>();
+        file->length_ = file->piece_size_ = 16384;
+        file->piece_hashes_.resize(1);
+        const std::array files{
+            aria2_next::bt::File{0, "waiting.bin", static_cast<std::int64_t>(file->length_)}
+        };
+        SeedSource source(std::filesystem::current_path(), files, *file, pool);
+        const SwarmUpload upload{source, listener, seed, true};
+        SwarmOptions options;
+        options.upload_ = &upload;
+        SwarmDownload op(budget, pool);
+        auto disk =
+            SingleFileDiskAdaptor::makeProxy(std::filesystem::absolute("waiting.bin"), pool);
+        auto job = op.runShared(file, std::move(options), std::move(disk));
+        BOOST_CHECK_EQUAL(lpd.port(), port);
+        BOOST_CHECK(listener.yieldPort());
+        BOOST_CHECK_EQUAL(lpd.port(), 0);
+        BOOST_CHECK(!job.ready());
+        op.cancel();
+        const auto [error, result] = co_await co::as_tuple(job);
+        BOOST_CHECK(error);
+        // Cancellation must have removed the old callback before a new registration.
+        lpd.attach(file->info_hash_, {}, false);
+        co_await lpd.shutdown();
+        co_await listener.close(false);
+    }
+
     auto multiFileIo(std::filesystem::path root) -> co::task<void>
     {
         BlockingPool pool(2);
@@ -278,6 +315,8 @@ namespace
                   << peak.piece_bytes_ << std::endl;
     }
 } // namespace
+
+BOOST_AUTO_TEST_CASE(lpdPortRelease) { co::run(releasePort()); }
 
 BOOST_AUTO_TEST_CASE(dhtAnnounceSchedule)
 {

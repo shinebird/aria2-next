@@ -2,6 +2,7 @@
 
 #include "core/DownloadItem.hpp"
 #include "protocol/bt/native/NativeDht.hpp"
+#include "protocol/bt/native/NativeLpd.hpp"
 #include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SwarmDownload.hpp"
 
@@ -23,6 +24,7 @@ namespace aria2_next::core
             TokenBucket shared_rate_{};
             bt::native::SeedListener listener_;
             bt::native::NativeDht dht_;
+            bt::native::NativeLpd lpd_;
     };
 
     // The task executor owns both the sampler and the RPC snapshot. A connection
@@ -85,9 +87,9 @@ namespace aria2_next::core
 
     auto openNativePort(const option::OptionStore&, NativeResources&, bool legacy) -> bool;
 
-    void checkDhtPolicy(const option::OptionStore& opts, const option::OptionStore& global);
-    void checkDhtBinding(const bt::Task& task, const option::OptionStore& opts);
-    auto nativePolicy(const option::OptionStore&, bool metadata) -> bool;
+    void checkDiscoveryPolicy(const option::OptionStore& opts, const option::OptionStore& global);
+    void checkDiscoveryBinding(const bt::Task& task, const option::OptionStore& opts);
+    auto nativePolicy(const option::OptionStore&, const bt::Status&) -> bool;
     auto magnetPortConflict(const bt::Task&, const option::OptionStore&, bool legacy) -> bool;
     void prepareNative(bt::Task&, const option::OptionStore&);
     auto runNativeMetadata(DownloadItem&, const option::OptionStore&, NativeResources&,

@@ -49,8 +49,10 @@ namespace aria2_next::bt::native
             LpdSession(const LpdSession&) = delete;
             auto operator=(const LpdSession&) -> LpdSession& = delete;
 
+            [[nodiscard]] auto port() const noexcept -> std::uint16_t;
             void setPort(std::uint16_t port);
-            void attach(const InfoHash& hash, Receive receive = {});
+            // Receive-only routes must stay silent even when a sibling can accept connections.
+            void attach(const InfoHash& hash, Receive receive = {}, bool advertise = true);
             void detach(const InfoHash& hash);
             [[nodiscard]] auto error() const -> std::exception_ptr;
             void stop() noexcept;

@@ -96,8 +96,10 @@ namespace aria2_next::core
         return true;
     }
 
-    void checkDhtPolicy(const OptionStore& opts, const OptionStore& global)
+    void checkDiscoveryPolicy(const OptionStore& opts, const OptionStore& global)
     {
+        if (opts.getView(PrefId::bt_lpd_interface) != global.getView(PrefId::bt_lpd_interface))
+            throw bt::Error(ExitCode::option_error, "LPD interface must match the shared session");
         for (auto key : {PrefId::enable_dht, PrefId::enable_dht6, PrefId::dht_entry_point,
                          PrefId::dht_entry_point6, PrefId::dht_file_path, PrefId::dht_file_path6,
                          PrefId::dht_listen_addr, PrefId::dht_listen_addr6, PrefId::dht_listen_port,
@@ -107,16 +109,31 @@ namespace aria2_next::core
                                 "DHT settings must match the shared session");
     }
 
-    void checkDhtBinding(const bt::Task& task, const OptionStore& opts)
+    void checkDiscoveryBinding(const bt::Task& task, const OptionStore& opts)
     {
+        if (!task.native_ && !opts.isBlank(PrefId::bt_lpd_interface))
+            throw bt::Error(ExitCode::option_error, "LPD interface requires the native backend");
         if (!task.native_ && !opts.isBlank(PrefId::dht_listen_addr6))
             throw bt::Error(ExitCode::option_error, "DHT bind address requires the native backend");
     }
 
-    auto nativePolicy(const OptionStore& opts, bool metadata) -> bool
+    static auto useNativeDht(const bt::Status& st, const OptionStore& opts) -> bool
     {
+        return !st.private_ &&
+               (opts.getBool(PrefId::enable_dht) || opts.getBool(PrefId::enable_dht6));
+    }
+
+    static auto useNativeLpd(const bt::Status& st, const OptionStore& opts) -> bool
+    {
+        return !st.metadata_ && !st.private_ && opts.getBool(PrefId::bt_enable_lpd);
+    }
+
+    auto nativePolicy(const OptionStore& opts, const bt::Status& st) -> bool
+    {
+        if (st.trackers_.empty() && !useNativeDht(st, opts) && !useNativeLpd(st, opts))
+            return false;
         if (opts.getView(PrefId::bt_backend) != "native" ||
-            (!metadata && opts.getBool(PrefId::bt_metadata_only)) ||
+            (!st.metadata_ && opts.getBool(PrefId::bt_metadata_only)) ||
             opts.getView(PrefId::bt_min_crypto_level) != "plain" ||
             opts.getInt64(PrefId::bt_tracker_interval) ||
             opts.getInt64(PrefId::bt_tracker_timeout) > 3600 ||
@@ -124,8 +141,8 @@ namespace aria2_next::core
             opts.getView(PrefId::peer_id_prefix).size() > 20)
             return false;
         for (auto key :
-             {PrefId::bt_enable_lpd, PrefId::disable_ipv6, PrefId::bt_force_encryption,
-              PrefId::bt_require_crypto, PrefId::bt_seed_unverified, PrefId::hash_check_only})
+             {PrefId::disable_ipv6, PrefId::bt_force_encryption, PrefId::bt_require_crypto,
+              PrefId::bt_seed_unverified, PrefId::hash_check_only})
             if (opts.getBool(key))
                 return false;
         for (auto key : {PrefId::interface_addr, PrefId::multiple_interface, PrefId::bt_external_ip,
@@ -148,18 +165,11 @@ namespace aria2_next::core
         return ports && ports->size() == 1 && ports->front().first == ports->front().second;
     }
 
-    static auto useNativeDht(const bt::Status& st, const OptionStore& opts) -> bool
-    {
-        return !st.private_ &&
-               (opts.getBool(PrefId::enable_dht) || opts.getBool(PrefId::enable_dht6));
-    }
-
     void prepareNative(bt::Task& task, const OptionStore& opts)
     {
         const auto& st = task.status_;
-        if (!nativePolicy(opts, st.metadata_) || !st.hash_v2_.empty() || task.cached_metadata_ ||
-            (!st.metadata_ && st.files_.empty()) || task.has_web_seeds_ ||
-            (st.trackers_.empty() && !useNativeDht(st, opts)))
+        if (!nativePolicy(opts, st) || !st.hash_v2_.empty() || task.cached_metadata_ ||
+            (!st.metadata_ && st.files_.empty()) || task.has_web_seeds_)
             return;
         try
         {
@@ -492,6 +502,21 @@ namespace aria2_next::core
         // The magnet parent has no authenticated privacy flag. Only a parsed
         // public content task can enable exchange, including during seeding.
         seed.pex_ = opts.getBool(PrefId::enable_peer_exchange) && !st.metadata_ && !st.private_;
+        if (useNativeLpd(st, opts))
+        {
+            const auto device = opts.getView(PrefId::bt_lpd_interface);
+            try
+            {
+                seed.lpd_ = co_await shared.lpd_.start(pool, device);
+            }
+            catch (const std::exception& e)
+            {
+                if (!device.empty() || (st.trackers_.empty() && !useNativeDht(st, opts)))
+                    throw bt::Error(ExitCode::network_problem,
+                                    std::string("Native LPD: ") + e.what());
+                A2_LOG_WARN("Native LPD unavailable: {}", e.what());
+            }
+        }
         std::optional<native::DhtAnnounce> announce;
         if (useNativeDht(st, opts))
         {

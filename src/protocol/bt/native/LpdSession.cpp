@@ -289,6 +289,8 @@ namespace aria2_next::bt::native
 
     LpdSession::~LpdSession() { stop(); }
 
+    auto LpdSession::port() const noexcept -> std::uint16_t { return impl_->port_; }
+
     void LpdSession::setPort(std::uint16_t port)
     {
         if (impl_->closing_ || std::exchange(impl_->port_, port) == port)
@@ -298,10 +300,12 @@ namespace aria2_next::bt::native
                 c->wake_.cancel();
     }
 
-    void LpdSession::attach(const InfoHash& hash, Receive receive)
+    void LpdSession::attach(const InfoHash& hash, Receive receive, bool advertise)
     {
         if (impl_->closing_ || !impl_->routes_.try_emplace(hash, std::move(receive)).second)
             throw std::logic_error("Closed LPD session or duplicate hash");
+        if (!advertise)
+            return;
         try
         {
             const auto now = Clock::now();

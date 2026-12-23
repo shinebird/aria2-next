@@ -225,6 +225,9 @@ namespace aria2_next::bt
             {
                 if (opts.isBlank(key))
                     continue;
+                if (loading && key == PrefId::bt_lpd_interface &&
+                    opts.getView(PrefId::bt_backend) == "native")
+                    continue; // Check the selected backend again after fallback and restore.
                 if (loading && key == PrefId::dht_listen_addr6 &&
                     opts.getView(PrefId::bt_backend) == "native" &&
                     opts.getBool(PrefId::enable_dht6))
@@ -424,8 +427,6 @@ namespace aria2_next::bt
             p.flags |= lt::torrent_flags::disable_pex;
         if (!opts.getBool(PrefId::enable_dht) && !opts.getBool(PrefId::enable_dht6))
             p.flags |= lt::torrent_flags::disable_dht;
-        if (!opts.getBool(PrefId::bt_enable_lpd))
-            p.flags |= lt::torrent_flags::disable_lsd;
         p.flags &= ~lt::torrent_flags::auto_managed;
         p.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
         return task;
@@ -692,6 +693,9 @@ namespace aria2_next::bt
         // The pending entry keeps userdata alive until add_torrent_alert. Re-add is
         // only possible after the previous handle's torrent_removed_alert.
         auto p = t.source_->params;
+        // Metadata does not authenticate the private flag until the child is created.
+        if (t.status_.metadata_ || t.status_.private_ || !opts.getBool(PrefId::bt_enable_lpd))
+            p.flags |= lt::torrent_flags::disable_lsd;
         t.source_->params.have_pieces.clear();
         t.source_->params.unfinished_pieces.clear();
         p.total_uploaded = t.status_.uploaded_;

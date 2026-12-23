@@ -1,5 +1,6 @@
 #include "protocol/bt/native/SeedSession.hpp"
 
+#include "protocol/bt/native/LpdSession.hpp"
 #include "protocol/bt/native/NativeDht.hpp"
 #include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SeedPeer.hpp"
@@ -38,6 +39,7 @@ namespace aria2_next::bt::native
             asio::steady_timer update_{co::this_thread::get_executor()};
             std::unique_ptr<TrackerSession> tracker_;
             std::optional<co::promise<void>> dht_;
+            bool advertising_{};
             std::exception_ptr failure_;
             Clock::time_point since_{Clock::now()};
             std::uint64_t previous_{};
@@ -90,6 +92,8 @@ namespace aria2_next::bt::native
                     failure_ = failure;
                 if (std::exchange(stopping_, true))
                     return;
+                if (std::exchange(advertising_, false))
+                    options_.lpd_->detach(swarm_.source_.payload().info_hash_);
                 update_.cancel();
                 if (dht_ && !dht_->ready())
                     dht_->cancel();
@@ -190,7 +194,7 @@ namespace aria2_next::bt::native
                 }
                 previous_ = swarm_.uploaded_ = handoff.uploaded_;
                 tracker_ = std::move(handoff.session_);
-                if (!tracker_ && (!options_.tracker_.empty() || !options_.dht_))
+                if (!tracker_ && (!options_.tracker_.empty() || (!options_.dht_ && !options_.lpd_)))
                 {
                     const std::array urls{
                         TrackerUrl{options_.tracker_, 0}
@@ -211,6 +215,12 @@ namespace aria2_next::bt::native
                             { accept(std::move(wire), hello, remote); },
                             [this] { return freeSlot() != nullptr; }, swarm_.fail_);
                         attached = true;
+                        if (auto* lpd = options_.lpd_)
+                        {
+                            lpd->setPort(listener.port());
+                            lpd->attach(file.info_hash_);
+                            advertising_ = true;
+                        }
                         if (options_.dht_)
                             dht_.emplace(options_.dht_->run(&listener));
                         since_ = Clock::now();
