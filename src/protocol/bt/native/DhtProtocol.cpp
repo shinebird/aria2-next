@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstring>
 #include <format>
+#include <utility>
 
 #include <boost/asio/ip/address.hpp>
 #include <boost/endian/conversion.hpp>
@@ -100,10 +101,94 @@ namespace aria2_next::bt::native
                 throw ProtocolError("Invalid DHT error code");
             return {code, std::string(bytes(error.list_at(1), 0, 256))};
         }
+        auto unsignedValue(const Field& field) -> unsigned
+        {
+            if (field.type() != Field::int_t)
+                throw ProtocolError("Expected DHT integer");
+            const auto raw = field.data_section();
+            unsigned value{};
+            const auto* end = raw.data() + raw.size() - 1;
+            const auto parsed = std::from_chars(raw.data() + 1, end, value);
+            if (parsed.ec != std::errc{} || parsed.ptr != end)
+                throw ProtocolError("Invalid DHT integer");
+            return value;
+        }
+
+        auto decodeRequest(const Field& root, std::string tx) -> DhtRequest
+        {
+            const auto args = root.dict_find("a");
+            checkDict(args);
+            DhtRequest req;
+            req.transaction_ = std::move(tx);
+            const auto id = bytes(args.dict_find("id"), 20, 20);
+            std::memcpy(req.id_.data(), id.data(), id.size());
+            if (auto ro = root.dict_find("ro"))
+                req.read_only_ = unsignedValue(ro) != 0;
+            const auto method = bytes(root.dict_find("q"), 1, 64);
+            auto& query = req.query_;
+            if (method == "ping")
+                return req;
+            if (method == "find_node")
+                query.method_ = DhtMethod::find_node;
+            else if (method == "get_peers")
+                query.method_ = DhtMethod::get_peers;
+            else if (method == "announce_peer")
+                query.method_ = DhtMethod::announce_peer;
+            else
+            {
+                req.unknown_ = true;
+                return req;
+            }
+            const auto target =
+                bytes(args.dict_find(method == "find_node" ? "target" : "info_hash"), 20, 20);
+            std::memcpy(query.target_.data(), target.data(), target.size());
+            if (method == "announce_peer")
+            {
+                if (auto port = args.dict_find("implied_port"))
+                    req.implied_port_ = unsignedValue(port) != 0;
+                if (!req.implied_port_)
+                {
+                    const auto port = unsignedValue(args.dict_find("port"));
+                    if (!port || port > 65535)
+                        throw ProtocolError("Invalid DHT announce port");
+                    query.port_ = static_cast<std::uint16_t>(port);
+                }
+                query.token_ = bytes(args.dict_find("token"), 1, max_token);
+            }
+            else if (auto want = args.dict_find("want"))
+            {
+                if (want.type() != Field::list_t || want.list_size() > 16)
+                    throw ProtocolError("Invalid DHT want");
+                for (int i = 0; i < want.list_size(); ++i)
+                {
+                    auto name = bytes(want.list_at(i), 1, 32);
+                    req.want4_ |= name == "n4";
+                    req.want6_ |= name == "n6";
+                }
+            }
+            query.want_both_ = req.want4_ && req.want6_;
+            return req;
+        }
+
+        void appendAddress(std::string& out, const ip::address& address, std::uint16_t port)
+        {
+            if (address.is_v4())
+            {
+                auto b = address.to_v4().to_bytes();
+                out.append(reinterpret_cast<const char*>(b.data()), b.size());
+            }
+            else
+            {
+                auto b = address.to_v6().to_bytes();
+                out.append(reinterpret_cast<const char*>(b.data()), b.size());
+            }
+            out.push_back(static_cast<char>(port >> 8));
+            out.push_back(static_cast<char>(port & 255));
+        }
     } // namespace
 
-    auto encodeDhtQuery(const DhtQuery& query, const NodeId& local, std::string_view transaction)
-        -> std::string
+    auto encodeDhtQuery(const DhtQuery& query, const NodeId& local, std::string_view transaction,
+                        bool readOnly) -> std::string
     {
         if (transaction.empty() || transaction.size() > max_transaction)
             throw ProtocolError("Invalid DHT transaction");
@@ -134,8 +219,9 @@ namespace aria2_next::bt::native
         default:
             throw ProtocolError("Unknown DHT method");
         }
-        // BEP 43: this client does not serve incoming queries.
-        packet += std::format("2:roi1e1:t{}:{}1:y1:qe", transaction.size(), transaction);
+        if (readOnly)
+            packet += "2:roi1e";
+        packet += std::format("1:t{}:{}1:y1:qe", transaction.size(), transaction);
         return packet;
     }
 
@@ -156,7 +242,7 @@ namespace aria2_next::bt::native
         return false;
     }
 
-    auto decodeDhtReply(std::string_view packet) -> DhtReply
+    auto decodeDhtPacket(std::string_view packet) -> DhtPacket
     {
         if (packet.empty() || packet.size() > max_dht_reply_bytes)
             throw ProtocolError("Invalid DHT packet size");
@@ -172,6 +258,8 @@ namespace aria2_next::bt::native
         const auto type = bytes(root.dict_find("y"), 1, 1);
         const auto result = root.dict_find("r");
         const auto error = root.dict_find("e");
+        if (type == "q" && !result && !error)
+            return decodeRequest(root, std::move(reply.transaction_));
         if (type == "e" && !result)
         {
             reply.error_ = decodeError(error);
@@ -204,5 +292,67 @@ namespace aria2_next::bt::native
             }
         }
         return reply;
+    }
+    auto decodeDhtReply(std::string_view packet) -> DhtReply
+    {
+        auto message = decodeDhtPacket(packet);
+        if (auto* reply = std::get_if<DhtReply>(&message))
+            return std::move(*reply);
+        throw ProtocolError("Expected a DHT reply");
+    }
+
+    auto encodeDhtReply(const DhtReply& reply, bool nodes4, bool nodes6) -> std::string
+    {
+        constexpr std::size_t maxPayload = 1024;
+        const auto& tx = reply.transaction_;
+        if (tx.empty() || tx.size() > max_transaction || reply.token_.size() > max_token ||
+            reply.nodes_.size() > max_contacts || reply.peers_.size() > max_contacts)
+            throw ProtocolError("Invalid outgoing DHT reply");
+        std::string packet;
+        const auto tail = std::format("e1:t{}:{}1:y1:{}e", tx.size(), tx, reply.error_ ? 'e' : 'r');
+        if (reply.error_)
+        {
+            const auto& e = *reply.error_;
+            packet = std::format("d1:eli{}e{}:{}", e.code_, e.message_.size(), e.message_);
+        }
+        else
+        {
+            packet = std::format("d1:rd2:id20:{}", binary(reply.id_));
+            for (bool v6 : {false, true})
+            {
+                if (!(v6 ? nodes6 : nodes4))
+                    continue;
+                std::string list;
+                for (const auto& node : reply.nodes_)
+                {
+                    const auto& ep = node.endpoint_;
+                    if (ep.address().is_v6() != v6)
+                        continue;
+                    list += binary(node.id_);
+                    appendAddress(list, ep.address(), ep.port());
+                }
+                packet += v6 ? "6:nodes6" : "5:nodes";
+                packet += std::format("{}:{}", list.size(), list);
+            }
+            if (!reply.token_.empty())
+                packet += std::format("5:token{}:{}", reply.token_.size(), reply.token_);
+            if (!reply.peers_.empty())
+            {
+                packet += "6:valuesl";
+                for (const auto& ep : reply.peers_)
+                {
+                    const bool v6 = ep.address().is_v6();
+                    if (packet.size() + (v6 ? 21 : 8) + 1 + tail.size() > maxPayload)
+                        break;
+                    packet += v6 ? "18:" : "6:";
+                    appendAddress(packet, ep.address(), ep.port());
+                }
+                packet += 'e';
+            }
+        }
+        packet += tail;
+        if (packet.size() > maxPayload)
+            throw ProtocolError("Oversized DHT reply");
+        return packet;
     }
 } // namespace aria2_next::bt::native

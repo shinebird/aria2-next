@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include <boost/asio/ip/tcp.hpp>
@@ -43,6 +44,14 @@ namespace aria2_next::bt::native
             bool want_both_{true};
     };
 
+    struct DhtRequest
+    {
+            std::string transaction_;
+            NodeId id_{};
+            DhtQuery query_{};
+            bool read_only_{}, implied_port_{}, want4_{}, want6_{}, unknown_{};
+    };
+
     struct DhtError
     {
             int code_;
@@ -63,7 +72,11 @@ namespace aria2_next::bt::native
             [[nodiscard]] auto matches(DhtMethod method) const noexcept -> bool;
     };
 
-    auto encodeDhtQuery(const DhtQuery& query, const NodeId& local, std::string_view transaction)
+    auto encodeDhtQuery(const DhtQuery& query, const NodeId& local, std::string_view transaction,
+                        bool readOnly = true) -> std::string;
+    using DhtPacket = std::variant<DhtReply, DhtRequest>;
+    auto decodeDhtPacket(std::string_view packet) -> DhtPacket;
+    auto encodeDhtReply(const DhtReply& reply, bool nodes4 = false, bool nodes6 = false)
         -> std::string;
     auto decodeDhtReply(std::string_view packet) -> DhtReply;
 } // namespace aria2_next::bt::native

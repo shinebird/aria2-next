@@ -34,6 +34,8 @@ namespace aria2_next::bt::native
             auto bootstrap(std::vector<boost::asio::ip::udp::endpoint> seeds)
                 -> boost::cobalt::promise<DhtLookupResult>;
             auto findNode(NodeId target) -> boost::cobalt::promise<DhtLookupResult>;
+            auto refresh(boost::asio::ip::udp family, NodeId target)
+                -> boost::cobalt::promise<DhtLookupResult>;
             // A zero port suppresses announces. Tokens never outlive this operation.
             auto getPeers(InfoHash hash, std::uint16_t listenPort = 0)
                 -> boost::cobalt::promise<DhtLookupResult>;

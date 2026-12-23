@@ -32,8 +32,14 @@ namespace aria2_next::bt::native
                                              const NodeId& target) noexcept -> bool;
             [[nodiscard]] auto accepts(const DhtNode& node) const -> bool;
             auto confirm(const DhtNode& node, Clock::time_point now) -> bool;
-            [[nodiscard]] auto closest(const NodeId& target, std::size_t limit = k) const
-                -> std::vector<DhtNode>;
+            [[nodiscard]] auto closest(const NodeId& target, std::size_t limit = k,
+                                       const DhtNode* requester = nullptr,
+                                       Clock::time_point now = {}) const -> std::vector<DhtNode>;
+
+            [[nodiscard]] auto fresh(const DhtNode& node, Clock::time_point now) const -> bool;
+            [[nodiscard]] auto snapshot(Clock::time_point now) const -> std::vector<DhtNode>;
+            // Preserve the bucket prefix, randomize the remaining bits. Rotate across idle buckets.
+            auto refreshTarget(Clock::time_point now, NodeId random) -> std::optional<NodeId>;
 
             // The caller must first try the probe twice. A refresh invalidates the snapshot.
             [[nodiscard]] auto probe(Clock::time_point now) const -> std::optional<Probe>;
@@ -49,10 +55,12 @@ namespace aria2_next::bt::native
             struct Bucket
             {
                     std::vector<Entry> live_, spare_;
+                    Clock::time_point activity_{};
             };
             DhtNode local_;
             std::vector<Bucket> buckets_{1};
             std::uint64_t revision_{};
+            std::size_t cursor_{};
 
             [[nodiscard]] auto index(const NodeId& id) const noexcept -> std::size_t;
             void split();

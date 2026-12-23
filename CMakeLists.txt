@@ -153,6 +153,9 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/DhtRpc.cpp
         src/protocol/bt/native/DhtRoutingTable.cpp
         src/protocol/bt/native/DhtLookup.cpp
+        src/protocol/bt/native/DhtResponder.cpp
+        src/protocol/bt/native/DhtRoutingFile.cpp
+        src/protocol/bt/native/DhtSession.cpp
         src/protocol/bt/native/PieceWindow.cpp
         src/protocol/bt/native/VerifiedPieces.cpp
         src/protocol/bt/native/SeedListener.cpp
@@ -285,6 +288,8 @@ if(BUILD_TESTING)
         set_tests_properties(aria2_next_bt_dht_rpc_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_dht_lookup_tests tests/BtDhtLookupTest.cpp)
         set_tests_properties(aria2_next_bt_dht_lookup_tests PROPERTIES TIMEOUT 30)
+        aria2_next_add_test(aria2_next_bt_dht_session_tests tests/BtDhtSessionTest.cpp)
+        set_tests_properties(aria2_next_bt_dht_session_tests PROPERTIES TIMEOUT 40)
         aria2_next_add_test(aria2_next_bt_metadata_download_tests tests/BtMetadataDownloadTest.cpp)
         set_tests_properties(aria2_next_bt_metadata_download_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_single_file_tests tests/BtSingleFileTest.cpp)
@@ -384,6 +389,10 @@ if(BUILD_TESTING)
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtDhtLookupTest.py"
                          $<TARGET_FILE:aria2_next_bt_dht_lookup_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")
                 set_tests_properties(aria2_next_bt_dht_lookup_aria2_tests PROPERTIES TIMEOUT 60)
+                add_test(NAME aria2_next_bt_dht_session_aria2_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtDhtSessionTest.py"
+                         $<TARGET_FILE:aria2_next_bt_dht_session_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")
+                set_tests_properties(aria2_next_bt_dht_session_aria2_tests PROPERTIES TIMEOUT 60)
                 add_test(NAME aria2_next_bt_single_file_aria2_tests COMMAND Python3::Interpreter -B
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSingleFileTest.py"
                          $<TARGET_FILE:aria2_next_bt_single_file_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")

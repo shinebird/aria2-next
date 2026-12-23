@@ -74,6 +74,32 @@ BOOST_AUTO_TEST_CASE(distanceAndSplits)
     BOOST_CHECK_EQUAL(table.closest(id(0), 64).size(), 9U);
 }
 
+BOOST_AUTO_TEST_CASE(idleBuckets)
+{
+    DhtRoutingTable table(node(0));
+    const auto now = Clock::time_point{} + 1h;
+    for (unsigned i = 128; i <= 136; ++i)
+        BOOST_REQUIRE(table.confirm(node(i), now));
+    BOOST_REQUIRE(table.confirm(node(4), now));
+    BOOST_CHECK(table.fresh(node(4), now + 14min));
+    BOOST_CHECK(!table.fresh(node(4), now + 15min));
+    BOOST_CHECK_EQUAL(table.snapshot(now).size(), 9U);
+    BOOST_CHECK(table.snapshot(now + 15min).empty());
+    BOOST_CHECK(!table.refreshTarget(now + 14min, id(0)));
+    const auto first = table.refreshTarget(now + 15min, id(3));
+    const auto next = table.refreshTarget(now + 15min, id(255));
+    BOOST_REQUIRE(first && next);
+    BOOST_CHECK(*first == id(131) && *next == id(127));
+    BOOST_CHECK(!table.refreshTarget(now + 15min, id(1)));
+    BOOST_REQUIRE(table.confirm(node(128), now + 29min));
+    BOOST_CHECK(table.refreshTarget(now + 30min, id(255)) == id(127));
+    const auto sender = node(128);
+    BOOST_CHECK(table.closest(id(0), 8, &sender, now + 30min).empty());
+    const auto other = node(12);
+    BOOST_CHECK_EQUAL(table.closest(id(0), 8, &other, now + 30min).size(), 1U);
+    BOOST_CHECK(table.closest(id(0), 8).size() == 8);
+}
+
 BOOST_AUTO_TEST_CASE(replacements)
 {
     const auto start = Clock::time_point{};

@@ -1,6 +1,9 @@
 #include "protocol/bt/native/DhtRpc.hpp"
 
+#include "protocol/bt/native/DhtResponder.hpp"
+
 #include <array>
+#include <deque>
 #include <map>
 #include <random>
 #include <stdexcept>
@@ -30,6 +33,7 @@ namespace aria2_next::bt::native
         struct Channel
         {
                 NodeId id_;
+                std::deque<std::pair<Udp::endpoint, std::string>> replies_;
                 Udp::socket socket_{co::this_thread::get_executor()};
 
                 explicit Channel(const DhtNode& local) : id_(local.id_)
@@ -60,8 +64,9 @@ namespace aria2_next::bt::native
             std::map<std::string, Pending*> pending_;
             std::uint32_t next_{std::random_device{}()};
             asio::steady_timer drained_{co::this_thread::get_executor(), Clock::time_point::max()};
-            unsigned receivers_{};
+            unsigned workers_{};
             bool closing_{};
+            DhtResponder* responder_{};
 
             auto channel(Udp family) -> Channel&
             {
@@ -73,7 +78,7 @@ namespace aria2_next::bt::native
 
             void finish() noexcept
             {
-                if (!closing_ || receivers_ || !pending_.empty())
+                if (!closing_ || workers_ || !pending_.empty())
                     return;
                 // Windows needs a valid handle until the last cancel_at completion.
                 boost::system::error_code ignored;
@@ -88,6 +93,7 @@ namespace aria2_next::bt::native
                 if (closing_)
                     return;
                 closing_ = true;
+                responder_ = nullptr;
                 boost::system::error_code ignored;
                 for (auto* c : {&v4_, &v6_})
                     if (*c)
@@ -98,11 +104,54 @@ namespace aria2_next::bt::native
                 finish();
             }
 
-            void dispatch(const Udp::endpoint& from, std::string_view packet)
+            static auto writeReplies(std::shared_ptr<Impl> state, Channel& channel) -> co::detached
             {
-                auto reply = decodeDhtReply(packet);
-                const auto it = pending_.find(reply.transaction_);
-                if (it == pending_.end())
+                ++state->workers_;
+                const boost::scope::scope_exit done(
+                    [&]
+                    {
+                        channel.replies_.clear();
+                        --state->workers_;
+                        state->finish();
+                    });
+                try
+                {
+                    while (!state->closing_ && !channel.replies_.empty())
+                    {
+                        const auto& [to, packet] = channel.replies_.front();
+                        // UDP replies are best-effort. Never retry a failed send.
+                        static_cast<void>(co_await co::as_tuple(
+                            channel.socket_.async_send_to(asio::buffer(packet), to, co::use_op)));
+                        channel.replies_.pop_front();
+                    }
+                }
+                catch (...)
+                {
+                    state->stop();
+                }
+            }
+
+            static void dispatch(const std::shared_ptr<Impl>& state, Channel& channel,
+                                 const Udp::endpoint& from, std::string_view packet)
+            {
+                auto message = decodeDhtPacket(packet);
+                if (auto* request = std::get_if<DhtRequest>(&message))
+                {
+                    if (!state->responder_ || channel.replies_.size() >= 16)
+                        return;
+                    auto payload = state->responder_->answer(from, *request, Clock::now());
+                    if (!payload.empty())
+                    {
+                        channel.replies_.emplace_back(from, std::move(payload));
+                        if (channel.replies_.size() == 1)
+                            writeReplies(state, channel);
+                    }
+                    return;
+                }
+                auto& reply = std::get<DhtReply>(message);
+                auto& pending = state->pending_;
+                const auto it = pending.find(reply.transaction_);
+                if (it == pending.end())
                     return;
                 auto& op = *it->second;
                 if (op.reply_ || op.remote_ != from || Clock::now() >= op.deadline_ ||
@@ -116,11 +165,11 @@ namespace aria2_next::bt::native
 
             static auto receive(std::shared_ptr<Impl> state, Channel& channel) -> co::detached
             {
-                ++state->receivers_;
+                ++state->workers_;
                 const boost::scope::scope_exit done(
                     [&]
                     {
-                        --state->receivers_;
+                        --state->workers_;
                         state->finish();
                     });
                 // One extra byte distinguishes truncated datagrams on systems without EMSGSIZE.
@@ -147,16 +196,16 @@ namespace aria2_next::bt::native
                             state->stop();
                             break;
                         }
-                        if (state->pending_.empty() || !size || size > max_dht_reply_bytes)
+                        if ((!state->responder_ && state->pending_.empty()) || !size ||
+                            size > max_dht_reply_bytes)
                             continue;
                         try
                         {
-                            state->dispatch(from, {packet.data(), size});
+                            dispatch(state, channel, from, {packet.data(), size});
                         }
                         catch (const ProtocolError&)
                         {
-                            // Includes incoming queries. No reply and no change to pending
-                            // deadlines.
+                            // Invalid packets never affect existing transactions.
                         }
                     }
                 }
@@ -167,7 +216,18 @@ namespace aria2_next::bt::native
             }
     };
 
-    DhtRpc::DhtRpc(std::initializer_list<DhtNode> local) : impl_(std::make_shared<Impl>())
+    DhtRpc::DhtRpc(std::initializer_list<DhtNode> local) : DhtRpc(std::span<const DhtNode>(local))
+    {
+    }
+
+    void DhtRpc::serve(DhtResponder& responder)
+    {
+        if (impl_->closing_ || impl_->responder_)
+            throw std::logic_error("DHT responder already set or stopped");
+        impl_->responder_ = &responder;
+    }
+
+    DhtRpc::DhtRpc(std::span<const DhtNode> local) : impl_(std::make_shared<Impl>())
     {
         if (local.size() == 0)
             throw std::invalid_argument("Expected a DHT bind address");
@@ -191,7 +251,8 @@ namespace aria2_next::bt::native
         }
     }
 
-    DhtRpc::~DhtRpc() { impl_->stop(); }
+    DhtRpc::~DhtRpc() { stop(); }
+    void DhtRpc::stop() noexcept { impl_->stop(); }
 
     auto DhtRpc::localEndpoint(Udp family) const -> Udp::endpoint
     {
@@ -223,7 +284,7 @@ namespace aria2_next::bt::native
         Pending op{remote, request.method_, expected, Clock::now() + timeout};
         std::string tx(4, '\0');
         boost::endian::store_big_u32(reinterpret_cast<unsigned char*>(tx.data()), state->next_++);
-        const auto packet = encodeDhtQuery(request, channel.id_, tx);
+        const auto packet = encodeDhtQuery(request, channel.id_, tx, state->responder_ == nullptr);
         // Register before sending. The receive coroutine may finish first.
         const auto [it, inserted] = state->pending_.emplace(tx, &op);
         if (!inserted)
@@ -261,7 +322,7 @@ namespace aria2_next::bt::native
         auto state = impl_;
         state->stop();
         co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation{});
-        while (state->receivers_ || !state->pending_.empty())
+        while (state->workers_ || !state->pending_.empty())
             static_cast<void>(co_await co::as_tuple(state->drained_.async_wait(co::use_op)));
     }
 } // namespace aria2_next::bt::native

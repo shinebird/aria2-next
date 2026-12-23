@@ -91,6 +91,7 @@ namespace aria2_next::bt::native
     {
         const auto depth = buckets_.size() - 1;
         buckets_.emplace_back();
+        buckets_.back().activity_ = buckets_[depth].activity_;
         auto& live = buckets_[depth].live_;
         auto& next = buckets_.back().live_;
         next.reserve(k);
@@ -129,6 +130,7 @@ namespace aria2_next::bt::native
         {
             const auto pos = index(node.id_);
             auto& bucket = buckets_[pos];
+            bucket.activity_ = now;
             std::erase_if(bucket.live_, same);
             if (bucket.live_.size() < k)
             {
@@ -149,8 +151,8 @@ namespace aria2_next::bt::native
         }
     }
 
-    auto DhtRoutingTable::closest(const NodeId& target, std::size_t limit) const
-        -> std::vector<DhtNode>
+    auto DhtRoutingTable::closest(const NodeId& target, std::size_t limit, const DhtNode* requester,
+                                  Clock::time_point now) const -> std::vector<DhtNode>
     {
         std::vector<DhtNode> result;
         const auto before = [&](const DhtNode& a, const DhtNode& b)
@@ -158,6 +160,12 @@ namespace aria2_next::bt::native
         for (const auto& bucket : buckets_)
             for (const auto& entry : bucket.live_)
             {
+                if (requester &&
+                    (now - entry.seen_ >= lifetime || entry.node_.id_ == requester->id_ ||
+                     entry.node_.endpoint_ == requester->endpoint_ ||
+                     !dhtReferralAllowed(requester->endpoint_.address(),
+                                         entry.node_.endpoint_.address())))
+                    continue;
                 const auto it = std::lower_bound(result.begin(), result.end(), entry.node_, before);
                 if (it == result.end() && result.size() == limit)
                     continue;
@@ -166,6 +174,55 @@ namespace aria2_next::bt::native
                     result.pop_back();
             }
         return result;
+    }
+
+    auto DhtRoutingTable::fresh(const DhtNode& node, Clock::time_point now) const -> bool
+    {
+        const auto& bucket = buckets_[index(node.id_)];
+        const auto match = [&](const Entry& e)
+        {
+            return e.node_.id_ == node.id_ && e.node_.endpoint_ == node.endpoint_ &&
+                   now - e.seen_ < lifetime;
+        };
+        return std::ranges::any_of(bucket.live_, match) ||
+               std::ranges::any_of(bucket.spare_, match);
+    }
+
+    auto DhtRoutingTable::snapshot(Clock::time_point now) const -> std::vector<DhtNode>
+    {
+        std::vector<DhtNode> nodes;
+        for (const auto& bucket : buckets_)
+            for (const auto& e : bucket.live_)
+                if (now - e.seen_ < lifetime)
+                    nodes.push_back(e.node_);
+        return nodes;
+    }
+
+    auto DhtRoutingTable::refreshTarget(Clock::time_point now, NodeId random)
+        -> std::optional<NodeId>
+    {
+        for (std::size_t i = 0; i < buckets_.size(); ++i)
+        {
+            const auto pos = cursor_;
+            cursor_ = (cursor_ + 1) % buckets_.size();
+            auto& bucket = buckets_[pos];
+            if (now - bucket.activity_ < lifetime)
+                continue;
+            bucket.activity_ = now;
+            // All preceding bits match our ID. Only the terminal bucket has no differing bit.
+            for (std::size_t bit = 0; bit < pos; ++bit)
+            {
+                const auto mask = std::byte{0x80} >> (bit % 8);
+                random[bit / 8] = (random[bit / 8] & ~mask) | (local_.id_[bit / 8] & mask);
+            }
+            if (pos + 1 < buckets_.size())
+            {
+                const auto mask = std::byte{0x80} >> (pos % 8);
+                random[pos / 8] = (random[pos / 8] & ~mask) | (~local_.id_[pos / 8] & mask);
+            }
+            return random;
+        }
+        return std::nullopt;
     }
 
     auto DhtRoutingTable::probe(Clock::time_point now) const -> std::optional<Probe>

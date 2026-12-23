@@ -87,6 +87,63 @@ BOOST_AUTO_TEST_CASE(krpcQueries)
                       ProtocolError);
 }
 
+BOOST_AUTO_TEST_CASE(incomingQueries)
+{
+    const auto tx = "x\0y"s;
+    auto raw = encodeDhtQuery({DhtMethod::get_peers, id('X')}, id('L'), tx, false);
+    const auto request = std::get<DhtRequest>(decodeDhtPacket(raw));
+    BOOST_CHECK(request.transaction_ == tx && request.id_ == id('L') &&
+                request.query_.target_ == id('X'));
+    BOOST_CHECK(!request.read_only_ && request.want4_ && request.want6_);
+    BOOST_CHECK_THROW(decodeDhtReply(raw), ProtocolError);
+    raw.replace(raw.find("l2:n42:n6e"), 10, "l2:n6e");
+    const auto v6 = std::get<DhtRequest>(decodeDhtPacket(raw));
+    BOOST_CHECK(!v6.want4_ && v6.want6_);
+    raw.replace(raw.find("l2:n6e"), 6, "i1e");
+    BOOST_CHECK_THROW(decodeDhtPacket(raw), ProtocolError);
+    raw = encodeDhtQuery({DhtMethod::announce_peer, id('Y'), 6881, "a\0b"s}, id('L'), tx);
+    const auto explicitPort = std::get<DhtRequest>(decodeDhtPacket(raw));
+    BOOST_CHECK(explicitPort.read_only_ && !explicitPort.implied_port_ &&
+                explicitPort.query_.port_ == 6881);
+    BOOST_CHECK(explicitPort.query_.token_ == "a\0b"s);
+    raw.replace(raw.find("i6881e"), 6, "i65536e");
+    BOOST_CHECK_THROW(decodeDhtPacket(raw), ProtocolError);
+    raw.replace(raw.find("porti0e"), 7, "porti1e");
+    BOOST_CHECK(std::get<DhtRequest>(decodeDhtPacket(raw)).implied_port_);
+    raw.replace(raw.find("i65536e"), 7, "i0e");
+    raw.replace(raw.find("porti1e"), 7, "porti0e");
+    BOOST_CHECK_THROW(decodeDhtPacket(raw), ProtocolError);
+    raw = encodeDhtQuery({DhtMethod::ping}, id('L'), tx);
+    raw.replace(raw.find("ping"), 4, "noop");
+    BOOST_CHECK(std::get<DhtRequest>(decodeDhtPacket(raw)).unknown_);
+    raw.insert(raw.find("2:id"), "2:id1:x");
+    BOOST_CHECK_THROW(decodeDhtPacket(raw), ProtocolError);
+    DhtReply reply;
+    reply.transaction_ = tx;
+    reply.id_ = id('N');
+    reply.token_ = "f\0g"s;
+    for (unsigned short i = 1; i <= 64; ++i)
+        reply.peers_.emplace_back(loop6, i);
+    for (unsigned short i = 1; i <= 8; ++i)
+    {
+        reply.nodes_.push_back({
+            id('4'), {loop4, i}
+        });
+        reply.nodes_.push_back({
+            id('6'), {loop6, i}
+        });
+    }
+    const auto packet = encodeDhtReply(reply, true, true);
+    BOOST_CHECK_LE(packet.size(), 1024U);
+    const auto back = decodeDhtReply(packet);
+    BOOST_CHECK_EQUAL(back.nodes_.size(), 16U);
+    BOOST_CHECK(!back.peers_.empty() && back.peers_.size() < 64);
+    BOOST_CHECK(back.token_ == reply.token_ && back.transaction_ == tx &&
+                back.matches(DhtMethod::get_peers));
+    reply.error_ = DhtError{203, "Bad token"};
+    BOOST_CHECK_EQUAL(decodeDhtReply(encodeDhtReply(reply)).error_->code_, 203);
+}
+
 BOOST_AUTO_TEST_CASE(krpcReplies)
 {
     const auto v4 = "\x7f\0\0\x01\x1a\xe1"s;

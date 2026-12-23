@@ -167,7 +167,7 @@ namespace aria2_next::bt::native
             DhtLookupResult result_;
 
             Round(DhtLookup& owner, Phase phase, DhtMethod method, const NodeId& target,
-                  std::uint16_t listen)
+                  std::uint16_t listen, std::optional<Udp> only)
                 : owner_(owner), phase_(phase), method_(method), bootstrap_(phase == Phase::seeds),
                   listen_(listen), end_(Clock::now() + owner.total_),
                   wake_(co::this_thread::get_executor(), end_),
@@ -176,6 +176,8 @@ namespace aria2_next::bt::native
             {
                 for (auto& lane : lanes_)
                 {
+                    if (only && lane.routes_ && lane.routes_->local().endpoint_.protocol() != *only)
+                        lane.routes_ = nullptr;
                     if (!lane.routes_)
                         continue;
                     if (phase == Phase::probe)
@@ -357,10 +359,10 @@ namespace aria2_next::bt::native
             }
 
             static auto run(DhtLookup& owner, Phase phase, DhtMethod method, NodeId target,
-                            std::uint16_t listen = 0, std::vector<Udp::endpoint> seeds = {})
-                -> co::promise<DhtLookupResult>
+                            std::uint16_t listen = 0, std::vector<Udp::endpoint> seeds = {},
+                            std::optional<Udp> only = {}) -> co::promise<DhtLookupResult>
             {
-                Round round(owner, phase, method, target, listen);
+                Round round(owner, phase, method, target, listen, only);
                 for (const auto& ep : seeds)
                     round.laneFor(ep).seed(ep);
                 std::exception_ptr failure;
@@ -436,6 +438,11 @@ namespace aria2_next::bt::native
     auto DhtLookup::findNode(NodeId target) -> co::promise<DhtLookupResult>
     {
         return Round::run(*this, Phase::lookup, DhtMethod::find_node, target);
+    }
+
+    auto DhtLookup::refresh(Udp family, NodeId target) -> co::promise<DhtLookupResult>
+    {
+        return Round::run(*this, Phase::lookup, DhtMethod::find_node, target, 0, {}, family);
     }
 
     auto DhtLookup::getPeers(InfoHash hash, std::uint16_t listenPort)

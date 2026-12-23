@@ -6,17 +6,23 @@
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <span>
 
 #include <boost/cobalt/promise.hpp>
 
 namespace aria2_next::bt::native
 {
+    class DhtResponder;
+
     // Use on one serialized Cobalt executor. Bind at most one socket per family.
     class DhtRpc
     {
         public:
             explicit DhtRpc(std::initializer_list<DhtNode> local);
+            explicit DhtRpc(std::span<const DhtNode> local);
             ~DhtRpc();
+            // The session owns the responder until shutdown has drained the sockets.
+            void serve(DhtResponder& responder);
             DhtRpc(const DhtRpc&) = delete;
             auto operator=(const DhtRpc&) -> DhtRpc& = delete;
 
@@ -30,6 +36,7 @@ namespace aria2_next::bt::native
             auto query(boost::asio::ip::udp::endpoint remote, DhtQuery request,
                        std::chrono::milliseconds timeout, std::optional<NodeId> expected = {})
                 -> boost::cobalt::promise<DhtReply>;
+            void stop() noexcept;
             // Abort and drain both families before releasing their ports.
             auto shutdown() -> boost::cobalt::promise<void>;
 
