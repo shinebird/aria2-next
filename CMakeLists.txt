@@ -157,6 +157,8 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/DhtRoutingFile.cpp
         src/protocol/bt/native/DhtSession.cpp
         src/protocol/bt/native/NativeDht.cpp
+        src/protocol/bt/native/LpdProtocol.cpp
+        src/protocol/bt/native/LpdSession.cpp
         src/protocol/bt/native/PieceWindow.cpp
         src/protocol/bt/native/VerifiedPieces.cpp
         src/protocol/bt/native/SeedListener.cpp
@@ -285,6 +287,8 @@ if(BUILD_TESTING)
         set_tests_properties(aria2_next_bt_peer_wire_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_pex_tests tests/BtPexTest.cpp)
         set_tests_properties(aria2_next_bt_pex_tests PROPERTIES TIMEOUT 30)
+        aria2_next_add_test(aria2_next_bt_lpd_tests tests/BtLpdTest.cpp)
+        set_tests_properties(aria2_next_bt_lpd_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_dht_rpc_tests tests/BtDhtRpcTest.cpp)
         set_tests_properties(aria2_next_bt_dht_rpc_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_dht_lookup_tests tests/BtDhtLookupTest.cpp)
@@ -318,6 +322,10 @@ if(BUILD_TESTING)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSingleFileTest.py"
                      $<TARGET_FILE:aria2_next_bt_single_file_tests> local)
             set_tests_properties(aria2_next_bt_single_file_peer_tests PROPERTIES TIMEOUT 120)
+            add_test(NAME aria2_next_bt_lpd_peer_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtLpdTest.py"
+                     $<TARGET_FILE:aria2_next_bt_lpd_tests>)
+            set_tests_properties(aria2_next_bt_lpd_peer_tests PROPERTIES TIMEOUT 40)
             add_test(NAME aria2_next_bt_dht_lookup_peer_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtDhtLookupTest.py"
                      $<TARGET_FILE:aria2_next_bt_dht_lookup_tests> local)
