@@ -55,7 +55,7 @@ namespace aria2_next::bt::native
 
             // Prepare on the pool, pace the actual reply, then write on the single writer.
             // The caller keeps scratch alive until prepare settles, even on shutdown.
-            auto prepare(HashRequest request) -> boost::cobalt::promise<void>;
+            auto prepare(HashRequest request, bool growing = false) -> boost::cobalt::promise<void>;
             auto size() const noexcept -> std::size_t { return hashes_.size() * sizeof(V2Hash); }
             auto failure() const noexcept -> std::exception_ptr { return failure_; }
             auto write(PeerWire& wire) -> boost::cobalt::promise<void>;

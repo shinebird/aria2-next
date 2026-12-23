@@ -91,7 +91,7 @@ namespace aria2_next::bt::native
                 std::uint64_t complement_{};
                 asio::steady_timer wake_{co::this_thread::get_executor()};
                 Clock::time_point progress_ = Clock::now();
-                std::uint32_t pending_{};
+                std::uint32_t pending_{}, rejected_{}, choked_rejections_{};
                 Endpoint endpoint_;
                 SwarmPeer state_;
                 std::size_t available_{};
@@ -767,16 +767,23 @@ namespace aria2_next::bt::native
                     }
                     uploads_->verified_ = verified_.get();
                     uploads_->growing_ = true;
+                    if (config->source_.hashes())
+                        uploads_->alias_ =
+                            V2Identity{file_.hybrid_->infoHash(), file_.info_hash_}.prefix();
                     if (!config->listening_ || !config->listener_.port())
                         return;
-                    config->listener_.attach(
-                        file_.info_hash_,
+                    config->listener_.attachSeed(
+                        file_.info_hash_, uploads_->alias_,
                         [this](std::unique_ptr<PeerWire> wire, const Handshake& hello,
                                const Endpoint& endpoint)
                         {
                             if (!available())
                                 return;
-                            validateHandshake(hello, file_.info_hash_, options_.peer_id_);
+                            const auto& expected =
+                                uploads_->alias_ && hello.info_hash_ == *uploads_->alias_
+                                    ? *uploads_->alias_
+                                    : file_.info_hash_;
+                            validateHandshake(hello, expected, options_.peer_id_);
                             incoming_.push_back({std::move(wire), hello, endpoint});
                             probe_after_ = Clock::time_point::max();
                             interruptProbe();
@@ -803,7 +810,7 @@ namespace aria2_next::bt::native
                 {
                     endLpd();
                     if (std::exchange(attached_, false))
-                        options_.upload_->listener_.detach(file_.info_hash_);
+                        options_.upload_->listener_.detachSeed(file_.info_hash_, uploads_->alias_);
                     incoming_.clear();
                 }
 
@@ -840,7 +847,15 @@ namespace aria2_next::bt::native
                     if (options_.peer_changed_ && !peer.state_.address_.empty())
                         options_.peer_changed_(peer.slot_, nullptr);
                     if (peer.upload_)
+                    {
+                        // A peer may disconnect before the proof rejection is sent.
+                        if (auto failure = peer.upload_->proofFailure(); failure && !stale_)
+                        {
+                            stale_ = failure;
+                            closeAll();
+                        }
                         peer.upload_->discard();
+                    }
                     if (peer.wire_)
                         peer.wire_->cancel();
                     else
@@ -884,6 +899,8 @@ namespace aria2_next::bt::native
                     try
                     {
                         co_await peer.upload_->prepare();
+                        if (!peer.alive_ && peer.upload_->proofFailure())
+                            std::rethrow_exception(peer.upload_->proofFailure());
                     }
                     catch (...)
                     {
@@ -951,6 +968,59 @@ namespace aria2_next::bt::native
                     return {};
                 }
 
+                void reserve(Peer& peer, BlockRequest block)
+                {
+                    peer.request_ = block;
+                    slot_.request();
+                    if (peer.pending_++ == 0)
+                    {
+                        peer.progress_ = Clock::now();
+                        scheduler_.begin(peer.slot_, peer.progress_);
+                    }
+                    result_.peak_requests_ = std::max(result_.peak_requests_, slot_.pending());
+                }
+
+                void releaseBlock(Peer& peer, BlockRequest block, Peer* next = nullptr)
+                {
+                    if (!pieces_.release(peer.slot_, block,
+                                         next ? std::optional(next->slot_) : std::nullopt))
+                        throw ProtocolError("Unexpected block owner or range");
+                    slot_.release(1);
+                    --peer.pending_;
+                    ++result_.reclaimed_;
+                    event_.cancel();
+                }
+
+                void reject(Peer& peer, BlockRequest block)
+                {
+                    // Hand off directly, before waking competing writers. A replacement
+                    // still goes through its normal pacing and choke checks.
+                    Peer* next = nullptr;
+                    const auto i = block.piece_;
+                    if (i < file_.pieceHashes().size())
+                        for (const auto& other : peers_)
+                        {
+                            if (!other || other.get() == &peer || !other->alive_ ||
+                                other->choked_ || other->request_ ||
+                                other->pending_ >= quota(*other) ||
+                                (other->bits_[i / 8] & std::byte(0x80U >> (i % 8))) == std::byte{})
+                                continue;
+                            next = other.get();
+                            break;
+                        }
+                    if (peer.request_ == block)
+                        throw ProtocolError("Rejection for unsent request");
+                    releaseBlock(peer, block, next);
+                    if (next)
+                        reserve(*next, block);
+                    wakeSenders();
+                    // Draining a choked pipeline must not use up the retries after
+                    // unchoke. Bound both kinds of refusal until data actually arrives.
+                    if (peer.choked_ ? ++peer.choked_rejections_ > UploadQueue::capacity
+                                     : ++peer.rejected_ > SingleFileDownload::max_retries)
+                        throw ProtocolError("Repeated block rejection");
+                }
+
                 // Reserve at most one unsent block. A wait for download credit must
                 // not prevent this peer from sending an upload or a HAVE.
                 auto nextRequest(Peer& peer) -> std::optional<BlockRequest>
@@ -960,16 +1030,10 @@ namespace aria2_next::bt::native
                         if (peer.choked_ || peer.pending_ >= quota(peer) ||
                             slot_.pending() >= slot_.limits().requests_)
                             return {};
-                        peer.request_ = pieces_.pick(peer.slot_, peer.bits_);
-                        if (!peer.request_)
+                        const auto block = pieces_.pick(peer.slot_, peer.bits_);
+                        if (!block)
                             return {};
-                        slot_.request();
-                        if (peer.pending_++ == 0)
-                        {
-                            peer.progress_ = Clock::now();
-                            scheduler_.begin(peer.slot_, peer.progress_);
-                        }
-                        result_.peak_requests_ = std::max(result_.peak_requests_, slot_.pending());
+                        reserve(peer, *block);
                     }
                     if (auto wait = reserveDownload(peer.request_->length_); wait.count() > 0)
                     {
@@ -1122,11 +1186,26 @@ namespace aria2_next::bt::native
                             return;
                         [[fallthrough]];
                     case MessageId::interested:
+                    case MessageId::hash_request:
+                    case MessageId::request:
+                        // A choked v2 connection can request proofs and must receive
+                        // explicit rejections even before sending interested.
+                        if (finishing_ && (message.id_ == MessageId::request ||
+                                           message.id_ == MessageId::hash_request))
+                            return;
+                        if (!peer.upload_ && message.id_ == MessageId::request &&
+                            !peer.wire_->isV2())
+                            return;
                         if (uploads_ && !peer.upload_ && !settling_ && !finishing_)
                         {
                             auto& budget = *uploads_->budget_;
                             if (!budget.acquire(file_.piece_size_))
+                            {
+                                if (message.id_ == MessageId::hash_request ||
+                                    message.id_ == MessageId::request)
+                                    throw ProtocolError("Upload connection limit reached");
                                 return;
+                            }
                             peer.budget_ = &budget;
                             peer.reserved_ = file_.piece_size_;
                             peer.upload_.emplace(*uploads_);
@@ -1134,9 +1213,6 @@ namespace aria2_next::bt::native
                         [[fallthrough]];
                     case MessageId::not_interested:
                     case MessageId::cancel:
-                    case MessageId::request:
-                        if (finishing_ && message.id_ == MessageId::request)
-                            return;
                         if (peer.upload_ && peer.upload_->receive(message, *peer.wire_))
                         {
                             peer.notify();
@@ -1146,6 +1222,9 @@ namespace aria2_next::bt::native
                             if (finishing_ || settling_)
                                 event_.cancel();
                         }
+                        return;
+                    case MessageId::reject:
+                        reject(peer, message.request());
                         return;
                     case MessageId::bitfield:
                     {
@@ -1199,7 +1278,18 @@ namespace aria2_next::bt::native
                     case MessageId::unchoke:
                         peer.choked_ = message.id_ == MessageId::choke;
                         if (peer.choked_)
-                            abandon(peer);
+                        {
+                            if (!peer.wire_->isV2())
+                                abandon(peer);
+                            else if (peer.request_)
+                            {
+                                // BEP 52: a choke does not settle requests already on the wire.
+                                releaseBlock(peer, *peer.request_);
+                                peer.request_.reset();
+                                if (std::exchange(peer.pacing_, false))
+                                    peer.wake_.cancel();
+                            }
+                        }
                         break;
                     default:
                         return;
@@ -1239,11 +1329,23 @@ namespace aria2_next::bt::native
                         else
                             peer.state_.incoming_ = true;
                         auto& wire = *peer.wire_;
-                        co_await wire.writeHandshake(file_.info_hash_, options_.peer_id_);
-                        if (outbound)
+                        if (uploads_ && uploads_->alias_)
                         {
-                            remote = co_await wire.readHandshake();
-                            validateHandshake(remote, file_.info_hash_, options_.peer_id_);
+                            const V2Identity id{file_.hybrid_->infoHash(), file_.info_hash_};
+                            if (outbound)
+                                remote = co_await wire.initiateV2(id, options_.peer_id_,
+                                                                  V2Mode::offer_upgrade);
+                            else
+                                co_await wire.acceptV2(id, options_.peer_id_, remote, true);
+                        }
+                        else
+                        {
+                            co_await wire.writeHandshake(file_.info_hash_, options_.peer_id_);
+                            if (outbound)
+                            {
+                                remote = co_await wire.readHandshake();
+                                validateHandshake(remote, file_.info_hash_, options_.peer_id_);
+                            }
                         }
                         if (wire.extensionsNegotiated())
                         {
@@ -1279,9 +1381,16 @@ namespace aria2_next::bt::native
                                 control(peer, message);
                                 continue;
                             }
-                            const auto bytes = pieces_.accept(peer.slot_, message);
+                            const auto bytes = pieces_.accept(
+                                peer.slot_, message,
+                                wire.isV2() && peer.request_ ? &*peer.request_ : nullptr);
                             if (!bytes)
+                            {
+                                if (wire.isV2())
+                                    throw ProtocolError("Unexpected v2 piece");
                                 continue;
+                            }
+                            peer.rejected_ = peer.choked_rejections_ = 0;
                             slot_.release(1);
                             --peer.pending_;
                             peer.state_.received_ += bytes;

@@ -286,11 +286,14 @@ namespace aria2_next::bt::native
 
     void SeedListener::attachSeed(const InfoHash& hash, const std::optional<InfoHash>& alias,
                                   Accept accept, std::function<bool()> available,
-                                  std::function<void(std::exception_ptr)> fail)
+                                  std::function<void(std::exception_ptr)> fail,
+                                  std::function<void()> released)
     {
         if (!alias)
-            return attach(hash, std::move(accept), std::move(available), std::move(fail));
-        attach(hash, accept, available, std::move(fail));
+            return attach(hash, std::move(accept), std::move(available), std::move(fail),
+                          std::move(released));
+        // Port release and failure are per transfer, not per identity.
+        attach(hash, accept, available, std::move(fail), std::move(released));
         try
         {
             // Listener failure is already delivered through the primary route.

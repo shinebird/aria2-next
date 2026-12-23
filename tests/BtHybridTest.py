@@ -1,4 +1,4 @@
-"""Hybrid torrents on the v1 swarm. Tracker, peers and WebSeeds stay on loopback."""
+"""Hybrid torrents with v1 discovery. Tracker, peers and WebSeeds stay on loopback."""
 import hashlib
 import os
 from pathlib import Path
@@ -87,6 +87,39 @@ def retry(root):
     print("PASS v1 tracker, corrupt peer piece retried and verified", flush=True)
 
 
+def check_conflict(call, gid):
+    s = wait(lambda: (r := call("tellStatus", gid))["status"] == "error" and r, 8)
+    assert s["btBackend"] == "native" and s["errorCode"] == "17", s
+    assert "Inconsistent v1 and v2" in s["errorMessage"], s
+    assert s["completedLength"] == s["uploadLength"] == "0", s
+
+
+def upgraded_conflict(folder, meta):
+    with tracker() as (server, url), socket.socket() as seed, \
+            engine(folder, *NATIVE) as (call, proc):
+        seed.bind(("127.0.0.1", 0))
+        seed.listen()
+        seed.settimeout(8)
+        server.seed_port = seed.getsockname()[1]
+        gid = add(call, {**meta, b"announce": url.encode()})
+        with seed.accept()[0] as sock:
+            sock.settimeout(6)
+            raw = encode(meta[b"info"])
+            msg = read(sock, 68)
+            assert msg[28:48] == hashlib.sha1(raw).digest() and msg[27] & 0x10
+            sock.sendall(hello(sha(raw)[:20].hex()) + frame(5, b"\x80") + frame(1))
+            assert read(sock, 5) == frame(2)
+            for off in range(0, len(SMALL), BLOCK):
+                data = SMALL[off:off + BLOCK]
+                assert read(sock, 17) == frame(6, struct.pack("!III", 0, off, len(data)))
+                sock.sendall(frame(7, struct.pack("!II", 0, off) + data))
+            check_conflict(call, gid)
+        path = folder / "a"
+        assert not path.exists() or path.stat().st_size == 0
+        call("shutdown")
+        assert proc.wait(8) == 17
+
+
 def inconsistent(root):
     for side in ("v1", "v2"):
         meta = hybrid(SMALL)
@@ -95,6 +128,7 @@ def inconsistent(root):
             info[b"pieces"] = hashlib.sha1(b"wrong").digest()
         else:
             info[b"file tree"][b"a"][b""][b"pieces root"] = sha(b"wrong")
+        upgraded_conflict(root / f"conflict-{side}-peer", meta)
         for existing in (False, True):
             folder = root / f"conflict-{side}-{existing}"
             folder.mkdir()
@@ -104,10 +138,7 @@ def inconsistent(root):
             with origin(payload=SMALL) as web, origin(payload=SMALL) as backup, \
                     engine(folder, "--bt-backend=native", "--check-integrity=true") as (call, proc):
                 gid = add(call, meta, [web.url + "/a", backup.url + "/a"])
-                s = wait(lambda: (r := call("tellStatus", gid))["status"] == "error" and r, 8)
-                assert s["btBackend"] == "native" and s["errorCode"] == "17", s
-                assert "Inconsistent v1 and v2" in s["errorMessage"], s
-                assert s["completedLength"] == s["uploadLength"] == "0", s
+                check_conflict(call, gid)
                 assert not backup.connections and len(web.gets) == int(not existing)
                 if existing:
                     verify(path, SMALL)
@@ -228,7 +259,7 @@ def changed_seed(root):
         assert s["uploadLength"] == "0" and "Corrupt seed piece 0" in s["errorMessage"], s
         call("shutdown")
         assert proc.wait(8) == 1
-    print("PASS v1 handshake and seed readback rejects a changed piece", flush=True)
+    print("PASS upgraded seed readback rejects a changed piece", flush=True)
 
 
 def legacy(root):

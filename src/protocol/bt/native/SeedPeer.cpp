@@ -382,7 +382,7 @@ namespace aria2_next::bt::native
             const auto request = hashes_->requests_.front();
             hashes_->requests_.pop_front();
             cached_.reset();
-            co_await hashes_->responder_.prepare(request);
+            co_await hashes_->responder_.prepare(request, swarm_.growing_);
             // A choked hash-only peer needs the reservation only during readback.
             if (!interested_)
                 releaseBuffer();

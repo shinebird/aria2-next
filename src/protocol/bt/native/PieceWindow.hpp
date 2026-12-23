@@ -22,7 +22,11 @@ namespace aria2_next::bt::native
             [[nodiscard]] auto canSupply(std::span<const std::byte> available) const -> bool;
             auto pick(std::uint8_t peer, std::span<const std::byte> available)
                 -> std::optional<BlockRequest>;
-            auto accept(std::uint8_t peer, const MessageView& message) -> std::size_t;
+            auto accept(std::uint8_t peer, const MessageView& message,
+                        const BlockRequest* unsent = nullptr) -> std::size_t;
+            // Only the exact owner may release or hand off one outstanding block.
+            [[nodiscard]] auto release(std::uint8_t peer, BlockRequest request,
+                                       std::optional<std::uint8_t> next = {}) -> bool;
             auto reclaim(std::uint8_t peer) -> std::uint32_t;
             [[nodiscard]] auto index() const -> std::uint32_t;
             [[nodiscard]] auto front() -> std::span<std::byte>;

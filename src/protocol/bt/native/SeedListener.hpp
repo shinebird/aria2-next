@@ -52,10 +52,11 @@ namespace aria2_next::bt::native
                         std::function<void(std::exception_ptr)> fail,
                         std::function<void()> released = {});
             void detach(const InfoHash& hash) noexcept;
-            // A hybrid seed publishes both identities in one executor turn.
+            // A hybrid transfer publishes both identities in one executor turn.
             void attachSeed(const InfoHash& hash, const std::optional<InfoHash>& alias,
                             Accept accept, std::function<bool()> available,
-                            std::function<void(std::exception_ptr)> fail);
+                            std::function<void(std::exception_ptr)> fail,
+                            std::function<void()> released = {});
             void detachSeed(const InfoHash& hash, const std::optional<InfoHash>& alias) noexcept;
             UploadBudget uploads_;
 

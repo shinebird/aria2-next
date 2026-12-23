@@ -501,6 +501,49 @@ BOOST_AUTO_TEST_CASE(sparsePieces)
     BOOST_CHECK(window.front().empty());
 }
 
+BOOST_AUTO_TEST_CASE(rejectOneBlock)
+{
+    V1Payload file;
+    file.piece_size_ = 4 * block_size;
+    file.length_ = 2 * block_size + 7;
+    file.piece_hashes_.resize(1);
+    VerifiedPieces verified(file);
+    PieceWindow window(file, file.piece_size_);
+    window.allocate(verified);
+    const std::array peer{std::byte{0x80}};
+    const auto a = window.pick(0, peer);
+    const auto b = window.pick(0, peer);
+    const auto tail = window.pick(1, peer);
+    BOOST_REQUIRE(a && b && tail);
+    BOOST_CHECK(!window.release(0, *tail));
+    BOOST_CHECK(!window.release(1, {0, 2 * block_size, block_size}));
+    BOOST_CHECK(!window.release(0, {1, 0, block_size}));
+    BOOST_CHECK(!window.release(0, {0, 1, block_size}));
+    BOOST_CHECK(!window.release(0, {0, 3 * block_size, 7}));
+    BOOST_CHECK(!window.release(0, {0, 0, 1}));
+
+    std::vector<std::byte> bytes(8 + block_size);
+    const MessageView data{MessageId::piece, bytes};
+    BOOST_CHECK_THROW(window.accept(0, data, &*a), ProtocolError);
+    BOOST_CHECK_EQUAL(window.accept(0, data), block_size);
+    BOOST_CHECK(!window.release(0, *a));
+    BOOST_REQUIRE(window.release(0, *b, 1));
+    BOOST_CHECK(!window.release(0, *b));
+    BOOST_CHECK(!window.pick(0, peer));
+    BOOST_REQUIRE(window.release(1, *tail));
+    BOOST_CHECK(!window.release(1, *tail));
+    BOOST_CHECK(window.pick(0, peer) == tail);
+    bytes[6] = std::byte{0x40};
+    BOOST_CHECK_EQUAL(window.accept(0, data), 0U);
+    BOOST_CHECK_EQUAL(window.accept(1, data), block_size);
+    BOOST_CHECK_EQUAL(window.reclaim(1), 0U);
+    std::array<std::byte, 15> last{};
+    last[6] = std::byte{0x80};
+    BOOST_CHECK_EQUAL(window.accept(0, {MessageId::piece, last}), 7U);
+    BOOST_CHECK_EQUAL(window.front().size(), file.length_);
+    BOOST_CHECK_EQUAL(window.reclaim(0), 0U);
+}
+
 BOOST_AUTO_TEST_CASE(webSeedGaps)
 {
     V1Payload file;

@@ -511,8 +511,6 @@ namespace aria2_next::core
         const bool continuing = policy.limit_ != 0;
         native::TrackerHandoff handoff;
         native::SeedSource source(root, st.files_, *task.native_file_, pool);
-        if (continuing && task.native_file_->hybrid_)
-            co_await source.prepareHashes(root, st.files_);
         native::SeedOptions seed;
         TokenBucket upload_rate(opts.getInt64(PrefId::max_upload_limit));
         seed.task_upload_ = &upload_rate;
@@ -544,6 +542,10 @@ namespace aria2_next::core
             announce.emplace(shared.dht_, task.dht_nodes_, task.native_file_->info_hash_);
             seed.dht_ = &*announce;
         }
+        // An exchanging downloader serves proofs even with zero seed time.
+        if (task.native_file_->hybrid_ &&
+            (continuing || !swarm.trackers_.empty() || seed.dht_ || seed.lpd_))
+            co_await source.prepareHashes(root, st.files_);
         native::SwarmUpload upload{source, shared.listener_, seed, events.listening_};
         swarm.upload_ = &upload;
         if (resume || opts.getBool(PrefId::check_integrity))

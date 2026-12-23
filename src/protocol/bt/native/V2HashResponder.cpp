@@ -211,7 +211,7 @@ namespace aria2_next::bt::native
     {
     }
 
-    auto V2HashResponder::prepare(HashRequest request) -> boost::cobalt::promise<void>
+    auto V2HashResponder::prepare(HashRequest request, bool growing) -> boost::cobalt::promise<void>
     {
         if (std::exchange(busy_, true))
             throw std::logic_error("Overlapping v2 hash replies");
@@ -233,7 +233,8 @@ namespace aria2_next::bt::native
         }
         try
         {
-            co_await pool_.asyncRun([&] { proof.build(source.payload_, source.strict_); });
+            co_await pool_.asyncRun([&]
+                                    { proof.build(source.payload_, source.strict_ && !growing); });
         }
         catch (const ProtocolError&)
         {

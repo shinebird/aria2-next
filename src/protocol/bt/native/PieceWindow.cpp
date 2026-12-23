@@ -114,7 +114,8 @@ namespace aria2_next::bt::native
         }
         return std::nullopt;
     }
-    auto PieceWindow::accept(std::uint8_t peer, const MessageView& message) -> std::size_t
+    auto PieceWindow::accept(std::uint8_t peer, const MessageView& message,
+                             const BlockRequest* unsent) -> std::size_t
     {
         if (message.id_ != MessageId::piece || message.payload_.size() < 9)
             throw ProtocolError("Expected piece data");
@@ -133,7 +134,10 @@ namespace aria2_next::bt::native
         if (offset % block_size || offset >= slot.data_.size())
             throw ProtocolError("Invalid block offset");
         const auto b = offset / block_size;
-        const auto bytes = message.pieceData(slot.request(i, b));
+        const auto request = slot.request(i, b);
+        if (unsent && request == *unsent)
+            throw ProtocolError("Unsent block request");
+        const auto bytes = message.pieceData(request);
         auto& owner = slot.owners_[b];
         // Duplicate or late block after a choke. Never charge another peer's request.
         if (owner != peer)
@@ -142,6 +146,19 @@ namespace aria2_next::bt::native
         owner = complete;
         --slot.remaining_;
         return bytes.size();
+    }
+    auto PieceWindow::release(std::uint8_t peer, BlockRequest request,
+                              std::optional<std::uint8_t> next) -> bool
+    {
+        const auto it = std::ranges::find(slots_, request.piece_, &Piece::index_);
+        const auto b = request.offset_ / block_size;
+        if (it == slots_.end() || b >= it->owners_.size() || it->owners_[b] != peer ||
+            it->request(it->index_, b) != request)
+            return false;
+        it->owners_[b] = next.value_or(missing);
+        if (!next)
+            it->next_ = std::min(it->next_, b);
+        return true;
     }
     auto PieceWindow::reclaim(std::uint8_t peer) -> std::uint32_t
     {
