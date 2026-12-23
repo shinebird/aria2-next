@@ -587,6 +587,8 @@ namespace aria2_next::bt
             auto& raw = t.metadata_;
             if (!raw.starts_with("d4:info") || raw.size() > 10000000)
                 throw Error(ExitCode::bittorrent_parse_error, "Missing magnet metadata");
+            if (t.status_.trackers_.empty())
+                return;
             std::string list = "13:announce-listl";
             const auto& tiers = t.tracker_tiers_;
             const auto& urls = t.status_.trackers_;

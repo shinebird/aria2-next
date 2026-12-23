@@ -116,7 +116,6 @@ namespace aria2_next::core
     auto nativePolicy(const OptionStore& opts, bool metadata) -> bool
     {
         if (opts.getView(PrefId::bt_backend) != "native" ||
-            (metadata && (opts.getBool(PrefId::enable_dht) || opts.getBool(PrefId::enable_dht6))) ||
             (!metadata && opts.getBool(PrefId::bt_metadata_only)) ||
             opts.getView(PrefId::bt_min_crypto_level) != "plain" ||
             opts.getInt64(PrefId::bt_tracker_interval) ||
@@ -151,7 +150,7 @@ namespace aria2_next::core
 
     static auto useNativeDht(const bt::Status& st, const OptionStore& opts) -> bool
     {
-        return !st.metadata_ && !st.private_ &&
+        return !st.private_ &&
                (opts.getBool(PrefId::enable_dht) || opts.getBool(PrefId::enable_dht6));
     }
 
@@ -434,6 +433,14 @@ namespace aria2_next::core
             // Only the verified, exported torrent contributes to completedLength.
             item.runtime_.received_ = baseline + received;
         };
+        // A magnet has no private flag until its info dictionary has been verified.
+        // The parent only looks up peers. The child applies the actual privacy policy.
+        std::optional<native::DhtAnnounce> lookup;
+        if (useNativeDht(task.status_, opts))
+        {
+            shared.dht_.start(pool, opts);
+            lookup.emplace(shared.dht_, task.dht_nodes_, task.native_hash_);
+        }
         native::MetadataSession session(shared.budget_, pool, task.native_hash_, swarm);
         std::exception_ptr failure;
         {
@@ -442,7 +449,8 @@ namespace aria2_next::core
             try
             {
                 task.metadata_ = co_await session.run(
-                    std::chrono::seconds(opts.getInt64(PrefId::bt_stop_timeout)));
+                    std::chrono::seconds(opts.getInt64(PrefId::bt_stop_timeout)),
+                    lookup ? &*lookup : nullptr);
             }
             catch (...)
             {

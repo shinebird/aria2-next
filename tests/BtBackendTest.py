@@ -399,9 +399,19 @@ def dht_policy(root):
                 assert paused["btBackend"] == expected, paused
                 if expected == "native":
                     assert paused["bittorrent"]["announceList"] == []
-            magnet = "magnet:?xt=urn:btih:" + "ab" * 20 + "&tr=" + job.url
-            parent = call("addUri", [magnet], {"pause": "true"})
-            assert status(call, parent, "paused")["btBackend"] == "libtorrent"
+            for j, (suffix, options, backend) in enumerate([
+                    ("", {}, "native"), ("&tr=" + job.url, {}, "native"),
+                    ("&tr=" + job.url, {"bt-exclude-tracker": "*"}, "native"),
+                    ("&tr=udp://127.0.0.1:1/announce", {}, "native"),
+                    ("&tr=ws://127.0.0.1:1/announce", {}, "libtorrent"),
+                    ("&tr=wss://127.0.0.1:1/announce", {}, "libtorrent"),
+                    ("&x.pe=127.0.0.1:5000", {}, "libtorrent"),
+                    ("&ws=http://127.0.0.1:1/sample", {}, "libtorrent"),
+                    ("", {"bt-backend": "libtorrent"}, "libtorrent")]):
+                uri = "magnet:?xt=urn:btih:" + f"{j + 10:02x}" * 20 + suffix
+                parent = call("addUri", [uri], {"pause": "true", **options})
+                state = status(call, parent, "paused")
+                assert state["btBackend"] == backend, (i, j, state)
             assert not list(folder.glob("local*.dat"))
 
     for i, addr in enumerate(("127.0.0.1", "::ffff:127.0.0.1", "ff02::1", "::1")):

@@ -40,9 +40,11 @@ class MetadataPeer(Seed):
 
 
 @contextmanager
-def fixture(folder, role, *, host="127.0.0.1"):
+def fixture(folder, role, *, host="127.0.0.1", private=False):
     with source(folder, "empty") as job:
         job.info = info_bytes(2 * BLOCK + 3)
+        if private:
+            job.info = job.info[:-1] + b"7:privatei1ee"
         job.digest = hashlib.sha1(job.info).digest()
         job.cache = folder / (job.digest.hex() + ".torrent")
         job.seeds.append(MetadataPeer(job, host, role))
@@ -55,7 +57,10 @@ def finished(call, gid, job):
     assert state["btBackend"] == "native" and state["infoHash"] == job.digest.hex(), state
     assert not state.get("followedBy") and not state["files"] and state["uploadLength"] == "0"
     raw = job.cache.read_bytes()
-    assert raw.endswith(b"4:info" + job.info + b"e")
+    if state["bittorrent"]["announceList"]:
+        assert raw.endswith(b"4:info" + job.info + b"e")
+    else:
+        assert raw == b"d4:info" + job.info + b"e"
     assert int(state["totalLength"]) == int(state["completedLength"]) == len(raw)
     return state
 

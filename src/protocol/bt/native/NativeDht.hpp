@@ -23,7 +23,7 @@ namespace aria2_next::bt::native
     class SeedListener;
     using DhtNodes = std::vector<std::pair<std::string, std::uint16_t>>;
 
-    // One per engine executor. Only public v1 content tasks call start().
+    // One per engine executor. Shared by v1 magnet parents and public content tasks.
     class NativeDht
     {
         public:
@@ -49,7 +49,7 @@ namespace aria2_next::bt::native
             void completed(Clock::time_point now, bool announceDue, bool announced);
     };
 
-    // Owned by the content task, borrowed by exactly one transfer stage at a time.
+    // Owned by one task. A magnet parent always passes a null listener for lookup only.
     class DhtAnnounce
     {
         public:
