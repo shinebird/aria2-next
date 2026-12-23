@@ -59,13 +59,17 @@ def admission(root):
             remove(call, gid)
         opts = {"bt-backend": "native", "pause": "true", "bt-load-saved-metadata": "true"}
         cache = folder / (digest + ".torrent")
-        for cached, suffix, expected in ((False, "", "libtorrent"), (True, "", "native"),
-                                         (True, "&x.pe=127.0.0.1:1", "libtorrent")):
-            if cached:
-                cache.write_bytes(encode(meta))
-            gid = call("addUri", [uri + suffix], opts)
+        wrong = uri[:-1] + ("0" if uri[-1] != "0" else "1")
+        explicit = uri + "&x.pe=127.0.0.1:1"
+        for saved, link, expected, content in (
+                (None, uri, "native", False), (None, explicit, "libtorrent", False),
+                (missing, uri, "native", False), (meta, wrong, "native", False),
+                (meta, uri, "native", True), (meta, explicit, "libtorrent", True)):
+            if saved:
+                cache.write_bytes(encode(saved))
+            gid = call("addUri", [link], opts)
             s = wait(lambda: status(call, gid, "paused"))
-            assert s["infoHash"] == digest and bool(s["files"]) == cached, s
+            assert s["infoHash"] == digest and bool(s["files"]) == content, s
             assert s["btBackend"] == expected, s
             remove(call, gid)
     print("PASS ownership, missing layers, online and cached magnets", flush=True)

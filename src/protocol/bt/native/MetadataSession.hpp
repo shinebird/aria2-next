@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol/bt/native/MetadataDownload.hpp"
+#include "protocol/bt/native/NativeDht.hpp"
 #include "protocol/bt/native/SwarmDownload.hpp"
 
 #include <chrono>
@@ -15,8 +16,6 @@
 
 namespace aria2_next::bt::native
 {
-    class DhtAnnounce;
-
     // One magnet parent on the engine executor. No file writer, listen socket or
     // seed handoff. The content child gets its own registration and Peer ID.
     class MetadataSession
@@ -26,32 +25,46 @@ namespace aria2_next::bt::native
                             V2Transfer* v2 = nullptr);
             MetadataSession(const MetadataSession&) = delete;
             auto operator=(const MetadataSession&) -> MetadataSession& = delete;
-            auto run(std::chrono::seconds stall, DhtAnnounce* lookup)
+            auto run(std::chrono::seconds stall, NativeDht* dht, const DhtNodes& nodes)
                 -> boost::cobalt::promise<std::string>;
             void cancel() noexcept;
             [[nodiscard]] auto timedOut() const -> bool { return timed_out_; }
 
         private:
+            // Tracker and DHT results deduplicate within one handshake mode.
+            // The same endpoint may offer only metadata on v1 and proofs on v2.
+            struct Search
+            {
+                    Search(InfoHash, V2Mode, const SwarmOptions&);
+                    InfoHash hash_;
+                    V2Mode mode_;
+                    std::optional<TrackerSession> trackers_;
+                    std::optional<boost::cobalt::promise<void>> tracking_, dht_;
+                    std::vector<boost::asio::ip::tcp::endpoint> candidates_;
+                    std::size_t cursor_{};
+                    boost::asio::steady_timer retry_;
+                    bool draining_{};
+                    [[nodiscard]] auto empty() const -> bool
+                    {
+                        return cursor_ == candidates_.size();
+                    }
+            };
             void stop() noexcept;
-            void receive(TrackerReply reply, bool fresh, std::size_t budget);
-            auto queryTrackers() -> boost::cobalt::promise<void>;
-            auto queryDht(DhtAnnounce&) -> boost::cobalt::promise<void>;
+            void receive(Search&, TrackerReply reply, bool fresh, std::size_t budget);
+            auto queryTrackers(Search&) -> boost::cobalt::promise<void>;
+            auto queryDht(Search&, NativeDht&, const DhtNodes&) -> boost::cobalt::promise<void>;
             auto discover(const MetadataFlow&) -> boost::cobalt::promise<std::string>;
             auto watch() -> boost::cobalt::promise<void>;
             void check() const;
             SessionBudget& budget_;
             core::BlockingPool& pool_;
-            InfoHash hash_;
             const SwarmOptions& options_;
             V2Transfer* v2_;
-            std::optional<TrackerSession> trackers_;
-            std::optional<boost::cobalt::promise<void>> tracking_, dht_;
-            std::vector<boost::asio::ip::tcp::endpoint> candidates_;
-            std::size_t cursor_{};
+            std::vector<Search> searches_;
             std::exception_ptr failure_;
             MetadataDownload* active_{};
-            boost::asio::steady_timer retry_, event_, timer_;
+            boost::asio::steady_timer event_, timer_;
             TrackerSession::Clock::time_point deadline_{};
-            bool cancelled_{}, timed_out_{}, done_{}, draining_{};
+            bool cancelled_{}, timed_out_{}, done_{};
     };
 } // namespace aria2_next::bt::native

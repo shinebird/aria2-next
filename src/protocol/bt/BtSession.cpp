@@ -573,8 +573,8 @@ namespace aria2_next::bt
                         {
                             task->repair_layers_ =
                                 opts.getView(PrefId::bt_backend) == "native" &&
-                                link.info_hashes.has_v2() && !link.info_hashes.has_v1() &&
-                                !cached.ti->info_hashes().has_v1() && link.peers.empty() &&
+                                link.info_hashes.has_v2() && link.peers.empty() &&
+                                link.info_hashes.has_v1() == cached.ti->info_hashes().has_v1() &&
                                 missingLayers(*cached.ti, content);
                             if (opts.getBool(PrefId::bt_metadata_only) && !task->repair_layers_)
                             {
@@ -681,16 +681,20 @@ namespace aria2_next::bt
     {
         const auto& link = task.source_->params;
         const auto hashes = link.ti ? link.ti->info_hashes() : link.info_hashes;
-        if (!link.peers.empty() || hashes.has_v1() == hashes.has_v2())
-            throw native::ProtocolError("Expected a single magnet identity without explicit peers");
+        if (!link.peers.empty() || (!hashes.has_v1() && !hashes.has_v2()))
+            throw native::ProtocolError("Expected a magnet identity without explicit peers");
+        task.hybrid_magnet_ = hashes.has_v1() && hashes.has_v2();
         if (hashes.has_v2())
         {
             auto& full = task.native_v2_hash_;
             std::memcpy(full.data(), hashes.v2.data(), full.size());
-            std::copy_n(full.begin(), task.native_hash_.size(), task.native_hash_.begin());
         }
-        else
+        // Match the RPC and cache identity. A hybrid also searches by its v2 prefix.
+        if (hashes.has_v1())
             std::memcpy(task.native_hash_.data(), hashes.v1.data(), task.native_hash_.size());
+        else
+            std::copy_n(task.native_v2_hash_.begin(), task.native_hash_.size(),
+                        task.native_hash_.begin());
 
         if (task.repair_layers_)
         {

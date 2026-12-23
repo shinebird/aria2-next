@@ -30,15 +30,21 @@ namespace aria2_next::bt::native
         if (!section || (!cached && top.dict_size() != 1))
             throw ProtocolError("Invalid v2 info section");
         const auto raw = section.data_section();
-        if (std::memcmp(lt::hasher256(raw).final().data(), identity_.hash_.data(), sizeof(V2Hash)))
+        // Both magnet identities must describe these exact bytes before any root can
+        // anchor a hash request, including when the handshake stayed on v1.
+        if (std::memcmp(lt::hasher256(raw).final().data(), identity_.hash_.data(),
+                        sizeof(V2Hash)) ||
+            (identity_.v1_ &&
+             std::memcmp(lt::hasher(raw).final().data(), identity_.v1_->data(), sizeof(InfoHash))))
             throw ProtocolError("Metadata info-hash mismatch");
         const lt::torrent_info info(section, ec, limits, lt::from_info_section);
-        if (ec || info.info_hashes().has_v1() || !info.info_hashes().has_v2() ||
-            info.num_pieces() <= 0 || info.num_pieces() > limits.max_pieces ||
+        if (ec || info.info_hashes().has_v1() != identity_.v1_.has_value() ||
+            !info.info_hashes().has_v2() || info.num_pieces() <= 0 ||
+            info.num_pieces() > limits.max_pieces ||
             info.piece_length() < static_cast<int>(block_size) ||
             info.piece_length() > static_cast<int>(V1Payload::max_piece_size) ||
             !std::has_single_bit(static_cast<unsigned>(info.piece_length())))
-            throw ProtocolError("Expected pure v2 metadata");
+            throw ProtocolError("Unexpected v2 metadata layout");
 
         const auto size = static_cast<std::uint32_t>(info.piece_length());
         std::map<V2Hash, std::uint64_t> roots;
@@ -149,7 +155,7 @@ namespace aria2_next::bt::native
             throw ProtocolError("Incomplete v2 metadata");
         // Recheck canonical padding, file coverage and the final serialized layers.
         const V2Payload payload(std::as_bytes(std::span(torrent_)));
-        if (payload.infoHash() != identity_.hash_ || payload.v1Hash())
+        if (payload.infoHash() != identity_.hash_ || payload.v1Hash() != identity_.v1_)
             throw ProtocolError("Unexpected v2 metadata identity");
         return std::move(torrent_);
     }

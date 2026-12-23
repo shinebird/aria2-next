@@ -14,7 +14,8 @@ namespace aria2_next::bt::native
     class V2Metadata
     {
         public:
-            V2Metadata(V2Hash hash, std::string_view cached) : cached_(cached), identity_{hash, {}}
+            V2Metadata(V2Identity identity, std::string_view cached)
+                : cached_(cached), identity_(identity)
             {
             }
             const std::string_view cached_;

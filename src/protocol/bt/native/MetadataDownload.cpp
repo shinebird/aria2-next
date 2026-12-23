@@ -218,7 +218,8 @@ namespace aria2_next::bt::native
             }
 
             auto receive(const Endpoint& endpoint, const InfoHash& hash, const PeerId& local,
-                         V2Metadata* v2, core::BlockingPool& pool) -> co::promise<std::string>
+                         V2Metadata* v2, V2Mode mode, core::BlockingPool& pool)
+                -> co::promise<std::string>
             {
                 co_await socket_.async_connect(endpoint, co::use_op);
                 auto& wire = wire_.emplace(net::wrapTcpSocket(std::move(socket_)));
@@ -229,7 +230,7 @@ namespace aria2_next::bt::native
                     co_return co_await readInfo(wire);
                 }
 
-                co_await wire.initiateV2(v2->identity_, local, V2Mode::direct);
+                co_await wire.initiateV2(v2->identity_, local, mode);
                 if (!v2->ready())
                 {
                     const auto raw = co_await readInfo(wire);
@@ -237,6 +238,10 @@ namespace aria2_next::bt::native
                     if (closed_)
                         throw boost::system::system_error(asio::error::operation_aborted);
                 }
+                // A v1-only peer may have supplied all the info we need. Retain
+                // it for the next connection, but never send BEP 52 messages on v1.
+                if (v2->pending() && !wire.isV2())
+                    throw ProtocolError("V2 peer required for missing layers");
                 // Hash requests are independent of ut_metadata and of the choke state.
                 // A replacement peer need only supply the remaining verified ranges.
                 while (v2->pending())
@@ -275,7 +280,8 @@ namespace aria2_next::bt::native
             }
 
             auto fetch(const Endpoint& endpoint, const InfoHash& hash, const PeerId& local,
-                       V2Metadata* v2, core::BlockingPool& pool) -> co::promise<std::string>
+                       V2Metadata* v2, V2Mode mode, core::BlockingPool& pool)
+                -> co::promise<std::string>
             {
                 slot_.openPeer();
                 const boost::scope::scope_exit release(
@@ -289,7 +295,7 @@ namespace aria2_next::bt::native
                 std::exception_ptr failure;
                 try
                 {
-                    result = co_await receive(endpoint, hash, local, v2, pool);
+                    result = co_await receive(endpoint, hash, local, v2, mode, pool);
                 }
                 catch (...)
                 {
@@ -323,7 +329,7 @@ namespace aria2_next::bt::native
     }
 
     auto MetadataDownload::run(InfoHash hash, PeerId local, std::vector<Endpoint> peers,
-                               std::chrono::milliseconds timeout, V2Transfer* transfer)
+                               std::chrono::milliseconds timeout, V2Transfer* transfer, V2Mode mode)
         -> co::promise<std::string>
     {
         if (std::exchange(started_, true) || timeout.count() <= 0)
@@ -369,7 +375,7 @@ namespace aria2_next::bt::native
                                  flow_};
                     active_ = &peer;
                     const boost::scope::scope_exit clear([&] { active_ = nullptr; });
-                    torrent = co_await peer.fetch(endpoint, hash, local, v2, pool_);
+                    torrent = co_await peer.fetch(endpoint, hash, local, v2, mode, pool_);
                 }
                 if (cancelled_)
                     break;

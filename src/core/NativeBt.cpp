@@ -468,15 +468,17 @@ namespace aria2_next::core
         };
         // A magnet has no private flag until its info dictionary has been verified.
         // The parent only looks up peers. The child applies the actual privacy policy.
-        std::optional<native::DhtAnnounce> lookup;
-        if (useNativeDht(task.status_, opts))
-        {
-            shared.dht_.start(pool, opts);
-            lookup.emplace(shared.dht_, task.dht_nodes_, task.native_hash_);
-        }
+        auto* dht = useNativeDht(task.status_, opts) ? &shared.dht_ : nullptr;
+        if (dht)
+            dht->start(pool, opts);
         std::optional<native::V2Transfer> v2;
         if (!task.status_.hash_v2_.empty())
-            v2.emplace(std::nullopt, native::V2Metadata(task.native_v2_hash_, task.torrent_));
+        {
+            native::V2Identity identity{task.native_v2_hash_, {}};
+            if (task.hybrid_magnet_)
+                identity.v1_ = task.native_hash_;
+            v2.emplace(std::nullopt, native::V2Metadata(identity, task.torrent_));
+        }
         native::MetadataSession session(shared.budget_, pool, task.native_hash_, swarm,
                                         v2 ? &*v2 : nullptr);
         std::exception_ptr failure;
@@ -486,8 +488,8 @@ namespace aria2_next::core
             try
             {
                 task.metadata_ = co_await session.run(
-                    std::chrono::seconds(opts.getInt64(PrefId::bt_stop_timeout)),
-                    lookup ? &*lookup : nullptr);
+                    std::chrono::seconds(opts.getInt64(PrefId::bt_stop_timeout)), dht,
+                    task.dht_nodes_);
             }
             catch (...)
             {

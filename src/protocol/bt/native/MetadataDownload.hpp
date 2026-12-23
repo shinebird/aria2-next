@@ -46,7 +46,8 @@ namespace aria2_next::bt::native
             auto operator=(const MetadataDownload&) -> MetadataDownload& = delete;
             auto run(InfoHash hash, PeerId local, std::vector<boost::asio::ip::tcp::endpoint> peers,
                      std::chrono::milliseconds timeout = std::chrono::seconds(10),
-                     V2Transfer* transfer = nullptr) -> boost::cobalt::promise<std::string>;
+                     V2Transfer* transfer = nullptr, V2Mode mode = V2Mode::direct)
+                -> boost::cobalt::promise<std::string>;
             void cancel() noexcept;
 
         private:

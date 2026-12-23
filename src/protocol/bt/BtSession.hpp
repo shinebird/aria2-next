@@ -61,7 +61,7 @@ namespace aria2_next::bt
     {
             std::shared_ptr<Source> source_;
             std::shared_ptr<const native::V1Payload> native_file_;
-            bool native_{}, has_web_seeds_{}, repair_layers_{};
+            bool native_{}, has_web_seeds_{}, repair_layers_{}, hybrid_magnet_{};
             std::array<std::byte, 32> native_v2_hash_{};
             std::array<std::byte, 20> native_hash_{};
             std::shared_ptr<const native::VerifiedPieces> verified_;

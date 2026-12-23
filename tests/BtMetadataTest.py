@@ -103,7 +103,7 @@ def sources(root):
             paused(uri + "&x.pe=127.0.0.1:1", "libtorrent")
             paused(magnet(digest, "wss://127.0.0.1:1/announce"), "libtorrent")
             paused(magnet(digest), "libtorrent")
-            paused(uri + "&xt=urn:btmh:1220" + "ab" * 32, "libtorrent")
+            paused(uri + "&xt=urn:btmh:1220" + "ab" * 32, "native")
             assert not job.events
         print("tier order, exclusions, unsupported sources and cache miss", flush=True)
 

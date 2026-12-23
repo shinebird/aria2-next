@@ -1,5 +1,4 @@
 #include "protocol/bt/native/MetadataSession.hpp"
-#include "protocol/bt/native/NativeDht.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -24,15 +23,24 @@ namespace aria2_next::bt::native
         constexpr std::size_t batch_size = 4, max_candidates = 64;
     } // namespace
 
-    MetadataSession::MetadataSession(SessionBudget& budget, core::BlockingPool& pool, InfoHash hash,
-                                     const SwarmOptions& options, V2Transfer* v2)
-        : budget_(budget), pool_(pool), hash_(hash), options_(options), v2_(v2),
-          retry_(co::this_thread::get_executor()), event_(co::this_thread::get_executor()),
-          timer_(co::this_thread::get_executor())
+    MetadataSession::Search::Search(InfoHash hash, V2Mode mode, const SwarmOptions& options)
+        : hash_(hash), mode_(mode), retry_(co::this_thread::get_executor())
     {
         if (!options.trackers_.empty())
             trackers_.emplace(options.trackers_, hash, options.peer_id_, options.announce_port_,
                               options.tracker_timeout_, options.tracker_tls_);
+    }
+
+    MetadataSession::MetadataSession(SessionBudget& budget, core::BlockingPool& pool, InfoHash hash,
+                                     const SwarmOptions& options, V2Transfer* v2)
+        : budget_(budget), pool_(pool), options_(options), v2_(v2),
+          event_(co::this_thread::get_executor()), timer_(co::this_thread::get_executor())
+    {
+        const bool hybrid = v2 && v2->metadata_.identity_.v1_;
+        searches_.reserve(hybrid ? 2 : 1);
+        searches_.emplace_back(hash, hybrid ? V2Mode::offer_upgrade : V2Mode::direct, options);
+        if (hybrid)
+            searches_.emplace_back(v2->metadata_.identity_.prefix(), V2Mode::direct, options);
     }
 
     void MetadataSession::cancel() noexcept
@@ -43,13 +51,16 @@ namespace aria2_next::bt::native
 
     void MetadataSession::stop() noexcept
     {
-        if (trackers_)
-            trackers_->cancel();
-        if (dht_ && !dht_->ready())
-            dht_->cancel();
+        for (auto& search : searches_)
+        {
+            if (search.trackers_)
+                search.trackers_->cancel();
+            if (search.dht_ && !search.dht_->ready())
+                search.dht_->cancel();
+            search.retry_.cancel();
+        }
         if (active_)
             active_->cancel();
-        retry_.cancel();
         event_.cancel();
         timer_.cancel();
     }
@@ -76,39 +87,43 @@ namespace aria2_next::bt::native
         }
     }
 
-    void MetadataSession::receive(TrackerReply reply, bool fresh, std::size_t budget)
+    void MetadataSession::receive(Search& search, TrackerReply reply, bool fresh,
+                                  std::size_t budget)
     {
         if (done_ || cancelled_ || reply.peers_.empty())
             return;
-        // Keep the consumed prefix for late duplicates from the other source.
-        // A subsequent lookup can retry an exhausted batch, including failed peers.
-        if (fresh && !active_ && cursor_ == candidates_.size())
+        // Split the bounded queue so neither lookup can crowd out the other.
+        const auto capacity = max_candidates / searches_.size();
+        auto& peers = search.candidates_;
+        auto& cursor = search.cursor_;
+        if (fresh && search.empty())
         {
-            candidates_.clear();
-            cursor_ = 0;
+            peers.clear();
+            cursor = 0;
         }
         for (const auto& peer : reply.peers_)
         {
-            if (std::ranges::contains(candidates_, peer))
+            if (std::ranges::contains(peers, peer))
                 continue;
-            if (candidates_.size() == max_candidates)
+            if (peers.size() == capacity)
             {
-                if (!cursor_ || active_)
+                if (!cursor)
                     break;
-                candidates_.erase(candidates_.begin(), candidates_.begin() + cursor_);
-                cursor_ = 0;
+                peers.erase(peers.begin(), peers.begin() + cursor);
+                cursor = 0;
             }
-            candidates_.push_back(peer);
-            // An endpoint already tried via DHT does not cost a tracker attempt.
+            peers.push_back(peer);
             if (--budget == 0)
                 break;
         }
-        if (cursor_ < candidates_.size())
+        if (!search.empty())
             event_.cancel();
     }
 
-    auto MetadataSession::queryDht(DhtAnnounce& lookup) -> co::promise<void>
+    auto MetadataSession::queryDht(Search& search, NativeDht& dht, const DhtNodes& nodes)
+        -> co::promise<void>
     {
+        DhtAnnounce lookup(dht, nodes, search.hash_);
         // Wake the consumer even if the shared UDP session could not start.
         const boost::scope::scope_exit wake([&] { event_.cancel(); });
         bool first = true;
@@ -116,15 +131,19 @@ namespace aria2_next::bt::native
                             [&](TrackerReply reply)
                             {
                                 // Leave room for an outstanding tracker batch.
-                                const bool pending =
-                                    tracking_ ? !tracking_->ready() : trackers_.has_value();
-                                receive(std::move(reply), !std::exchange(first, false),
-                                        pending ? max_candidates - batch_size : max_candidates);
+                                const bool pending = search.tracking_
+                                                         ? !search.tracking_->ready()
+                                                         : search.trackers_.has_value();
+                                const auto capacity = max_candidates / searches_.size();
+                                receive(search, std::move(reply), !std::exchange(first, false),
+                                        pending ? capacity - batch_size : capacity);
                             });
     }
 
-    auto MetadataSession::queryTrackers() -> co::promise<void>
+    auto MetadataSession::queryTrackers(Search& search) -> co::promise<void>
     {
+        auto& trackers = *search.trackers_;
+        auto& retry = search.retry_;
         using Mode = TrackerSession::Mode;
         const boost::scope::scope_exit wake([&] { event_.cancel(); });
         for (std::uint32_t round = 0; round < options_.max_discoveries_; ++round)
@@ -133,9 +152,9 @@ namespace aria2_next::bt::native
                 co_return;
             if (round)
             {
-                const auto due = std::min(trackers_->discovery(), trackers_->nextUntried());
-                retry_.expires_at(std::max(due, Clock::now() + options_.retry_delay_));
-                co_await retry_.async_wait(co::use_op);
+                const auto due = std::min(trackers.discovery(), trackers.nextUntried());
+                retry.expires_at(std::max(due, Clock::now() + options_.retry_delay_));
+                co_await retry.async_wait(co::use_op);
             }
             for (auto mode = Mode::discover;; mode = Mode::resume)
             {
@@ -144,7 +163,7 @@ namespace aria2_next::bt::native
                 TrackerReply reply;
                 try
                 {
-                    reply = co_await trackers_->announce(unknown, mode);
+                    reply = co_await trackers.announce(unknown, mode);
                 }
                 catch (...)
                 {
@@ -153,14 +172,14 @@ namespace aria2_next::bt::native
                 }
                 if (reply.peers_.empty())
                     break;
-                receive(std::move(reply), round != 0 && mode == Mode::discover, batch_size);
+                receive(search, std::move(reply), round != 0 && mode == Mode::discover, batch_size);
                 // Only try the next tier when the current candidates have failed.
-                while (!done_ && !cancelled_ && (active_ || cursor_ < candidates_.size()))
+                while (!done_ && !cancelled_ && !search.empty())
                 {
-                    retry_.expires_at(Clock::time_point::max());
-                    draining_ = true;
-                    static_cast<void>(co_await co::as_tuple(retry_.async_wait(co::use_op)));
-                    draining_ = false;
+                    retry.expires_at(Clock::time_point::max());
+                    search.draining_ = true;
+                    static_cast<void>(co_await co::as_tuple(retry.async_wait(co::use_op)));
+                    search.draining_ = false;
                 }
             }
         }
@@ -168,37 +187,46 @@ namespace aria2_next::bt::native
 
     auto MetadataSession::discover(const MetadataFlow& flow) -> co::promise<std::string>
     {
+        std::size_t next = 0;
         for (;;)
         {
             check();
-            if (cursor_ == candidates_.size())
+            // Alternate nonempty batches. A stalled tracker or a long list of
+            // unreachable DHT peers for one hash must not starve the other.
+            if (searches_[next].empty())
+                next = (next + 1) % searches_.size();
+            auto& search = searches_[next];
+            next = (next + 1) % searches_.size();
+            if (search.empty())
             {
-                if (draining_)
-                    retry_.cancel();
-                if ((!tracking_ || tracking_->ready()) && (!dht_ || dht_->ready()))
+                if (std::ranges::all_of(searches_,
+                                        [](const Search& s)
+                                        {
+                                            return (!s.tracking_ || s.tracking_->ready()) &&
+                                                   (!s.dht_ || s.dht_->ready());
+                                        }))
                 {
                     if (failure_)
                         std::rethrow_exception(failure_);
-                    throw ProtocolError(trackers_ ? "No metadata peers"
-                                                  : "DHT unavailable for magnet");
+                    throw ProtocolError(search.trackers_ ? "No metadata peers"
+                                                         : "DHT unavailable for magnet");
                 }
                 event_.expires_at(Clock::time_point::max());
                 static_cast<void>(co_await co::as_tuple(event_.async_wait(co::use_op)));
                 continue;
             }
-            // A single reader owns the metadata budget. Producers may append
-            // more candidates while the reader holds this independent batch.
-            const auto end = std::min(cursor_ + batch_size, candidates_.size());
-            std::vector<boost::asio::ip::tcp::endpoint> peers(candidates_.begin() + cursor_,
-                                                              candidates_.begin() + end);
-            cursor_ = end;
+            // Keep the active batch in the deduplication set until the reader
+            // finishes. Producers can append while it uses an independent copy.
+            const auto count = std::min(batch_size, search.candidates_.size() - search.cursor_);
+            const auto first = search.candidates_.begin() + search.cursor_;
+            std::vector<boost::asio::ip::tcp::endpoint> peers(first, first + count);
             MetadataDownload fetch(budget_, pool_, &flow);
             active_ = &fetch;
             const boost::scope::scope_exit reset([&] { active_ = nullptr; });
             try
             {
-                co_return co_await fetch.run(hash_, options_.peer_id_, std::move(peers),
-                                             options_.peer_timeout_, v2_);
+                co_return co_await fetch.run(search.hash_, options_.peer_id_, std::move(peers),
+                                             options_.peer_timeout_, v2_, search.mode_);
             }
             catch (const ProtocolError&)
             {
@@ -208,10 +236,13 @@ namespace aria2_next::bt::native
             {
                 failure_ = std::current_exception();
             }
+            search.cursor_ += count;
+            if (search.empty() && search.draining_)
+                search.retry_.cancel();
         }
     }
 
-    auto MetadataSession::run(std::chrono::seconds stall, DhtAnnounce* lookup)
+    auto MetadataSession::run(std::chrono::seconds stall, NativeDht* dht, const DhtNodes& nodes)
         -> co::promise<std::string>
     {
         core::TokenBucket rate(options_.task_rate_);
@@ -230,10 +261,13 @@ namespace aria2_next::bt::native
         std::string raw;
         try
         {
-            if (lookup)
-                dht_.emplace(queryDht(*lookup));
-            if (trackers_)
-                tracking_.emplace(queryTrackers());
+            for (auto& search : searches_)
+            {
+                if (dht)
+                    search.dht_.emplace(queryDht(search, *dht, nodes));
+                if (search.trackers_)
+                    search.tracking_.emplace(queryTrackers(search));
+            }
             raw = co_await discover(flow);
         }
         catch (...)
@@ -242,13 +276,21 @@ namespace aria2_next::bt::native
         }
         done_ = true;
         stop();
-        if (dht_)
-            static_cast<void>(co_await co::as_tuple(*dht_));
-        if (tracking_)
-            static_cast<void>(co_await co::as_tuple(*tracking_));
+        for (auto& search : searches_)
+        {
+            if (search.dht_)
+                static_cast<void>(co_await co::as_tuple(*search.dht_));
+            if (search.tracking_)
+                static_cast<void>(co_await co::as_tuple(*search.tracking_));
+        }
         co_await watchdog;
-        if (trackers_ && trackers_->started())
-            co_await trackers_->report("stopped", unknown);
+        // Send final events concurrently within one shutdown interval.
+        std::vector<co::promise<bool>> reports;
+        for (auto& search : searches_)
+            if (search.trackers_ && search.trackers_->started())
+                reports.emplace_back(search.trackers_->report("stopped", unknown));
+        for (auto& report : reports)
+            co_await report;
         check();
         if (failure)
             std::rethrow_exception(failure);
