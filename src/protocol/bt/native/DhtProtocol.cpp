@@ -114,13 +114,16 @@ namespace aria2_next::bt::native
             packet += "e1:q4:ping";
             break;
         case DhtMethod::find_node:
-            packet +=
-                std::format("6:target20:{}4:wantl2:n42:n6ee1:q9:find_node", binary(query.target_));
-            break;
         case DhtMethod::get_peers:
-            packet += std::format("9:info_hash20:{}4:wantl2:n42:n6ee1:q9:get_peers",
-                                  binary(query.target_));
+        {
+            const bool find = query.method_ == DhtMethod::find_node;
+            packet += find ? "6:target20:" : "9:info_hash20:";
+            packet += binary(query.target_);
+            if (query.want_both_)
+                packet += "4:wantl2:n42:n6e";
+            packet += find ? "e1:q9:find_node" : "e1:q9:get_peers";
             break;
+        }
         case DhtMethod::announce_peer:
             if (!query.port_ || query.token_.empty() || query.token_.size() > max_token)
                 throw ProtocolError("Expected TCP listen port and DHT token");

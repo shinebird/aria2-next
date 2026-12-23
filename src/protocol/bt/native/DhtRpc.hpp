@@ -23,6 +23,9 @@ namespace aria2_next::bt::native
             [[nodiscard]] auto localEndpoint(boost::asio::ip::udp family) const
                 -> boost::asio::ip::udp::endpoint;
 
+            [[nodiscard]] auto localNode(boost::asio::ip::udp family) const
+                -> std::optional<DhtNode>;
+
             // Cancel a single operation via its promise. A KRPC error is a valid reply.
             auto query(boost::asio::ip::udp::endpoint remote, DhtQuery request,
                        std::chrono::milliseconds timeout, std::optional<NodeId> expected = {})

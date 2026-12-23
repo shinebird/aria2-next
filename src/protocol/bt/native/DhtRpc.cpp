@@ -198,6 +198,14 @@ namespace aria2_next::bt::native
         return impl_->channel(family).socket_.local_endpoint();
     }
 
+    auto DhtRpc::localNode(Udp family) const -> std::optional<DhtNode>
+    {
+        const auto& channel = family == Udp::v4() ? impl_->v4_ : impl_->v6_;
+        if (!channel || impl_->closing_)
+            return std::nullopt;
+        return DhtNode{channel->id_, channel->socket_.local_endpoint()};
+    }
+
     auto DhtRpc::query(Udp::endpoint remote, DhtQuery request, std::chrono::milliseconds timeout,
                        std::optional<NodeId> expected) -> co::promise<DhtReply>
     {

@@ -1,0 +1,65 @@
+#pragma once
+
+#include "protocol/bt/native/DhtProtocol.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+namespace aria2_next::bt::native
+{
+    // One table per address family. Only direct, validated replies may confirm nodes.
+    class DhtRoutingTable
+    {
+        public:
+            using Clock = std::chrono::steady_clock;
+            static constexpr std::size_t k = 8;
+            struct Probe
+            {
+                    DhtNode node_;
+                    std::uint64_t revision_;
+            };
+
+            explicit DhtRoutingTable(DhtNode local);
+            [[nodiscard]] auto local() const noexcept -> const DhtNode& { return local_; }
+            [[nodiscard]] auto bucketCount() const noexcept -> std::size_t
+            {
+                return buckets_.size();
+            }
+            [[nodiscard]] static auto closer(const NodeId& a, const NodeId& b,
+                                             const NodeId& target) noexcept -> bool;
+            [[nodiscard]] auto accepts(const DhtNode& node) const -> bool;
+            auto confirm(const DhtNode& node, Clock::time_point now) -> bool;
+            [[nodiscard]] auto closest(const NodeId& target, std::size_t limit = k) const
+                -> std::vector<DhtNode>;
+
+            // The caller must first try the probe twice. A refresh invalidates the snapshot.
+            [[nodiscard]] auto probe(Clock::time_point now) const -> std::optional<Probe>;
+            auto replace(const Probe& probe, Clock::time_point now) -> bool;
+
+        private:
+            struct Entry
+            {
+                    DhtNode node_;
+                    Clock::time_point seen_;
+                    std::uint64_t revision_;
+            };
+            struct Bucket
+            {
+                    std::vector<Entry> live_, spare_;
+            };
+            DhtNode local_;
+            std::vector<Bucket> buckets_{1};
+            std::uint64_t revision_{};
+
+            [[nodiscard]] auto index(const NodeId& id) const noexcept -> std::size_t;
+            void split();
+    };
+
+    [[nodiscard]] auto validDhtAddress(const boost::asio::ip::address& address) -> bool;
+    // Untrusted referrals may only lead to contacts in the source's network scope.
+    [[nodiscard]] auto dhtReferralAllowed(const boost::asio::ip::address& source,
+                                          const boost::asio::ip::address& contact) -> bool;
+} // namespace aria2_next::bt::native

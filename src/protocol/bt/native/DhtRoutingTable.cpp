@@ -1,0 +1,203 @@
+#include "protocol/bt/native/DhtRoutingTable.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <stdexcept>
+#include <utility>
+
+namespace aria2_next::bt::native
+{
+    namespace
+    {
+        constexpr auto lifetime = std::chrono::minutes(15);
+        enum class Scope
+        {
+            invalid,
+            loopback,
+            local,
+            global
+        };
+
+        auto scope(const boost::asio::ip::address& address) -> Scope
+        {
+            if (address.is_loopback())
+                return Scope::loopback;
+            if (address.is_v6())
+            {
+                const auto ip = address.to_v6();
+                if (ip.scope_id())
+                    return Scope::invalid;
+                const auto first = ip.to_bytes()[0];
+                if ((first & 0xfe) == 0xfc)
+                    return Scope::local;
+                return (first & 0xe0) == 0x20 ? Scope::global : Scope::invalid;
+            }
+            const auto b = address.to_v4().to_bytes();
+            if (!b[0] || b[0] >= 224 || (b[0] == 169 && b[1] == 254))
+                return Scope::invalid;
+            if (b[0] == 10 || (b[0] == 172 && (b[1] & 0xf0) == 16) ||
+                (b[0] == 192 && b[1] == 168) || (b[0] == 100 && (b[1] & 0xc0) == 64))
+                return Scope::local;
+            return Scope::global;
+        }
+    } // namespace
+
+    auto validDhtAddress(const boost::asio::ip::address& address) -> bool
+    {
+        return scope(address) != Scope::invalid;
+    }
+
+    auto dhtReferralAllowed(const boost::asio::ip::address& source,
+                            const boost::asio::ip::address& contact) -> bool
+    {
+        const auto origin = scope(source);
+        return origin != Scope::invalid && origin == scope(contact);
+    }
+
+    DhtRoutingTable::DhtRoutingTable(DhtNode local) : local_(std::move(local))
+    {
+        if (!local_.endpoint_.port())
+            throw std::invalid_argument("Expected bound DHT endpoint");
+    }
+
+    auto DhtRoutingTable::closer(const NodeId& a, const NodeId& b, const NodeId& target) noexcept
+        -> bool
+    {
+        for (std::size_t i = 0; i < a.size(); ++i)
+            if (a[i] != b[i])
+                return (a[i] ^ target[i]) < (b[i] ^ target[i]);
+        return false;
+    }
+
+    // Bucket i holds IDs whose first differing bit is i (MSB first).
+    // Only the final bucket contains the local ID and can split again.
+    auto DhtRoutingTable::index(const NodeId& id) const noexcept -> std::size_t
+    {
+        std::size_t prefix = 0;
+        for (std::size_t i = 0; i < id.size(); ++i)
+        {
+            const auto diff = std::to_integer<unsigned char>(id[i] ^ local_.id_[i]);
+            if (diff)
+            {
+                prefix += static_cast<std::size_t>(std::countl_zero(diff));
+                break;
+            }
+            prefix += 8;
+        }
+        return std::min(prefix, buckets_.size() - 1);
+    }
+
+    void DhtRoutingTable::split()
+    {
+        const auto depth = buckets_.size() - 1;
+        buckets_.emplace_back();
+        auto& live = buckets_[depth].live_;
+        auto& next = buckets_.back().live_;
+        next.reserve(k);
+        std::erase_if(live,
+                      [&](const Entry& item)
+                      {
+                          if (index(item.node_.id_) == depth)
+                              return false;
+                          next.push_back(item);
+                          return true;
+                      });
+    }
+
+    auto DhtRoutingTable::accepts(const DhtNode& node) const -> bool
+    {
+        if (node.id_ == local_.id_ || node.endpoint_ == local_.endpoint_ ||
+            node.endpoint_.protocol() != local_.endpoint_.protocol() || !node.endpoint_.port() ||
+            !validDhtAddress(node.endpoint_.address()))
+            return false;
+        const auto conflict = [&](const Entry& e)
+        { return (e.node_.id_ == node.id_) != (e.node_.endpoint_ == node.endpoint_); };
+        for (const auto& bucket : buckets_)
+            if (std::ranges::any_of(bucket.live_, conflict) ||
+                std::ranges::any_of(bucket.spare_, conflict))
+                return false;
+        return true;
+    }
+
+    auto DhtRoutingTable::confirm(const DhtNode& node, Clock::time_point now) -> bool
+    {
+        if (!accepts(node))
+            return false;
+        const auto same = [&](const Entry& e) { return e.node_.id_ == node.id_; };
+        const Entry fresh{node, now, ++revision_};
+        for (;;)
+        {
+            const auto pos = index(node.id_);
+            auto& bucket = buckets_[pos];
+            std::erase_if(bucket.live_, same);
+            if (bucket.live_.size() < k)
+            {
+                bucket.live_.push_back(fresh);
+                return true;
+            }
+            if (pos + 1 == buckets_.size())
+            {
+                split();
+                continue;
+            }
+            auto& spare = bucket.spare_;
+            std::erase_if(spare, same);
+            if (spare.size() == 2)
+                spare.erase(spare.begin());
+            spare.push_back(fresh);
+            return true;
+        }
+    }
+
+    auto DhtRoutingTable::closest(const NodeId& target, std::size_t limit) const
+        -> std::vector<DhtNode>
+    {
+        std::vector<DhtNode> result;
+        const auto before = [&](const DhtNode& a, const DhtNode& b)
+        { return closer(a.id_, b.id_, target); };
+        for (const auto& bucket : buckets_)
+            for (const auto& entry : bucket.live_)
+            {
+                const auto it = std::lower_bound(result.begin(), result.end(), entry.node_, before);
+                if (it == result.end() && result.size() == limit)
+                    continue;
+                result.insert(it, entry.node_);
+                if (result.size() > limit)
+                    result.pop_back();
+            }
+        return result;
+    }
+
+    auto DhtRoutingTable::probe(Clock::time_point now) const -> std::optional<Probe>
+    {
+        const Entry* oldest = nullptr;
+        for (const auto& bucket : buckets_)
+        {
+            if (bucket.spare_.empty() || now - bucket.spare_.back().seen_ >= lifetime)
+                continue;
+            const auto& first = bucket.live_.front();
+            if (now - first.seen_ >= lifetime && (!oldest || first.seen_ < oldest->seen_))
+                oldest = &first;
+        }
+        if (!oldest)
+            return std::nullopt;
+        return Probe{oldest->node_, oldest->revision_};
+    }
+
+    auto DhtRoutingTable::replace(const Probe& probe, Clock::time_point now) -> bool
+    {
+        auto& bucket = buckets_[index(probe.node_.id_)];
+        if (bucket.spare_.empty() || now - bucket.spare_.back().seen_ >= lifetime)
+            return false;
+        auto& live = bucket.live_;
+        const auto it = std::ranges::find(live, probe.revision_, &Entry::revision_);
+        if (it == live.end() || it->node_.endpoint_ != probe.node_.endpoint_ ||
+            it->node_.id_ != probe.node_.id_ || now - it->seen_ < lifetime)
+            return false;
+        live.erase(it);
+        const auto& spare = bucket.spare_.back();
+        live.insert(std::ranges::upper_bound(live, spare.seen_, {}, &Entry::seen_), spare);
+        bucket.spare_.pop_back();
+        return true;
+    }
+} // namespace aria2_next::bt::native

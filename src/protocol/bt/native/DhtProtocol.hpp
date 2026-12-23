@@ -39,6 +39,8 @@ namespace aria2_next::bt::native
             InfoHash target_{};
             std::uint16_t port_{};
             std::string token_{};
+            // Omit BEP 32 want for same-family lookups after bootstrap.
+            bool want_both_{true};
     };
 
     struct DhtError

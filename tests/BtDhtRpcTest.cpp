@@ -63,6 +63,14 @@ BOOST_AUTO_TEST_CASE(krpcQueries)
     BOOST_CHECK_EQUAL(encodeDhtQuery({DhtMethod::get_peers, target}, local, tx),
                       prefix + "9:info_hash20:" + std::string(20, 'X') +
                           "4:wantl2:n42:n6ee1:q9:get_peers" + suffix);
+    for (auto method : {DhtMethod::find_node, DhtMethod::get_peers})
+    {
+        DhtQuery lookup{method, target};
+        lookup.want_both_ = false;
+        const auto encoded = encodeDhtQuery(lookup, local, tx);
+        BOOST_CHECK(!encoded.contains("4:want"));
+        BOOST_CHECK(encoded.ends_with(suffix));
+    }
     DhtQuery announce{DhtMethod::announce_peer, target, 4567, token};
     BOOST_CHECK_EQUAL(encodeDhtQuery(announce, local, tx),
                       prefix + "12:implied_porti0e9:info_hash20:" + std::string(20, 'X') +
