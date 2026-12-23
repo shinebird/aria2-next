@@ -95,9 +95,27 @@ namespace aria2_next::core
         return true;
     }
 
+    void checkDhtPolicy(const OptionStore& opts, const OptionStore& global)
+    {
+        for (auto key : {PrefId::enable_dht, PrefId::enable_dht6, PrefId::dht_entry_point,
+                         PrefId::dht_entry_point6, PrefId::dht_file_path, PrefId::dht_file_path6,
+                         PrefId::dht_listen_addr, PrefId::dht_listen_addr6, PrefId::dht_listen_port,
+                         PrefId::dht_message_timeout})
+            if (opts.getView(key) != global.getView(key))
+                throw bt::Error(ExitCode::option_error,
+                                "DHT settings must match the shared session");
+    }
+
+    void checkDhtBinding(const bt::Task& task, const OptionStore& opts)
+    {
+        if (!task.native_ && !opts.isBlank(PrefId::dht_listen_addr6))
+            throw bt::Error(ExitCode::option_error, "DHT bind address requires the native backend");
+    }
+
     auto nativePolicy(const OptionStore& opts, bool metadata) -> bool
     {
         if (opts.getView(PrefId::bt_backend) != "native" ||
+            (metadata && (opts.getBool(PrefId::enable_dht) || opts.getBool(PrefId::enable_dht6))) ||
             (!metadata && opts.getBool(PrefId::bt_metadata_only)) ||
             opts.getView(PrefId::bt_min_crypto_level) != "plain" ||
             opts.getInt64(PrefId::bt_tracker_interval) ||
@@ -106,9 +124,8 @@ namespace aria2_next::core
             opts.getView(PrefId::peer_id_prefix).size() > 20)
             return false;
         for (auto key :
-             {PrefId::enable_dht, PrefId::enable_dht6, PrefId::bt_enable_lpd, PrefId::disable_ipv6,
-              PrefId::bt_force_encryption, PrefId::bt_require_crypto, PrefId::bt_seed_unverified,
-              PrefId::hash_check_only})
+             {PrefId::bt_enable_lpd, PrefId::disable_ipv6, PrefId::bt_force_encryption,
+              PrefId::bt_require_crypto, PrefId::bt_seed_unverified, PrefId::hash_check_only})
             if (opts.getBool(key))
                 return false;
         for (auto key : {PrefId::interface_addr, PrefId::multiple_interface, PrefId::bt_external_ip,
@@ -457,6 +474,14 @@ namespace aria2_next::core
         // The magnet parent has no authenticated privacy flag. Only a parsed
         // public content task can enable exchange, including during seeding.
         seed.pex_ = opts.getBool(PrefId::enable_peer_exchange) && !st.metadata_ && !st.private_;
+        std::optional<native::DhtAnnounce> announce;
+        if (!st.metadata_ && !st.private_ &&
+            (opts.getBool(PrefId::enable_dht) || opts.getBool(PrefId::enable_dht6)))
+        {
+            shared.dht_.start(pool, opts);
+            announce.emplace(shared.dht_, task.dht_nodes_, task.native_file_->info_hash_);
+            seed.dht_ = &*announce;
+        }
         native::SwarmUpload upload{source, shared.listener_, seed, events.listening_};
         swarm.upload_ = &upload;
         if (resume || opts.getBool(PrefId::check_integrity))

@@ -1,5 +1,6 @@
 #include "protocol/bt/native/SeedSession.hpp"
 
+#include "protocol/bt/native/NativeDht.hpp"
 #include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SeedPeer.hpp"
 #include "protocol/bt/native/VerifiedPieces.hpp"
@@ -36,6 +37,7 @@ namespace aria2_next::bt::native
             std::array<Slot, 4> slots_;
             asio::steady_timer update_{co::this_thread::get_executor()};
             std::unique_ptr<TrackerSession> tracker_;
+            std::optional<co::promise<void>> dht_;
             std::exception_ptr failure_;
             Clock::time_point since_{Clock::now()};
             std::uint64_t previous_{};
@@ -89,6 +91,8 @@ namespace aria2_next::bt::native
                 if (std::exchange(stopping_, true))
                     return;
                 update_.cancel();
+                if (dht_ && !dht_->ready())
+                    dht_->cancel();
                 if (tracker_)
                     tracker_->cancel();
                 for (auto& slot : slots_)
@@ -207,6 +211,8 @@ namespace aria2_next::bt::native
                             { accept(std::move(wire), hello, remote); },
                             [this] { return freeSlot() != nullptr; }, swarm_.fail_);
                         attached = true;
+                        if (options_.dht_)
+                            dht_.emplace(options_.dht_->run(&listener));
                         since_ = Clock::now();
                         co_await announce(handoff.downloaded_, left);
                     }
@@ -216,9 +222,11 @@ namespace aria2_next::bt::native
                     if (!stopping_)
                         stop(std::current_exception());
                 }
+                stop();
+                if (dht_)
+                    static_cast<void>(co_await co::as_tuple(*dht_));
                 if (attached)
                     listener.detach(file.info_hash_);
-                stop();
                 for (auto& slot : slots_)
                     if (slot.task_)
                         co_await *slot.task_;

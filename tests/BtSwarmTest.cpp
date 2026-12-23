@@ -4,6 +4,7 @@
 #include "core/NativeBt.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
+#include "protocol/bt/native/NativeDht.hpp"
 #include "protocol/bt/native/PieceWindow.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
@@ -277,6 +278,14 @@ namespace
                   << peak.piece_bytes_ << std::endl;
     }
 } // namespace
+
+BOOST_AUTO_TEST_CASE(dhtAnnounceSchedule)
+{
+    const auto at = DhtAnnounce::Clock::time_point{} + 30s;
+    BOOST_CHECK(DhtAnnounce::next(at, true) == at + 15min);
+    BOOST_CHECK(DhtAnnounce::next(at, false) > at);
+    BOOST_CHECK(DhtAnnounce::next(at, false) < at + 15min);
+}
 
 BOOST_AUTO_TEST_CASE(multiFileBoundaries)
 {

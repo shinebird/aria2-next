@@ -1,0 +1,341 @@
+#include "protocol/bt/native/NativeDht.hpp"
+
+#include "net/DnsResolver.hpp"
+#include "option/OptionStore.hpp"
+#include "pal/Platform.hpp"
+#include "protocol/bt/native/SeedListener.hpp"
+#include "util/Log.hpp"
+#include "util/StringUtil.hpp"
+
+#include <algorithm>
+#include <bitset>
+#include <exception>
+#include <filesystem>
+#include <optional>
+#include <stdexcept>
+
+#include <boost/asio/steady_timer.hpp>
+#include <boost/cobalt/op.hpp>
+#include <boost/cobalt/this_coro.hpp>
+#include <boost/cobalt/this_thread.hpp>
+#include <boost/scope/scope_exit.hpp>
+
+namespace aria2_next::bt::native
+{
+    namespace
+    {
+        namespace asio = boost::asio;
+        namespace co = boost::cobalt;
+        using namespace std::chrono_literals;
+        using Udp = asio::ip::udp;
+        using option::OptionStore;
+        using option::PrefId;
+        using Clock = std::chrono::steady_clock;
+
+        auto ports(const OptionStore& opts, std::uint16_t reserved) -> std::vector<std::uint16_t>
+        {
+            auto ranges = util::parseIntSegments(opts.getView(PrefId::dht_listen_port), {1, 65535});
+            if (!ranges)
+                throw std::invalid_argument("Invalid DHT listen ports");
+            std::bitset<65536> allowed;
+            for (auto [first, last] : *ranges)
+                for (auto i = first; i <= last; ++i)
+                    allowed.set(static_cast<std::size_t>(i));
+            allowed.reset(reserved);
+            std::vector<std::uint16_t> result;
+            // libtorrent tries the lower end of its TCP/UDP range first.
+            for (auto i = 65535; i > 0; --i)
+                if (allowed.test(static_cast<std::size_t>(i)))
+                    result.push_back(static_cast<std::uint16_t>(i));
+            if (result.empty())
+                throw std::runtime_error("DHT port reserved by libtorrent");
+            return result;
+        }
+        auto binding(const OptionStore& opts, Udp::endpoint ep) -> DhtBinding
+        {
+            const bool v6 = ep.address().is_v6();
+            const auto key = v6 ? PrefId::dht_file_path6 : PrefId::dht_file_path;
+            auto path = std::filesystem::u8path(opts.getView(key));
+            // The platform fallback can be the original aria2 user's .aria2 directory.
+            // Keep explicit CLI paths, including an explicit choice of the legacy name.
+            const auto* layer = &opts;
+            while (layer->parent() && !layer->isDefinedLocal(key))
+                layer = layer->parent().get();
+            if (path.empty() || layer->parent() || opts.getView(key) != pal::defaultDhtFilePath(v6))
+                return {ep, std::move(path)};
+            path.replace_filename(v6 ? "native-dht6.dat" : "native-dht.dat");
+            return {ep, std::move(path), true};
+        }
+
+        NO_INLINE void warning(std::exception_ptr error, const char* phase = "session")
+        {
+            if (!error)
+                return;
+            try
+            {
+                std::rethrow_exception(error);
+            }
+            catch (const std::exception& e)
+            {
+                A2_LOG_WARN("Native DHT {}: {}", phase, e.what());
+            }
+        }
+    } // namespace
+
+    struct NativeDht::Impl
+    {
+            std::unique_ptr<DhtSession> session_;
+            std::optional<co::promise<void>> startup_;
+            asio::steady_timer ready_{co::this_thread::get_executor(), Clock::time_point::max()};
+            asio::steady_timer bound_{co::this_thread::get_executor(), Clock::time_point::max()};
+            net::DnsConfig dns_;
+            bool explicit4_{}, explicit6_{}, boundDone_{}, readyDone_{}, closing_{};
+            std::uint16_t port_{};
+
+            auto resolve(const DhtNodes& nodes, std::optional<bool> configured)
+                -> co::promise<std::vector<Udp::endpoint>>
+            {
+                net::DnsResolver resolver(dns_);
+                std::vector<Udp::endpoint> result;
+                for (const auto& [host, port] : nodes)
+                {
+                    if (closing_ || result.size() >= 16)
+                        break;
+                    if ((co_await co::this_coro::cancelled) != asio::cancellation_type::none)
+                        break;
+                    try
+                    {
+                        for (const auto& ep : co_await resolver.asyncResolve(host, port))
+                        {
+                            const auto addr = ep.address();
+                            const bool v6 = addr.is_v6();
+                            if (!session_->routes(v6 ? Udp::v6() : Udp::v4()) ||
+                                !validDhtAddress(addr))
+                                continue;
+                            if (configured ? v6 != *configured : (v6 ? explicit6_ : explicit4_))
+                                continue;
+                            const Udp::endpoint seed{addr, port};
+                            if (!std::ranges::contains(result, seed))
+                                result.push_back(seed);
+                            if (result.size() == 16)
+                                break;
+                        }
+                    }
+                    catch (...)
+                    {
+                        if (!closing_)
+                            warning(std::current_exception(), "entry point");
+                    }
+                }
+                co_return result;
+            }
+
+            auto open(core::BlockingPool& pool, OptionStore opts, std::uint16_t reserved)
+                -> co::promise<void>
+            {
+                const boost::scope::scope_exit done(
+                    [&]
+                    {
+                        boundDone_ = readyDone_ = true;
+                        bound_.cancel();
+                        ready_.cancel();
+                    });
+                try
+                {
+                    const bool ipv4 = opts.getBool(PrefId::enable_dht),
+                               ipv6 = opts.getBool(PrefId::enable_dht6);
+                    dns_ = {opts.getBool(PrefId::async_dns), !ipv6,
+                            std::string(opts.getView(PrefId::async_dns_server))};
+                    std::vector<DhtBinding> bindings;
+                    DhtTiming timing;
+                    timing.timeout_ =
+                        std::chrono::seconds(opts.getInt64(PrefId::dht_message_timeout));
+                    if (ipv4)
+                        bindings.push_back(binding(opts, {Udp::v4(), 0}));
+                    if (ipv6)
+                    {
+                        const auto ip = opts.getView(PrefId::dht_listen_addr6);
+                        const auto addr = ip.empty() ? asio::ip::address_v6::any()
+                                                     : asio::ip::make_address_v6(ip);
+                        bindings.push_back(binding(opts, {addr, 0}));
+                    }
+                    auto list = ports(opts, reserved);
+                    session_ = co_await DhtSession::open(pool, std::move(bindings), timing,
+                                                         std::move(list));
+                    port_ =
+                        session_->routes(ipv4 ? Udp::v4() : Udp::v6())->local().endpoint_.port();
+                    boundDone_ = true;
+                    bound_.cancel();
+                    warning(session_->error());
+                    std::vector<Udp::endpoint> seeds;
+                    for (bool v6 : {false, true})
+                    {
+                        if (!(v6 ? ipv6 : ipv4))
+                            continue;
+                        const auto host = opts.getView(v6 ? PrefId::dht_entry_point_host6
+                                                          : PrefId::dht_entry_point_host);
+                        if (host.empty())
+                            continue;
+                        (v6 ? explicit6_ : explicit4_) = true;
+                        const auto port = opts.getInt64(v6 ? PrefId::dht_entry_point_port6
+                                                           : PrefId::dht_entry_point_port);
+                        DhtNodes inputs{
+                            {std::string(host), static_cast<std::uint16_t>(port)}
+                        };
+                        auto extra = co_await resolve(inputs, v6);
+                        seeds.insert(seeds.end(), extra.begin(), extra.end());
+                    }
+                    if (!closing_ && !seeds.empty())
+                        co_await session_->bootstrap(std::move(seeds));
+                    if (!closing_)
+                        co_await session_->waitForRoutes();
+                }
+                catch (...)
+                {
+                    if (!closing_)
+                        warning(std::current_exception(), "startup");
+                }
+            }
+    };
+
+    NativeDht::NativeDht() = default;
+    NativeDht::~NativeDht() = default;
+
+    void NativeDht::start(core::BlockingPool& pool, const OptionStore& opts)
+    {
+        if (impl_)
+            return;
+        impl_ = std::make_unique<Impl>();
+        impl_->startup_.emplace(impl_->open(pool, opts, reserved_));
+    }
+
+    auto NativeDht::reserveLegacy(OptionStore& opts) -> co::promise<void>
+    {
+        const auto range = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
+        if (!range || range->size() != 1)
+            co_return;
+        const auto [first, last] = range->front();
+        reserved_ = static_cast<std::uint16_t>(first);
+        if (!impl_ || impl_->closing_)
+            co_return;
+        if (!impl_->boundDone_)
+            static_cast<void>(co_await co::as_tuple(impl_->bound_.async_wait(co::use_op)));
+        const auto port = impl_->port_;
+        if (port < first || port > last)
+            co_return;
+        if (first == last)
+        {
+            A2_LOG_WARN("Native DHT yielding sole UDP port {} to libtorrent", port);
+            co_await shutdown();
+        }
+        else
+        {
+            opts.put(PrefId::listen_port, std::to_string(first == port ? first + 1 : first) + "-" +
+                                              std::to_string(first == port ? last : port - 1));
+        }
+    }
+
+    auto NativeDht::shutdown() -> co::promise<void>
+    {
+        if (!impl_ || impl_->closing_)
+            co_return;
+        auto& state = *impl_;
+        state.closing_ = true;
+        if (state.startup_)
+        {
+            if (!state.startup_->ready())
+                state.startup_->cancel();
+            static_cast<void>(co_await co::as_tuple(*state.startup_));
+            state.startup_.reset();
+        }
+        if (state.session_)
+        {
+            co_await state.session_->shutdown();
+            warning(state.session_->error());
+        }
+    }
+
+    auto DhtAnnounce::next(Clock::time_point now, bool announced) -> Clock::time_point
+    {
+        return now + (announced ? 15min : 1min);
+    }
+
+    void DhtAnnounce::releasePort() noexcept
+    {
+        if (announcing_)
+            announcing_->cancel();
+    }
+
+    auto DhtAnnounce::run(SeedListener* listener, Receive receive) -> co::promise<void>
+    {
+        auto& state = *owner_.impl_;
+        bool delivered = false;
+        std::exception_ptr failure;
+        try
+        {
+            if (!state.readyDone_)
+                static_cast<void>(co_await co::as_tuple(state.ready_.async_wait(co::use_op)));
+            if (!state.closing_ && state.session_ &&
+                (co_await co::this_coro::cancelled) == asio::cancellation_type::none)
+            {
+                auto& session = *state.session_;
+                if (next_ == Clock::time_point{} && !nodes_.empty() &&
+                    ((!state.explicit4_ && session.routes(Udp::v4())) ||
+                     (!state.explicit6_ && session.routes(Udp::v6()))))
+                {
+                    auto seeds = co_await state.resolve(nodes_, std::nullopt);
+                    if (!seeds.empty())
+                        co_await session.bootstrap(std::move(seeds));
+                }
+                asio::steady_timer timer(co::this_thread::get_executor());
+                while (!state.closing_ &&
+                       (co_await co::this_coro::cancelled) == asio::cancellation_type::none)
+                {
+                    if (Clock::now() < next_)
+                    {
+                        // A repair can restart discovery before the next permitted announce.
+                        // No first lookup is in flight in this case.
+                        if (receive && !delivered)
+                        {
+                            delivered = true;
+                            receive({});
+                        }
+                        timer.expires_at(next_);
+                        co_await timer.async_wait(co::use_op);
+                    }
+                    const std::uint16_t port = listener ? listener->port() : 0;
+                    auto query = session.getPeers(hash_, port);
+                    announcing_ = port ? &query : nullptr;
+                    const boost::scope::scope_exit clear([&] { announcing_ = nullptr; });
+                    auto [error, result] = co_await co::as_tuple(query);
+                    if (state.closing_ ||
+                        (co_await co::this_coro::cancelled) != asio::cancellation_type::none)
+                        break;
+                    if (error)
+                    {
+                        if (port && !listener->port())
+                            continue;
+                        std::rethrow_exception(error);
+                    }
+                    if (next_ == Clock::time_point{} && result.nodes_.empty())
+                        A2_LOG_WARN("Native DHT has no responding nodes");
+                    next_ = next(Clock::now(), result.announced_ != 0);
+                    if (receive)
+                    {
+                        delivered = true;
+                        receive({std::move(result.peers_), {}});
+                    }
+                }
+            }
+        }
+        catch (...)
+        {
+            failure = std::current_exception();
+        }
+        if (failure && !state.closing_ &&
+            (co_await co::this_coro::cancelled) == asio::cancellation_type::none)
+            warning(failure, "lookup");
+        if (receive && !delivered)
+            receive({});
+    }
+} // namespace aria2_next::bt::native

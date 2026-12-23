@@ -71,6 +71,7 @@ namespace aria2_next::bt::native
                     Accept accept_;
                     std::function<bool()> available_;
                     std::function<void(std::exception_ptr)> fail_;
+                    std::function<void()> released_;
             };
             struct Pending
             {
@@ -245,6 +246,9 @@ namespace aria2_next::bt::native
             return false;
         impl_->shutdown();
         impl_->port_ = 0;
+        for (auto& entry : impl_->routes_)
+            if (entry.second.released_)
+                entry.second.released_();
         return true;
     }
 
@@ -266,13 +270,15 @@ namespace aria2_next::bt::native
     }
 
     void SeedListener::attach(const InfoHash& hash, Accept accept, std::function<bool()> available,
-                              std::function<void(std::exception_ptr)> fail)
+                              std::function<void(std::exception_ptr)> fail,
+                              std::function<void()> released)
     {
         if (impl_->failure_)
             std::rethrow_exception(impl_->failure_);
         if (!impl_->routes_
-                 .emplace(hash, Impl::Route{++impl_->generation_, std::move(accept),
-                                            std::move(available), std::move(fail)})
+                 .emplace(hash,
+                          Impl::Route{++impl_->generation_, std::move(accept), std::move(available),
+                                      std::move(fail), std::move(released)})
                  .second)
             throw ProtocolError("Duplicate native seed");
     }

@@ -156,6 +156,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/DhtResponder.cpp
         src/protocol/bt/native/DhtRoutingFile.cpp
         src/protocol/bt/native/DhtSession.cpp
+        src/protocol/bt/native/NativeDht.cpp
         src/protocol/bt/native/PieceWindow.cpp
         src/protocol/bt/native/VerifiedPieces.cpp
         src/protocol/bt/native/SeedListener.cpp
@@ -321,6 +322,10 @@ if(BUILD_TESTING)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtDhtLookupTest.py"
                      $<TARGET_FILE:aria2_next_bt_dht_lookup_tests> local)
             set_tests_properties(aria2_next_bt_dht_lookup_peer_tests PROPERTIES TIMEOUT 60)
+            add_test(NAME aria2_next_bt_dht_backend_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtDhtBackendTest.py"
+                     $<TARGET_FILE:aria2-next> local)
+            set_tests_properties(aria2_next_bt_dht_backend_tests PROPERTIES TIMEOUT 100)
             find_program(ARIA2_NEXT_REFERENCE_ARIA2 NAMES aria2c)
             add_test(NAME aria2_next_bt_metadata_upload_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataUploadTest.py" $<TARGET_FILE:aria2-next>

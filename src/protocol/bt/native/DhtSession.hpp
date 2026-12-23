@@ -23,6 +23,7 @@ namespace aria2_next::bt::native
             boost::asio::ip::udp::endpoint endpoint_;
             // Empty keeps this family entirely in memory.
             std::filesystem::path file_{};
+            bool create_parent_{};
     };
 
     struct DhtTiming
@@ -37,13 +38,15 @@ namespace aria2_next::bt::native
     {
         public:
             static auto open(core::BlockingPool& pool, std::vector<DhtBinding> bindings,
-                             DhtTiming timing = {})
+                             DhtTiming timing = {}, std::vector<std::uint16_t> ports = {})
                 -> boost::cobalt::promise<std::unique_ptr<DhtSession>>;
             ~DhtSession();
             DhtSession(const DhtSession&) = delete;
             auto operator=(const DhtSession&) -> DhtSession& = delete;
             [[nodiscard]] auto routes(boost::asio::ip::udp family) const -> const DhtRoutingTable*;
             [[nodiscard]] auto error() const -> std::exception_ptr;
+            // A restored route becomes usable only after its first confirmed reply.
+            auto waitForRoutes() -> boost::cobalt::promise<void>;
             auto bootstrap(std::vector<boost::asio::ip::udp::endpoint> seeds)
                 -> boost::cobalt::promise<DhtLookupResult>;
             auto getPeers(InfoHash hash, std::uint16_t listenPort = 0)

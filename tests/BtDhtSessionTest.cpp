@@ -1,8 +1,10 @@
 #define BOOST_TEST_MODULE Aria2NextBtDhtSessionTests
 #include "core/BlockingPool.hpp"
+#include "option/OptionStore.hpp"
 #include "protocol/bt/native/DhtResponder.hpp"
 #include "protocol/bt/native/DhtRoutingFile.hpp"
 #include "protocol/bt/native/DhtSession.hpp"
+#include "protocol/bt/native/NativeDht.hpp"
 
 #include <array>
 #include <chrono>
@@ -180,6 +182,23 @@ namespace
         BOOST_REQUIRE(routes->fresh(node, Clock::now()));
     }
 
+    auto bindRange() -> co::task<void>
+    {
+        BlockingPool pool(1);
+        const auto exec = co::this_thread::get_executor();
+        Udp::socket busy(exec, {loop4, 0}), spare(exec, {loop4, 0});
+        const auto used = busy.local_endpoint().port(), free = spare.local_endpoint().port();
+        spare.close();
+        auto session = co_await DhtSession::open(pool, {{{loop4, 0}}}, {}, {used, free});
+        BOOST_CHECK_EQUAL(session->routes(Udp::v4())->local().endpoint_.port(), free);
+        co_await session->waitForRoutes();
+        co_await session->shutdown();
+        Udp::socket rebound(exec, {loop4, free});
+        auto blocked = DhtSession::open(pool, {{{loop4, 0}}}, {}, {used, free});
+        const auto [error, unused] = co_await co::as_tuple(blocked);
+        BOOST_CHECK(error && !unused);
+    }
+
     auto sessions() -> co::task<void>
     {
         Files files;
@@ -302,6 +321,44 @@ namespace
         BOOST_CHECK(fail->error() != nullptr);
     }
 
+    auto mixedPorts() -> co::task<void>
+    {
+        using aria2_next::option::OptionStore;
+        using aria2_next::option::PrefId;
+        BlockingPool pool(1);
+        Files files;
+        auto ex = co::this_thread::get_executor();
+        Udp::socket probe(ex, {Udp::v4(), 0});
+        const auto port = probe.local_endpoint().port();
+        probe.close();
+        OptionStore opts;
+        opts.put(PrefId::enable_dht, "true");
+        opts.put(PrefId::dht_listen_port, std::to_string(port));
+        opts.put(PrefId::dht_message_timeout, "1");
+        opts.put(PrefId::dht_file_path, files.v4_.string());
+        const auto lower = std::to_string(port - 1);
+        opts.put(PrefId::listen_port, lower + "-" + std::to_string(port));
+        NativeDht native;
+        native.start(pool, opts);
+        co_await native.reserveLegacy(opts);
+        BOOST_CHECK_EQUAL(opts.getView(PrefId::listen_port), lower + "-" + lower);
+        const Udp::endpoint wildcard{Udp::v4(), port};
+        BOOST_CHECK_THROW((Udp::socket{ex, wildcard}), boost::system::system_error);
+        opts.put(PrefId::listen_port, std::to_string(port));
+        co_await native.reserveLegacy(opts);
+        Udp::socket legacy(ex, wildcard);
+        BOOST_CHECK_EQUAL(contents(files.v4_).size(), 56U);
+        co_await native.shutdown();
+
+        NativeDht second;
+        co_await second.reserveLegacy(opts);
+        opts.put(PrefId::dht_file_path, files.v6_.string());
+        second.start(pool, opts);
+        co_await second.reserveLegacy(opts);
+        co_await second.shutdown();
+        BOOST_CHECK(!fs::exists(files.v6_));
+    }
+
     auto serve(Udp::endpoint ep, const fs::path& path) -> co::task<void>
     {
         BlockingPool pool(1);
@@ -321,6 +378,8 @@ namespace
 } // namespace
 
 BOOST_AUTO_TEST_CASE(tokensPeersAndRateLimits) { co::run(responder()); }
+BOOST_AUTO_TEST_CASE(mixedBackendPorts) { co::run(mixedPorts()); }
+BOOST_AUTO_TEST_CASE(portRange) { co::run(bindRange()); }
 BOOST_AUTO_TEST_CASE(loopbackAndRecovery) { co::run(sessions()); }
 BOOST_AUTO_TEST_CASE(shutdownAndFileErrors) { co::run(failures()); }
 

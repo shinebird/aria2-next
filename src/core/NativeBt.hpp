@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/DownloadItem.hpp"
+#include "protocol/bt/native/NativeDht.hpp"
 #include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SwarmDownload.hpp"
 
@@ -21,6 +22,7 @@ namespace aria2_next::core
             bt::native::SessionBudget budget_{};
             TokenBucket shared_rate_{};
             bt::native::SeedListener listener_;
+            bt::native::NativeDht dht_;
     };
 
     // The task executor owns both the sampler and the RPC snapshot. A connection
@@ -83,6 +85,8 @@ namespace aria2_next::core
 
     auto openNativePort(const option::OptionStore&, NativeResources&, bool legacy) -> bool;
 
+    void checkDhtPolicy(const option::OptionStore& opts, const option::OptionStore& global);
+    void checkDhtBinding(const bt::Task& task, const option::OptionStore& opts);
     auto nativePolicy(const option::OptionStore&, bool metadata) -> bool;
     auto magnetPortConflict(const bt::Task&, const option::OptionStore&, bool legacy) -> bool;
     void prepareNative(bt::Task&, const option::OptionStore&);

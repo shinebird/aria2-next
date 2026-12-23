@@ -58,6 +58,9 @@ namespace aria2_next::bt::native
                         {
                             try
                             {
+                                if (binding.create_parent_)
+                                    std::filesystem::create_directories(
+                                        binding.file_.parent_path());
                                 if (auto data = DhtRoutingFile::read(binding.file_, ep.protocol()))
                                 {
                                     id = data->id_;
@@ -84,25 +87,27 @@ namespace aria2_next::bt::native
 
     struct DhtSession::Impl
     {
+            DhtRpc rpc_;
             core::BlockingPool& pool_;
             DhtTiming timing_;
             std::vector<DhtBinding> bindings_;
             Cached cached_;
             std::exception_ptr error_;
-            DhtRpc rpc_;
             DhtLookup lookup_;
             asio::steady_timer wake_{co::this_thread::get_executor(), Clock::time_point::max()};
             asio::steady_timer maintenance_{co::this_thread::get_executor()};
             asio::steady_timer save_{co::this_thread::get_executor()};
             asio::steady_timer drained_{co::this_thread::get_executor(), Clock::time_point::max()};
+            asio::steady_timer restored_{co::this_thread::get_executor()};
             DhtResponder responder_;
             unsigned running_{};
             bool stopped_{}, closing_{}, closed_{};
 
-            Impl(core::BlockingPool& pool, DhtTiming timing, Startup startup)
-                : pool_(pool), timing_(timing), bindings_(std::move(startup.bindings_)),
-                  cached_(std::move(startup.cached_)), error_(startup.error_), rpc_(startup.local_),
-                  lookup_(rpc_, timing_.timeout_), responder_(lookup_, &wake_)
+            Impl(core::BlockingPool& pool, DhtTiming timing, Startup&& startup)
+                : rpc_(startup.local_), pool_(pool), timing_(timing),
+                  bindings_(std::move(startup.bindings_)), cached_(std::move(startup.cached_)),
+                  error_(startup.error_), lookup_(rpc_, timing_.timeout_),
+                  responder_(lookup_, &wake_)
             {
                 rpc_.serve(responder_);
             }
@@ -126,6 +131,7 @@ namespace aria2_next::bt::native
                 if (stopped_)
                     return;
                 stopped_ = true;
+                restored_.cancel();
                 wake_.cancel();
                 maintenance_.cancel();
                 save_.cancel();
@@ -170,7 +176,10 @@ namespace aria2_next::bt::native
                     if (stopped_)
                         break;
                     if (cache)
+                    {
                         cache->pop_front();
+                        restored_.cancel();
+                    }
                     else
                         responder_.completed();
                 }
@@ -254,7 +263,8 @@ namespace aria2_next::bt::native
     DhtSession::~DhtSession() { impl_->stop(); }
 
     auto DhtSession::open(core::BlockingPool& pool, std::vector<DhtBinding> bindings,
-                          DhtTiming timing) -> co::promise<std::unique_ptr<DhtSession>>
+                          DhtTiming timing, std::vector<std::uint16_t> ports)
+        -> co::promise<std::unique_ptr<DhtSession>>
     {
         if (bindings.empty() || bindings.size() > 2 || timing.timeout_ <= 0ms ||
             timing.maintenance_ <= 0ms || timing.save_ <= 0ms)
@@ -269,7 +279,31 @@ namespace aria2_next::bt::native
         co_await pool.asyncRun([&] { startup.load(); });
         if ((co_await co::this_coro::cancelled) != asio::cancellation_type::none)
             throw boost::system::system_error(asio::error::operation_aborted);
-        auto state = std::make_shared<Impl>(pool, timing, std::move(startup));
+        // Bind both families before consuming the loaded snapshot. A busy port does
+        // not require re-reading either file, and a failed pair retains no sockets.
+        std::shared_ptr<Impl> state;
+        for (std::size_t i = 0;; ++i)
+        {
+            if (!ports.empty())
+                for (auto& node : startup.local_)
+                    node.endpoint_.port(ports[i]);
+            try
+            {
+                state = std::make_shared<Impl>(pool, timing, std::move(startup));
+                break;
+            }
+            catch (const boost::system::system_error& e)
+            {
+                if (i + 1 >= ports.size() || (e.code() != asio::error::address_in_use &&
+                                              e.code() != asio::error::access_denied))
+                    throw;
+            }
+            if (i % 32 == 31)
+            {
+                asio::steady_timer yield(co::this_thread::get_executor(), 0ms);
+                co_await yield.async_wait(co::use_op);
+            }
+        }
         auto session = std::unique_ptr<DhtSession>(new DhtSession(state));
         for (auto& cache : state->cached_)
             if (!cache.empty())
@@ -285,6 +319,22 @@ namespace aria2_next::bt::native
         return impl_->lookup_.routes(family);
     }
     auto DhtSession::error() const -> std::exception_ptr { return impl_->error_; }
+
+    auto DhtSession::waitForRoutes() -> co::promise<void>
+    {
+        auto state = impl_;
+        Impl::Activity active(state);
+        state->restored_.expires_after(state->timing_.timeout_);
+        while (!state->stopped_ && (!state->cached_[0].empty() || !state->cached_[1].empty()))
+        {
+            for (auto family : {Udp::v4(), Udp::v6()})
+                if (auto* table = routes(family); table && !table->closest({}, 1).empty())
+                    co_return;
+            const auto [ec] = co_await co::as_tuple(state->restored_.async_wait(co::use_op));
+            if (!ec || (co_await co::this_coro::cancelled) != asio::cancellation_type::none)
+                break;
+        }
+    }
 
     auto DhtSession::bootstrap(std::vector<Udp::endpoint> seeds) -> co::promise<DhtLookupResult>
     {

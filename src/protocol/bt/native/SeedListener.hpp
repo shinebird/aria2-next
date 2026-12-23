@@ -48,7 +48,8 @@ namespace aria2_next::bt::native
             // Release an optional listen port to libtorrent without dropping live peers.
             auto yieldPort() -> bool;
             void attach(const InfoHash& hash, Accept accept, std::function<bool()> available,
-                        std::function<void(std::exception_ptr)> fail);
+                        std::function<void(std::exception_ptr)> fail,
+                        std::function<void()> released = {});
             void detach(const InfoHash& hash) noexcept;
             UploadBudget uploads_;
 

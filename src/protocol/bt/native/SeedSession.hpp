@@ -24,6 +24,7 @@ namespace aria2_next::bt
 
 namespace aria2_next::bt::native
 {
+    class DhtAnnounce;
     class SeedSource;
     class SeedListener;
     class VerifiedPieces;
@@ -37,6 +38,7 @@ namespace aria2_next::bt::native
     {
             std::string tracker_;
             bool pex_{};
+            DhtAnnounce* dht_{};
             PeerId peer_id_{};
             boost::asio::ip::address_v4 address_ = boost::asio::ip::address_v4::loopback();
             bool ipv6_{};

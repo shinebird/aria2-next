@@ -3,6 +3,7 @@
 #include "checksum/DigestEngine.hpp"
 #include "protocol/bt/native/BudgetSlot.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
+#include "protocol/bt/native/NativeDht.hpp"
 #include "protocol/bt/native/PeerExchange.hpp"
 #include "protocol/bt/native/PeerWire.hpp"
 #include "protocol/bt/native/PieceWindow.hpp"
@@ -131,6 +132,8 @@ namespace aria2_next::bt::native
                         return;
                     cancelled_ = true;
                     slot_.wake();
+                    if (dht_ && !dht_->ready())
+                        dht_->cancel();
                     tracker_->cancel();
                     refresh_timer_.cancel();
                     closeAll();
@@ -194,6 +197,7 @@ namespace aria2_next::bt::native
                             startRefresh();
                             co_await collect();
                             co_await endRefresh(true);
+                            co_await endDht();
                             detach();
                             co_await drain();
                             check();
@@ -219,6 +223,7 @@ namespace aria2_next::bt::native
 
                     // No worker or borrowed write buffer may outlive the transfer.
                     co_await endRefresh(true);
+                    co_await endDht();
                     detach();
                     co_await drain();
                     if (opened && ((!failure && !cancelled_) || options_.progress_))
@@ -417,9 +422,60 @@ namespace aria2_next::bt::native
                     scheduleProbe();
                 }
 
+                void startDht()
+                {
+                    auto* upload = options_.upload_;
+                    if (dht_ || !upload || !upload->options_.dht_)
+                        return;
+                    first_lookup_ = true;
+                    dht_.emplace(
+                        upload->options_.dht_->run(attached_ ? &upload->listener_ : nullptr,
+                                                   [this](TrackerReply reply)
+                                                   {
+                                                       first_lookup_ = false;
+                                                       if (cancelled_ || stale_)
+                                                           return;
+                                                       replenish(reply);
+                                                       if (canStartPeer())
+                                                       {
+                                                           tracker_->interruptProbe();
+                                                           // An exhausted batch may be waiting for
+                                                           // a periodic request to drain.
+                                                           if (refresh_ && !refreshing_)
+                                                               tracker_->cancel();
+                                                       }
+                                                       event_.cancel();
+                                                   }));
+                }
+
+                auto endDht() -> co::promise<void>
+                {
+                    if (!dht_)
+                        co_return;
+                    if (!dht_->ready())
+                        dht_->cancel();
+                    static_cast<void>(co_await co::as_tuple(*dht_));
+                    dht_.reset();
+                    first_lookup_ = false;
+                }
+
+                // If DHT wins, let registration finish alongside the transfer. Only the
+                // refresh coroutine may consume that request after discovery returns.
+                auto registration(TrackerSession::Mode mode) -> co::promise<void>
+                {
+                    const boost::scope::scope_exit wake([&] { event_.cancel(); });
+                    auto reply = co_await tracker_->announce(stats(), mode);
+                    replenish(reply);
+                }
+
                 auto refresh() -> co::promise<void>
                 {
                     using Mode = TrackerSession::Mode;
+                    if (opening_)
+                    {
+                        static_cast<void>(co_await co::as_tuple(*opening_));
+                        opening_.reset();
+                    }
                     while (refreshing_ && !cancelled_)
                     {
                         // A periodic update takes priority when both are due. Recheck
@@ -473,7 +529,16 @@ namespace aria2_next::bt::native
                 auto endRefresh(bool abort) -> co::promise<void>
                 {
                     if (!refresh_)
+                    {
+                        // Opening the output may fail after a DHT peer has arrived.
+                        if (opening_)
+                        {
+                            tracker_->cancel();
+                            static_cast<void>(co_await co::as_tuple(*opening_));
+                            opening_.reset();
+                        }
                         co_return;
+                    }
                     refreshing_ = false;
                     probe_after_ = Clock::time_point::max();
                     refresh_timer_.cancel();
@@ -500,11 +565,12 @@ namespace aria2_next::bt::native
                         exchange_->resetBatch();
                     previous_batch_.clear();
                     cursor_ = 0;
+                    startDht();
                     auto next = tracker_->discovery();
                     while (resumeRound || result_.discoveries_ < options_.max_discoveries_)
                     {
                         check();
-                        if (tracker_->started() && !incoming_.empty())
+                        if ((tracker_->started() && !incoming_.empty()) || (dht_ && canStartPeer()))
                             co_return;
                         if (!resumeRound && Clock::now() < next)
                         {
@@ -520,21 +586,40 @@ namespace aria2_next::bt::native
                         resumeRound = false;
                         try
                         {
-                            auto reply = co_await tracker_->announce(stats(), mode);
-                            candidates_ = std::move(reply.peers_);
-                            if (!candidates_.empty() || !incoming_.empty())
+                            if (dht_)
+                            {
+                                opening_.emplace(registration(mode));
+                                while (!opening_->ready() && !canStartPeer())
+                                    co_await waitUntil(Clock::time_point::max());
+                                if (!opening_->ready())
+                                    co_return;
+                                const auto error = co_await co::as_tuple(*opening_);
+                                opening_.reset();
+                                if (error)
+                                    std::rethrow_exception(error);
+                            }
+                            else
+                            {
+                                auto reply = co_await tracker_->announce(stats(), mode);
+                                candidates_ = std::move(reply.peers_);
+                            }
+                            if (canStartPeer())
                                 co_return;
                         }
                         catch (...)
                         {
                             check();
-                            if (result_.discoveries_ >= options_.max_discoveries_)
+                            if (result_.discoveries_ >= options_.max_discoveries_ &&
+                                !first_lookup_ && !canStartPeer())
                                 throw;
                         }
                         next =
                             std::max(tracker_->discovery(), Clock::now() + options_.retry_delay_);
                     }
-                    throw ProtocolError("Tracker discovery exhausted");
+                    while (first_lookup_ && !canStartPeer())
+                        co_await waitUntil(Clock::time_point::max());
+                    if (!canStartPeer())
+                        throw ProtocolError("Tracker discovery exhausted");
                 }
 
                 auto capacity() const -> std::size_t
@@ -598,6 +683,11 @@ namespace aria2_next::bt::native
                         {
                             listener_error_ = error;
                             cancel();
+                        },
+                        [this]
+                        {
+                            if (auto* dht = options_.upload_->options_.dht_)
+                                dht->releasePort();
                         });
                     attached_ = true;
                 }
@@ -1322,7 +1412,8 @@ namespace aria2_next::bt::native
                 std::unique_ptr<TrackerSession> tracker_;
                 Clock::time_point probe_after_{Clock::time_point::max()};
                 asio::steady_timer refresh_timer_{co::this_thread::get_executor()};
-                std::optional<co::promise<void>> refresh_;
+                std::optional<co::promise<void>> refresh_, opening_, dht_;
+                bool first_lookup_{};
                 bool refreshing_{};
                 asio::steady_timer event_{co::this_thread::get_executor()};
                 std::array<std::unique_ptr<Peer>, G2Scheduler::max_peers> peers_;

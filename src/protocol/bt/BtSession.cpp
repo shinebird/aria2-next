@@ -216,16 +216,27 @@ namespace aria2_next::bt
                 if (file.selected_)
                     status.total_ += file.length_;
         }
-        void checkNetwork(const OptionStore& opts)
+        void checkNetwork(const OptionStore& opts, bool loading = false)
         {
             for (auto key :
                  {PrefId::all_proxy, PrefId::http_proxy, PrefId::https_proxy,
                   PrefId::bt_udp_socks_proxy, PrefId::multiple_interface, PrefId::bt_lpd_interface,
                   PrefId::dht_listen_addr, PrefId::dht_listen_addr6})
             {
-                if (!opts.isBlank(key))
-                    throw Error(ExitCode::option_error,
-                                "Unsupported BitTorrent proxy or interface restriction");
+                if (opts.isBlank(key))
+                    continue;
+                if (loading && key == PrefId::dht_listen_addr6 &&
+                    opts.getView(PrefId::bt_backend) == "native" &&
+                    opts.getBool(PrefId::enable_dht6))
+                {
+                    lt::error_code ec;
+                    auto addr = lt::make_address(std::string(opts.getView(key)), ec);
+                    if (!ec && addr.is_v6() && !addr.is_multicast() && !addr.to_v6().is_v4_mapped())
+                        continue;
+                    throw Error(ExitCode::option_error, "Invalid IPv6 DHT listen address");
+                }
+                throw Error(ExitCode::option_error,
+                            "Unsupported BitTorrent proxy or interface restriction");
             }
             if (opts.getBool(PrefId::disable_ipv6) && opts.getBool(PrefId::enable_dht6))
                 throw Error(ExitCode::option_error, "IPv6 DHT conflicts with --disable-ipv6");
@@ -295,7 +306,7 @@ namespace aria2_next::bt
     auto load(const OptionStore& opts, std::string location, const std::string& bytes,
               const std::vector<std::string>& web_seeds) -> std::shared_ptr<Task>
     {
-        checkNetwork(opts);
+        checkNetwork(opts, true);
         auto task = std::make_shared<Task>();
         task->source_ = std::make_shared<Source>();
         auto& p = task->source_->params;
@@ -393,6 +404,18 @@ namespace aria2_next::bt
         }
         p.tracker_tiers.clear();
         st.trackers_ = p.trackers;
+        if (!st.metadata_ && !st.private_ && opts.getView(PrefId::bt_backend) == "native" &&
+            (opts.getBool(PrefId::enable_dht) || opts.getBool(PrefId::enable_dht6)))
+        {
+            for (const auto& [host, port] : p.dht_nodes)
+            {
+                if (task->dht_nodes_.size() == 16)
+                    break;
+                if (port > 0 && port <= 65535 && !host.empty() && host.size() <= 253 &&
+                    host.find(char{}) == std::string::npos)
+                    task->dht_nodes_.emplace_back(host, static_cast<std::uint16_t>(port));
+            }
+        }
         task->web_seeds_ = web_seeds;
         p.url_seeds.insert(p.url_seeds.end(), web_seeds.begin(), web_seeds.end());
         task->has_web_seeds_ =

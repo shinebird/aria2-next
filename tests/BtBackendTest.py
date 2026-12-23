@@ -370,6 +370,37 @@ def tracker_cancel(root):
         print("paused during an in-flight refresh without starting a backup", flush=True)
 
 
+def dht_policy(root):
+    # Inspect paused tasks without ever starting a public DHT or a libtorrent session.
+    for i, flags in enumerate([["--enable-dht=true"], ["--enable-dht6=true"],
+                               ["--enable-dht=true", "--enable-dht6=true"]]):
+        folder = root / f"dht-policy-{i}"
+        with source(folder) as job, engine(folder, *NATIVE, *flags, "--dht-file-path=local.dat",
+                                           "--dht-file-path6=local6.dat") as (call, _):
+            key = job.add(call, pause="true")
+            assert status(call, key, "paused")["btBackend"] == "native"
+            for j, opts in enumerate([{"bt-backend": "libtorrent"}, {"bt-exclude-tracker": "*"}]):
+                raw, _ = torrent(f"legacy-{j}", BODY, job.url)
+                gid = call("addTorrent", base64.b64encode(raw).decode(), [], {"pause": "true", **opts})
+                assert status(call, gid, "paused")["btBackend"] == "libtorrent"
+            magnet = "magnet:?xt=urn:btih:" + "ab" * 20 + "&tr=" + job.url
+            parent = call("addUri", [magnet], {"pause": "true"})
+            assert status(call, parent, "paused")["btBackend"] == "libtorrent"
+            assert not list(folder.glob("local*.dat"))
+
+    for i, addr in enumerate(("127.0.0.1", "::ffff:127.0.0.1", "ff02::1", "::1")):
+        folder = root / f"dht-bind-{i}"
+        with source(folder) as job, engine(folder, *NATIVE, "--enable-dht6=true",
+                                           f"--dht-listen-addr6={addr}",
+                                           "--dht-file-path6=local6.dat") as (call, _):
+            raw = base64.b64encode(job.prefix.with_suffix(".torrent").read_bytes()).decode()
+            options = {"pause": "true"}
+            if addr == "::1":
+                options["bt-backend"] = "libtorrent"
+            call("addTorrent", raw, [], options, error=True)
+            assert not (folder / "local6.dat").exists()
+
+
 def fallback(root):
     folder = root / "fallback"
     with source(folder) as job, engine(folder, "--seed-time=0") as (call, _):
@@ -1282,7 +1313,7 @@ if __name__ == "__main__":
         cases = [cli, multi_resume, sparse, holes, multi_layout, multi_collision,
                  selected, selected_first, selected_resume, no_uploadable_data, padding, padding_resume, bad_padding,
                  peer_rates, stopped_rates,
-                 failed_transfer, fallback, tiers, tracker_recovery, tracker_cancel,
+                 failed_transfer, dht_policy, fallback, tiers, tracker_recovery, tracker_cancel,
                  recovery, restart, ownership,
                  cancel, unlimit, limits, local_check, same_process, queued_resume, direct]
         if sys.argv[2] != "local":
