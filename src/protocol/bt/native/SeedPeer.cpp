@@ -18,10 +18,10 @@ namespace aria2_next::bt::native
     namespace asio = boost::asio;
 
     SeedPeer::SeedPeer(SeedSwarm& swarm, std::unique_ptr<PeerWire> wire, const Handshake& hello,
-                       const asio::ip::tcp::endpoint& endpoint)
+                       const asio::ip::tcp::endpoint& endpoint, std::size_t slot)
         : swarm_(swarm), wire_(std::move(wire)), wake_(co::this_thread::get_executor()),
           timeout_(co::this_thread::get_executor()),
-          deadline_(Clock::now() + swarm.options_.peer_timeout_), upload_(swarm)
+          deadline_(Clock::now() + swarm.options_.peer_timeout_), upload_(swarm), slot_(slot)
     {
         stats_.address_ = endpoint.address().to_string();
         stats_.port_ = endpoint.port();
@@ -34,6 +34,8 @@ namespace aria2_next::bt::native
             stats_.id_ += digits[n >> 4];
             stats_.id_ += digits[n & 15];
         }
+        if (swarm_.exchange_)
+            swarm_.exchange_->connected(slot_, endpoint, hello.peer_id_, true);
     }
 
     void SeedPeer::sample(Clock::time_point now)
@@ -83,6 +85,11 @@ namespace aria2_next::bt::native
     {
         if (!std::exchange(stopped_, true))
         {
+            if (swarm_.exchange_)
+            {
+                swarm_.exchange_->disconnected(slot_);
+                swarm_.notify_pex_();
+            }
             upload_.discard();
             wake_.cancel();
             wire_->cancel();
@@ -109,6 +116,19 @@ namespace aria2_next::bt::native
     {
         if (message.keepAlive())
             return;
+        if (swarm_.exchange_ && message.id_ == MessageId::extended)
+        {
+            auto& exchange = *swarm_.exchange_;
+            const auto view = message.extension();
+            if (wire_->isPex(view))
+            {
+                // A seed never dials a referral or forwards an unverified address.
+                (void)exchange.receive(slot_, view.body_, Clock::now());
+                return;
+            }
+            if (!view.id_ && exchange.negotiate(slot_, wire_->remotePexId(), wire_->remotePort()))
+                swarm_.notify_pex_();
+        }
         switch (*message.id_)
         {
         case MessageId::choke:
@@ -220,7 +240,11 @@ namespace aria2_next::bt::native
         try
         {
             while (!stopped_)
-                receive(co_await wire_->readMessage());
+            {
+                const auto message = co_await wire_->readMessage();
+                if (!stopped_)
+                    receive(message);
+            }
         }
         catch (const ProtocolError&)
         {
@@ -366,9 +390,19 @@ namespace aria2_next::bt::native
                 co_await wire_->writeControl(*id);
                 continue;
             }
+            auto* exchange = swarm_.exchange_;
+            if (exchange && exchange->next(slot_) != Clock::time_point::max())
+            {
+                const auto packet = exchange->take(slot_, Clock::now());
+                if (!packet.empty())
+                {
+                    co_await wire_->writePex(packet);
+                    continue;
+                }
+            }
             if (!upload_.pending())
             {
-                wake_.expires_at(Clock::time_point::max());
+                wake_.expires_at(exchange ? exchange->next(slot_) : Clock::time_point::max());
                 co_await co::as_tuple(wake_.async_wait(co::use_op));
                 continue;
             }
@@ -405,7 +439,10 @@ namespace aria2_next::bt::native
             if (wire_->extensionsNegotiated())
             {
                 const auto size = swarm_.source_.payload().info_size_;
-                co_await wire_->startExtensions(size ? 1 : 0, size);
+                const auto* exchange = swarm_.exchange_;
+                co_await wire_->startExtensions(size ? 1 : 0, size,
+                                                exchange ? PeerExchange::local_id : 0,
+                                                exchange ? exchange->port() : 0);
             }
             co_await wire_->writeBitfield(swarm_.verified_->bitmap());
             reader.emplace(read());

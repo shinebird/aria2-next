@@ -142,12 +142,15 @@ namespace aria2_next::bt::native
         return writeHandshake(hello);
     }
 
-    auto PeerWire::startExtensions(std::uint8_t metadata_id, std::uint32_t metadata_size)
+    auto PeerWire::startExtensions(std::uint8_t metadata_id, std::uint32_t metadata_size,
+                                   std::uint8_t pex_id, std::uint16_t listen_port)
         -> boost::cobalt::promise<void>
     {
         if (!extensionsNegotiated())
             throw ProtocolError("Extensions not negotiated");
 
+        if (pex_id && pex_id == metadata_id)
+            throw ProtocolError("Conflicting local extension IDs");
         if (metadata_size && !metadata_id)
             throw ProtocolError("Metadata size without extension ID");
         // Size belongs to the handshake dictionary, outside the extension map.
@@ -160,6 +163,12 @@ namespace aria2_next::bt::native
             packet += std::to_string(metadata_id);
             packet += 'e';
         }
+        if (pex_id || extensions_.local_pex_)
+        {
+            packet += "6:ut_pexi";
+            packet += std::to_string(pex_id);
+            packet += 'e';
+        }
         packet += 'e';
         if (metadata_size)
         {
@@ -167,11 +176,31 @@ namespace aria2_next::bt::native
             packet += std::to_string(metadata_size);
             packet += 'e';
         }
+        if (pex_id && listen_port)
+        {
+            packet += "1:pi";
+            packet += std::to_string(listen_port);
+            packet += 'e';
+        }
         packet += 'e';
         const auto header = encodeExtensionHeader(0, packet.size() - 6);
         std::memcpy(packet.data(), header.data(), header.size());
         co_await writeFrame(std::as_bytes(std::span(packet)));
         extensions_.local_metadata_ = metadata_id;
+        extensions_.local_pex_ = pex_id;
+        if (!pex_id)
+        {
+            extensions_.remote_pex_ = 0;
+            extensions_.listen_port_ = 0;
+        }
+    }
+
+    auto PeerWire::writePex(std::string_view body) -> boost::cobalt::promise<void>
+    {
+        if (!extensionsNegotiated() || !extensions_.local_pex_ || !extensions_.remote_pex_)
+            throw ProtocolError("Peer exchange not enabled");
+        const auto header = encodeExtensionHeader(extensions_.remote_pex_, body.size());
+        co_await writeFrame(header, std::as_bytes(std::span(body)));
     }
 
     auto PeerWire::writeMetadataMessage(std::span<const std::byte> body,

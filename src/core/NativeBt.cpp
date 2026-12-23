@@ -106,9 +106,9 @@ namespace aria2_next::core
             opts.getView(PrefId::peer_id_prefix).size() > 20)
             return false;
         for (auto key :
-             {PrefId::enable_dht, PrefId::enable_dht6, PrefId::enable_peer_exchange,
-              PrefId::bt_enable_lpd, PrefId::disable_ipv6, PrefId::bt_force_encryption,
-              PrefId::bt_require_crypto, PrefId::bt_seed_unverified, PrefId::hash_check_only})
+             {PrefId::enable_dht, PrefId::enable_dht6, PrefId::bt_enable_lpd, PrefId::disable_ipv6,
+              PrefId::bt_force_encryption, PrefId::bt_require_crypto, PrefId::bt_seed_unverified,
+              PrefId::hash_check_only})
             if (opts.getBool(key))
                 return false;
         for (auto key : {PrefId::interface_addr, PrefId::multiple_interface, PrefId::bt_external_ip,
@@ -454,6 +454,9 @@ namespace aria2_next::core
         TokenBucket upload_rate(opts.getInt64(PrefId::max_upload_limit));
         seed.task_upload_ = &upload_rate;
         seed.status_ = &st;
+        // The magnet parent has no authenticated privacy flag. Only a parsed
+        // public content task can enable exchange, including during seeding.
+        seed.pex_ = opts.getBool(PrefId::enable_peer_exchange) && !st.metadata_ && !st.private_;
         native::SwarmUpload upload{source, shared.listener_, seed, events.listening_};
         swarm.upload_ = &upload;
         if (resume || opts.getBool(PrefId::check_integrity))

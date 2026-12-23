@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/RateLimiter.hpp"
+#include "protocol/bt/native/PeerExchange.hpp"
 #include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
@@ -32,6 +33,8 @@ namespace aria2_next::bt::native
             std::uint64_t uploaded_{};
             const VerifiedPieces* verified_{};
             bool growing_{};
+            PeerExchange* exchange_{};
+            std::function<void()> notify_pex_{};
     };
 
     // A connection owns one read buffer. Disk and token waits never own the wire.
@@ -78,12 +81,13 @@ namespace aria2_next::bt::native
     {
         public:
             SeedPeer(SeedSwarm& swarm, std::unique_ptr<PeerWire> wire, const Handshake& hello,
-                     const boost::asio::ip::tcp::endpoint& endpoint);
+                     const boost::asio::ip::tcp::endpoint& endpoint, std::size_t slot);
             Peer stats_{};
             void sample(std::chrono::steady_clock::time_point now);
             auto active() const noexcept -> bool { return !stopped_; }
             auto run() -> boost::cobalt::promise<void>;
             void stop() noexcept;
+            void notifyPex() { wake_.cancel(); }
 
         private:
             using Clock = std::chrono::steady_clock;
@@ -99,6 +103,7 @@ namespace aria2_next::bt::native
             boost::asio::steady_timer wake_, timeout_;
             Clock::time_point deadline_;
             UploadQueue upload_;
+            std::size_t slot_;
             bool stopped_{};
     };
 } // namespace aria2_next::bt::native

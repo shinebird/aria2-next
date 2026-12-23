@@ -134,6 +134,7 @@ if(ARIA2_NEXT_ENABLE_BT)
     add_library(aria2next_tracker_reply STATIC
         src/protocol/bt/native/TrackerReply.cpp
         src/protocol/bt/native/PeerExtensions.cpp
+        src/protocol/bt/native/PeerExchange.cpp
         src/protocol/bt/native/MetadataProtocol.cpp
     )
     target_include_directories(aria2next_tracker_reply PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -274,6 +275,8 @@ if(BUILD_TESTING)
     if(ARIA2_NEXT_ENABLE_BT)
         aria2_next_add_test(aria2_next_bt_peer_wire_tests tests/BtPeerWireTest.cpp)
         set_tests_properties(aria2_next_bt_peer_wire_tests PROPERTIES TIMEOUT 30)
+        aria2_next_add_test(aria2_next_bt_pex_tests tests/BtPexTest.cpp)
+        set_tests_properties(aria2_next_bt_pex_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_metadata_download_tests tests/BtMetadataDownloadTest.cpp)
         set_tests_properties(aria2_next_bt_metadata_download_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_single_file_tests tests/BtSingleFileTest.cpp)
@@ -319,6 +322,10 @@ if(BUILD_TESTING)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataSessionTest.py" $<TARGET_FILE:aria2-next>
                      "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
             set_tests_properties(aria2_next_bt_metadata_session_tests PROPERTIES TIMEOUT 120)
+            add_test(NAME aria2_next_bt_pex_peer_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtPexTest.py" $<TARGET_FILE:aria2-next>
+                     "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
+            set_tests_properties(aria2_next_bt_pex_peer_tests PROPERTIES TIMEOUT 180)
             add_test(NAME aria2_next_bt_https_tracker_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHttpsTrackerTest.py" $<TARGET_FILE:aria2-next> local)
             set_tests_properties(aria2_next_bt_https_tracker_tests PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)

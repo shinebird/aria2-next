@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include <boost/cobalt/promise.hpp>
@@ -36,7 +37,8 @@ namespace aria2_next::bt::native
             }
 
             // Call after checking the remote identity, before starting the regular writer.
-            auto startExtensions(std::uint8_t metadata_id = 0, std::uint32_t metadata_size = 0)
+            auto startExtensions(std::uint8_t metadata_id = 0, std::uint32_t metadata_size = 0,
+                                 std::uint8_t pex_id = 0, std::uint16_t listen_port = 0)
                 -> boost::cobalt::promise<void>;
             [[nodiscard]] auto remoteMetadataId() const noexcept -> std::uint8_t
             {
@@ -51,7 +53,21 @@ namespace aria2_next::bt::native
                                       std::span<const std::byte> block = {})
                 -> boost::cobalt::promise<void>;
 
-            // Extended messages expose handshake updates (ID zero) or locally enabled metadata.
+            [[nodiscard]] auto isPex(ExtensionView view) const noexcept -> bool
+            {
+                return view.id_ && view.id_ == extensions_.local_pex_;
+            }
+            [[nodiscard]] auto remotePexId() const noexcept -> std::uint8_t
+            {
+                return extensions_.remote_pex_;
+            }
+            [[nodiscard]] auto remotePort() const noexcept -> std::uint16_t
+            {
+                return extensions_.listen_port_;
+            }
+            auto writePex(std::string_view body) -> boost::cobalt::promise<void>;
+
+            // Extended messages expose handshake updates (ID zero) or locally enabled extensions.
             // The returned view borrows the receive buffer until the next read.
             auto readMessage() -> boost::cobalt::promise<MessageView>;
             auto writeKeepAlive() -> boost::cobalt::promise<void>;

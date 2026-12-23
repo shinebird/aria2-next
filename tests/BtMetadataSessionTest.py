@@ -114,8 +114,9 @@ def restart(root):
     with fixture(folder, "hold") as job, datagrams(job) as unused:
         uri = magnet(job.digest.hex(), job.url, unused.url)
         with engine(folder, *NATIVE) as (call, _):
-            gid = call("addUri", [uri], ONLY)
+            gid = call("addUri", [uri], {**ONLY, "enable-peer-exchange": "true"})
             assert job.started.wait(8)
+            assert call("getOption", gid)["enable-peer-exchange"] == "true"
             assert status(call, gid)["btBackend"] == "native"
             call("pause", gid)
             paused = wait(lambda: status(call, gid, "paused"), 5)
@@ -202,7 +203,7 @@ def native_pair(root):
         with engine(src, *LOCAL, listen=server.seed_port) as (sender, _):
             seed = add(sender, raw)
             serving(sender, seed, len(PAYLOAD))
-            with engine(folder, *NATIVE, "--pause-metadata=true") as (call, _):
+            with engine(folder, *NATIVE, "--pause-metadata=true", "--enable-peer-exchange=true") as (call, _):
                 # aria2c exposes both configured tiers. Each session should register
                 # only once and merging the parent URI must not create a third tier.
                 parent = call("addUri", [magnet(digest, url, url)])

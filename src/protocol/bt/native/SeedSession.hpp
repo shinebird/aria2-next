@@ -36,6 +36,7 @@ namespace aria2_next::bt::native
     struct SeedOptions
     {
             std::string tracker_;
+            bool pex_{};
             PeerId peer_id_{};
             boost::asio::ip::address_v4 address_ = boost::asio::ip::address_v4::loopback();
             bool ipv6_{};

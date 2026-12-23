@@ -32,6 +32,7 @@ namespace aria2_next::bt::native
             };
             SeedOptions options_;
             SeedSwarm swarm_;
+            std::unique_ptr<PeerExchange> exchange_;
             std::array<Slot, 4> slots_;
             asio::steady_timer update_{co::this_thread::get_executor()};
             std::unique_ptr<TrackerSession> tracker_;
@@ -129,7 +130,8 @@ namespace aria2_next::bt::native
                     return;
                 try
                 {
-                    slot->peer_.emplace(swarm_, std::move(wire), hello, remote);
+                    slot->peer_.emplace(swarm_, std::move(wire), hello, remote,
+                                        static_cast<std::size_t>(slot - slots_.data()));
                     publish();
                     slot->task_.emplace(serve(*slot->peer_, file.piece_size_));
                 }
@@ -171,6 +173,17 @@ namespace aria2_next::bt::native
                 const auto left = file.length_ - verified.bytes();
                 swarm_.verified_ = &verified;
                 swarm_.budget_ = &listener.uploads_;
+                if (options_.pex_)
+                {
+                    exchange_ = std::make_unique<PeerExchange>(listener.port());
+                    swarm_.exchange_ = exchange_.get();
+                    swarm_.notify_pex_ = [this]
+                    {
+                        for (auto& slot : slots_)
+                            if (slot.peer_ && slot.peer_->active())
+                                slot.peer_->notifyPex();
+                    };
+                }
                 previous_ = swarm_.uploaded_ = handoff.uploaded_;
                 tracker_ = std::move(handoff.session_);
                 if (!tracker_)

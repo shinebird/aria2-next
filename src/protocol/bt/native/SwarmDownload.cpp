@@ -3,6 +3,7 @@
 #include "checksum/DigestEngine.hpp"
 #include "protocol/bt/native/BudgetSlot.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
+#include "protocol/bt/native/PeerExchange.hpp"
 #include "protocol/bt/native/PeerWire.hpp"
 #include "protocol/bt/native/PieceWindow.hpp"
 #include "protocol/bt/native/SeedPeer.hpp"
@@ -108,6 +109,13 @@ namespace aria2_next::bt::native
                           options.trackers_, file.info_hash_, options.peer_id_,
                           options.announce_port_, options.tracker_timeout_, options.tracker_tls_))
                 {
+                    if (options.upload_ && options.upload_->options_.pex_)
+                    {
+                        const auto port = options.upload_->listening_
+                                              ? options.upload_->listener_.port()
+                                              : std::uint16_t{};
+                        exchange_ = std::make_unique<PeerExchange>(port);
+                    }
                     if (!disk || !options.max_peers_ || !options.max_discoveries_ ||
                         options.max_discoveries_ > 16 || options.peer_timeout_.count() <= 0 ||
                         options.tracker_timeout_.count() <= 0 || options.retry_delay_.count() < 0 ||
@@ -295,11 +303,14 @@ namespace aria2_next::bt::native
 
                 // Filter before reclaiming space. On overflow remember one batch of
                 // tried endpoints so later refreshes cannot immediately requeue them.
-                void replenish(TrackerReply& reply)
+                void replenish(TrackerReply& reply, std::optional<std::uint8_t> source = {})
                 {
                     auto& fresh = reply.peers_;
                     if (fresh.empty())
                         return;
+                    if (exchange_)
+                        for (const auto& ep : fresh)
+                            exchange_->endorse(ep, source);
                     std::erase_if(
                         fresh,
                         [&](const auto& ep)
@@ -311,7 +322,7 @@ namespace aria2_next::bt::native
                                        peers_, [&](const auto& peer)
                                        { return peer && peer->alive_ && peer->endpoint_ == ep; });
                         });
-                    constexpr std::size_t limit = 64;
+                    constexpr auto limit = PeerExchange::capacity;
                     if (cursor_ && candidates_.size() + fresh.size() > limit)
                     {
                         previous_batch_.swap(candidates_);
@@ -324,6 +335,8 @@ namespace aria2_next::bt::native
                     const auto count = std::min(fresh.size(), limit - candidates_.size());
                     candidates_.insert(candidates_.end(), fresh.begin(),
                                        fresh.begin() + static_cast<std::ptrdiff_t>(count));
+                    if (source)
+                        exchange_->remember(std::span(fresh).first(count), *source);
                     if (count && (canStartPeer() || probe_after_ != Clock::time_point::max()))
                         event_.cancel();
                 }
@@ -483,6 +496,8 @@ namespace aria2_next::bt::native
                 {
                     using Mode = TrackerSession::Mode;
                     candidates_.clear();
+                    if (exchange_)
+                        exchange_->resetBatch();
                     previous_batch_.clear();
                     cursor_ = 0;
                     auto next = tracker_->discovery();
@@ -622,6 +637,8 @@ namespace aria2_next::bt::native
                     if (failed)
                         ++result_.dropped_;
                     --live_;
+                    if (exchange_)
+                        exchange_->disconnected(peer.slot_);
                     if (options_.peer_changed_ && !peer.state_.address_.empty())
                         options_.peer_changed_(peer.slot_, nullptr);
                     if (peer.upload_)
@@ -807,6 +824,16 @@ namespace aria2_next::bt::native
                             }
                             if (!peer.alive_)
                                 break;
+                            if (exchange_ && !settling_ && !finishing_ &&
+                                exchange_->next(peer.slot_) != Clock::time_point::max())
+                            {
+                                const auto packet = exchange_->take(peer.slot_, Clock::now());
+                                if (!packet.empty())
+                                {
+                                    co_await wire.writePex(packet);
+                                    continue;
+                                }
+                            }
                             if (auto index = takeHave(peer))
                             {
                                 peer.sending_have_ = true;
@@ -828,7 +855,9 @@ namespace aria2_next::bt::native
                                 (peer.upload_ && peer.upload_->controlPending()))
                                 continue;
                             if (!peer.pacing_)
-                                peer.wake_.expires_at(Clock::time_point::max());
+                                peer.wake_.expires_at(exchange_ && !settling_ && !finishing_
+                                                          ? exchange_->next(peer.slot_)
+                                                          : Clock::time_point::max());
                             peer.waiting_ = true;
                             // The last writer may have been busy sending a HAVE when
                             // the collector first observed a gap in the window.
@@ -854,9 +883,29 @@ namespace aria2_next::bt::native
                     switch (*message.id_)
                     {
                     case MessageId::extended:
+                        if (exchange_ && peer.wire_->isPex(message.extension()))
+                        {
+                            if (!settling_ && !finishing_)
+                            {
+                                auto delta = exchange_->receive(
+                                    peer.slot_, message.extension().body_, Clock::now());
+                                exchange_->withdraw(peer.slot_, delta.dropped_, candidates_,
+                                                    cursor_);
+                                TrackerReply reply{std::move(delta.added_), {}};
+                                replenish(reply, peer.slot_);
+                                if (canStartPeer())
+                                    tracker_->interruptProbe();
+                                updateProbe();
+                            }
+                            return;
+                        }
                         // A metadata-only peer need never express interest in file pieces.
                         if (!message.extension().id_)
                         {
+                            if (exchange_ &&
+                                exchange_->negotiate(peer.slot_, peer.wire_->remotePexId(),
+                                                     peer.wire_->remotePort()))
+                                wakeSenders();
                             if (peer.upload_)
                                 peer.upload_->receive(message, *peer.wire_);
                             return;
@@ -966,6 +1015,7 @@ namespace aria2_next::bt::native
                     try
                     {
                         peer.endpoint_ = endpoint;
+                        Endpoint local;
                         const bool outbound = !peer.wire_;
                         if (outbound)
                         {
@@ -973,6 +1023,8 @@ namespace aria2_next::bt::native
                             if (!peer.alive_)
                                 co_return;
                             peer.socket_.set_option(asio::ip::tcp::no_delay(true));
+                            if (exchange_ && exchange_->port())
+                                local = peer.socket_.local_endpoint();
                             peer.wire_ = std::make_unique<PeerWire>(
                                 net::wrapTcpSocket(std::move(peer.socket_)));
                         }
@@ -988,10 +1040,19 @@ namespace aria2_next::bt::native
                         if (wire.extensionsNegotiated())
                         {
                             const auto size = uploads_ ? file_.info_size_ : 0U;
-                            co_await wire.startExtensions(size ? 1 : 0, size);
+                            co_await wire.startExtensions(size ? 1 : 0, size,
+                                                          exchange_ ? PeerExchange::local_id : 0,
+                                                          exchange_ ? exchange_->port() : 0);
                         }
                         if (!peer.alive_)
                             co_return;
+                        if (exchange_)
+                        {
+                            exchange_->connected(peer.slot_, endpoint, remote.peer_id_, !outbound,
+                                                 local);
+                            if (outbound)
+                                wakeSenders();
+                        }
                         if (options_.peer_changed_)
                         {
                             peer.state_.id_ = remote.peer_id_;
@@ -1051,7 +1112,12 @@ namespace aria2_next::bt::native
                         slot_.openPeer();
                         ++live_;
                         if (incoming_.empty())
-                            p->reader_.emplace(receive(*p, candidates_[cursor_++]));
+                        {
+                            const auto ep = candidates_[cursor_++];
+                            if (exchange_)
+                                exchange_->endorse(ep, std::nullopt);
+                            p->reader_.emplace(receive(*p, ep));
+                        }
                         else
                         {
                             auto incoming = std::move(incoming_.front());
@@ -1239,6 +1305,7 @@ namespace aria2_next::bt::native
                         co_await finishFrames();
                 }
 
+                std::unique_ptr<PeerExchange> exchange_;
                 std::unique_ptr<SeedSwarm> uploads_;
                 std::deque<Incoming> incoming_;
                 std::exception_ptr stale_, listener_error_;

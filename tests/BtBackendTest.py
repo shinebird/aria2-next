@@ -389,7 +389,7 @@ def fallback(root):
             options["pause"] = "true"
             key = call("addTorrent", base64.b64encode(raw).decode(), links, options)
             selected = call("tellStatus", key, ["btBackend"])
-            assert selected == {"btBackend": "native" if i in (1, 3, 5, 6, 8, 10, 11, 12, 13) else "libtorrent"}, (i, selected)
+            assert selected == {"btBackend": "native" if i in (1, 2, 3, 5, 6, 8, 10, 11, 12, 13) else "libtorrent"}, (i, selected)
             if i in (6, 11):
                 assert call("changeOption", key, {"seed-time": "1"}) == "OK"
                 before = call("getOption", key)
@@ -415,9 +415,9 @@ def fallback(root):
                 (udp, {"bt-tracker": "ws://localhost:0"}, "libtorrent"),
                 (udp, {"bt-tracker": "ftp://localhost/announce"}, "libtorrent"),
                 (udp, {"bt-tracker": ws, "bt-backend": "libtorrent"}, "libtorrent"),
-                (udp, {"bt-tracker": ws, "enable-peer-exchange": "true"}, "libtorrent"),
+                (udp, {"bt-tracker": ws, "enable-peer-exchange": "true"}, "native"),
                 (udp, {"bt-backend": "libtorrent"}, "libtorrent"),
-                (udp, {"enable-peer-exchange": "true"}, "libtorrent"),
+                (udp, {"enable-peer-exchange": "true"}, "native"),
                 (job.url, {"bt-tracker": udp, "bt-exclude-tracker": "*"}, "native")]):
             raw, _ = torrent(f"udp{i}", job.data, url)
             opts = {"pause": "true", "bt-backend": "native", **extra}
@@ -1075,7 +1075,8 @@ def same_process(root):
         call("pause", gid)
         paused = wait(lambda: status(call, gid, "paused"))
         saved = int(paused["completedLength"])
-        call("changeOption", gid, {"enable-peer-exchange": "true"}, error=True)
+        assert call("changeOption", gid, {"enable-peer-exchange": "true"}) == "OK"
+        assert call("getOption", gid)["enable-peer-exchange"] == "true"
         assert call("changeOption", gid, {"seed-time": "1"}) == "OK"
         assert call("changeOption", gid, {"seed-time": "0"}) == "OK"
         job.seeds[0].requests.clear()

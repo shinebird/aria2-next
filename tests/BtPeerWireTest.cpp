@@ -135,6 +135,28 @@ BOOST_AUTO_TEST_CASE(extensionFraming)
     BOOST_CHECK_THROW((void)MessageView{}.extension(), ProtocolError);
 }
 
+BOOST_AUTO_TEST_CASE(pexMappingAndPortAreIndependentOfMetadata)
+{
+    PeerExtensions a{1};
+    a.local_pex_ = 2;
+    const auto update = [&](std::string_view body) { return a.receive({0, octets(body)}); };
+    BOOST_CHECK(update("d1:md11:ut_metadatai9e6:ut_pexi8ee1:pi6881ee"));
+    BOOST_CHECK(a.receive({2, {}}) && !a.receive({8, {}}));
+    BOOST_CHECK(update("d1:md6:ut_pexi12eee"));
+    BOOST_CHECK(a.remote_pex_ == 12 && a.remote_metadata_ == 9 && a.listen_port_ == 6881);
+    for (const auto* bad : {"d1:md6:ut_pexi9ee1:pi1ee", "d1:md6:ut_pexi-1eee",
+                            "d1:md6:ut_pexi256eee", "d1:md6:ut_pexi2e6:ut_pexi3eee",
+                            "d1:md6:ut_pexi4ee1:pi65536ee", "d1:pi1e1:pi2ee", "d1:pi-1ee"})
+    {
+        BOOST_CHECK_THROW((void)update(bad), ProtocolError);
+        BOOST_CHECK(a.remote_pex_ == 12 && a.remote_metadata_ == 9 && a.listen_port_ == 6881);
+    }
+    BOOST_CHECK(update("d1:md11:ut_metadatai12e6:ut_pexi9eee"));
+    BOOST_CHECK(a.remote_pex_ == 9 && a.remote_metadata_ == 12);
+    BOOST_CHECK(update("d1:md6:ut_pexi0ee1:pi0ee"));
+    BOOST_CHECK(!a.remote_pex_ && !a.listen_port_ && a.remote_metadata_ == 12);
+}
+
 BOOST_AUTO_TEST_CASE(extensionMappingIsPerPeer)
 {
     PeerExtensions a{7}, b{42};
@@ -316,6 +338,19 @@ namespace
         update.append_range(raw({0, 0, 0, 0}));
         co_await sendBytes(seed, update);
         BOOST_CHECK((co_await wire.readMessage()).keepAlive());
+
+        BOOST_CHECK_THROW(co_await wire.startExtensions(1, 0, 1), ProtocolError);
+        co_await wire.startExtensions(1, 0, 2, 6881);
+        co_await expectBytes(seed, extended(0, "d1:md11:ut_metadatai1e6:ut_pexi2ee1:pi6881ee"));
+        BOOST_CHECK_THROW(co_await wire.writePex("de"), ProtocolError);
+        auto pex = extended(0, "d1:md6:ut_pexi17ee1:pi6882ee");
+        pex.append_range(extended(2, "local"));
+        co_await sendBytes(seed, pex);
+        BOOST_CHECK((co_await wire.readMessage()).extension().id_ == 0);
+        BOOST_CHECK(wire.remotePexId() == 17 && wire.remotePort() == 6882);
+        BOOST_CHECK(wire.isPex((co_await wire.readMessage()).extension()));
+        co_await wire.writePex("remote");
+        co_await expectBytes(seed, extended(17, "remote"));
 
         auto pending = wire.readMessage();
         co_await sendBytes(seed, View(mapping).first(8));
