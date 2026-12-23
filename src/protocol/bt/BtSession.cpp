@@ -237,18 +237,68 @@ namespace aria2_next::bt
                 if (file.selected_)
                     status.total_ += file.length_;
         }
+        auto webComponent(std::string_view part) -> bool
+        {
+            return !part.empty() && part != "." && part != ".." && !part.contains('/') &&
+                   !part.contains('\\') && !part.contains(char{});
+        }
+
+        // The v2 tree has no alignment entries. Walk it in file order and compare
+        // each leaf with its original (possibly non-consecutive) libtorrent slot.
+        auto v2WebPaths(const Task& task, const lt::bdecode_node& tree) -> std::vector<std::string>
+        {
+            const auto& st = task.status_;
+            const auto& layout = task.source_->params.ti->layout();
+            if (!webComponent(st.name_) || !tree || tree.type() != lt::bdecode_node::dict_t)
+                return {};
+
+            std::vector<std::string> paths;
+            paths.reserve(st.files_.size());
+            std::string path = st.multi_ ? st.name_ : std::string{};
+            const auto visit = [&](const auto& self, const lt::bdecode_node& dir) -> bool
+            {
+                std::string_view previous;
+                const auto prefix = path.size();
+                for (const auto& [part, child] : dir.dict_items())
+                {
+                    if (!webComponent(part) || part <= previous ||
+                        child.type() != lt::bdecode_node::dict_t)
+                        return false;
+                    previous = part;
+                    if (prefix)
+                        path += '/';
+                    path += part;
+                    if (const auto leaf = child.dict_find(""))
+                    {
+                        if (child.dict_size() != 1 || leaf.type() != lt::bdecode_node::dict_t ||
+                            paths.size() >= st.files_.size())
+                            return false;
+                        const auto idx = lt::file_index_t(st.files_[paths.size()].slot_);
+                        auto local = layout.file_path(idx);
+                        std::ranges::replace(local, '\\', '/');
+                        if (path != local ||
+                            leaf.dict_find_int_value("length", -1) != layout.file_size(idx))
+                            return false;
+                        paths.push_back(path);
+                    }
+                    else if (!self(self, child))
+                        return false;
+                    path.resize(prefix);
+                }
+                return !previous.empty();
+            };
+            if (!visit(visit, tree) || paths.size() != st.files_.size())
+                return {};
+            return paths;
+        }
+
         auto webPaths(const Task& task, const lt::bdecode_node& files) -> std::vector<std::string>
         {
             const auto& st = task.status_;
             const auto& info = *task.source_->params.ti;
             const auto& layout = info.layout();
-            const auto valid = [](std::string_view part)
-            {
-                return !part.empty() && part != "." && part != ".." && !part.contains('/') &&
-                       !part.contains('\\') && !part.contains(char{});
-            };
             if (files.type() != lt::bdecode_node::list_t || files.list_size() != info.num_files() ||
-                !valid(st.name_))
+                !webComponent(st.name_))
                 return {};
 
             std::vector<std::string> paths;
@@ -275,7 +325,8 @@ namespace aria2_next::bt
                 std::string path = st.name_;
                 for (const auto part : parts.list_items())
                 {
-                    if (part.type() != lt::bdecode_node::string_t || !valid(part.string_value()))
+                    if (part.type() != lt::bdecode_node::string_t ||
+                        !webComponent(part.string_value()))
                         return {};
                     path += '/';
                     path += part.string_value();
@@ -297,9 +348,8 @@ namespace aria2_next::bt
         {
             const auto& params = task.source_->params;
             const auto& st = task.status_;
-            if (!params.ti || st.private_ || !params.ti->info_hashes().has_v1() ||
-                params.url_seeds.empty() || !params.http_seeds.empty() ||
-                !params.ti->web_seeds().empty())
+            if (!params.ti || st.private_ || params.url_seeds.empty() ||
+                !params.http_seeds.empty() || !params.ti->web_seeds().empty())
                 return {};
 
             lt::error_code ec;
@@ -354,7 +404,13 @@ namespace aria2_next::bt
             if (!info || info.dict_find_string_value(
                              "name.utf-8", info.dict_find_string_value("name")) != st.name_)
                 return {};
-            if (const auto files = info.dict_find("files"))
+            if (!params.ti->info_hashes().has_v1())
+            {
+                task.native_web_paths_ = v2WebPaths(task, info.dict_find("file tree"));
+                if (task.native_web_paths_.empty())
+                    return {};
+            }
+            else if (const auto files = info.dict_find("files"))
             {
                 task.native_web_paths_ = webPaths(task, files);
                 if (task.native_web_paths_.empty())
@@ -598,8 +654,6 @@ namespace aria2_next::bt
         if (!task.source_->params.peers.empty())
             throw native::ProtocolError("Explicit magnet peers require libtorrent");
         const auto& info = *task.source_->params.ti;
-        if (!info.info_hashes().has_v1() && task.location_.starts_with("magnet:"))
-            throw native::ProtocolError("Pure v2 magnets require libtorrent");
         const auto& layout = info.layout();
         const auto& st = task.status_;
         if (st.total_ <= 0)

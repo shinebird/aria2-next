@@ -183,7 +183,7 @@ namespace aria2_next::core
             for (const auto& url : task.native_web_seeds_)
             {
                 const auto& paths = task.native_web_paths_;
-                native::WebSeed web(url, !paths.empty());
+                native::WebSeed web(url, st.multi_);
                 static_cast<void>(web.target(paths.empty() ? st.name_ : paths.front()));
             }
             if (!st.trackers_.empty())
@@ -228,8 +228,12 @@ namespace aria2_next::core
             if (!task.native_web_seeds_.empty())
             {
                 swarm.web_seeds_ = task.native_web_seeds_;
-                swarm.web_name_ = task.status_.name_;
-                swarm.web_paths_ = task.native_web_paths_;
+                // An aligned v2 single file can have a second, virtual slot.
+                // Its tree leaf, not the display name or --index-out, names the URL.
+                const auto& paths = task.native_web_paths_;
+                swarm.web_name_ = paths.empty() ? task.status_.name_ : paths.front();
+                if (task.status_.multi_)
+                    swarm.web_paths_ = paths;
             }
             const auto& skipped = task.skipped_trackers_;
             if (!skipped.empty())

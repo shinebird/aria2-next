@@ -119,7 +119,10 @@ namespace aria2_next::bt::native
                              options.upload_->source_.fileCount() != options.web_paths_.size() ||
                              options.upload_->source_.layout().size() != file.length_))
                             throw ProtocolError("Inconsistent WebSeed layout");
-                        if (options.web_name_.empty() || (!multi && file.selection_))
+                        if (options.web_name_.empty() ||
+                            (!multi && file.selection_ &&
+                             (!file.pureV2() || file.partial() || !options.upload_ ||
+                              options.upload_->source_.fileCount() != 1)))
                             throw ProtocolError("Missing original WebSeed paths");
                     }
                     if (!options.trackers_.empty())
@@ -1548,7 +1551,7 @@ namespace aria2_next::bt::native
                 {
                     check();
                     std::string_view name = options_.web_name_;
-                    auto length = file_.length_;
+                    auto length = file_.targetLength();
                     if (!options_.web_paths_.empty())
                     {
                         const auto& layout = options_.upload_->source_.layout();
@@ -1559,8 +1562,10 @@ namespace aria2_next::bt::native
                         const auto begin = layout.begin(k);
                         offset -= begin;
                         length = layout.end(k) - begin;
-                        out = out.first(std::min<std::uint64_t>(out.size(), length - offset));
                     }
+                    if (offset >= length)
+                        throw ProtocolError("WebSeed offset outside file");
+                    out = out.first(std::min<std::uint64_t>(out.size(), length - offset));
                     while (true)
                     {
                         const auto count =
@@ -1661,6 +1666,13 @@ namespace aria2_next::bt::native
                             const auto offset = std::uint64_t(i) * size;
                             auto piece = buffer.subspan(
                                 offset - start, std::min<std::uint64_t>(size, limit - offset));
+                            if (file_.pureV2())
+                            {
+                                // A GET stops at the real file end. Skip the gap before
+                                // the next member without losing buffered neighbours.
+                                next = std::max(next, offset);
+                                piece = piece.first(file_.v2_->piece(i).size_);
+                            }
                             while (next < offset + piece.size())
                                 next += co_await readWeb(
                                     next, buffer.subspan(next - start, limit - next));

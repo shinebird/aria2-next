@@ -59,7 +59,7 @@ def admission(root):
     missing = {k: v for k, v in meta.items() if k != b"piece layers"}
     with engine(folder, NATIVE, "--seed-time=0") as (call, _):
         for t, expected in ((pure([SMALL], TRACKER), "native"), (missing, "libtorrent"),
-                            ({**meta, b"url-list": b"http://127.0.0.1:1/a"}, "libtorrent"),
+                            ({**meta, b"url-list": b"http://127.0.0.1:1/a"}, "native"),
                             (pure([DATA]), "libtorrent")):
             gid = add(call, t, pause="true")
             s = wait(lambda: status(call, gid, "paused"))
@@ -71,7 +71,7 @@ def admission(root):
                 (folder / (digest(meta).hex() + ".torrent")).write_bytes(encode(meta))
             gid = call("addUri", [uri], {"pause": "true", "bt-load-saved-metadata": "true"})
             s = wait(lambda: status(call, gid, "paused"))
-            assert bool(s["files"]) == cached and s["btBackend"] == "libtorrent", s
+            assert bool(s["files"]) == cached and s["btBackend"] == ("native" if cached else "libtorrent"), s
             remove(call, gid)
         gid = add(call, meta, pause="true")
         assert wait(lambda: status(call, gid, "paused"))["btBackend"] == "native"
