@@ -6,14 +6,18 @@ import os
 from pathlib import Path
 import re
 import socket
+import struct
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 from unittest.mock import patch
 
-from BitTorrentTransferTest import free_port, wait
-from BtBackendTest import Download, NATIVE, Seed, engine, status, tracker, verify
+from BitTorrentTransferTest import EXE, free_port, wait
+from BtBackendTest import Download, FLAGS, NATIVE, Seed, engine, status, tracker, verify
 from BtResumeTest import seeding
+from BtSingleFileTest import frame, read, send_piece
 from TorrentTest import encode
 
 
@@ -28,6 +32,8 @@ class Node:
         self.node_id = (b"6" if self.v6 else b"4") * 20
         self.pings, self.queries, self.announces, self.errors = [], [], [], []
         self.peers, self.held, self.pending = {}, set(), {}
+        self.query_times = {}
+        self.drop_ping = False
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
 
@@ -62,12 +68,16 @@ class Node:
                 key = b"nodes6" if self.v6 else b"nodes"
                 if method == b"ping":
                     self.pings.append((addr[1], sender))
+                    if self.drop_ping:
+                        self.drop_ping = False
+                        continue
                 elif method == b"find_node":
                     response[key] = b""
                 else:
                     digest = re.search(rb"9:info_hash20:(.{20})", raw, re.S)[1]
                     token = b"n\0" + digest[:4]
                     if method == b"get_peers":
+                        self.query_times.setdefault(digest, []).append(time.monotonic())
                         self.queries.append((digest, addr[1]))
                         response[b"token"] = token
                         response[key] = b""
@@ -114,13 +124,18 @@ class Task(Download):
             return {b"failure reason": b"no peers"}
         return result if self.mode == "tracker" else {b"interval": 60, b"peers": b""}
 
-    def add(self, call, nodes=None, **opts):
-        data = {b"announce": self.url.encode(), b"info": self.info}
+    def add(self, call, nodes=None, *, announce=True, **opts):
+        data = {b"info": self.info}
+        if announce:
+            data[b"announce"] = self.url.encode()
         if nodes:
             data[b"nodes"] = nodes
         raw = base64.b64encode(encode(data)).decode()
         gid = call("addTorrent", raw, [], opts)
-        assert call("tellStatus", gid, ["btBackend"]) == {"btBackend": "native"}
+        state = call("tellStatus", gid, ["btBackend", "bittorrent"])
+        assert state["btBackend"] == "native", state
+        if not announce or opts.get("bt-exclude-tracker") == "*":
+            assert state["bittorrent"]["announceList"] == [], state
         return gid
 
     def finish(self, call, gid, folder):
@@ -201,30 +216,30 @@ def dual(root):
             check.bind(("0.0.0.0", udp))
 
 
-def cached(root):
-    folder = root / "cache"
+def cached(root, announce=True):
+    folder = root / ("cache" if announce else "no-tracker-cache")
     with jobs(folder) as create, Node() as node:
         first, second = create(), create()
         node.peers[first.digest] = first.seeds[0].address
         node.peers[second.digest] = second.seeds[0].address
         with engine(folder, *settings(ipv4=True)) as (call, _):
-            gid = first.add(call, nodes=[[node.host.encode(), node.port]])
+            gid = first.add(call, nodes=[[node.host.encode(), node.port]], announce=announce)
             first.finish(call, gid, folder)
         assert node.pings and node.announces
         with engine(folder, *settings(ipv4=True)) as (call, _):
-            second.finish(call, second.add(call), folder)
+            second.finish(call, second.add(call, announce=announce), folder)
         assert len(node.pings) == 2 and node.pings[0][1] == node.pings[1][1]
 
 
-def cancel(root):
-    folder = root / "cancel"
+def cancel(root, announce=True):
+    folder = root / ("cancel" if announce else "no-tracker-cancel")
     with jobs(folder) as create, Node() as node:
         a, b, c = create(), create(), create()
         node.held.update([a.digest, b.digest, c.digest])
         for job in (a, b, c):
             node.peers[job.digest] = job.seeds[0].address
         with engine(folder, *settings(node)) as (call, _):
-            ga, gb, gc = a.add(call), b.add(call), c.add(call)
+            ga, gb, gc = (job.add(call, announce=announce) for job in (a, b, c))
             wait(lambda: len(node.pending) == 3, 6)
             call("pause", ga)
             call("remove", gc)
@@ -300,21 +315,224 @@ def seed_only(root):
         assert saved.read_bytes() == before and explicit.read_bytes()[88:108] == node.node_id
 
 
-def no_listener(root):
-    folder = root / "no-listener"
+def no_listener(root, announce=True):
+    folder = root / ("no-listener" if announce else "query-only")
     with jobs(folder) as create, Node() as node, socket.socket() as taken:
         taken.bind(("0.0.0.0", 0))
         taken.listen()
         job = create()
         node.peers[job.digest] = job.seeds[0].address
         with engine(folder, *settings(node), listen=taken.getsockname()[1]) as (call, _):
-            job.finish(call, job.add(call), folder)
+            job.finish(call, job.add(call, announce=announce), folder)
         assert node.queries and not node.announces
 
 
+def trackerless(root):
+    cached(root, announce=False)
+    cancel(root, announce=False)
+    no_listener(root, announce=False)
+    folder = root / "no-tracker-dual"
+    with jobs(folder) as create, Node() as v4, Node("::1") as v6:
+        a, b = create(), create("::1")
+        v4.peers[a.digest] = a.seeds[0].address
+        v6.peers[b.digest] = b.seeds[0].address
+        tcp = free_port()
+        with engine(folder, *settings(v4, v6), "--enable-peer-exchange=true", listen=tcp) as (call, _):
+            ga = a.add(call, announce=False)
+            gb = b.add(call, **{"bt-exclude-tracker": "*"})
+            a.finish(call, ga, folder)
+            b.finish(call, gb, folder)
+        for node in (v4, v6):
+            assert sorted(node.announces) == sorted([(a.digest, tcp), (b.digest, tcp)])
+        assert not a.events and not b.events
+
+
+def incoming(root):
+    folder = root / "incoming"
+    with jobs(folder) as create, Node() as node:
+        job = create()
+        node.held.add(job.digest)
+        port = free_port()
+        with engine(folder, *settings(node), listen=port) as (call, _):
+            gid = job.add(call, announce=False)
+            wait(lambda: job.digest in node.pending, 5)
+            with socket.create_connection((node.host, port), timeout=5) as conn:
+                hello = b"\x13BitTorrent protocol" + bytes(8) + job.digest
+                conn.sendall(hello + b"I" * 20)
+                assert read(conn, 68) == hello + job.peer_id
+                assert read(conn, 5) == frame(2)
+                assert job.count == 5
+                conn.sendall(frame(5, b"\xf8") + frame(1))
+                sent = 0
+                while sent < len(job.data):
+                    size = int.from_bytes(read(conn, 4), "big")
+                    assert size in (5, 13)
+                    message = read(conn, size)
+                    if message[0] == 4:
+                        continue
+                    assert message[0] == 6
+                    index, offset, length = struct.unpack("!III", message[1:])
+                    start = index * job.size + offset
+                    send_piece(conn, index, offset, job.data[start:start + length])
+                    sent += length
+                wait(lambda: status(call, gid, "complete"), 5)
+            verify(folder / job.name, job.data)
+            assert not node.announces and not job.events and not job.seeds[0].connections
+
+
+def relay(root):
+    # Three independent engines. Only the first starts with a local file.
+    folder = root / "relay"
+    source, middle, sink = folder / "source", folder / "middle", folder / "sink"
+    with jobs(folder) as create, Node("::1") as node:
+        job = create("::1")
+        source.mkdir()
+        (source / job.name).write_bytes(job.data)
+        node.peers[job.digest] = job.seeds[0].address
+        flags = settings(node)
+        first = free_port()
+        with engine(source, *flags, "--check-integrity=true", listen=first) as (a, _):
+            x = job.add(a, announce=False, **{"seed-time": "1"})
+            wait(lambda: seeding(a, x) and node.announces, 7)
+            assert node.announces == [(job.digest, first)]
+            node.peers[job.digest] = socket.inet_pton(socket.AF_INET6, "::1") + struct.pack("!H", first)
+            second = free_port()
+            with engine(middle, *flags, "--peer-id-prefix=" + "M" * 20, listen=second) as (b, _):
+                y = job.add(b, announce=False, **{"seed-time": "1"})
+                wait(lambda: seeding(b, y), 8)
+                verify(middle / job.name, job.data)
+                assert node.announces == [(job.digest, first), (job.digest, second)]
+                a("pause", x)
+                wait(lambda: status(a, x, "paused"))
+                node.peers[job.digest] = socket.inet_pton(socket.AF_INET6, "::1") + struct.pack("!H", second)
+                with engine(sink, *flags, "--peer-id-prefix=" + "Z" * 20) as (c, _):
+                    z = job.add(c, announce=False)
+                    wait(lambda: status(c, z, "complete"), 8)
+                    verify(sink / job.name, job.data)
+                assert int(b("tellStatus", y)["uploadLength"]) == len(job.data)
+                b("remove", y)
+                wait(lambda: status(b, y, "removed"))
+        assert len(node.announces) == 3 and not job.events and not job.seeds[0].connections
+
+
+def resume(root):
+    folder = root / "resume"
+    with jobs(folder) as create, Node() as node:
+        job = create()
+        peer = job.seeds[0]
+        node.peers[job.digest] = peer.address
+        with engine(folder, *settings(node)) as (call, _):
+            gid = job.add(call, announce=False, **{"max-download-limit": "256K"})
+            wait(lambda: int(status(call, gid)["completedLength"]) >= job.size, 8)
+            call("pause", gid)
+            paused = wait(lambda: status(call, gid, "paused"))
+            completed = int(paused["completedLength"])
+            assert job.size <= completed < len(job.data) and completed % job.size == 0
+        peer.requests.clear()
+        with engine(folder, *settings(ipv4=True), restore=(gid,)) as (call, _):
+            restored = status(call, gid, "paused")
+            assert restored["btBackend"] == "native" and restored["bittorrent"]["announceList"] == []
+            assert int(restored["completedLength"]) == completed
+            call("unpause", gid)
+            job.finish(call, gid, folder)
+        assert {i for i, _ in peer.requests} == set(range(completed // job.size, job.count))
+        assert not job.events
+
+
+def unavailable(root):
+    # A query that returns no peers respects the configured stall timeout. A failed
+    # DHT startup with no TCP listener has no remaining path to a peer.
+    with Node() as node, socket.socket() as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        tcp.bind(("0.0.0.0", 0))
+        tcp.listen()
+        udp.bind(("0.0.0.0", 0))
+        for blocked in (False, True):
+            folder = root / ("unavailable" if blocked else "timeout")
+            with jobs(folder) as create:
+                job = create()
+                path = folder / "no-tracker.torrent"
+                path.write_bytes(encode({b"info": job.info}))
+                args = [EXE, *FLAGS, *settings(node), "--resume-db=state.db",
+                        f"--listen-port={tcp.getsockname()[1]}", "-T", path]
+                if blocked:
+                    args.append(f"--dht-listen-port={udp.getsockname()[1]}")
+                else:
+                    args.append("--bt-stop-timeout=2")
+                result = subprocess.run(args, cwd=folder, capture_output=True, timeout=9)
+                error = (b"DHT unavailable and no incoming listener" if blocked
+                         else b"BitTorrent download stalled")
+                assert result.returncode and error in result.stdout + result.stderr, result
+                assert not (folder / job.name).exists() and not job.events
+        assert len(node.queries) == 1 and not node.announces
+
+
+def wait_for_queries(tasks, ready):
+    # A real retry takes a minute. Check for early failures and keep the RPC
+    # connections within their 30-second idle deadline.
+    deadline = time.monotonic() + 75
+    while not ready():
+        for call, gid in tasks:
+            state = call("tellStatus", gid, ["status", "errorMessage"])
+            assert state["status"] in ("active", "complete"), state
+        assert time.monotonic() < deadline, "Timed out waiting for DHT rediscovery"
+        time.sleep(2)
+
+
+def bootstrap(root):
+    folder = root / "bootstrap"
+    configured, embedded = folder / "configured", folder / "embedded"
+    with jobs(folder) as create, Node() as shared, Node() as local:
+        shared.drop_ping = local.drop_ping = True
+        a, b, c = create(), create(), create()
+        for job, node in ((a, shared), (b, shared), (c, local)):
+            node.peers[job.digest] = job.seeds[0].address
+        timeout = "--dht-message-timeout=1"
+        with (engine(configured, *settings(shared), timeout) as (first, _),
+              engine(embedded, *settings(ipv4=True), timeout) as (second, _)):
+            ga = a.add(first, announce=False)
+            gb = b.add(first, announce=False)
+            gc = c.add(second, nodes=[[local.host.encode(), local.port]], announce=False)
+            wait_for_queries([(first, ga), (first, gb), (second, gc)],
+                             lambda: len(shared.queries) >= 2 and local.queries)
+            a.finish(first, ga, configured)
+            b.finish(first, gb, configured)
+            c.finish(second, gc, embedded)
+        # Both tasks on the first engine share the initial ping and a single retry.
+        for node in (shared, local):
+            assert len(node.pings) == 2 and node.pings[0] == node.pings[1], node.pings
+        assert not (a.events or b.events or c.events)
+
+
+def rediscovery(root):
+    # Exercise the real one-minute interval. Both a registered empty swarm and
+    # a failed first batch need a fresh lookup without repeating announce_peer.
+    folder = root / "rediscovery"
+    with jobs(folder) as create, Node() as node, socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        a, b = create(), create()
+        node.peers[b.digest] = socket.inet_aton(node.host) + struct.pack("!H", closed.getsockname()[1])
+        tcp = free_port()
+        with engine(folder, *settings(node), listen=tcp) as (call, _):
+            ga, gb = a.add(call, announce=False), b.add(call, announce=False)
+            wait(lambda: len(node.announces) >= 2, 6)
+            for job in (a, b):
+                assert not job.seeds[0].connections
+                node.peers[job.digest] = job.seeds[0].address
+            wait_for_queries([(call, ga), (call, gb)], lambda: len(node.queries) >= 4)
+            a.finish(call, ga, folder)
+            b.finish(call, gb, folder)
+        for job in (a, b):
+            first, second = node.query_times[job.digest]
+            assert second - first >= 59.9, (first, second)
+        assert sorted(node.announces) == sorted([(a.digest, tcp), (b.digest, tcp)]), node.announces
+        assert not a.events and not b.events
+
+
 if __name__ == "__main__":
+    regular = (dual, cached, cancel, fallback, no_listener, seed_only, trackerless,
+               incoming, relay, resume, unavailable)
     with tempfile.TemporaryDirectory() as tmp:
-        for case in (dual, cached, cancel, fallback, no_listener, seed_only):
-            if not sys.argv[3:] or case.__name__ in sys.argv[3:]:
+        for case in (*regular, rediscovery, bootstrap):
+            if case.__name__ in sys.argv[3:] or (not sys.argv[3:] and case in regular):
                 print(case.__name__, flush=True)
                 case(Path(tmp))

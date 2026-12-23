@@ -379,10 +379,26 @@ def dht_policy(root):
                                            "--dht-file-path6=local6.dat") as (call, _):
             key = job.add(call, pause="true")
             assert status(call, key, "paused")["btBackend"] == "native"
-            for j, opts in enumerate([{"bt-backend": "libtorrent"}, {"bt-exclude-tracker": "*"}]):
-                raw, _ = torrent(f"legacy-{j}", BODY, job.url)
-                gid = call("addTorrent", base64.b64encode(raw).decode(), [], {"pause": "true", **opts})
-                assert status(call, gid, "paused")["btBackend"] == "libtorrent"
+            job_info = {b"length": 1, b"piece length": BLOCK, b"pieces": hashlib.sha1(b"x").digest()}
+            for name, expected in (("absent", "native"), ("filtered", "native"),
+                                   ("legacy", "libtorrent"), ("private", "libtorrent"),
+                                   ("ws", "libtorrent"), ("wss", "libtorrent")):
+                info = {**job_info, b"name": name.encode()}
+                data, opts = {b"info": info}, {"pause": "true"}
+                if name == "legacy":
+                    opts["bt-backend"] = "libtorrent"
+                elif name == "private":
+                    info[b"private"] = 1
+                elif name == "filtered":
+                    data[b"announce"] = job.url.encode()
+                    opts["bt-exclude-tracker"] = "*"
+                elif name in ("ws", "wss"):
+                    data[b"announce"] = f"{name}://127.0.0.1:1/announce".encode()
+                gid = call("addTorrent", base64.b64encode(encode(data)).decode(), [], opts)
+                paused = status(call, gid, "paused")
+                assert paused["btBackend"] == expected, paused
+                if expected == "native":
+                    assert paused["bittorrent"]["announceList"] == []
             magnet = "magnet:?xt=urn:btih:" + "ab" * 20 + "&tr=" + job.url
             parent = call("addUri", [magnet], {"pause": "true"})
             assert status(call, parent, "paused")["btBackend"] == "libtorrent"

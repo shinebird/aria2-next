@@ -326,6 +326,14 @@ if(BUILD_TESTING)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtDhtBackendTest.py"
                      $<TARGET_FILE:aria2-next> local)
             set_tests_properties(aria2_next_bt_dht_backend_tests PROPERTIES TIMEOUT 100)
+            add_test(NAME aria2_next_bt_dht_rediscovery_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtDhtBackendTest.py"
+                     $<TARGET_FILE:aria2-next> local rediscovery)
+            set_tests_properties(aria2_next_bt_dht_rediscovery_tests PROPERTIES TIMEOUT 100)
+            add_test(NAME aria2_next_bt_dht_bootstrap_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtDhtBackendTest.py"
+                     $<TARGET_FILE:aria2-next> local bootstrap)
+            set_tests_properties(aria2_next_bt_dht_bootstrap_tests PROPERTIES TIMEOUT 100)
             find_program(ARIA2_NEXT_REFERENCE_ARIA2 NAMES aria2c)
             add_test(NAME aria2_next_bt_metadata_upload_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataUploadTest.py" $<TARGET_FILE:aria2-next>

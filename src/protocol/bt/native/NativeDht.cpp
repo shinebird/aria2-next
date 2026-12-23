@@ -8,17 +8,20 @@
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <exception>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
 
+#include <boost/asio/error.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/this_coro.hpp>
 #include <boost/cobalt/this_thread.hpp>
 #include <boost/scope/scope_exit.hpp>
+#include <boost/system/system_error.hpp>
 
 namespace aria2_next::bt::native
 {
@@ -88,8 +91,11 @@ namespace aria2_next::bt::native
             std::optional<co::promise<void>> startup_;
             asio::steady_timer ready_{co::this_thread::get_executor(), Clock::time_point::max()};
             asio::steady_timer bound_{co::this_thread::get_executor(), Clock::time_point::max()};
+            std::vector<asio::steady_timer*> timers_;
             net::DnsConfig dns_;
-            bool explicit4_{}, explicit6_{}, boundDone_{}, readyDone_{}, closing_{};
+            std::array<DhtNodes, 2> entries_;
+            Clock::time_point retryAfter_{};
+            bool boundDone_{}, readyDone_{}, retrying_{}, closing_{};
             std::uint16_t port_{};
 
             auto resolve(const DhtNodes& nodes, std::optional<bool> configured)
@@ -112,7 +118,7 @@ namespace aria2_next::bt::native
                             if (!session_->routes(v6 ? Udp::v6() : Udp::v4()) ||
                                 !validDhtAddress(addr))
                                 continue;
-                            if (configured ? v6 != *configured : (v6 ? explicit6_ : explicit4_))
+                            if (configured ? v6 != *configured : !entries_[v6].empty())
                                 continue;
                             const Udp::endpoint seed{addr, port};
                             if (!std::ranges::contains(result, seed))
@@ -128,6 +134,44 @@ namespace aria2_next::bt::native
                     }
                 }
                 co_return result;
+            }
+
+            auto needsBootstrap(bool v6, bool first) const -> bool
+            {
+                const auto* table = session_->routes(v6 ? Udp::v6() : Udp::v4());
+                return table && (first || table->closest({}, 1).empty());
+            }
+
+            // Reuse a single attempt when several tasks wake on the same empty table.
+            // Initial waiters stay asleep until open() finishes cache verification.
+            auto bootstrapEntries(bool first) -> co::promise<void>
+            {
+                if (retrying_)
+                {
+                    static_cast<void>(co_await co::as_tuple(ready_.async_wait(co::use_op)));
+                    co_return;
+                }
+                if (Clock::now() < retryAfter_)
+                    co_return;
+                retryAfter_ = Clock::now() + 1min;
+                retrying_ = !first;
+                const boost::scope::scope_exit done(
+                    [&]
+                    {
+                        if (std::exchange(retrying_, false))
+                            ready_.cancel();
+                    });
+                std::vector<Udp::endpoint> seeds;
+                for (bool v6 : {false, true})
+                {
+                    if (entries_[v6].empty() || !needsBootstrap(v6, first))
+                        continue;
+                    auto extra = co_await resolve(entries_[v6], v6);
+                    seeds.insert(seeds.end(), extra.begin(), extra.end());
+                }
+                if (!closing_ && !seeds.empty() &&
+                    (co_await co::this_coro::cancelled) == asio::cancellation_type::none)
+                    co_await session_->bootstrap(std::move(seeds));
             }
 
             auto open(core::BlockingPool& pool, OptionStore opts, std::uint16_t reserved)
@@ -167,7 +211,6 @@ namespace aria2_next::bt::native
                     boundDone_ = true;
                     bound_.cancel();
                     warning(session_->error());
-                    std::vector<Udp::endpoint> seeds;
                     for (bool v6 : {false, true})
                     {
                         if (!(v6 ? ipv6 : ipv4))
@@ -176,17 +219,11 @@ namespace aria2_next::bt::native
                                                           : PrefId::dht_entry_point_host);
                         if (host.empty())
                             continue;
-                        (v6 ? explicit6_ : explicit4_) = true;
                         const auto port = opts.getInt64(v6 ? PrefId::dht_entry_point_port6
                                                            : PrefId::dht_entry_point_port);
-                        DhtNodes inputs{
-                            {std::string(host), static_cast<std::uint16_t>(port)}
-                        };
-                        auto extra = co_await resolve(inputs, v6);
-                        seeds.insert(seeds.end(), extra.begin(), extra.end());
+                        entries_[v6].emplace_back(host, static_cast<std::uint16_t>(port));
                     }
-                    if (!closing_ && !seeds.empty())
-                        co_await session_->bootstrap(std::move(seeds));
+                    co_await bootstrapEntries(true);
                     if (!closing_)
                         co_await session_->waitForRoutes();
                 }
@@ -241,6 +278,9 @@ namespace aria2_next::bt::native
             co_return;
         auto& state = *impl_;
         state.closing_ = true;
+        // A legacy session can take the only UDP port while a task waits for peers.
+        for (auto* timer : state.timers_)
+            timer->cancel();
         if (state.startup_)
         {
             if (!state.startup_->ready())
@@ -255,9 +295,22 @@ namespace aria2_next::bt::native
         }
     }
 
-    auto DhtAnnounce::next(Clock::time_point now, bool announced) -> Clock::time_point
+    auto DhtSchedule::next(bool searching) const -> Clock::time_point
     {
-        return now + (announced ? 15min : 1min);
+        return searching ? std::min(lookup_, announce_) : announce_;
+    }
+
+    void DhtSchedule::completed(Clock::time_point now, bool announceDue, bool announced)
+    {
+        lookup_ = now + 1min;
+        if (announceDue)
+            announce_ = announced ? now + 15min : lookup_;
+    }
+
+    void DhtAnnounce::search(bool needed)
+    {
+        if (std::exchange(searching_, needed) != needed && timer_)
+            timer_->cancel();
     }
 
     void DhtAnnounce::releasePort() noexcept
@@ -279,19 +332,21 @@ namespace aria2_next::bt::native
                 (co_await co::this_coro::cancelled) == asio::cancellation_type::none)
             {
                 auto& session = *state.session_;
-                if (next_ == Clock::time_point{} && !nodes_.empty() &&
-                    ((!state.explicit4_ && session.routes(Udp::v4())) ||
-                     (!state.explicit6_ && session.routes(Udp::v6()))))
-                {
-                    auto seeds = co_await state.resolve(nodes_, std::nullopt);
-                    if (!seeds.empty())
-                        co_await session.bootstrap(std::move(seeds));
-                }
                 asio::steady_timer timer(co::this_thread::get_executor());
+                state.timers_.push_back(&timer);
+                timer_ = &timer;
+                const boost::scope::scope_exit remove(
+                    [&]
+                    {
+                        std::erase(state.timers_, &timer);
+                        timer_ = nullptr;
+                    });
                 while (!state.closing_ &&
                        (co_await co::this_coro::cancelled) == asio::cancellation_type::none)
                 {
-                    if (Clock::now() < next_)
+                    const auto due = schedule_.next(searching_);
+                    const auto now = Clock::now();
+                    if (now < due)
                     {
                         // A repair can restart discovery before the next permitted announce.
                         // No first lookup is in flight in this case.
@@ -300,10 +355,30 @@ namespace aria2_next::bt::native
                             delivered = true;
                             receive({});
                         }
-                        timer.expires_at(next_);
-                        co_await timer.async_wait(co::use_op);
+                        timer.expires_at(due);
+                        const auto [ec] = co_await co::as_tuple(timer.async_wait(co::use_op));
+                        if (ec && ec != asio::error::operation_aborted)
+                            throw boost::system::system_error(ec);
+                        // Demand, cancellation and shutdown all invalidate the old deadline.
+                        continue;
                     }
-                    const std::uint16_t port = listener ? listener->port() : 0;
+                    const bool first = schedule_.lookup_ == Clock::time_point{};
+                    if (!first && (!state.entries_[0].empty() || !state.entries_[1].empty()))
+                        co_await state.bootstrapEntries(false);
+                    if (!nodes_.empty() &&
+                        ((state.entries_[0].empty() && state.needsBootstrap(false, first)) ||
+                         (state.entries_[1].empty() && state.needsBootstrap(true, first))))
+                    {
+                        auto seeds = co_await state.resolve(nodes_, std::nullopt);
+                        if (!state.closing_ && !seeds.empty() &&
+                            (co_await co::this_coro::cancelled) == asio::cancellation_type::none)
+                            co_await session.bootstrap(std::move(seeds));
+                    }
+                    if (state.closing_ ||
+                        (co_await co::this_coro::cancelled) != asio::cancellation_type::none)
+                        break;
+                    const bool announceDue = Clock::now() >= schedule_.announce_;
+                    const std::uint16_t port = listener && announceDue ? listener->port() : 0;
                     auto query = session.getPeers(hash_, port);
                     announcing_ = port ? &query : nullptr;
                     const boost::scope::scope_exit clear([&] { announcing_ = nullptr; });
@@ -317,9 +392,9 @@ namespace aria2_next::bt::native
                             continue;
                         std::rethrow_exception(error);
                     }
-                    if (next_ == Clock::time_point{} && result.nodes_.empty())
+                    if (first && result.nodes_.empty())
                         A2_LOG_WARN("Native DHT has no responding nodes");
-                    next_ = next(Clock::now(), result.announced_ != 0);
+                    schedule_.completed(Clock::now(), announceDue, result.announced_ != 0);
                     if (receive)
                     {
                         delivered = true;

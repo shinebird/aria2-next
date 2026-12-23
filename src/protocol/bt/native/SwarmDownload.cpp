@@ -105,11 +105,14 @@ namespace aria2_next::bt::native
                          const SwarmOptions& options, Disk& disk)
                     : pool_(pool), file_(file), options_(options), disk_(disk), slot_(session),
                       task_rate_(options.task_rate_), pieces_(file, slot_.limits().piece_bytes_),
-                      scheduler_(slot_.limits().requests_),
-                      tracker_(std::make_unique<TrackerSession>(
-                          options.trackers_, file.info_hash_, options.peer_id_,
-                          options.announce_port_, options.tracker_timeout_, options.tracker_tls_))
+                      scheduler_(slot_.limits().requests_)
                 {
+                    if (!options.trackers_.empty())
+                        tracker_ = std::make_unique<TrackerSession>(
+                            options.trackers_, file.info_hash_, options.peer_id_,
+                            options.announce_port_, options.tracker_timeout_, options.tracker_tls_);
+                    else if (!options.upload_ || !options.upload_->options_.dht_)
+                        throw ProtocolError("No tracker or DHT");
                     if (options.upload_ && options.upload_->options_.pex_)
                     {
                         const auto port = options.upload_->listening_
@@ -134,7 +137,8 @@ namespace aria2_next::bt::native
                     slot_.wake();
                     if (dht_ && !dht_->ready())
                         dht_->cancel();
-                    tracker_->cancel();
+                    if (tracker_)
+                        tracker_->cancel();
                     refresh_timer_.cancel();
                     closeAll();
                     event_.cancel();
@@ -239,7 +243,7 @@ namespace aria2_next::bt::native
                         }
                     }
                     const bool complete = committed_ && verified_->bytes() == file_.length_;
-                    if (complete && tracker_->started())
+                    if (complete && tracker_ && tracker_->started())
                         result_.completed_sent_ = co_await tracker_->report("completed", stats());
                     // Preserve the exact ordering and per-URL timers across the handoff.
                     // A locally verified seed may not have sent its first announce yet.
@@ -247,7 +251,7 @@ namespace aria2_next::bt::native
                         verified_->completedBytes() == file_.targetLength() &&
                         verified_->hasUploadableData())
                         *options_.handoff_ = {std::move(tracker_), result_.received_, uploaded()};
-                    else if (tracker_->started())
+                    else if (tracker_ && tracker_->started())
                         result_.stopped_sent_ = co_await tracker_->report("stopped", stats());
                     check();
                     if (failure)
@@ -376,12 +380,18 @@ namespace aria2_next::bt::native
                     return true;
                 }
 
+                void interruptProbe()
+                {
+                    if (tracker_)
+                        tracker_->interruptProbe();
+                }
+
                 // Keep the grace deadline independent of URL eligibility. An interrupted
                 // tracker may become eligible again only after its request has unwound.
                 auto probeAt() const -> Clock::time_point
                 {
-                    if (probe_after_ == Clock::time_point::max() || cursor_ < candidates_.size() ||
-                        (live_ == capacity() && !idleOutbound()))
+                    if (!tracker_ || probe_after_ == Clock::time_point::max() ||
+                        cursor_ < candidates_.size() || (live_ == capacity() && !idleOutbound()))
                         return Clock::time_point::max();
                     return std::max(probe_after_, tracker_->nextUntried());
                 }
@@ -408,7 +418,7 @@ namespace aria2_next::bt::native
                         if (probe_after_ != Clock::time_point::max())
                         {
                             probe_after_ = Clock::time_point::max();
-                            tracker_->interruptProbe();
+                            interruptProbe();
                         }
                         return;
                     }
@@ -422,30 +432,36 @@ namespace aria2_next::bt::native
                     scheduleProbe();
                 }
 
+                auto runDht(const SwarmUpload& upload) -> co::promise<void>
+                {
+                    // A failed startup or a closed shared session can leave no source.
+                    const boost::scope::scope_exit wake([&] { event_.cancel(); });
+                    co_await upload.options_.dht_->run(attached_ ? &upload.listener_ : nullptr,
+                                                       [this](TrackerReply reply)
+                                                       {
+                                                           first_lookup_ = false;
+                                                           if (cancelled_ || stale_)
+                                                               return;
+                                                           replenish(reply);
+                                                           if (tracker_ && canStartPeer())
+                                                           {
+                                                               tracker_->interruptProbe();
+                                                               // An exhausted batch may be waiting
+                                                               // for an update to drain.
+                                                               if (refresh_ && !refreshing_)
+                                                                   tracker_->cancel();
+                                                           }
+                                                           event_.cancel();
+                                                       });
+                }
+
                 void startDht()
                 {
                     auto* upload = options_.upload_;
                     if (dht_ || !upload || !upload->options_.dht_)
                         return;
                     first_lookup_ = true;
-                    dht_.emplace(
-                        upload->options_.dht_->run(attached_ ? &upload->listener_ : nullptr,
-                                                   [this](TrackerReply reply)
-                                                   {
-                                                       first_lookup_ = false;
-                                                       if (cancelled_ || stale_)
-                                                           return;
-                                                       replenish(reply);
-                                                       if (canStartPeer())
-                                                       {
-                                                           tracker_->interruptProbe();
-                                                           // An exhausted batch may be waiting for
-                                                           // a periodic request to drain.
-                                                           if (refresh_ && !refreshing_)
-                                                               tracker_->cancel();
-                                                       }
-                                                       event_.cancel();
-                                                   }));
+                    dht_.emplace(runDht(*upload));
                 }
 
                 auto endDht() -> co::promise<void>
@@ -522,12 +538,16 @@ namespace aria2_next::bt::native
 
                 void startRefresh()
                 {
+                    // Keep the idle-peer rotation policy for DHT and PEX candidates.
                     refreshing_ = true;
-                    refresh_.emplace(refresh());
+                    if (tracker_)
+                        refresh_.emplace(refresh());
                 }
 
                 auto endRefresh(bool abort) -> co::promise<void>
                 {
+                    refreshing_ = false;
+                    probe_after_ = Clock::time_point::max();
                     if (!refresh_)
                     {
                         // Opening the output may fail after a DHT peer has arrived.
@@ -539,8 +559,6 @@ namespace aria2_next::bt::native
                         }
                         co_return;
                     }
-                    refreshing_ = false;
-                    probe_after_ = Clock::time_point::max();
                     refresh_timer_.cancel();
                     if (abort)
                         tracker_->cancel();
@@ -566,6 +584,21 @@ namespace aria2_next::bt::native
                     previous_batch_.clear();
                     cursor_ = 0;
                     startDht();
+                    if (!tracker_)
+                    {
+                        const auto& upload = *options_.upload_;
+                        auto& announce = *upload.options_.dht_;
+                        announce.search(true);
+                        const boost::scope::scope_exit done([&] { announce.search(false); });
+                        while (!canStartPeer())
+                        {
+                            check();
+                            if (dht_->ready() && (!attached_ || !upload.listener_.port()))
+                                throw ProtocolError("DHT unavailable and no incoming listener");
+                            co_await waitUntil(Clock::time_point::max());
+                        }
+                        co_return;
+                    }
                     auto next = tracker_->discovery();
                     while (resumeRound || result_.discoveries_ < options_.max_discoveries_)
                     {
@@ -675,7 +708,7 @@ namespace aria2_next::bt::native
                             validateHandshake(hello, file_.info_hash_, options_.peer_id_);
                             incoming_.push_back({std::move(wire), hello, endpoint});
                             probe_after_ = Clock::time_point::max();
-                            tracker_->interruptProbe();
+                            interruptProbe();
                             event_.cancel();
                         },
                         [this] { return available(); },
@@ -688,6 +721,7 @@ namespace aria2_next::bt::native
                         {
                             if (auto* dht = options_.upload_->options_.dht_)
                                 dht->releasePort();
+                            event_.cancel();
                         });
                     attached_ = true;
                 }
@@ -984,7 +1018,7 @@ namespace aria2_next::bt::native
                                 TrackerReply reply{std::move(delta.added_), {}};
                                 replenish(reply, peer.slot_);
                                 if (canStartPeer())
-                                    tracker_->interruptProbe();
+                                    interruptProbe();
                                 updateProbe();
                             }
                             return;
@@ -1024,7 +1058,7 @@ namespace aria2_next::bt::native
                             peer.notify();
                             if (message.id_ == MessageId::interested && live_ == capacity() &&
                                 probe_after_ != Clock::time_point::max() && !idleOutbound())
-                                tracker_->interruptProbe();
+                                interruptProbe();
                             if (finishing_ || settling_)
                                 event_.cancel();
                         }

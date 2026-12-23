@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/promise.hpp>
 
 namespace aria2_next::option
@@ -39,6 +40,15 @@ namespace aria2_next::bt::native
             std::uint16_t reserved_{};
     };
 
+    // A replacement peer search must not move the deadline for announcing the TCP port.
+    struct DhtSchedule
+    {
+            using Clock = std::chrono::steady_clock;
+            Clock::time_point announce_{}, lookup_{};
+            [[nodiscard]] auto next(bool searching) const -> Clock::time_point;
+            void completed(Clock::time_point now, bool announceDue, bool announced);
+    };
+
     // Owned by the content task, borrowed by exactly one transfer stage at a time.
     class DhtAnnounce
     {
@@ -51,14 +61,15 @@ namespace aria2_next::bt::native
             }
             auto run(SeedListener* listener, Receive receive = {}) -> boost::cobalt::promise<void>;
             void releasePort() noexcept;
-            [[nodiscard]] static auto next(Clock::time_point now, bool announced)
-                -> Clock::time_point;
+            void search(bool needed);
 
         private:
             NativeDht& owner_;
             const DhtNodes& nodes_;
             const InfoHash hash_;
-            Clock::time_point next_{};
+            DhtSchedule schedule_;
+            bool searching_{};
+            boost::asio::steady_timer* timer_{};
             boost::cobalt::promise<DhtLookupResult>* announcing_{};
     };
 } // namespace aria2_next::bt::native

@@ -19,6 +19,7 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <vector>
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
@@ -148,17 +149,26 @@ namespace aria2_next::core
         return ports && ports->size() == 1 && ports->front().first == ports->front().second;
     }
 
+    static auto useNativeDht(const bt::Status& st, const OptionStore& opts) -> bool
+    {
+        return !st.metadata_ && !st.private_ &&
+               (opts.getBool(PrefId::enable_dht) || opts.getBool(PrefId::enable_dht6));
+    }
+
     void prepareNative(bt::Task& task, const OptionStore& opts)
     {
         const auto& st = task.status_;
         if (!nativePolicy(opts, st.metadata_) || !st.hash_v2_.empty() || task.cached_metadata_ ||
-            (!st.metadata_ && st.files_.empty()) || task.has_web_seeds_ || st.trackers_.empty())
+            (!st.metadata_ && st.files_.empty()) || task.has_web_seeds_ ||
+            (st.trackers_.empty() && !useNativeDht(st, opts)))
             return;
         try
         {
             // Use the transfer's URL parser and geometry limits before committing
             // to an output owner. Runtime failures never switch the writer.
-            auto skipped = native::TrackerSession::validate(st.trackers_);
+            std::vector<std::size_t> skipped;
+            if (!st.trackers_.empty())
+                skipped = native::TrackerSession::validate(st.trackers_);
             if (st.metadata_)
                 task.native_hash_ = bt::nativeMagnetHash(task);
             else
@@ -475,8 +485,7 @@ namespace aria2_next::core
         // public content task can enable exchange, including during seeding.
         seed.pex_ = opts.getBool(PrefId::enable_peer_exchange) && !st.metadata_ && !st.private_;
         std::optional<native::DhtAnnounce> announce;
-        if (!st.metadata_ && !st.private_ &&
-            (opts.getBool(PrefId::enable_dht) || opts.getBool(PrefId::enable_dht6)))
+        if (useNativeDht(st, opts))
         {
             shared.dht_.start(pool, opts);
             announce.emplace(shared.dht_, task.dht_nodes_, task.native_file_->info_hash_);

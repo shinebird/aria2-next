@@ -281,10 +281,20 @@ namespace
 
 BOOST_AUTO_TEST_CASE(dhtAnnounceSchedule)
 {
-    const auto at = DhtAnnounce::Clock::time_point{} + 30s;
-    BOOST_CHECK(DhtAnnounce::next(at, true) == at + 15min);
-    BOOST_CHECK(DhtAnnounce::next(at, false) > at);
-    BOOST_CHECK(DhtAnnounce::next(at, false) < at + 15min);
+    const auto at = DhtSchedule::Clock::time_point{} + 30s;
+    DhtSchedule schedule;
+    BOOST_CHECK(schedule.next(true) <= at);
+    schedule.completed(at, true, true);
+    BOOST_CHECK(schedule.next(false) == at + 15min);
+    BOOST_CHECK(schedule.next(true) == at + 1min);
+    // Empty lookups and peer churn cannot postpone or repeat a successful announce.
+    schedule.completed(at + 1min, false, false);
+    BOOST_CHECK(schedule.next(true) == at + 2min);
+    BOOST_CHECK(schedule.next(false) == at + 15min);
+    schedule.completed(at + 14min + 30s, false, false);
+    BOOST_CHECK(schedule.next(true) == at + 15min);
+    schedule.completed(at + 15min, true, false);
+    BOOST_CHECK(schedule.next(false) == at + 16min);
 }
 
 BOOST_AUTO_TEST_CASE(multiFileBoundaries)

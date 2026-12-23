@@ -190,7 +190,7 @@ namespace aria2_next::bt::native
                 }
                 previous_ = swarm_.uploaded_ = handoff.uploaded_;
                 tracker_ = std::move(handoff.session_);
-                if (!tracker_)
+                if (!tracker_ && (!options_.tracker_.empty() || !options_.dht_))
                 {
                     const std::array urls{
                         TrackerUrl{options_.tracker_, 0}
@@ -214,7 +214,15 @@ namespace aria2_next::bt::native
                         if (options_.dht_)
                             dht_.emplace(options_.dht_->run(&listener));
                         since_ = Clock::now();
-                        co_await announce(handoff.downloaded_, left);
+                        if (tracker_)
+                            co_await announce(handoff.downloaded_, left);
+                        else if (!stopping_)
+                        {
+                            // Incoming peers and the seed policy remain active without a tracker.
+                            update_.expires_at(Clock::time_point::max());
+                            static_cast<void>(
+                                co_await co::as_tuple(update_.async_wait(co::use_op)));
+                        }
                     }
                 }
                 catch (...)
@@ -230,7 +238,7 @@ namespace aria2_next::bt::native
                 for (auto& slot : slots_)
                     if (slot.task_)
                         co_await *slot.task_;
-                if (tracker_->started())
+                if (tracker_ && tracker_->started())
                     co_await tracker_->report("stopped",
                                               {handoff.downloaded_, left, swarm_.uploaded_});
                 if (failure_)
