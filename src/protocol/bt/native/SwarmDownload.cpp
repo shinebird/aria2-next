@@ -13,6 +13,7 @@
 #include "protocol/bt/native/SeedSource.hpp"
 #include "protocol/bt/native/SingleFileDownload.hpp"
 #include "protocol/bt/native/VerifiedPieces.hpp"
+#include "protocol/bt/native/WebSeed.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -108,14 +109,24 @@ namespace aria2_next::bt::native
                       task_rate_(options.task_rate_), pieces_(file, slot_.limits().piece_bytes_),
                       scheduler_(slot_.limits().requests_)
                 {
-                    if (!options.trackers_.empty())
+                    if (!options.web_seed_.empty())
+                    {
+                        if (!options.trackers_.empty() || options.web_name_.empty() ||
+                            file.selection_ ||
+                            (options.upload_ &&
+                             (options.upload_->options_.dht_ || options.upload_->options_.lpd_)))
+                            throw ProtocolError("Expected an exclusive single-file WebSeed");
+                        web_ = std::make_unique<WebSeed>(options.web_seed_, false,
+                                                         options.tracker_tls_);
+                    }
+                    else if (!options.trackers_.empty())
                         tracker_ = std::make_unique<TrackerSession>(
                             options.trackers_, file.info_hash_, options.peer_id_,
                             options.announce_port_, options.tracker_timeout_, options.tracker_tls_);
                     else if (!options.upload_ ||
                              (!options.upload_->options_.dht_ && !options.upload_->options_.lpd_))
                         throw ProtocolError("No peer discovery source");
-                    if (options.upload_ && options.upload_->options_.pex_)
+                    if (!web_ && options.upload_ && options.upload_->options_.pex_)
                     {
                         const auto port = options.upload_->listening_
                                               ? options.upload_->listener_.port()
@@ -138,6 +149,8 @@ namespace aria2_next::bt::native
                     cancelled_ = true;
                     endLpd();
                     slot_.wake();
+                    if (web_)
+                        web_->cancel();
                     if (dht_ && !dht_->ready())
                         dht_->cancel();
                     if (tracker_)
@@ -149,7 +162,8 @@ namespace aria2_next::bt::native
 
                 auto run() -> co::promise<SwarmResult>
                 {
-                    co_await slot_.acquire(pieces_.bytes(), cancelled_);
+                    const auto capacity = web_ ? webCapacity() : pieces_.bytes();
+                    co_await slot_.acquire(capacity, cancelled_);
                     check();
                     bool opened = false;
                     std::exception_ptr failure;
@@ -188,6 +202,11 @@ namespace aria2_next::bt::native
                             {
                                 // A repaired transfer already synced and closed before scanning.
                                 committed_ = repair && !opened;
+                                break;
+                            }
+                            if (web_)
+                            {
+                                co_await collectWeb(capacity, opened);
                                 break;
                             }
                             pieces_.allocate(*verified_);
@@ -230,6 +249,7 @@ namespace aria2_next::bt::native
                     }
 
                     // No worker or borrowed write buffer may outlive the transfer.
+                    web_.reset();
                     co_await endRefresh(true);
                     co_await endDht();
                     detach();
@@ -900,6 +920,28 @@ namespace aria2_next::bt::native
                     return uploads_ ? std::min(UploadQueue::capacity, target) : target;
                 }
 
+                auto limited() const -> bool
+                {
+                    return !task_rate_.unlimited() ||
+                           (options_.shared_rate_ && !options_.shared_rate_->unlimited());
+                }
+
+                // Debit both buckets together. Recheck shared limits at least every 250 ms.
+                auto reserveDownload(std::size_t n) -> std::chrono::nanoseconds
+                {
+                    if (!limited())
+                        return {};
+                    auto wait = task_rate_.availableIn(n);
+                    if (options_.shared_rate_)
+                        wait = std::max(wait, options_.shared_rate_->availableIn(n));
+                    if (wait.count() > 0)
+                        return std::min(wait, std::chrono::nanoseconds(250000000));
+                    (void)task_rate_.reserve(n);
+                    if (options_.shared_rate_)
+                        (void)options_.shared_rate_->reserve(n);
+                    return {};
+                }
+
                 // Reserve at most one unsent block. A wait for download credit must
                 // not prevent this peer from sending an upload or a HAVE.
                 auto nextRequest(Peer& peer) -> std::optional<BlockRequest>
@@ -920,23 +962,11 @@ namespace aria2_next::bt::native
                         }
                         result_.peak_requests_ = std::max(result_.peak_requests_, slot_.pending());
                     }
-                    const auto n = peer.request_->length_;
-                    if (!task_rate_.unlimited() ||
-                        (options_.shared_rate_ && !options_.shared_rate_->unlimited()))
+                    if (auto wait = reserveDownload(peer.request_->length_); wait.count() > 0)
                     {
-                        auto wait = task_rate_.availableIn(n);
-                        if (options_.shared_rate_)
-                            wait = std::max(wait, options_.shared_rate_->availableIn(n));
-                        if (wait.count() > 0)
-                        {
-                            peer.pacing_ = true;
-                            peer.wake_.expires_after(
-                                std::min(wait, std::chrono::nanoseconds(250000000)));
-                            return {};
-                        }
-                        (void)task_rate_.reserve(n);
-                        if (options_.shared_rate_)
-                            (void)options_.shared_rate_->reserve(n);
+                        peer.pacing_ = true;
+                        peer.wake_.expires_after(wait);
+                        return {};
                     }
                     if (std::exchange(peer.pacing_, false))
                     {
@@ -1361,6 +1391,107 @@ namespace aria2_next::bt::native
                     finishing_ = false;
                 }
 
+                auto commitPiece(std::uint32_t index, std::span<std::byte> bytes)
+                    -> co::promise<void>
+                {
+                    co_await disk_->writeAt(std::uint64_t(index) * file_.piece_size_, bytes);
+                    check();
+                    verified_->mark(index);
+                    if (verified_->has(index))
+                        queueHave(index);
+                    result_.written_ = verified_->completedBytes();
+                    if (options_.piece_written_)
+                        options_.piece_written_(index);
+                    progress();
+                }
+
+                // The WebSeed and peer windows are mutually exclusive. Fit at least
+                // one whole piece, but avoid a large GET just because the budget allows it.
+                auto webCapacity() const -> std::uint64_t
+                {
+                    return std::min({file_.length_, slot_.limits().piece_bytes_,
+                                     std::max<std::uint64_t>(file_.piece_size_, 256 * 1024)});
+                }
+
+                auto readWeb(std::uint64_t offset, std::span<std::byte> out) -> co::promise<void>
+                {
+                    while (!out.empty())
+                    {
+                        check();
+                        const auto count = limited()
+                                               ? std::min<std::size_t>(out.size(), block_size)
+                                               : std::min<std::size_t>(out.size(), 256 * 1024);
+                        if (auto wait = reserveDownload(count); wait.count() > 0)
+                        {
+                            co_await waitUntil(Clock::now() + wait);
+                            continue;
+                        }
+                        slot_.request();
+                        const boost::scope::scope_exit release([&] { slot_.release(1); });
+                        result_.peak_requests_ = 1;
+                        co_await web_->read(options_.web_name_, file_.length_, offset,
+                                            out.first(count), options_.peer_timeout_);
+                        check();
+                        result_.received_ += count;
+                        progress();
+                        offset += count;
+                        out = out.subspan(count);
+                    }
+                }
+
+                auto collectWeb(std::size_t capacity, bool& opened) -> co::promise<void>
+                {
+                    auto storage = std::make_unique_for_overwrite<std::byte[]>(capacity);
+                    const std::span buffer(storage.get(), capacity);
+                    slot_.openPeer();
+                    const boost::scope::scope_exit release([&] { slot_.closePeer(); });
+                    const auto size = file_.piece_size_;
+                    const auto count = verified_->count();
+                    for (std::uint32_t i = 0; i < count;)
+                    {
+                        if (verified_->has(i))
+                        {
+                            ++i;
+                            continue;
+                        }
+                        const auto start = std::uint64_t(i) * size;
+                        // A paced request may exhaust all available credit. Commit a
+                        // complete piece before waiting for another block's tokens.
+                        const auto batch =
+                            limited() ? std::min<std::size_t>(block_size, capacity) : capacity;
+                        auto end = i + 1;
+                        while (end < count && !verified_->has(end) &&
+                               std::min(file_.length_, std::uint64_t(end + 1) * size) - start <=
+                                   batch)
+                            ++end;
+                        const auto limit = std::min(file_.length_, std::uint64_t(end) * size);
+                        co_await readWeb(start, buffer.first(limit - start));
+
+                        // Preserve good neighbours in the same GET while repairing only
+                        // the corrupt piece. No bytes become visible before verification.
+                        for (; i < end; ++i)
+                        {
+                            const auto offset = std::uint64_t(i) * size;
+                            auto piece = buffer.subspan(
+                                offset - start, std::min<std::uint64_t>(size, limit - offset));
+                            for (unsigned attempt = 0; !(co_await matches(i, piece)); ++attempt)
+                            {
+                                if (attempt >= SingleFileDownload::max_retries)
+                                    throw ProtocolError("Piece verification retry limit reached");
+                                ++result_.retries_;
+                                co_await readWeb(offset, piece);
+                            }
+                            if (!opened)
+                            {
+                                co_await disk_->openOrCreate(file_.length_, true);
+                                opened = true;
+                                check();
+                            }
+                            co_await commitPiece(i, piece);
+                        }
+                    }
+                }
+
                 auto collect() -> co::promise<void>
                 {
                     std::uint32_t attempt = 0;
@@ -1387,16 +1518,7 @@ namespace aria2_next::bt::native
                                     if (stale_)
                                         break;
                                 }
-                                co_await disk_->writeAt(std::uint64_t(index) * file_.piece_size_,
-                                                        bytes);
-                                check();
-                                verified_->mark(index);
-                                if (verified_->has(index))
-                                    queueHave(index);
-                                result_.written_ = verified_->completedBytes();
-                                if (options_.piece_written_)
-                                    options_.piece_written_(index);
-                                progress();
+                                co_await commitPiece(index, bytes);
                                 pieces_.advance();
                                 attempt = 0;
                             }
@@ -1489,6 +1611,7 @@ namespace aria2_next::bt::native
                 PieceWindow pieces_;
                 G2Scheduler scheduler_;
                 std::unique_ptr<TrackerSession> tracker_;
+                std::unique_ptr<WebSeed> web_;
                 Clock::time_point probe_after_{Clock::time_point::max()};
                 asio::steady_timer refresh_timer_{co::this_thread::get_executor()};
                 std::optional<co::promise<void>> refresh_, opening_, dht_;

@@ -68,6 +68,8 @@ namespace aria2_next::bt::native
     struct SwarmOptions
     {
             std::vector<TrackerUrl> trackers_;
+            // Single BEP 19 source, using the torrent name before output renaming.
+            std::string web_seed_, web_name_;
             TrackerTls tracker_tls_;
             PeerId peer_id_{};
             std::uint16_t announce_port_{};

@@ -194,7 +194,7 @@ namespace aria2_next::bt::native
                 }
                 previous_ = swarm_.uploaded_ = handoff.uploaded_;
                 tracker_ = std::move(handoff.session_);
-                if (!tracker_ && (!options_.tracker_.empty() || (!options_.dht_ && !options_.lpd_)))
+                if (!tracker_ && !options_.tracker_.empty())
                 {
                     const std::array urls{
                         TrackerUrl{options_.tracker_, 0}
@@ -203,6 +203,10 @@ namespace aria2_next::bt::native
                                                                 options_.peer_id_, listener.port(),
                                                                 options_.tracker_timeout_);
                 }
+                // A WebSeed disappears at handoff. Direct peers can still use the
+                // listening port without a tracker, DHT or local discovery.
+                if (!tracker_ && !options_.dht_ && !options_.lpd_ && !options_.incoming_only_)
+                    throw ProtocolError("No seed discovery source");
                 bool attached = false;
                 try
                 {

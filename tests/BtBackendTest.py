@@ -430,6 +430,24 @@ def dht_policy(root):
 def fallback(root):
     folder = root / "fallback"
     with source(folder) as job, engine(folder, "--seed-time=0") as (call, _):
+        # Check the effective tracker list and the distinct WebSeed URLs.
+        url = "http://127.0.0.1:1/source"
+        for i, (links, extra, expected) in enumerate([
+                ([url], {}, "libtorrent"),
+                ([url], {"bt-exclude-tracker": "*"}, "native"),
+                ([url, url], {"bt-exclude-tracker": "*"}, "native"),
+                ([url, url + "2"], {"bt-exclude-tracker": "*"}, "libtorrent"),
+                ([], {"bt-exclude-tracker": "*"}, "libtorrent")]):
+            raw, _ = torrent(f"web{i}", job.data, job.url)
+            opts = {"bt-backend": "native", "pause": "true", **extra}
+            key = call("addTorrent", base64.b64encode(raw).decode(), links, opts)
+            assert status(call, key, "paused")["btBackend"] == expected, i
+            if expected == "native":
+                before = call("getOption", key)
+                call("changeOption", key, {"bt-enable-lpd": "true"}, error=True)
+                assert call("getOption", key) == before
+                assert call("changeOption", key, {"seed-time": "1"}) == "OK"
+            call("remove", key)
         # Distinct info hashes let all the selection decisions be inspected before startup.
         for i, options in enumerate([{}, {"seed-time": "1"}, {"enable-peer-exchange": "true"},
                                      {"bt-tracker": job.url + "x"}, {"bt-seed-unverified": "true"},

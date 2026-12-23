@@ -89,7 +89,7 @@ namespace aria2_next::core
 
     void checkDiscoveryPolicy(const option::OptionStore& opts, const option::OptionStore& global);
     void checkDiscoveryBinding(const bt::Task& task, const option::OptionStore& opts);
-    auto nativePolicy(const option::OptionStore&, const bt::Status&) -> bool;
+    auto nativePolicy(const option::OptionStore&, const bt::Task&) -> bool;
     auto magnetPortConflict(const bt::Task&, const option::OptionStore&, bool legacy) -> bool;
     void prepareNative(bt::Task&, const option::OptionStore&);
     auto runNativeMetadata(DownloadItem&, const option::OptionStore&, NativeResources&,

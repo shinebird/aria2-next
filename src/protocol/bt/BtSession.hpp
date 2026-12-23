@@ -67,7 +67,9 @@ namespace aria2_next::bt
             Status status_;
             std::shared_ptr<Resume> checkpoint_;
             std::string torrent_, checkpoint_error_;
+            // Only RPC-supplied URLs are stored as extra checkpoint sources.
             std::vector<std::string> web_seeds_;
+            std::string native_web_seed_;
             std::vector<int> tracker_tiers_;
             std::vector<std::pair<std::string, std::uint16_t>> dht_nodes_;
             // Indices in status_.trackers_, used only while the native backend owns the task.

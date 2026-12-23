@@ -7,6 +7,7 @@
 #include "protocol/bt/native/SeedSource.hpp"
 #include "protocol/bt/native/TrackerSession.hpp"
 #include "protocol/bt/native/VerifiedPieces.hpp"
+#include "protocol/bt/native/WebSeed.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
 #include "util/Log.hpp"
 #include "util/StringUtil.hpp"
@@ -128,9 +129,12 @@ namespace aria2_next::core
         return !st.metadata_ && !st.private_ && opts.getBool(PrefId::bt_enable_lpd);
     }
 
-    auto nativePolicy(const OptionStore& opts, const bt::Status& st) -> bool
+    auto nativePolicy(const OptionStore& opts, const bt::Task& task) -> bool
     {
-        if (st.trackers_.empty() && !useNativeDht(st, opts) && !useNativeLpd(st, opts))
+        const auto& st = task.status_;
+        const bool discovery =
+            !st.trackers_.empty() || useNativeDht(st, opts) || useNativeLpd(st, opts);
+        if (task.has_web_seeds_ ? (task.native_web_seed_.empty() || discovery) : !discovery)
             return false;
         if (opts.getView(PrefId::bt_backend) != "native" ||
             (!st.metadata_ && opts.getBool(PrefId::bt_metadata_only)) ||
@@ -168,14 +172,19 @@ namespace aria2_next::core
     void prepareNative(bt::Task& task, const OptionStore& opts)
     {
         const auto& st = task.status_;
-        if (!nativePolicy(opts, st) || !st.hash_v2_.empty() || task.cached_metadata_ ||
-            (!st.metadata_ && st.files_.empty()) || task.has_web_seeds_)
+        if (!nativePolicy(opts, task) || !st.hash_v2_.empty() || task.cached_metadata_ ||
+            (!st.metadata_ && st.files_.empty()))
             return;
         try
         {
             // Use the transfer's URL parser and geometry limits before committing
             // to an output owner. Runtime failures never switch the writer.
             std::vector<std::size_t> skipped;
+            if (!task.native_web_seed_.empty())
+            {
+                native::WebSeed web(task.native_web_seed_, false);
+                static_cast<void>(web.target(st.name_));
+            }
             if (!st.trackers_.empty())
                 skipped = native::TrackerSession::validate(st.trackers_);
             if (st.metadata_)
@@ -215,6 +224,11 @@ namespace aria2_next::core
                                   util::iequalsAscii(opts.getView(PrefId::tls_split_mode), "tcp")
                                       ? net::TlsSplitMode::tcp
                                       : net::TlsSplitMode::record};
+            if (!task.native_web_seed_.empty())
+            {
+                swarm.web_seed_ = task.native_web_seed_;
+                swarm.web_name_ = task.status_.name_;
+            }
             const auto& skipped = task.skipped_trackers_;
             if (!skipped.empty())
                 A2_LOG_WARN("Native BT skipped {} WebSocket tracker(s)", skipped.size());
@@ -499,6 +513,7 @@ namespace aria2_next::core
         TokenBucket upload_rate(opts.getInt64(PrefId::max_upload_limit));
         seed.task_upload_ = &upload_rate;
         seed.status_ = &st;
+        seed.incoming_only_ = !swarm.web_seed_.empty();
         // The magnet parent has no authenticated privacy flag. Only a parsed
         // public content task can enable exchange, including during seeding.
         seed.pex_ = opts.getBool(PrefId::enable_peer_exchange) && !st.metadata_ && !st.private_;

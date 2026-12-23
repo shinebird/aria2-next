@@ -187,6 +187,34 @@ namespace
         if (cancel)
             co_await *cancel;
     }
+    auto webBudget() -> co::task<void>
+    {
+        BlockingPool pool(1);
+        SessionBudget budget({1, 1, 1, 32768});
+        auto file = std::make_shared<V1Payload>();
+        file->length_ = 65536;
+        file->piece_size_ = 16384;
+        file->piece_hashes_.resize(4);
+        for (const bool mixed : {true, false})
+        {
+            SwarmOptions options;
+            // A local URL with a query must fail before connect or disk creation.
+            options.web_seed_ = "http://127.0.0.1:1/file?local";
+            options.web_name_ = "original";
+            if (mixed)
+                options.trackers_.push_back({"http://127.0.0.1:1/announce", 0});
+            SwarmDownload op(budget, pool);
+            auto disk =
+                SingleFileDiskAdaptor::makeProxy(std::filesystem::absolute("unused.bin"), pool);
+            const auto [error, result] =
+                co_await co::as_tuple(op.runShared(file, std::move(options), std::move(disk)));
+            BOOST_REQUIRE(error);
+            BOOST_CHECK(budget.used() == BudgetUsage{});
+            const BudgetUsage expected = mixed ? BudgetUsage{} : BudgetUsage{1, 1, 1, 32768};
+            BOOST_CHECK(budget.peak() == expected);
+        }
+    }
+
     auto releasePort() -> co::task<void>
     {
         BlockingPool pool(1);
@@ -316,6 +344,7 @@ namespace
     }
 } // namespace
 
+BOOST_AUTO_TEST_CASE(webSeedBudget) { co::run(webBudget()); }
 BOOST_AUTO_TEST_CASE(lpdPortRelease) { co::run(releasePort()); }
 
 BOOST_AUTO_TEST_CASE(dhtAnnounceSchedule)

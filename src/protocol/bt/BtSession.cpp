@@ -216,6 +216,50 @@ namespace aria2_next::bt
                 if (file.selected_)
                     status.total_ += file.length_;
         }
+        // load_torrent_buffer merges url-list into the add parameters. Keep the
+        // original metainfo and the extra sources intact for fallback and resume.
+        auto singleWebSeed(const Task& task) -> std::string
+        {
+            const auto& params = task.source_->params;
+            const auto& st = task.status_;
+            if (!params.ti || params.ti->num_files() != 1 || st.multi_ || st.private_ ||
+                !st.hash_v2_.empty() || !st.trackers_.empty() || params.url_seeds.empty() ||
+                !params.http_seeds.empty() || !params.ti->web_seeds().empty())
+                return {};
+            const auto& url = params.url_seeds.front();
+            if (url.empty() || !std::ranges::all_of(params.url_seeds, [&](const auto& other)
+                                                    { return url == other; }))
+                return {};
+
+            // Some libtorrent builds omit BEP 17 entries. Never silently drop a
+            // second source or use a sanitized local name as the remote path.
+            lt::error_code ec;
+            const auto root = lt::bdecode(lt::span<char const>(task.torrent_), ec);
+            if (ec || root.dict_find("httpseeds"))
+                return {};
+            // libtorrent may percent-encode an invalid path (including a raw
+            // fragment delimiter). Admit only the exact URL supplied by the user.
+            if (const auto seeds = root.dict_find("url-list"))
+            {
+                if (seeds.type() == lt::bdecode_node::list_t)
+                {
+                    for (const auto entry : seeds.list_items())
+                        if (entry.type() != lt::bdecode_node::string_t ||
+                            entry.string_value() != url)
+                            return {};
+                }
+                else if (seeds.type() != lt::bdecode_node::string_t || seeds.string_value() != url)
+                    return {};
+            }
+            const auto info = root.dict_find_dict("info");
+            if (!info || info.dict_find("files") ||
+                info.dict_find_int_value("length", -1) != st.total_ ||
+                info.dict_find_string_value("name.utf-8", info.dict_find_string_value("name")) !=
+                    st.name_)
+                return {};
+            return url;
+        }
+
         void checkNetwork(const OptionStore& opts, bool loading = false)
         {
             for (auto key :
@@ -423,6 +467,8 @@ namespace aria2_next::bt
         p.url_seeds.insert(p.url_seeds.end(), web_seeds.begin(), web_seeds.end());
         task->has_web_seeds_ =
             !p.url_seeds.empty() || !p.http_seeds.empty() || (p.ti && !p.ti->web_seeds().empty());
+        if (task->has_web_seeds_ && opts.getView(PrefId::bt_backend) == "native")
+            task->native_web_seed_ = singleWebSeed(*task);
         if (!opts.getBool(PrefId::enable_peer_exchange))
             p.flags |= lt::torrent_flags::disable_pex;
         if (!opts.getBool(PrefId::enable_dht) && !opts.getBool(PrefId::enable_dht6))

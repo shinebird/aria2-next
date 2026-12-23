@@ -41,14 +41,20 @@ class Origin(http.server.BaseHTTPRequestHandler):
         case = self.server.case
         if case == "faults":
             case = FAULTS[i] if i < len(FAULTS) else "good"
-        first, last = 0, len(DATA) - 1
+        if callable(case):
+            case = case(i)
+        payload = self.server.payload
+        first, last = 0, len(payload) - 1
         if bounds:
             a, b = re.fullmatch(r"bytes=(\d+)-(\d*)", bounds).groups()
             first, last = int(a), int(b) if b else last
         full = case in ("ignored", "whole") or not bounds
         if full and case != "ignored":
-            first, last = 0, len(DATA) - 1
-        data = DATA[first:last + 1]
+            first, last = 0, len(payload) - 1
+        data = payload[first:last + 1]
+        if case == "corrupt":
+            pos = min(16384, len(data) - 1)
+            data = data[:pos] + bytes([data[pos] ^ 1]) + data[pos + 1:]
         if case == "redirect":
             self.send_response(302)
             self.send_header("Location", "/unexpected")
@@ -58,7 +64,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
             self.send_response(200 if full else 206)
         if not full and case != "missing":
             value = (f"bytes {first + (case == 'start')}-{last + (case == 'end')}"
-                     f"/{len(DATA) + (case == 'size')}")
+                     f"/{len(payload) + (case == 'size')}")
             self.send_header("Content-Range", value)
             if case == "duplicate":
                 self.send_header("Content-Range", value)
@@ -104,7 +110,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
 
 
 @contextmanager
-def origin(case="good", host="127.0.0.1", pair=None):
+def origin(case="good", host="127.0.0.1", pair=None, payload=DATA):
     bind = socket.getaddrinfo(host, 0, type=socket.SOCK_STREAM)[0][4][0]
     assert bind in ("127.0.0.1", "::1")
     names, records, failures = [], [], []
@@ -141,6 +147,7 @@ def origin(case="good", host="127.0.0.1", pair=None):
                 failures.append(repr(e))
 
     with Server((bind, 0), Origin) as server:
+        server.payload = payload
         server.case, server.gets, server.connections = case, [], 0
         server.names, server.records = names, records
         server.stalled, server.release = threading.Event(), threading.Event()

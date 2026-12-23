@@ -498,7 +498,7 @@ namespace aria2_next::core
                 checkDiscoveryPolicy(opts, impl_->opts);
             if (const auto& task = item.request_.torrent_;
                 task && task->native_ &&
-                (!nativePolicy(opts, task->status_) ||
+                (!nativePolicy(opts, *task) ||
                  (opts.getView(PrefId::seed_time) !=
                       item.request_.options_.getView(PrefId::seed_time) &&
                   magnetPortConflict(*task, opts, bt_session_ || impl_->demand.legacy_active))))
