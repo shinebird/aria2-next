@@ -23,6 +23,7 @@
 #include <exception>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -111,12 +112,18 @@ namespace aria2_next::bt::native
                 {
                     if (!options.web_seed_.empty())
                     {
+                        const bool multi = !options.web_paths_.empty();
+                        if (multi &&
+                            (!options.upload_ ||
+                             options.upload_->source_.fileCount() != options.web_paths_.size() ||
+                             options.upload_->source_.layout().size() != file.length_))
+                            throw ProtocolError("Inconsistent WebSeed layout");
                         if (!options.trackers_.empty() || options.web_name_.empty() ||
-                            file.selection_ ||
+                            (!multi && file.selection_) ||
                             (options.upload_ &&
                              (options.upload_->options_.dht_ || options.upload_->options_.lpd_)))
-                            throw ProtocolError("Expected an exclusive single-file WebSeed");
-                        web_ = std::make_unique<WebSeed>(options.web_seed_, false,
+                            throw ProtocolError("Expected an exclusive WebSeed");
+                        web_ = std::make_unique<WebSeed>(options.web_seed_, multi,
                                                          options.tracker_tls_);
                     }
                     else if (!options.trackers_.empty())
@@ -1413,30 +1420,45 @@ namespace aria2_next::bt::native
                                      std::max<std::uint64_t>(file_.piece_size_, 256 * 1024)});
                 }
 
-                auto readWeb(std::uint64_t offset, std::span<std::byte> out) -> co::promise<void>
+                // Read at most one member per call. The caller can commit complete
+                // pieces before the next member stalls, even in a coalesced batch.
+                auto readWeb(std::uint64_t offset, std::span<std::byte> out)
+                    -> co::promise<std::size_t>
                 {
-                    while (!out.empty())
+                    check();
+                    std::string_view name = options_.web_name_;
+                    auto length = file_.length_;
+                    if (!options_.web_paths_.empty())
                     {
-                        check();
-                        const auto count = limited()
-                                               ? std::min<std::size_t>(out.size(), block_size)
-                                               : std::min<std::size_t>(out.size(), 256 * 1024);
-                        if (auto wait = reserveDownload(count); wait.count() > 0)
-                        {
-                            co_await waitUntil(Clock::now() + wait);
-                            continue;
-                        }
-                        slot_.request();
-                        const boost::scope::scope_exit release([&] { slot_.release(1); });
-                        result_.peak_requests_ = 1;
-                        co_await web_->read(options_.web_name_, file_.length_, offset,
-                                            out.first(count), options_.peer_timeout_);
-                        check();
-                        result_.received_ += count;
-                        progress();
-                        offset += count;
-                        out = out.subspan(count);
+                        const auto& layout = options_.upload_->source_.layout();
+                        const auto k = layout.locate(offset);
+                        if (const auto pad = layout.readPadding(k, offset, out))
+                            co_return pad;
+                        name = options_.web_paths_[k];
+                        const auto begin = layout.begin(k);
+                        offset -= begin;
+                        length = layout.end(k) - begin;
+                        out = out.first(std::min<std::uint64_t>(out.size(), length - offset));
                     }
+                    const auto count =
+                        std::min<std::size_t>(out.size(), limited() ? block_size : 256 * 1024);
+                    while (true)
+                    {
+                        const auto wait = reserveDownload(count);
+                        if (wait.count() <= 0)
+                            break;
+                        co_await waitUntil(Clock::now() + wait);
+                        check();
+                    }
+                    slot_.request();
+                    const boost::scope::scope_exit release([&] { slot_.release(1); });
+                    result_.peak_requests_ = 1;
+                    co_await web_->read(name, length, offset, out.first(count),
+                                        options_.peer_timeout_);
+                    check();
+                    result_.received_ += count;
+                    progress();
+                    co_return count;
                 }
 
                 auto collectWeb(std::size_t capacity, bool& opened) -> co::promise<void>
@@ -1447,9 +1469,14 @@ namespace aria2_next::bt::native
                     const boost::scope::scope_exit release([&] { slot_.closePeer(); });
                     const auto size = file_.piece_size_;
                     const auto count = verified_->count();
+                    const auto needed = [&](std::uint32_t i)
+                    {
+                        return !verified_->completed(i) &&
+                               (!file_.selection_ || file_.selection_->wanted_[i]);
+                    };
                     for (std::uint32_t i = 0; i < count;)
                     {
-                        if (verified_->has(i))
+                        if (!needed(i))
                         {
                             ++i;
                             continue;
@@ -1460,12 +1487,12 @@ namespace aria2_next::bt::native
                         const auto batch =
                             limited() ? std::min<std::size_t>(block_size, capacity) : capacity;
                         auto end = i + 1;
-                        while (end < count && !verified_->has(end) &&
+                        while (end < count && needed(end) &&
                                std::min(file_.length_, std::uint64_t(end + 1) * size) - start <=
                                    batch)
                             ++end;
                         const auto limit = std::min(file_.length_, std::uint64_t(end) * size);
-                        co_await readWeb(start, buffer.first(limit - start));
+                        auto next = start;
 
                         // Preserve good neighbours in the same GET while repairing only
                         // the corrupt piece. No bytes become visible before verification.
@@ -1474,12 +1501,16 @@ namespace aria2_next::bt::native
                             const auto offset = std::uint64_t(i) * size;
                             auto piece = buffer.subspan(
                                 offset - start, std::min<std::uint64_t>(size, limit - offset));
+                            while (next < offset + piece.size())
+                                next += co_await readWeb(
+                                    next, buffer.subspan(next - start, limit - next));
                             for (unsigned attempt = 0; !(co_await matches(i, piece)); ++attempt)
                             {
                                 if (attempt >= SingleFileDownload::max_retries)
                                     throw ProtocolError("Piece verification retry limit reached");
                                 ++result_.retries_;
-                                co_await readWeb(offset, piece);
+                                for (std::size_t done = 0; done < piece.size();)
+                                    done += co_await readWeb(offset + done, piece.subspan(done));
                             }
                             if (!opened)
                             {

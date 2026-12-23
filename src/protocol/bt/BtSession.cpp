@@ -216,48 +216,122 @@ namespace aria2_next::bt
                 if (file.selected_)
                     status.total_ += file.length_;
         }
-        // load_torrent_buffer merges url-list into the add parameters. Keep the
-        // original metainfo and the extra sources intact for fallback and resume.
-        auto singleWebSeed(const Task& task) -> std::string
+        auto webPaths(const Task& task, const lt::bdecode_node& files) -> std::vector<std::string>
+        {
+            const auto& st = task.status_;
+            const auto& info = *task.source_->params.ti;
+            const auto& layout = info.layout();
+            const auto valid = [](std::string_view part)
+            {
+                return !part.empty() && part != "." && part != ".." && !part.contains('/') &&
+                       !part.contains('\\') && !part.contains(char{});
+            };
+            if (files.type() != lt::bdecode_node::list_t || files.list_size() != info.num_files() ||
+                !valid(st.name_))
+                return {};
+
+            std::vector<std::string> paths;
+            paths.reserve(st.files_.size());
+            std::unordered_set<std::string_view> unique;
+            for (auto idx : layout.file_range())
+            {
+                const auto slot = static_cast<int>(idx);
+                const auto entry = files.list_at(slot);
+                if (entry.type() != lt::bdecode_node::dict_t ||
+                    entry.dict_find_int_value("length", -1) != layout.file_size(idx) ||
+                    entry.dict_find_string_value("attr").contains('p') != layout.pad_file_at(idx))
+                    return {};
+                if (layout.pad_file_at(idx))
+                    continue;
+                if (paths.size() >= st.files_.size() || st.files_[paths.size()].slot_ != slot)
+                    return {};
+
+                auto parts = entry.dict_find("path.utf-8");
+                if (!parts)
+                    parts = entry.dict_find("path");
+                if (!parts || parts.type() != lt::bdecode_node::list_t || !parts.list_size())
+                    return {};
+                std::string path = st.name_;
+                for (const auto part : parts.list_items())
+                {
+                    if (part.type() != lt::bdecode_node::string_t || !valid(part.string_value()))
+                        return {};
+                    path += '/';
+                    path += part.string_value();
+                }
+                // Check the original layout, before --index-out and output reservations.
+                auto local = layout.file_path(idx);
+                std::ranges::replace(local, '\\', '/');
+                if (local != path || !unique.insert(paths.emplace_back(std::move(path))).second)
+                    return {};
+            }
+            if (paths.size() != st.files_.size())
+                return {};
+            return paths;
+        }
+
+        // Keep the original metainfo and extra sources intact for fallback and resume.
+        auto singleWebSeed(Task& task) -> std::string
         {
             const auto& params = task.source_->params;
             const auto& st = task.status_;
-            if (!params.ti || params.ti->num_files() != 1 || st.multi_ || st.private_ ||
-                !st.hash_v2_.empty() || !st.trackers_.empty() || params.url_seeds.empty() ||
-                !params.http_seeds.empty() || !params.ti->web_seeds().empty())
-                return {};
-            const auto& url = params.url_seeds.front();
-            if (url.empty() || !std::ranges::all_of(params.url_seeds, [&](const auto& other)
-                                                    { return url == other; }))
+            if (!params.ti || st.private_ || !st.hash_v2_.empty() || !st.trackers_.empty() ||
+                params.url_seeds.empty() || !params.http_seeds.empty() ||
+                !params.ti->web_seeds().empty())
                 return {};
 
-            // Some libtorrent builds omit BEP 17 entries. Never silently drop a
-            // second source or use a sanitized local name as the remote path.
+            // Some libtorrent builds omit BEP 17 entries.
             lt::error_code ec;
             const auto root = lt::bdecode(lt::span<char const>(task.torrent_), ec);
             if (ec || root.dict_find("httpseeds"))
                 return {};
-            // libtorrent may percent-encode an invalid path (including a raw
-            // fragment delimiter). Admit only the exact URL supplied by the user.
+
+            // libtorrent can append a slash even after the query. Use the raw URL
+            // and accept no other rewrites (including an escaped fragment delimiter).
+            std::string_view url;
             if (const auto seeds = root.dict_find("url-list"))
             {
                 if (seeds.type() == lt::bdecode_node::list_t)
                 {
                     for (const auto entry : seeds.list_items())
-                        if (entry.type() != lt::bdecode_node::string_t ||
-                            entry.string_value() != url)
+                    {
+                        if (entry.type() != lt::bdecode_node::string_t || !entry.string_length() ||
+                            (!url.empty() && entry.string_value() != url))
                             return {};
+                        url = entry.string_value();
+                    }
                 }
-                else if (seeds.type() != lt::bdecode_node::string_t || seeds.string_value() != url)
+                else if (seeds.type() == lt::bdecode_node::string_t && seeds.string_length())
+                    url = seeds.string_value();
+                else
                     return {};
             }
-            const auto info = root.dict_find_dict("info");
-            if (!info || info.dict_find("files") ||
-                info.dict_find_int_value("length", -1) != st.total_ ||
-                info.dict_find_string_value("name.utf-8", info.dict_find_string_value("name")) !=
-                    st.name_)
+            const auto& first = params.url_seeds.front();
+            if (url.empty())
+                url = first;
+            if (url.empty() ||
+                (url != first &&
+                 !(params.ti->num_files() > 1 && !url.ends_with('/') && first.ends_with('/') &&
+                   std::string_view(first).substr(0, first.size() - 1) == url)))
                 return {};
-            return url;
+            for (std::size_t i = 1; i < params.url_seeds.size(); ++i)
+                if (params.url_seeds[i] != url)
+                    return {};
+
+            const auto info = root.dict_find_dict("info");
+            if (!info || info.dict_find_string_value(
+                             "name.utf-8", info.dict_find_string_value("name")) != st.name_)
+                return {};
+            if (const auto files = info.dict_find("files"))
+            {
+                task.native_web_paths_ = webPaths(task, files);
+                if (task.native_web_paths_.empty())
+                    return {};
+            }
+            else if (params.ti->num_files() != 1 || st.multi_ ||
+                     info.dict_find_int_value("length", -1) != st.total_)
+                return {};
+            return std::string(url);
         }
 
         void checkNetwork(const OptionStore& opts, bool loading = false)

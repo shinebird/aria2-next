@@ -182,8 +182,9 @@ namespace aria2_next::core
             std::vector<std::size_t> skipped;
             if (!task.native_web_seed_.empty())
             {
-                native::WebSeed web(task.native_web_seed_, false);
-                static_cast<void>(web.target(st.name_));
+                const auto& paths = task.native_web_paths_;
+                native::WebSeed web(task.native_web_seed_, !paths.empty());
+                static_cast<void>(web.target(paths.empty() ? st.name_ : paths.front()));
             }
             if (!st.trackers_.empty())
                 skipped = native::TrackerSession::validate(st.trackers_);
@@ -228,6 +229,7 @@ namespace aria2_next::core
             {
                 swarm.web_seed_ = task.native_web_seed_;
                 swarm.web_name_ = task.status_.name_;
+                swarm.web_paths_ = task.native_web_paths_;
             }
             const auto& skipped = task.skipped_trackers_;
             if (!skipped.empty())

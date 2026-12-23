@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -68,8 +69,9 @@ namespace aria2_next::bt::native
     struct SwarmOptions
     {
             std::vector<TrackerUrl> trackers_;
-            // Single BEP 19 source, using the torrent name before output renaming.
+            // Single BEP 19 source. Multi-file paths are borrowed from the task.
             std::string web_seed_, web_name_;
+            std::span<const std::string> web_paths_;
             TrackerTls tracker_tls_;
             PeerId peer_id_{};
             std::uint16_t announce_port_{};

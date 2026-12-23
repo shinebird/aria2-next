@@ -58,7 +58,7 @@ def admission(root):
         url = b"http://127.0.0.1:1/base/"
         for i, (kind, expected) in enumerate([
                 ("valid", "native"), ("duplicate", "native"), ("private", "libtorrent"),
-                ("multi", "libtorrent"), ("httpseeds", "libtorrent"),
+                ("multi", "native"), ("httpseeds", "libtorrent"),
                 ("invalid", "libtorrent"), ("ftp", "libtorrent"), ("two", "libtorrent"),
                 ("credentials", "libtorrent"), ("fragment", "libtorrent"),
                 ("escaped", "native"), ("mixed-invalid", "libtorrent")]):
@@ -233,7 +233,7 @@ def legacy(root):
     print("PASS paused legacy checkpoint ownership", flush=True)
 
 
-def fetch_from_seed(root, port, label):
+def fetch_from_seed(root, port, label, metadata=None, files=None):
     # Only the receiving aria2c sees this tracker. It returns the known native
     # listener directly. Its metainfo contains no HTTP fallback.
     with http.server.HTTPServer(("127.0.0.1", 0), Tracker) as tracker:
@@ -243,14 +243,15 @@ def fetch_from_seed(root, port, label):
         folder.mkdir()
         torrent = folder / "from-seed.torrent"
         url = f"http://127.0.0.1:{tracker.server_port}/announce"
-        torrent.write_bytes(encode({b"info": info(), b"announce": url.encode()}))
+        torrent.write_bytes(encode({b"info": metadata or info(), b"announce": url.encode()}))
         thread = threading.Thread(target=tracker.serve_forever, args=(.05,), daemon=True)
         thread.start()
         try:
             result = subprocess.run(client(ARIA, "--stop=15", "-T", torrent), cwd=folder,
                                     capture_output=True, timeout=24)
             assert result.returncode == 0, (result.stdout[-800:], result.stderr[-800:])
-            verify(folder / NAME, DATA)
+            for name, data in (files or {NAME: DATA}).items():
+                verify(folder / name, data)
         finally:
             tracker.shutdown()
             thread.join()

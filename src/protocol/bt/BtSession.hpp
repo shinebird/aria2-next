@@ -70,6 +70,8 @@ namespace aria2_next::bt
             // Only RPC-supplied URLs are stored as extra checkpoint sources.
             std::vector<std::string> web_seeds_;
             std::string native_web_seed_;
+            // Original BEP 19 names in visible file order, independent of local renames.
+            std::vector<std::string> native_web_paths_;
             std::vector<int> tracker_tiers_;
             std::vector<std::pair<std::string, std::uint16_t>> dht_nodes_;
             // Indices in status_.trackers_, used only while the native backend owns the task.

@@ -21,6 +21,8 @@ namespace aria2_next::bt::native
             SeedSource(const std::filesystem::path& root, std::span<const File> files,
                        const V1Payload& payload, core::BlockingPool& pool);
             auto payload() const noexcept -> const V1Payload& { return payload_; }
+            auto layout() const noexcept -> const FileLayout& { return layout_; }
+            auto fileCount() const noexcept -> std::size_t { return paths_.size(); }
             auto pieceLength(std::uint32_t index) const -> std::uint32_t;
             // Read only complete local ranges. Returns true if an empty member needs creating.
             auto scan(VerifiedPieces& verified, const bool& stopping) const

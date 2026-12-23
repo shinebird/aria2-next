@@ -2,6 +2,8 @@
 
 #include "core/BlockingPool.hpp"
 #include "core/NativeBt.hpp"
+#include "option/OptionStore.hpp"
+#include "protocol/bt/BtSession.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
 #include "protocol/bt/native/LpdSession.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
@@ -14,6 +16,7 @@
 #include "protocol/bt/native/TrackerSession.hpp"
 #include "protocol/bt/native/UdpTracker.hpp"
 #include "protocol/bt/native/VerifiedPieces.hpp"
+#include "protocol/bt/native/WebSeed.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
 
 #include <algorithm>
@@ -195,14 +198,33 @@ namespace
         file->length_ = 65536;
         file->piece_size_ = 16384;
         file->piece_hashes_.resize(4);
-        for (const bool mixed : {true, false})
+        const std::array files{
+            aria2_next::bt::File{0, "original/a", 65536, 0, true}
+        };
+        const std::array<std::string, 2> paths{"original/a", "original/b"};
+        SeedSource source(std::filesystem::current_path(), files, *file, pool);
+        SeedListener listener;
+        SeedOptions seed;
+        const SwarmUpload upload{source, listener, seed, false};
+        enum class Case
+        {
+            mixed,
+            noLayout,
+            wrongCount,
+            valid
+        };
+        for (const auto test : {Case::mixed, Case::noLayout, Case::wrongCount, Case::valid})
         {
             SwarmOptions options;
-            // A local URL with a query must fail before connect or disk creation.
+            // Only a valid source may acquire a slot and attempt the loopback connection.
             options.web_seed_ = "http://127.0.0.1:1/file?local";
             options.web_name_ = "original";
-            if (mixed)
+            if (test == Case::mixed)
                 options.trackers_.push_back({"http://127.0.0.1:1/announce", 0});
+            if (test == Case::noLayout || test == Case::wrongCount)
+                options.web_paths_ = paths;
+            if (test == Case::wrongCount)
+                options.upload_ = &upload;
             SwarmDownload op(budget, pool);
             auto disk =
                 SingleFileDiskAdaptor::makeProxy(std::filesystem::absolute("unused.bin"), pool);
@@ -210,7 +232,8 @@ namespace
                 co_await co::as_tuple(op.runShared(file, std::move(options), std::move(disk)));
             BOOST_REQUIRE(error);
             BOOST_CHECK(budget.used() == BudgetUsage{});
-            const BudgetUsage expected = mixed ? BudgetUsage{} : BudgetUsage{1, 1, 1, 32768};
+            const BudgetUsage expected =
+                test == Case::valid ? BudgetUsage{1, 1, 1, 32768} : BudgetUsage{};
             BOOST_CHECK(budget.peak() == expected);
         }
     }
@@ -343,6 +366,26 @@ namespace
                   << peak.piece_bytes_ << std::endl;
     }
 } // namespace
+
+BOOST_AUTO_TEST_CASE(webSeedOriginalQuery)
+{
+    // No sockets: a WebSeed with a query cannot connect to a loopback address.
+    const std::string url = "https://localhost/files?key=A%2Fb&v=2";
+    const std::string torrent = "d4:infod5:filesld6:lengthi1e4:pathl1:aee"
+                                "d6:lengthi2e4:pathl3:sub3:b #eee4:name4:pack12:piece lengthi16384e"
+                                "6:pieces20:01234567890123456789e8:url-list" +
+                                std::to_string(url.size()) + ":" + url + "e";
+    aria2_next::option::OptionStore opts;
+    opts.put(aria2_next::option::PrefId::bt_backend, "native");
+    opts.put(aria2_next::option::PrefId::index_out, "2=renamed");
+    const auto task = aria2_next::bt::load(opts, {}, torrent, {url});
+    BOOST_REQUIRE_EQUAL(task->native_web_seed_, url);
+    BOOST_REQUIRE_EQUAL(task->native_web_paths_.size(), 2U);
+    BOOST_CHECK_EQUAL(task->status_.files_[1].path_, "renamed");
+    WebSeed web(task->native_web_seed_, true);
+    BOOST_CHECK_EQUAL(web.target(task->native_web_paths_[1]),
+                      "/files/pack/sub/b%20%23?key=A%2Fb&v=2");
+}
 
 BOOST_AUTO_TEST_CASE(webSeedBudget) { co::run(webBudget()); }
 BOOST_AUTO_TEST_CASE(lpdPortRelease) { co::run(releasePort()); }

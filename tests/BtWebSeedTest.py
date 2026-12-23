@@ -44,6 +44,11 @@ class Origin(http.server.BaseHTTPRequestHandler):
         if callable(case):
             case = case(i)
         payload = self.server.payload
+        if isinstance(payload, dict):
+            if self.path not in payload:
+                self.send_error(404)
+                return
+            payload = payload[self.path]
         first, last = 0, len(payload) - 1
         if bounds:
             a, b = re.fullmatch(r"bytes=(\d+)-(\d*)", bounds).groups()
