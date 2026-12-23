@@ -11,6 +11,21 @@ namespace aria2_next::bt::native
     namespace co = boost::cobalt;
     namespace fs = std::filesystem;
 
+    void readSeedRange(const fs::path& path, std::uint64_t length, std::uint64_t offset,
+                       std::span<std::byte> buffer, bool strictSize)
+    {
+        if (path.empty() || offset > length || buffer.size() > length - offset)
+            throw ProtocolError("Invalid seed range");
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        const auto size = static_cast<std::streamoff>(in.tellg());
+        if (!in || size < 0 || static_cast<std::uint64_t>(size) > length ||
+            (strictSize && static_cast<std::uint64_t>(size) != length) ||
+            !in.seekg(static_cast<std::streamoff>(offset))
+                 .read(reinterpret_cast<char*>(buffer.data()),
+                       static_cast<std::streamsize>(buffer.size())))
+            throw ProtocolError("Seed file changed or unreadable");
+    }
+
     SeedSource::SeedSource(const fs::path& root, std::span<const File> files,
                            const V1Payload& payload, core::BlockingPool& pool)
         : layout_(files, payload.offsets()), payload_(payload), pool_(pool)
@@ -152,17 +167,8 @@ namespace aria2_next::bt::native
                     }
                     const auto count =
                         std::min<std::uint64_t>(remaining.size(), layout_.end(i) - offset);
-                    if (paths_[i].empty())
-                        throw ProtocolError("Unselected seed range");
-                    std::ifstream in(paths_[i], std::ios::binary | std::ios::ate);
-                    const auto length =
-                        static_cast<std::streamoff>(layout_.end(i) - layout_.begin(i));
-                    const auto size = in.tellg();
-                    if (!in || size > length || (strictSize && size != length) ||
-                        !in.seekg(static_cast<std::streamoff>(offset - layout_.begin(i)))
-                             .read(reinterpret_cast<char*>(remaining.data()),
-                                   static_cast<std::streamsize>(count)))
-                        throw ProtocolError("Seed file changed or unreadable");
+                    readSeedRange(paths_[i], layout_.end(i) - layout_.begin(i),
+                                  offset - layout_.begin(i), remaining.first(count), strictSize);
                     remaining = remaining.subspan(count);
                     offset += count;
                 }

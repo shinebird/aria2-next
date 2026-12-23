@@ -30,12 +30,12 @@ namespace aria2_next::bt::native
         class Merkle
         {
             public:
-                void block(std::span<const std::byte> data)
+                auto block(std::span<const std::byte> data) -> V2Hash
                 {
                     hasher_.reset();
                     hasher_.update(reinterpret_cast<const char*>(data.data()),
                                    static_cast<int>(data.size()));
-                    append(asHash(hasher_.final().data()));
+                    return asHash(hasher_.final().data());
                 }
 
                 void append(V2Hash node, unsigned level = 0)
@@ -240,8 +240,8 @@ namespace aria2_next::bt::native
                     layer.length_ = length;
                 }
             }
-            files_.push_back(
-                {length, static_cast<std::uint32_t>(static_cast<int>(slot)), next, start});
+            files_.push_back({length, static_cast<std::uint32_t>(static_cast<int>(slot)), next,
+                              start, asHash(root.data())});
             next += static_cast<std::uint32_t>(pieces);
             length_ += length;
         }
@@ -271,7 +271,38 @@ namespace aria2_next::bt::native
         return {file.slot_, offset, size, wire, blocks, hashes_[file.hashes_begin_ + local]};
     }
 
-    auto V2Payload::checkPiece(std::uint32_t index, std::span<const std::byte> data) const -> Check
+    auto V2Payload::pieceLayer(std::size_t index) const -> std::span<const V2Hash>
+    {
+        const auto& file = files_.at(index);
+        const auto count = (file.length_ - 1) / piece_size_ + 1;
+        return std::span(hashes_).subspan(file.hashes_begin_, static_cast<std::size_t>(count));
+    }
+
+    void V2Payload::buildParents(std::span<const V2Hash> leaves, unsigned base,
+                                 std::span<V2Hash> parents)
+    {
+        if (leaves.empty() || leaves.size() > V1Payload::max_pieces ||
+            parents.size() != std::bit_ceil(leaves.size()) || base > max_tree_layers)
+            throw ProtocolError("Invalid Merkle layer");
+        Merkle tree;
+        V2Hash pad{};
+        for (unsigned i = 0; i < base; ++i)
+            pad = tree.parent(pad, pad);
+        parents[0] = pad;
+        const auto leaf = [&](std::size_t i) -> const V2Hash&
+        { return i < leaves.size() ? leaves[i] : pad; };
+        const auto half = parents.size() / 2;
+        for (std::size_t i = 0; i < half; ++i)
+            parents[half + i] = tree.parent(leaf(2 * i), leaf(2 * i + 1));
+        for (auto i = half; i > 1;)
+        {
+            --i;
+            parents[i] = tree.parent(parents[2 * i], parents[2 * i + 1]);
+        }
+    }
+
+    auto V2Payload::checkPiece(std::uint32_t index, std::span<const std::byte> data,
+                               std::span<V2Hash> nodes) const -> Check
     {
         if (index >= count_)
             return Check::corrupt;
@@ -281,13 +312,26 @@ namespace aria2_next::bt::native
                                 [](std::byte b) { return b != std::byte{}; }))
             return Check::corrupt;
         Merkle tree;
+        const auto width = p.tree_blocks_;
+        if (!nodes.empty() && nodes.size() != 2 * width)
+            throw ProtocolError("Incorrect v2 tree buffer");
+        auto next = width;
         for (auto rest = data.first(p.size_); !rest.empty();)
         {
             const auto n = std::min<std::size_t>(block_size, rest.size());
-            tree.block(rest.first(n));
+            const auto leaf = tree.block(rest.first(n));
+            if (nodes.empty())
+                tree.append(leaf);
+            else
+                nodes[next++] = leaf;
             rest = rest.subspan(n);
         }
-        const bool v2 = tree.finish(p.tree_blocks_, 1) == p.hash_;
+        if (!nodes.empty())
+        {
+            std::ranges::fill(nodes.subspan(next), V2Hash{});
+            buildParents(nodes.subspan(width), 0, nodes.first(width));
+        }
+        const bool v2 = (nodes.empty() ? tree.finish(width, 1) : nodes[1]) == p.hash_;
         if (!v1_hash_)
             return v2 ? Check::valid : Check::corrupt;
         // A single matching digest identifies contradictory metainfo, not a

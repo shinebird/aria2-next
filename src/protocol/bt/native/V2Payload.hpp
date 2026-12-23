@@ -47,21 +47,30 @@ namespace aria2_next::bt::native
                 corrupt,
                 inconsistent
             };
-            [[nodiscard]] auto checkPiece(std::uint32_t index,
-                                          std::span<const std::byte> data) const -> Check;
+            // Optional scratch holds both parents and leaves. Only consume it on success.
+            [[nodiscard]] auto checkPiece(std::uint32_t index, std::span<const std::byte> data,
+                                          std::span<V2Hash> nodes = {}) const -> Check;
             [[nodiscard]] auto verifyPiece(std::uint32_t index,
                                            std::span<const std::byte> data) const -> bool
             {
                 return checkPiece(index, data) == Check::valid;
             }
 
-        private:
             struct File
             {
                     std::uint64_t length_;
                     std::uint32_t slot_, first_, hashes_begin_;
+                    V2Hash root_;
             };
+            [[nodiscard]] auto files() const noexcept -> std::span<const File> { return files_; }
+            [[nodiscard]] auto pieceLayer(std::size_t file) const -> std::span<const V2Hash>;
 
+            // Heap order: parents[1] is the root, parents[0] the missing base node.
+            // The caller owns bit_ceil(leaves.size()) entries. Leaves stay in the metadata.
+            static void buildParents(std::span<const V2Hash> leaves, unsigned base,
+                                     std::span<V2Hash> parents);
+
+        private:
             V2Hash info_hash_{};
             std::optional<InfoHash> v1_hash_;
             std::uint32_t piece_size_{}, count_{};

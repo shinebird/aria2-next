@@ -13,6 +13,10 @@
 namespace aria2_next::bt::native
 {
     class VerifiedPieces;
+    // Blocking worker only. Paths have already been selected and reserved by the task.
+    void readSeedRange(const std::filesystem::path& path, std::uint64_t length,
+                       std::uint64_t offset, std::span<std::byte> buffer, bool strictSize);
+
     // The caller owns the metadata and has reserved the paths for the entire session.
     // Independent readers never share a file position or a writable buffer.
     class SeedSource
