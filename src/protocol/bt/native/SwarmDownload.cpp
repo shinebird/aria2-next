@@ -108,9 +108,11 @@ namespace aria2_next::bt::native
                          const SwarmOptions& options, Disk& disk)
                     : pool_(pool), file_(file), options_(options), disk_(disk), slot_(session),
                       task_rate_(options.task_rate_), pieces_(file, slot_.limits().piece_bytes_),
-                      scheduler_(slot_.limits().requests_)
+                      scheduler_(slot_.limits().requests_),
+                      mirrors_(options.web_seeds_, !options.web_paths_.empty(),
+                               options.tracker_tls_)
                 {
-                    if (!options.web_seed_.empty())
+                    if (mirrors_.available())
                     {
                         const bool multi = !options.web_paths_.empty();
                         if (multi &&
@@ -118,22 +120,21 @@ namespace aria2_next::bt::native
                              options.upload_->source_.fileCount() != options.web_paths_.size() ||
                              options.upload_->source_.layout().size() != file.length_))
                             throw ProtocolError("Inconsistent WebSeed layout");
-                        if (!options.trackers_.empty() || options.web_name_.empty() ||
-                            (!multi && file.selection_) ||
-                            (options.upload_ &&
-                             (options.upload_->options_.dht_ || options.upload_->options_.lpd_)))
-                            throw ProtocolError("Expected an exclusive WebSeed");
-                        web_ = std::make_unique<WebSeed>(options.web_seed_, multi,
-                                                         options.tracker_tls_);
+                        if (options.web_name_.empty() || (!multi && file.selection_))
+                            throw ProtocolError("Missing original WebSeed paths");
                     }
-                    else if (!options.trackers_.empty())
+                    if (!options.trackers_.empty())
                         tracker_ = std::make_unique<TrackerSession>(
                             options.trackers_, file.info_hash_, options.peer_id_,
                             options.announce_port_, options.tracker_timeout_, options.tracker_tls_);
                     else if (!options.upload_ ||
                              (!options.upload_->options_.dht_ && !options.upload_->options_.lpd_))
-                        throw ProtocolError("No peer discovery source");
-                    if (!web_ && options.upload_ && options.upload_->options_.pex_)
+                    {
+                        if (!mirrors_.available())
+                            throw ProtocolError("No peer discovery source");
+                        web_only_ = true;
+                    }
+                    if (!web_only_ && options.upload_ && options.upload_->options_.pex_)
                     {
                         const auto port = options.upload_->listening_
                                               ? options.upload_->listener_.port()
@@ -156,8 +157,7 @@ namespace aria2_next::bt::native
                     cancelled_ = true;
                     endLpd();
                     slot_.wake();
-                    if (web_)
-                        web_->cancel();
+                    mirrors_.cancel();
                     if (dht_ && !dht_->ready())
                         dht_->cancel();
                     if (tracker_)
@@ -169,7 +169,7 @@ namespace aria2_next::bt::native
 
                 auto run() -> co::promise<SwarmResult>
                 {
-                    const auto capacity = web_ ? webCapacity() : pieces_.bytes();
+                    const auto capacity = web_only_ ? webCapacity() : pieces_.bytes();
                     co_await slot_.acquire(capacity, cancelled_);
                     check();
                     bool opened = false;
@@ -211,7 +211,7 @@ namespace aria2_next::bt::native
                                 committed_ = repair && !opened;
                                 break;
                             }
-                            if (web_)
+                            if (web_only_)
                             {
                                 co_await collectWeb(capacity, opened);
                                 break;
@@ -222,14 +222,14 @@ namespace aria2_next::bt::native
                             if (!repair || candidates_.empty())
                                 co_await discover();
                             check();
-                            if (!opened)
+                            if (!opened && !mirrors_.available())
                             {
                                 co_await disk_->openOrCreate(file_.length_, true);
                                 opened = true;
                                 check();
                             }
                             startRefresh();
-                            co_await collect();
+                            co_await collect(opened);
                             co_await endRefresh(true);
                             co_await endDht();
                             detach();
@@ -256,7 +256,7 @@ namespace aria2_next::bt::native
                     }
 
                     // No worker or borrowed write buffer may outlive the transfer.
-                    web_.reset();
+                    mirrors_.close();
                     co_await endRefresh(true);
                     co_await endDht();
                     detach();
@@ -647,6 +647,9 @@ namespace aria2_next::bt::native
                     startDht();
                     if (!tracker_)
                     {
+                        // DHT and LPD may provide a peer while the first HTTP piece is read.
+                        if (mirrors_.available())
+                            co_return;
                         const auto& upload = *options_.upload_;
                         auto* announce = upload.options_.dht_;
                         if (announce)
@@ -712,9 +715,13 @@ namespace aria2_next::bt::native
                         {
                             check();
                             if (result_.discoveries_ >= options_.max_discoveries_ &&
-                                !first_lookup_ && !lpd_ && !canStartPeer())
+                                !first_lookup_ && !lpd_ && !canStartPeer() && !mirrors_.available())
                                 throw;
                         }
+                        // Before waiting for another round, try an HTTP source. Keep
+                        // the registration and periodic updates alive during these reads.
+                        if (mirrors_.available())
+                            co_return;
                         next =
                             std::max(tracker_->discovery(), Clock::now() + options_.retry_delay_);
                     }
@@ -746,7 +753,7 @@ namespace aria2_next::bt::native
                 auto available() const -> bool
                 {
                     return !cancelled_ && !stale_ && !settling_ && !finishing_ &&
-                           live_ + incoming_.size() < capacity();
+                           live_ + incoming_.size() + web_reading_ < capacity();
                 }
 
                 void attach()
@@ -1340,7 +1347,8 @@ namespace aria2_next::bt::native
                     check();
                     if (stale_)
                         co_return;
-                    if (cursor_ == candidates_.size() && incoming_.empty())
+                    if (!canStartPeer() && (!mirrors_.available() ||
+                                            (tracker_ && tracker_->nextUntried() <= Clock::now())))
                     {
                         // Consume an in-flight update before starting a discovery round.
                         co_await endRefresh(false);
@@ -1351,6 +1359,9 @@ namespace aria2_next::bt::native
                         startRefresh();
                     }
                     check();
+                    if (!canStartPeer() && mirrors_.available())
+                        co_return;
+                    mirrors_.close();
                     last_data_ = Clock::now();
                     startPeers();
                 }
@@ -1398,9 +1409,15 @@ namespace aria2_next::bt::native
                     finishing_ = false;
                 }
 
-                auto commitPiece(std::uint32_t index, std::span<std::byte> bytes)
+                auto commitPiece(std::uint32_t index, std::span<std::byte> bytes, bool& opened)
                     -> co::promise<void>
                 {
+                    if (!opened)
+                    {
+                        co_await disk_->openOrCreate(file_.length_, true);
+                        opened = true;
+                        check();
+                    }
                     co_await disk_->writeAt(std::uint64_t(index) * file_.piece_size_, bytes);
                     check();
                     verified_->mark(index);
@@ -1412,7 +1429,7 @@ namespace aria2_next::bt::native
                     progress();
                 }
 
-                // The WebSeed and peer windows are mutually exclusive. Fit at least
+                // Pure WebSeeds use a separate coalescing buffer. Fit at least
                 // one whole piece, but avoid a large GET just because the budget allows it.
                 auto webCapacity() const -> std::uint64_t
                 {
@@ -1440,25 +1457,64 @@ namespace aria2_next::bt::native
                         length = layout.end(k) - begin;
                         out = out.first(std::min<std::uint64_t>(out.size(), length - offset));
                     }
-                    const auto count =
-                        std::min<std::size_t>(out.size(), limited() ? block_size : 256 * 1024);
                     while (true)
                     {
-                        const auto wait = reserveDownload(count);
-                        if (wait.count() <= 0)
-                            break;
-                        co_await waitUntil(Clock::now() + wait);
+                        const auto count =
+                            std::min<std::size_t>(out.size(), limited() ? block_size : 256 * 1024);
+                        if (const auto wait = reserveDownload(count); wait.count() > 0)
+                        {
+                            co_await waitUntil(Clock::now() + wait);
+                            continue;
+                        }
+                        slot_.request();
+                        const boost::scope::scope_exit release([&] { slot_.release(1); });
+                        result_.peak_requests_ = std::max(result_.peak_requests_, 1U);
+                        const auto error = co_await co::as_tuple(mirrors_.current().read(
+                            name, length, offset, out.first(count), options_.peer_timeout_));
                         check();
+                        if (error)
+                        {
+                            // Only a completed HTTP operation can retire a mirror.
+                            // Never credit or expose a partial response.
+                            if (mirrors_.advance())
+                                continue;
+                            if (web_only_)
+                                std::rethrow_exception(error);
+                            co_return 0; // Let discovery continue with the reclaimed gap.
+                        }
+                        result_.received_ += count;
+                        progress();
+                        co_return count;
                     }
-                    slot_.request();
-                    const boost::scope::scope_exit release([&] { slot_.release(1); });
-                    result_.peak_requests_ = 1;
-                    co_await web_->read(name, length, offset, out.first(count),
-                                        options_.peer_timeout_);
-                    check();
-                    result_.received_ += count;
-                    progress();
-                    co_return count;
+                }
+
+                // No peer owns a block while the collector fills the front piece.
+                // Discovery keeps running, but new peers start only at a piece boundary.
+                auto fillMissingBlocks() -> co::promise<bool>
+                {
+                    slot_.openPeer();
+                    web_reading_ = true;
+                    const boost::scope::scope_exit release(
+                        [&]
+                        {
+                            web_reading_ = false;
+                            slot_.closePeer();
+                        });
+                    const auto start = std::uint64_t(pieces_.index()) * file_.piece_size_;
+                    while (pieces_.front().empty())
+                    {
+                        auto gap = pieces_.nextGap();
+                        for (std::size_t done = 0; done < gap.bytes_.size();)
+                        {
+                            const auto count = co_await readWeb(start + gap.offset_ + done,
+                                                                gap.bytes_.subspan(done));
+                            if (!count)
+                                co_return false;
+                            done += count;
+                        }
+                        pieces_.completeGap(gap);
+                    }
+                    co_return true;
                 }
 
                 auto collectWeb(std::size_t capacity, bool& opened) -> co::promise<void>
@@ -1509,23 +1565,19 @@ namespace aria2_next::bt::native
                                 if (attempt >= SingleFileDownload::max_retries)
                                     throw ProtocolError("Piece verification retry limit reached");
                                 ++result_.retries_;
+                                mirrors_.retryPiece();
                                 for (std::size_t done = 0; done < piece.size();)
                                     done += co_await readWeb(offset + done, piece.subspan(done));
                             }
-                            if (!opened)
-                            {
-                                co_await disk_->openOrCreate(file_.length_, true);
-                                opened = true;
-                                check();
-                            }
-                            co_await commitPiece(i, piece);
+                            co_await commitPiece(i, piece, opened);
                         }
                     }
                 }
 
-                auto collect() -> co::promise<void>
+                auto collect(bool& opened) -> co::promise<void>
                 {
                     std::uint32_t attempt = 0;
+                    bool fromWeb = false;
                     while (!stale_ && result_.written_ < file_.targetLength())
                     {
                         check();
@@ -1538,7 +1590,19 @@ namespace aria2_next::bt::native
                                 if (attempt++ >= SingleFileDownload::max_retries)
                                     throw ProtocolError("Piece verification retry limit reached");
                                 ++result_.retries_;
+                                if (fromWeb)
+                                    mirrors_.retryPiece();
+                                if (mirrors_.available())
+                                {
+                                    // A failed hash cannot identify a bad contributing block.
+                                    // Quiesce writers before replacing the entire piece.
+                                    co_await drain();
+                                    check();
+                                    if (stale_)
+                                        break;
+                                }
                                 pieces_.retry();
+                                fromWeb = mirrors_.available() && co_await fillMissingBlocks();
                             }
                             else
                             {
@@ -1549,7 +1613,8 @@ namespace aria2_next::bt::native
                                     if (stale_)
                                         break;
                                 }
-                                co_await commitPiece(index, bytes);
+                                co_await commitPiece(index, bytes, opened);
+                                fromWeb = false;
                                 pieces_.advance();
                                 attempt = 0;
                             }
@@ -1560,6 +1625,8 @@ namespace aria2_next::bt::native
                         if (!live_)
                         {
                             co_await startBatch();
+                            if (!stale_ && !live_ && !canStartPeer() && mirrors_.available())
+                                fromWeb = co_await fillMissingBlocks();
                             continue;
                         }
                         if (canStartPeer())
@@ -1642,7 +1709,8 @@ namespace aria2_next::bt::native
                 PieceWindow pieces_;
                 G2Scheduler scheduler_;
                 std::unique_ptr<TrackerSession> tracker_;
-                std::unique_ptr<WebSeed> web_;
+                WebSeedMirrors mirrors_;
+                bool web_only_{}, web_reading_{};
                 Clock::time_point probe_after_{Clock::time_point::max()};
                 asio::steady_timer refresh_timer_{co::this_thread::get_executor()};
                 std::optional<co::promise<void>> refresh_, opening_, dht_;

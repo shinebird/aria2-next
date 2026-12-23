@@ -169,6 +169,36 @@ namespace aria2_next::bt::native
             return {};
         return slot.data_;
     }
+    auto PieceWindow::nextGap() -> Gap
+    {
+        auto& slot = slots_[head_];
+        const auto& owners = slot.owners_;
+        while (slot.next_ < owners.size() && owners[slot.next_] == complete)
+            ++slot.next_;
+        if (slot.next_ == owners.size() || owners[slot.next_] != missing)
+            throw std::logic_error("Expected a reclaimed piece range");
+        auto end = slot.next_ + 1;
+        while (end < owners.size() && owners[end] == missing)
+            ++end;
+        const auto offset = slot.next_ * block_size;
+        const auto limit = std::min<std::size_t>(end * block_size, slot.data_.size());
+        return {offset, std::span(slot.data_).subspan(offset, limit - offset)};
+    }
+
+    void PieceWindow::completeGap(Gap gap)
+    {
+        auto& slot = slots_[head_];
+        const auto blocks =
+            static_cast<std::uint32_t>((gap.bytes_.size() + block_size - 1) / block_size);
+        if (!blocks || blocks > slot.remaining_ || gap.offset_ != slot.next_ * block_size ||
+            gap.bytes_.data() != slot.data_.data() + gap.offset_ ||
+            blocks > slot.owners_.size() - slot.next_)
+            throw std::logic_error("Invalid piece range");
+        std::fill_n(slot.owners_.begin() + slot.next_, blocks, complete);
+        slot.remaining_ -= blocks;
+        slot.next_ += blocks;
+    }
+
     void PieceWindow::retry() { reset(slots_[head_], index()); }
     void PieceWindow::advance()
     {

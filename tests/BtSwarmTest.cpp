@@ -208,19 +208,20 @@ namespace
         const SwarmUpload upload{source, listener, seed, false};
         enum class Case
         {
-            mixed,
+            noName,
             noLayout,
             wrongCount,
             valid
         };
-        for (const auto test : {Case::mixed, Case::noLayout, Case::wrongCount, Case::valid})
+        for (const auto test : {Case::noName, Case::noLayout, Case::wrongCount, Case::valid})
         {
             SwarmOptions options;
             // Only a valid source may acquire a slot and attempt the loopback connection.
-            options.web_seed_ = "http://127.0.0.1:1/file?local";
+            const std::array<std::string, 1> urls{"http://127.0.0.1:1/file?local"};
+            options.web_seeds_ = urls;
             options.web_name_ = "original";
-            if (test == Case::mixed)
-                options.trackers_.push_back({"http://127.0.0.1:1/announce", 0});
+            if (test == Case::noName)
+                options.web_name_.clear();
             if (test == Case::noLayout || test == Case::wrongCount)
                 options.web_paths_ = paths;
             if (test == Case::wrongCount)
@@ -378,11 +379,21 @@ BOOST_AUTO_TEST_CASE(webSeedOriginalQuery)
     aria2_next::option::OptionStore opts;
     opts.put(aria2_next::option::PrefId::bt_backend, "native");
     opts.put(aria2_next::option::PrefId::index_out, "2=renamed");
-    const auto task = aria2_next::bt::load(opts, {}, torrent, {url});
-    BOOST_REQUIRE_EQUAL(task->native_web_seed_, url);
+    const std::string backup = "http://localhost/backup";
+    const auto task = aria2_next::bt::load(opts, {}, torrent, {url, backup, url});
+    BOOST_REQUIRE_EQUAL(task->native_web_seeds_.size(), 2U);
+    BOOST_REQUIRE_EQUAL(task->native_web_seeds_[0], url);
+    BOOST_CHECK_EQUAL(task->native_web_seeds_[1], backup);
+    const auto magnet =
+        "magnet:?xt=urn:btih:" + task->status_.hash_ + "&ws=http%3A%2F%2Flocalhost%2Fextra";
+    const auto cached = aria2_next::bt::load(opts, magnet, torrent, {backup});
+    BOOST_REQUIRE_EQUAL(cached->native_web_seeds_.size(), 3U);
+    BOOST_CHECK_EQUAL(cached->native_web_seeds_[0], url);
+    BOOST_CHECK_EQUAL(cached->native_web_seeds_[1], "http://localhost/extra");
+    BOOST_CHECK_EQUAL(cached->native_web_seeds_[2], backup);
     BOOST_REQUIRE_EQUAL(task->native_web_paths_.size(), 2U);
     BOOST_CHECK_EQUAL(task->status_.files_[1].path_, "renamed");
-    WebSeed web(task->native_web_seed_, true);
+    WebSeed web(task->native_web_seeds_[0], true);
     BOOST_CHECK_EQUAL(web.target(task->native_web_paths_[1]),
                       "/files/pack/sub/b%20%23?key=A%2Fb&v=2");
 }
@@ -490,6 +501,39 @@ BOOST_AUTO_TEST_CASE(sparsePieces)
     BOOST_CHECK(window.front().empty());
 }
 
+BOOST_AUTO_TEST_CASE(webSeedGaps)
+{
+    V1Payload file;
+    file.piece_size_ = 4 * block_size;
+    file.length_ = 3 * block_size + 7;
+    file.piece_hashes_.resize(1);
+    VerifiedPieces pieces(file);
+    PieceWindow window(file, file.piece_size_);
+    window.allocate(pieces);
+    const std::array peer{std::byte{0x80}};
+    for (unsigned i = 0; i < 4; ++i)
+        BOOST_REQUIRE(window.pick(0, peer));
+    // A peer delivered block 1 out of order, then disconnected.
+    std::vector<std::byte> message(8 + block_size);
+    message[6] = std::byte{0x40};
+    message[8] = std::byte{7};
+    BOOST_REQUIRE_EQUAL(window.accept(0, {MessageId::piece, message}), block_size);
+    BOOST_REQUIRE_EQUAL(window.reclaim(0), 3U);
+    auto gap = window.nextGap();
+    BOOST_CHECK_EQUAL(gap.offset_, 0U);
+    BOOST_CHECK_EQUAL(gap.bytes_.size(), block_size);
+    window.completeGap(gap);
+    BOOST_CHECK(window.front().empty());
+    gap = window.nextGap();
+    BOOST_CHECK_EQUAL(gap.offset_, 2 * block_size);
+    BOOST_CHECK_EQUAL(gap.bytes_.size(), block_size + 7);
+    window.completeGap(gap);
+    BOOST_REQUIRE_EQUAL(window.front().size(), file.length_);
+    BOOST_CHECK(window.front()[block_size] == std::byte{7});
+    window.retry();
+    BOOST_CHECK_EQUAL(window.nextGap().bytes_.size(), file.length_);
+}
+
 BOOST_AUTO_TEST_CASE(virtualBlocks)
 {
     // The first and last byte of block 1 are padding. Blocks 0, 2 and
@@ -522,6 +566,11 @@ BOOST_AUTO_TEST_CASE(virtualBlocks)
         BOOST_CHECK(window.pick(1, peer) == mixed);
         window.retry();
     }
+    const auto gap = window.nextGap();
+    BOOST_CHECK_EQUAL(gap.offset_, block_size);
+    BOOST_CHECK_EQUAL(gap.bytes_.size(), block_size);
+    window.completeGap(gap);
+    BOOST_CHECK_EQUAL(window.front().size(), file.length_);
     pieces.mark(0);
     BOOST_CHECK(pieces.has(0));
     BOOST_CHECK_EQUAL(pieces.completedBytes(), file.targetLength());

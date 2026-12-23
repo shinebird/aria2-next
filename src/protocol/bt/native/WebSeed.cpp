@@ -92,4 +92,36 @@ namespace aria2_next::bt::native
     }
 
     void WebSeed::cancel() noexcept { connection_.cancel(); }
+
+    WebSeedMirrors::WebSeedMirrors(std::span<const std::string> urls, bool multi, BtHttpTls tls)
+        : urls_(urls), multi_(multi), tls_(tls)
+    {
+    }
+
+    auto WebSeedMirrors::current() -> WebSeed&
+    {
+        if (!active_)
+            active_ = std::make_unique<WebSeed>(urls_.front(), multi_, tls_);
+        return *active_;
+    }
+
+    auto WebSeedMirrors::advance() noexcept -> bool
+    {
+        close();
+        urls_ = urls_.subspan(1);
+        return available();
+    }
+
+    void WebSeedMirrors::retryPiece() noexcept
+    {
+        // Preserve the single-source retry policy if there is no fresh mirror.
+        if (urls_.size() > 1)
+            advance();
+    }
+
+    void WebSeedMirrors::cancel() noexcept
+    {
+        if (active_)
+            active_->cancel();
+    }
 } // namespace aria2_next::bt::native

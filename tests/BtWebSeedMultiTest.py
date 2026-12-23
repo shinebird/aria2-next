@@ -63,9 +63,10 @@ def admission(root):
             if case == "component":
                 info[b"files"][1][b"path"] = [b"sub/file.bin"]
             gid = add(call, meta, pause="true")
-            assert status(call, gid, "paused")["btBackend"] == "libtorrent", case
+            expected = "native" if case in ("mirror", "tracker") else "libtorrent"
+            assert status(call, gid, "paused")["btBackend"] == expected, case
             call("remove", gid)
-    print("PASS original URL, ambiguous paths, private and mixed-source fallback", flush=True)
+    print("PASS original URL, ambiguous paths, private fallback and mixed sources", flush=True)
 
 
 def reads(root):

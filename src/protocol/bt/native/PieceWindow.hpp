@@ -26,6 +26,14 @@ namespace aria2_next::bt::native
             auto reclaim(std::uint8_t peer) -> std::uint32_t;
             [[nodiscard]] auto index() const -> std::uint32_t;
             [[nodiscard]] auto front() -> std::span<std::byte>;
+            // Only the collector may borrow this range, after all peer I/O has drained.
+            struct Gap
+            {
+                    std::uint32_t offset_;
+                    std::span<std::byte> bytes_;
+            };
+            [[nodiscard]] auto nextGap() -> Gap;
+            void completeGap(Gap gap);
             void retry();
             void advance();
 

@@ -94,7 +94,8 @@ def sources(root):
 
             s = paused(uri, "native")
             assert s["bittorrent"]["announceList"] == [[a, b], [c], [extra]], s
-            paused(uri + "&ws=" + urllib.parse.quote(job.url, safe=""), "libtorrent")
+            s = paused(uri + "&ws=" + urllib.parse.quote(job.url, safe=""), "native")
+            assert s["files"] and s["bittorrent"]["announceList"] == [[a, b], [c], [extra]], s
             paused(uri + "&x.pe=127.0.0.1:1", "libtorrent")
             cache.write_bytes(torrent("different", BODY, job.url)[0])
             assert not paused(uri, "native")["files"]

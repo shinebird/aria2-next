@@ -270,53 +270,63 @@ namespace aria2_next::bt
             return paths;
         }
 
-        // Keep the original metainfo and extra sources intact for fallback and resume.
-        auto singleWebSeed(Task& task) -> std::string
+        // load_torrent_buffer puts the distinct embedded URLs first, followed by
+        // magnet and RPC additions. Keep the unmodified sources for fallback and resume.
+        auto webSeeds(Task& task) -> std::vector<std::string>
         {
             const auto& params = task.source_->params;
             const auto& st = task.status_;
-            if (!params.ti || st.private_ || !st.hash_v2_.empty() || !st.trackers_.empty() ||
-                params.url_seeds.empty() || !params.http_seeds.empty() ||
-                !params.ti->web_seeds().empty())
+            if (!params.ti || st.private_ || !st.hash_v2_.empty() || params.url_seeds.empty() ||
+                !params.http_seeds.empty() || !params.ti->web_seeds().empty())
                 return {};
 
-            // Some libtorrent builds omit BEP 17 entries.
             lt::error_code ec;
             const auto root = lt::bdecode(lt::span<char const>(task.torrent_), ec);
             if (ec || root.dict_find("httpseeds"))
                 return {};
 
-            // libtorrent can append a slash even after the query. Use the raw URL
-            // and accept no other rewrites (including an escaped fragment delimiter).
-            std::string_view url;
+            // Views refer to the original torrent or to the frozen add parameters.
+            std::unordered_set<std::string_view> seen;
+            std::vector<std::string> urls;
+            std::size_t index = 0;
+            const auto embedded = [&](const lt::bdecode_node& entry)
+            {
+                if (entry.type() != lt::bdecode_node::string_t || !entry.string_length())
+                    return false;
+                const auto url = entry.string_value();
+                if (!seen.insert(url).second)
+                    return true;
+                if (index >= params.url_seeds.size())
+                    return false;
+                // libtorrent can append a slash even after a query. Reject other
+                // changes, including an escaped fragment delimiter.
+                std::string_view parsed = params.url_seeds[index++];
+                if (params.ti->num_files() > 1 && !url.ends_with('/') && parsed.ends_with('/'))
+                    parsed.remove_suffix(1);
+                if (url != parsed)
+                    return false;
+                urls.emplace_back(url);
+                return true;
+            };
             if (const auto seeds = root.dict_find("url-list"))
             {
                 if (seeds.type() == lt::bdecode_node::list_t)
                 {
                     for (const auto entry : seeds.list_items())
-                    {
-                        if (entry.type() != lt::bdecode_node::string_t || !entry.string_length() ||
-                            (!url.empty() && entry.string_value() != url))
+                        if (!embedded(entry))
                             return {};
-                        url = entry.string_value();
-                    }
                 }
-                else if (seeds.type() == lt::bdecode_node::string_t && seeds.string_length())
-                    url = seeds.string_value();
-                else
+                else if (!embedded(seeds))
                     return {};
             }
-            const auto& first = params.url_seeds.front();
-            if (url.empty())
-                url = first;
-            if (url.empty() ||
-                (url != first &&
-                 !(params.ti->num_files() > 1 && !url.ends_with('/') && first.ends_with('/') &&
-                   std::string_view(first).substr(0, first.size() - 1) == url)))
-                return {};
-            for (std::size_t i = 1; i < params.url_seeds.size(); ++i)
-                if (params.url_seeds[i] != url)
+            for (; index < params.url_seeds.size(); ++index)
+            {
+                const auto& extra = params.url_seeds[index];
+                if (extra.empty())
                     return {};
+                if (seen.insert(extra).second)
+                    urls.push_back(extra);
+            }
 
             const auto info = root.dict_find_dict("info");
             if (!info || info.dict_find_string_value(
@@ -331,7 +341,7 @@ namespace aria2_next::bt
             else if (params.ti->num_files() != 1 || st.multi_ ||
                      info.dict_find_int_value("length", -1) != st.total_)
                 return {};
-            return std::string(url);
+            return urls;
         }
 
         void checkNetwork(const OptionStore& opts, bool loading = false)
@@ -542,7 +552,7 @@ namespace aria2_next::bt
         task->has_web_seeds_ =
             !p.url_seeds.empty() || !p.http_seeds.empty() || (p.ti && !p.ti->web_seeds().empty());
         if (task->has_web_seeds_ && opts.getView(PrefId::bt_backend) == "native")
-            task->native_web_seed_ = singleWebSeed(*task);
+            task->native_web_seeds_ = webSeeds(*task);
         if (!opts.getBool(PrefId::enable_peer_exchange))
             p.flags |= lt::torrent_flags::disable_pex;
         if (!opts.getBool(PrefId::enable_dht) && !opts.getBool(PrefId::enable_dht6))

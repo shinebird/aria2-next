@@ -69,7 +69,7 @@ namespace aria2_next::bt
             std::string torrent_, checkpoint_error_;
             // Only RPC-supplied URLs are stored as extra checkpoint sources.
             std::vector<std::string> web_seeds_;
-            std::string native_web_seed_;
+            std::vector<std::string> native_web_seeds_;
             // Original BEP 19 names in visible file order, independent of local renames.
             std::vector<std::string> native_web_paths_;
             std::vector<int> tracker_tiers_;

@@ -69,9 +69,9 @@ namespace aria2_next::bt::native
     struct SwarmOptions
     {
             std::vector<TrackerUrl> trackers_;
-            // Single BEP 19 source. Multi-file paths are borrowed from the task.
-            std::string web_seed_, web_name_;
-            std::span<const std::string> web_paths_;
+            // BEP 19 addresses and original paths are borrowed until the transfer settles.
+            std::span<const std::string> web_seeds_, web_paths_;
+            std::string web_name_;
             TrackerTls tracker_tls_;
             PeerId peer_id_{};
             std::uint16_t announce_port_{};

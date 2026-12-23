@@ -433,10 +433,10 @@ def fallback(root):
         # Check the effective tracker list and the distinct WebSeed URLs.
         url = "http://127.0.0.1:1/source"
         for i, (links, extra, expected) in enumerate([
-                ([url], {}, "libtorrent"),
+                ([url], {}, "native"),
                 ([url], {"bt-exclude-tracker": "*"}, "native"),
                 ([url, url], {"bt-exclude-tracker": "*"}, "native"),
-                ([url, url + "2"], {"bt-exclude-tracker": "*"}, "libtorrent"),
+                ([url, url + "2"], {"bt-exclude-tracker": "*"}, "native"),
                 ([], {"bt-exclude-tracker": "*"}, "libtorrent")]):
             raw, _ = torrent(f"web{i}", job.data, job.url)
             opts = {"bt-backend": "native", "pause": "true", **extra}
@@ -444,7 +444,9 @@ def fallback(root):
             assert status(call, key, "paused")["btBackend"] == expected, i
             if expected == "native":
                 before = call("getOption", key)
-                call("changeOption", key, {"bt-enable-lpd": "true"}, error=True)
+                assert call("changeOption", key, {"bt-enable-lpd": "true"}) == "OK"
+                assert call("getOption", key)["bt-enable-lpd"] == "true"
+                assert call("changeOption", key, {"bt-enable-lpd": "false"}) == "OK"
                 assert call("getOption", key) == before
                 assert call("changeOption", key, {"seed-time": "1"}) == "OK"
             call("remove", key)
@@ -464,7 +466,7 @@ def fallback(root):
             options["pause"] = "true"
             key = call("addTorrent", base64.b64encode(raw).decode(), links, options)
             selected = call("tellStatus", key, ["btBackend"])
-            assert selected == {"btBackend": "native" if i in (1, 2, 3, 5, 6, 8, 10, 11, 12, 13) else "libtorrent"}, (i, selected)
+            assert selected == {"btBackend": "native" if i in (1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13) else "libtorrent"}, (i, selected)
             if i in (6, 11):
                 assert call("changeOption", key, {"seed-time": "1"}) == "OK"
                 before = call("getOption", key)

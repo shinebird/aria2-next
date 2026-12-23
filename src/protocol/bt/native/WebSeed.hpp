@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -34,5 +35,24 @@ namespace aria2_next::bt::native
             BtHttpConnection connection_;
             bool multi_;
             std::string last_path_, target_;
+    };
+
+    // A transfer owns one connection at a time. URLs are immutable task storage.
+    class WebSeedMirrors
+    {
+        public:
+            WebSeedMirrors(std::span<const std::string> urls, bool multi, BtHttpTls tls);
+            [[nodiscard]] auto available() const noexcept -> bool { return !urls_.empty(); }
+            auto current() -> WebSeed&;
+            auto advance() noexcept -> bool;
+            void retryPiece() noexcept;
+            void close() noexcept { active_.reset(); }
+            void cancel() noexcept;
+
+        private:
+            std::span<const std::string> urls_;
+            bool multi_;
+            BtHttpTls tls_;
+            std::unique_ptr<WebSeed> active_;
     };
 } // namespace aria2_next::bt::native

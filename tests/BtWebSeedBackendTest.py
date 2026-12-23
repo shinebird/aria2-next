@@ -59,7 +59,7 @@ def admission(root):
         for i, (kind, expected) in enumerate([
                 ("valid", "native"), ("duplicate", "native"), ("private", "libtorrent"),
                 ("multi", "native"), ("httpseeds", "libtorrent"),
-                ("invalid", "libtorrent"), ("ftp", "libtorrent"), ("two", "libtorrent"),
+                ("invalid", "libtorrent"), ("ftp", "libtorrent"), ("two", "native"),
                 ("credentials", "libtorrent"), ("fragment", "libtorrent"),
                 ("escaped", "native"), ("mixed-invalid", "libtorrent")]):
             meta = {b"info": info(name=f"case{i}"), b"url-list": url}
@@ -99,9 +99,9 @@ def admission(root):
                                ["--bt-enable-lpd=true"]]):
         with engine(root / f"mixed{i}", *NATIVE, *extra) as (call, _):
             gid = add(call, {b"info": info(), b"url-list": url}, pause="true")
-            assert status(call, gid, "paused")["btBackend"] == "libtorrent"
+            assert status(call, gid, "paused")["btBackend"] == "native"
             call("remove", gid)
-    print("PASS single-source admission and fallbacks", flush=True)
+    print("PASS mirror and discovery admission and fallbacks", flush=True)
 
 
 def rename(root):

@@ -134,7 +134,7 @@ namespace aria2_next::core
         const auto& st = task.status_;
         const bool discovery =
             !st.trackers_.empty() || useNativeDht(st, opts) || useNativeLpd(st, opts);
-        if (task.has_web_seeds_ ? (task.native_web_seed_.empty() || discovery) : !discovery)
+        if (task.has_web_seeds_ ? task.native_web_seeds_.empty() : !discovery)
             return false;
         if (opts.getView(PrefId::bt_backend) != "native" ||
             (!st.metadata_ && opts.getBool(PrefId::bt_metadata_only)) ||
@@ -180,10 +180,10 @@ namespace aria2_next::core
             // Use the transfer's URL parser and geometry limits before committing
             // to an output owner. Runtime failures never switch the writer.
             std::vector<std::size_t> skipped;
-            if (!task.native_web_seed_.empty())
+            for (const auto& url : task.native_web_seeds_)
             {
                 const auto& paths = task.native_web_paths_;
-                native::WebSeed web(task.native_web_seed_, !paths.empty());
+                native::WebSeed web(url, !paths.empty());
                 static_cast<void>(web.target(paths.empty() ? st.name_ : paths.front()));
             }
             if (!st.trackers_.empty())
@@ -225,9 +225,9 @@ namespace aria2_next::core
                                   util::iequalsAscii(opts.getView(PrefId::tls_split_mode), "tcp")
                                       ? net::TlsSplitMode::tcp
                                       : net::TlsSplitMode::record};
-            if (!task.native_web_seed_.empty())
+            if (!task.native_web_seeds_.empty())
             {
-                swarm.web_seed_ = task.native_web_seed_;
+                swarm.web_seeds_ = task.native_web_seeds_;
                 swarm.web_name_ = task.status_.name_;
                 swarm.web_paths_ = task.native_web_paths_;
             }
@@ -515,7 +515,7 @@ namespace aria2_next::core
         TokenBucket upload_rate(opts.getInt64(PrefId::max_upload_limit));
         seed.task_upload_ = &upload_rate;
         seed.status_ = &st;
-        seed.incoming_only_ = !swarm.web_seed_.empty();
+        seed.incoming_only_ = !swarm.web_seeds_.empty() && swarm.trackers_.empty();
         // The magnet parent has no authenticated privacy flag. Only a parsed
         // public content task can enable exchange, including during seeding.
         seed.pex_ = opts.getBool(PrefId::enable_peer_exchange) && !st.metadata_ && !st.private_;
@@ -528,7 +528,8 @@ namespace aria2_next::core
             }
             catch (const std::exception& e)
             {
-                if (!device.empty() || (st.trackers_.empty() && !useNativeDht(st, opts)))
+                if (!device.empty() ||
+                    (swarm.web_seeds_.empty() && st.trackers_.empty() && !useNativeDht(st, opts)))
                     throw bt::Error(ExitCode::network_problem,
                                     std::string("Native LPD: ") + e.what());
                 A2_LOG_WARN("Native LPD unavailable: {}", e.what());
