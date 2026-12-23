@@ -2,7 +2,6 @@
 
 #include "protocol/bt/native/PeerProtocol.hpp"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -11,8 +10,6 @@
 
 namespace aria2_next::bt::native
 {
-    using V2Hash = std::array<std::byte, 32>;
-
     struct V2Piece
     {
             std::uint32_t slot_;   // Original file slot, including empty and padding entries.

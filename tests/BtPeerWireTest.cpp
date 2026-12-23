@@ -583,3 +583,85 @@ BOOST_AUTO_TEST_CASE(uploadToRawPeer) { co::run(uploadTail()); }
 BOOST_AUTO_TEST_CASE(concurrentReadAndWrite) { co::run(fullDuplex()); }
 BOOST_AUTO_TEST_CASE(slowPeerAndCancelDoNotBlockAnotherUpload) { co::run(independentUploads()); }
 BOOST_AUTO_TEST_CASE(invalidFrameEofAndCancellation) { co::run(errors()); }
+
+namespace
+{
+    auto incomingV2() -> co::task<void>
+    {
+        Loopback link;
+        co_await link.connect();
+        PeerWire wire(wrapTcpSocket(std::move(link.server)));
+        auto& client = link.client;
+        const auto local = hello(seedId);
+        V2Identity identity{{}, local.info_hash_};
+        identity.hash_.fill(std::byte{0x42});
+        auto incoming = rawHello(clientId);
+        incoming[27] = std::byte{0x10};
+        auto response = rawHello(seedId);
+        std::fill_n(response.begin() + 28, 20, std::byte{0x42});
+        auto request = raw({0, 0, 0, 49, 21});
+        request.resize(37, std::byte{0x91});
+        request.append_range(raw({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 9}));
+        incoming.append_range(View(request).first(11));
+        co_await sendBytes(client, incoming);
+        auto remote = co_await wire.readHandshake();
+        co_await wire.acceptV2(identity, local.peer_id_, remote, true);
+        co_await expectBytes(client, response);
+        BOOST_REQUIRE(wire.isV2());
+        BOOST_CHECK(!wire.extensionsNegotiated());
+        auto read = wire.readMessage();
+        co_await sendBytes(client, View(request).subspan(11));
+        const auto query = decodeHashRequest(co_await read);
+        BOOST_REQUIRE(query.valid() && query.count_ == 1024);
+        const Bytes hashes(1024 * 32, std::byte{0x57});
+        BOOST_CHECK_THROW(co_await wire.writeHashes(query, View(hashes).first(32)), ProtocolError);
+        auto packet = request;
+        packet[2] = std::byte{0x80};
+        packet[4] = std::byte{22};
+        packet.append_range(hashes);
+        auto write = wire.writeHashes(query, hashes);
+        co_await expectBytes(client, packet);
+        co_await write;
+
+        // Even a range that cannot be served can be rejected without allocating its payload.
+        request[45] = std::byte{0xff};
+        co_await sendBytes(client, request);
+        const auto unsupported = decodeHashRequest(co_await wire.readMessage());
+        BOOST_CHECK(!unsupported.valid());
+        co_await wire.writeHashReject(unsupported);
+        request[4] = std::byte{23};
+        co_await expectBytes(client, request);
+        const BlockRequest last{7, 49152, 7};
+        auto rejected = raw({0, 0, 0, 13, 16, 0, 0, 0, 7, 0, 0, 192, 0, 0, 0, 0, 7});
+        co_await wire.writeReject(last);
+        co_await expectBytes(client, rejected);
+        co_await sendBytes(client, rejected);
+        const auto msg = co_await wire.readMessage();
+        BOOST_CHECK(msg.id_ == MessageId::reject && msg.request() == last);
+    }
+
+    auto noUpgrade() -> co::task<void>
+    {
+        Loopback link;
+        co_await link.connect();
+        PeerWire wire(wrapTcpSocket(std::move(link.client)));
+        const auto local = hello(clientId);
+        const V2Identity identity{{}, local.info_hash_};
+        auto opening = wire.initiateV2(identity, local.peer_id_, V2Mode::offer_upgrade);
+        auto expected = rawHello(clientId);
+        expected[25] = expected[27] = std::byte{0x10};
+        co_await expectBytes(link.server, expected);
+        auto reply = rawHello(seedId);
+        reply[27] = std::byte{0x10};
+        reply.append_range(raw({0, 0, 0, 49, 21}));
+        co_await sendBytes(link.server, reply);
+        co_await opening;
+        BOOST_REQUIRE(!wire.isV2());
+        BOOST_CHECK_THROW(co_await wire.writeReject({0, 0, 7}), ProtocolError);
+        BOOST_CHECK_THROW(co_await wire.writeHashReject({}), ProtocolError);
+        BOOST_CHECK_THROW(co_await wire.readMessage(), ProtocolError);
+    }
+} // namespace
+
+BOOST_AUTO_TEST_CASE(acceptV2UpgradeAndServe) { co::run(incomingV2()); }
+BOOST_AUTO_TEST_CASE(v1ReplyWithCapabilityStaysV1) { co::run(noUpgrade()); }

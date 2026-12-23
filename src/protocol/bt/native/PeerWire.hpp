@@ -3,15 +3,22 @@
 #include "net/AnyStream.hpp"
 #include "protocol/bt/native/PeerExtensions.hpp"
 #include "protocol/bt/native/PeerProtocol.hpp"
+#include "protocol/bt/native/V2PeerProtocol.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
 
 #include <boost/cobalt/promise.hpp>
+
+namespace aria2_next::core
+{
+    class BlockingPool;
+}
 
 namespace aria2_next::bt::native
 {
@@ -33,8 +40,24 @@ namespace aria2_next::bt::native
                 -> boost::cobalt::promise<void>;
             [[nodiscard]] auto extensionsNegotiated() const noexcept -> bool
             {
-                return local_extensions_ && remote_extensions_.value_or(false);
+                return local_extensions_.value_or(false) && remote_extensions_.value_or(false);
             }
+
+            // Explicit BEP 52 negotiation. The ordinary handshake never enables v2.
+            auto initiateV2(V2Identity torrent, PeerId local, V2Mode mode)
+                -> boost::cobalt::promise<Handshake>;
+            auto acceptV2(V2Identity torrent, PeerId local, Handshake remote, bool allowUpgrade)
+                -> boost::cobalt::promise<void>;
+            [[nodiscard]] auto isV2() const noexcept { return v2_ != nullptr; }
+
+            // One outstanding hash query per connection. The pool must outlive the connection.
+            // readMessage exposes a hashes frame only after validation against the trusted anchor.
+            auto writeHashRequest(HashRequest request, HashAnchor anchor, core::BlockingPool& pool)
+                -> boost::cobalt::promise<void>;
+            auto writeHashes(HashRequest request, std::span<const std::byte> hashes)
+                -> boost::cobalt::promise<void>;
+            auto writeHashReject(HashRequest request) -> boost::cobalt::promise<void>;
+            auto writeReject(BlockRequest request) -> boost::cobalt::promise<void>;
 
             // Call after checking the remote identity, before starting the regular writer.
             auto startExtensions(std::uint8_t metadata_id = 0, std::uint32_t metadata_size = 0,
@@ -88,13 +111,27 @@ namespace aria2_next::bt::native
             auto writeFrame(std::span<const std::byte> header, std::span<const std::byte> body = {})
                 -> boost::cobalt::promise<void>;
 
+            struct PendingHashes
+            {
+                    HashRequest request_;
+                    HashAnchor anchor_;
+                    core::BlockingPool* pool_;
+            };
+            struct V2State
+            {
+                    std::optional<PendingHashes> pending_;
+            };
+            auto v2() -> V2State&;
+            auto checkResponse(MessageView response) -> boost::cobalt::promise<void>;
+
+            std::unique_ptr<V2State> v2_;
             net::AnyStream stream_;
             std::vector<std::byte> input_;
             std::size_t begin_{};
             std::size_t end_{};
             PeerExtensions extensions_;
             std::optional<bool> remote_extensions_;
-            bool local_extensions_{};
+            std::optional<bool> local_extensions_;
             bool reading_{};
             bool writing_{};
             bool closed_{};

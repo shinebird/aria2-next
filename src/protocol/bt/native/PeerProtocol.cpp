@@ -1,4 +1,5 @@
 #include "protocol/bt/native/PeerProtocol.hpp"
+#include "protocol/bt/native/V2PeerProtocol.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -43,7 +44,16 @@ namespace aria2_next::bt::native
                 return payload > 0 && payload <= max_bitfield_bytes;
             case MessageId::request:
             case MessageId::cancel:
+            case MessageId::reject:
                 return payload == 12;
+            case MessageId::hash_request:
+            case MessageId::hash_reject:
+                return payload == hash_fields_size;
+            case MessageId::hashes:
+                return payload >= hash_fields_size + 2 * sizeof(V2Hash) &&
+                       payload <=
+                           hash_fields_size + (max_hash_reply + max_tree_layers) * sizeof(V2Hash) &&
+                       (payload - hash_fields_size) % sizeof(V2Hash) == 0;
             case MessageId::piece:
                 return payload > 8 && payload <= 8 + block_size;
             }
@@ -112,8 +122,9 @@ namespace aria2_next::bt::native
 
     auto MessageView::request() const -> BlockRequest
     {
-        if ((id_ != MessageId::request && id_ != MessageId::cancel) || payload_.size() != 12)
-            throw ProtocolError("Expected request or cancel");
+        if ((id_ != MessageId::request && id_ != MessageId::cancel && id_ != MessageId::reject) ||
+            payload_.size() != 12)
+            throw ProtocolError("Expected block request, cancellation or rejection");
         const auto* p = payload_.data();
         const BlockRequest block{readWord(p), readWord(p + 4), readWord(p + 8)};
         checkBlock(block);
@@ -130,7 +141,8 @@ namespace aria2_next::bt::native
         return payload_.subspan(8);
     }
 
-    auto decodeMessage(std::span<const std::byte> input) -> std::variant<std::size_t, MessageView>
+    auto decodeMessage(std::span<const std::byte> input, bool v2)
+        -> std::variant<std::size_t, MessageView>
     {
         if (input.size() < 4)
             return std::size_t{4};
@@ -144,12 +156,15 @@ namespace aria2_next::bt::native
 
         // Check the message type before growing a receive buffer for its payload.
         const auto id = static_cast<MessageId>(input[4]);
+        if (!v2 && (id == MessageId::reject || id == MessageId::hash_request ||
+                    id == MessageId::hashes || id == MessageId::hash_reject))
+            throw ProtocolError("Unexpected v2 message");
         if (!validSize(id, length - 1))
             throw ProtocolError("Invalid peer message type or length");
         if (input.size() < 4 + length)
             return std::size_t{4} + length;
         const MessageView message{id, input.subspan(5, length - 1)};
-        if (id == MessageId::request || id == MessageId::cancel)
+        if (id == MessageId::request || id == MessageId::cancel || id == MessageId::reject)
             (void)message.request();
         return message;
     }
@@ -193,7 +208,7 @@ namespace aria2_next::bt::native
 
     auto encodeRequest(MessageId id, BlockRequest request) -> std::array<std::byte, 17>
     {
-        if (id != MessageId::request && id != MessageId::cancel)
+        if (id != MessageId::request && id != MessageId::cancel && id != MessageId::reject)
             throw ProtocolError("Invalid block operation");
         checkBlock(request);
         std::array<std::byte, 17> bytes{};

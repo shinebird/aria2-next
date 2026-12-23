@@ -11,6 +11,7 @@
 namespace aria2_next::bt::native
 {
     using InfoHash = std::array<std::byte, 20>;
+    using V2Hash = std::array<std::byte, 32>;
     using PeerId = std::array<std::byte, 20>;
     inline constexpr std::uint32_t block_size = 16 * 1024;
     inline constexpr std::size_t max_extension_bytes = 32 * 1024;
@@ -31,6 +32,11 @@ namespace aria2_next::bt::native
             {
                 return (reserved_[5] & std::byte{0x10}) != std::byte{};
             }
+            [[nodiscard]] auto offersV2() const noexcept -> bool
+            {
+                return (reserved_[7] & std::byte{0x10}) != std::byte{};
+            }
+            void offerV2() noexcept { reserved_[7] |= std::byte{0x10}; }
             void enableExtensions() noexcept { reserved_[5] |= std::byte{0x10}; }
     };
 
@@ -54,7 +60,11 @@ namespace aria2_next::bt::native
         request = 6,
         piece = 7,
         cancel = 8,
-        extended = 20
+        reject = 16,
+        extended = 20,
+        hash_request = 21,
+        hashes = 22,
+        hash_reject = 23
     };
 
     struct ExtensionView
@@ -84,7 +94,8 @@ namespace aria2_next::bt::native
     auto decodeHandshake(std::span<const std::byte, 68> bytes) -> Handshake;
 
     // Incomplete input returns the minimum total size needed for the next parsing step.
-    auto decodeMessage(std::span<const std::byte> input) -> std::variant<std::size_t, MessageView>;
+    auto decodeMessage(std::span<const std::byte> input, bool v2 = false)
+        -> std::variant<std::size_t, MessageView>;
     auto encodeControl(MessageId id) -> std::array<std::byte, 5>;
     auto encodeHave(std::uint32_t piece) -> std::array<std::byte, 9>;
     auto encodeBitfieldHeader(std::size_t size) -> std::array<std::byte, 5>;

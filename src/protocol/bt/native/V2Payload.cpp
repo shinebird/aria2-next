@@ -1,5 +1,6 @@
 #include "protocol/bt/native/V2Payload.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
+#include "protocol/bt/native/V2PeerProtocol.hpp"
 
 #include <algorithm>
 #include <array>
@@ -69,7 +70,6 @@ namespace aria2_next::bt::native
                     return stack_[std::countr_zero(width)];
                 }
 
-            private:
                 auto parent(const V2Hash& left, const V2Hash& right) -> V2Hash
                 {
                     hasher_.reset();
@@ -80,6 +80,7 @@ namespace aria2_next::bt::native
                     return asHash(hasher_.final().data());
                 }
 
+            private:
                 lt::hasher256 hasher_;
                 std::uint32_t count_{};
                 std::array<V2Hash, std::bit_width(V1Payload::max_pieces)> stack_;
@@ -108,6 +109,33 @@ namespace aria2_next::bt::native
             return result;
         }
     } // namespace
+
+    auto verifyHashProof(const HashRequest& request, const HashAnchor& anchor,
+                         std::span<const std::byte> hashes) -> bool
+    {
+        if (!request.targets(anchor) || hashes.size() != request.responseCount() * sizeof(V2Hash))
+            return false;
+        const auto take = [&hashes]
+        {
+            V2Hash value;
+            std::memcpy(value.data(), hashes.data(), value.size());
+            hashes = hashes.subspan(value.size());
+            return value;
+        };
+        Merkle tree;
+        for (std::uint32_t i = 0; i < request.count_; ++i)
+            tree.append(take());
+        auto node = tree.finish(request.count_, 1);
+        // The low bits inside the aligned subtree are already covered by the fold.
+        auto position = request.index_ / request.count_;
+        while (!hashes.empty())
+        {
+            const auto sibling = take();
+            node = (position & 1U) ? tree.parent(sibling, node) : tree.parent(node, sibling);
+            position >>= 1;
+        }
+        return node == anchor.hash_;
+    }
 
     V2Payload::V2Payload(std::span<const std::byte> torrent)
     {

@@ -1,4 +1,5 @@
 #include "protocol/bt/native/PeerWire.hpp"
+#include "core/BlockingPool.hpp"
 
 #include <array>
 #include <cstring>
@@ -64,6 +65,8 @@ namespace aria2_next::bt::native
         Operation read(reading_, closed_);
         try
         {
+            if (remote_extensions_)
+                throw ProtocolError("Duplicate incoming handshake");
             constexpr auto size = HandshakeBytes{}.size();
             co_await fillInput(size);
             const auto hello = decodeHandshake(std::span(input_).subspan(begin_).first<size>());
@@ -86,7 +89,7 @@ namespace aria2_next::bt::native
             for (;;)
             {
                 const auto input = std::span(input_).subspan(begin_, end_ - begin_);
-                const auto parsed = decodeMessage(input);
+                const auto parsed = decodeMessage(input, isV2());
                 if (auto* msg = std::get_if<MessageView>(&parsed))
                 {
                     begin_ += msg->keepAlive() ? 4 : 5 + msg->payload_.size();
@@ -97,6 +100,8 @@ namespace aria2_next::bt::native
                         if (!extensions_.receive(msg->extension()))
                             continue;
                     }
+                    else if (msg->id_ == MessageId::hashes || msg->id_ == MessageId::hash_reject)
+                        co_await checkResponse(*msg);
                     co_return *msg;
                 }
                 co_await fillInput(std::get<std::size_t>(parsed));
@@ -128,6 +133,8 @@ namespace aria2_next::bt::native
 
     auto PeerWire::writeHandshake(Handshake hello) -> boost::cobalt::promise<void>
     {
+        if (local_extensions_)
+            throw ProtocolError("Duplicate outgoing handshake");
         const auto bytes = encodeHandshake(hello);
         co_await writeFrame(bytes);
         local_extensions_ = hello.supportsExtensions();
@@ -140,6 +147,108 @@ namespace aria2_next::bt::native
         if (remote_extensions_.value_or(true))
             hello.enableExtensions();
         return writeHandshake(hello);
+    }
+
+    auto PeerWire::initiateV2(V2Identity torrent, PeerId local, V2Mode mode)
+        -> boost::cobalt::promise<Handshake>
+    {
+        try
+        {
+            if (remote_extensions_ || v2_)
+                throw ProtocolError("Duplicate peer negotiation");
+            co_await writeHandshake(torrent.initiate(local, mode));
+            const auto remote = co_await readHandshake();
+            if (torrent.confirm(local, mode, remote))
+                v2_ = std::make_unique<V2State>();
+            co_return remote;
+        }
+        catch (...)
+        {
+            close();
+            throw;
+        }
+    }
+
+    auto PeerWire::acceptV2(V2Identity torrent, PeerId local, Handshake remote, bool allowUpgrade)
+        -> boost::cobalt::promise<void>
+    {
+        try
+        {
+            if (!remote_extensions_ || v2_)
+                throw ProtocolError("Missing or duplicate peer handshake");
+            const auto reply = torrent.accept(local, remote, allowUpgrade);
+            co_await writeHandshake(reply);
+            if (reply.info_hash_ == torrent.prefix())
+                v2_ = std::make_unique<V2State>();
+        }
+        catch (...)
+        {
+            close();
+            throw;
+        }
+    }
+
+    auto PeerWire::v2() -> V2State&
+    {
+        if (!v2_)
+            throw ProtocolError("V2 handshake required");
+        return *v2_;
+    }
+
+    auto PeerWire::writeHashRequest(HashRequest request, HashAnchor anchor,
+                                    core::BlockingPool& pool) -> boost::cobalt::promise<void>
+    {
+        auto& pending = v2().pending_;
+        if (pending || writing_ || !request.targets(anchor))
+            throw ProtocolError("Unexpected hash request or proof target");
+        const auto header = encodeHashHeader(MessageId::hash_request, request);
+        // A reader may receive the reply before the send completion is dispatched.
+        pending.emplace(PendingHashes{request, anchor, &pool});
+        co_await writeFrame(header);
+    }
+
+    auto PeerWire::checkResponse(MessageView response) -> boost::cobalt::promise<void>
+    {
+        auto& pending = v2().pending_;
+        if (!pending || decodeHashRequest(response) != pending->request_)
+            throw ProtocolError("Unmatched hash response");
+        if (response.id_ == MessageId::hashes)
+        {
+            // The read guard keeps the borrowed buffer stable until the worker returns.
+            const auto hashes = response.payload_.subspan(hash_fields_size);
+            bool valid = false;
+            co_await pending->pool_->asyncRun(
+                [&] { valid = verifyHashProof(pending->request_, pending->anchor_, hashes); });
+            if (closed_)
+                throw boost::system::system_error(boost::asio::error::operation_aborted);
+            if (!valid)
+                throw ProtocolError("Invalid v2 hash proof");
+        }
+        pending.reset();
+    }
+
+    auto PeerWire::writeHashes(HashRequest request, std::span<const std::byte> hashes)
+        -> boost::cobalt::promise<void>
+    {
+        v2();
+        if (hashes.size() != request.responseCount() * sizeof(V2Hash))
+            throw ProtocolError("Incorrect hash reply size");
+        const auto header = encodeHashHeader(MessageId::hashes, request);
+        co_await writeFrame(header, hashes);
+    }
+
+    auto PeerWire::writeHashReject(HashRequest request) -> boost::cobalt::promise<void>
+    {
+        v2();
+        const auto header = encodeHashHeader(MessageId::hash_reject, request);
+        co_await writeFrame(header);
+    }
+
+    auto PeerWire::writeReject(BlockRequest request) -> boost::cobalt::promise<void>
+    {
+        v2();
+        const auto header = encodeRequest(MessageId::reject, request);
+        co_await writeFrame(header);
     }
 
     auto PeerWire::startExtensions(std::uint8_t metadata_id, std::uint32_t metadata_size,
