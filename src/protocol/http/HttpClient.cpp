@@ -363,6 +363,78 @@ namespace aria2_next::protocol::http
         co_return std::move(parser.get().body());
     }
 
+    auto getExactRange(net::AnyStream& stream, std::string_view authority, std::string_view target,
+                       std::uint64_t size, std::uint64_t first, std::span<std::byte> out)
+        -> boost::cobalt::promise<bool>
+    {
+        namespace bh = boost::beast::http;
+        if (out.empty() || first >= size || out.size() > size - first)
+            throw std::invalid_argument("Invalid HTTP byte interval");
+        const auto bounds = [&]() NO_INLINE
+        { return std::format("{}-{}", first, first + out.size() - 1); }();
+        bh::request<bh::empty_body> request(bh::verb::get, target, 11);
+        request.set(bh::field::host, authority);
+        request.set(bh::field::accept_encoding, "identity");
+        request.set(bh::field::range, "bytes=" + bounds);
+        PrivateBeastStreamBridge bridge{stream};
+        co_await bh::async_write(bridge, request, boost::cobalt::use_op);
+
+        boost::beast::flat_buffer buffer(64 * 1024);
+        // Beast normally drops undeclared trailers. Inspect them before they
+        // can be discarded, so framing and representation cannot change.
+        struct RangeParser final : bh::response_parser<bh::buffer_body>
+        {
+                void on_trailer_field_impl(bh::field name, boost::beast::string_view,
+                                           boost::beast::string_view,
+                                           boost::system::error_code& ec) override
+                {
+                    if (name == bh::field::content_range || name == bh::field::content_length ||
+                        name == bh::field::transfer_encoding ||
+                        name == bh::field::content_encoding || name == bh::field::connection)
+                        ec = bh::error::bad_field;
+                }
+        };
+        RangeParser parser;
+        parser.header_limit(16384);
+        parser.body_limit(out.size());
+        co_await bh::async_read_header(bridge, buffer, parser, boost::cobalt::use_op);
+        auto& msg = parser.get();
+        const bool partial = msg.result() == bh::status::partial_content;
+        if (partial)
+        {
+            if (!util::iequalsAscii(msg[bh::field::content_range],
+                                    "bytes " + bounds + "/" + std::to_string(size)))
+                throw std::runtime_error("HTTP range mismatch");
+        }
+        else if (msg.result() != bh::status::ok || first != 0 || out.size() != size)
+            throw std::runtime_error("Expected HTTP partial content");
+
+        // Check the framing before consuming a body. Do not decode or follow redirects.
+        if (const auto length = parser.content_length(); length && *length != out.size())
+            throw std::runtime_error("HTTP range length mismatch");
+        const bool validHeaders =
+            msg.count(bh::field::content_range) == (partial ? 1U : 0U) &&
+            msg.count(bh::field::content_length) <= 1 &&
+            (!msg.count(bh::field::transfer_encoding) ||
+             (msg.count(bh::field::transfer_encoding) == 1 && parser.chunked() &&
+              util::iequalsAscii(msg[bh::field::transfer_encoding], "chunked"))) &&
+            (!msg.count(bh::field::content_encoding) ||
+             (msg.count(bh::field::content_encoding) == 1 &&
+              util::iequalsAscii(msg[bh::field::content_encoding], "identity")));
+        if (!validHeaders)
+            throw std::runtime_error("Invalid HTTP range headers");
+
+        auto& body = msg.body();
+        body.data = out.data();
+        body.size = out.size();
+        buffer.reserve(std::min<std::size_t>(buffer.max_size(), out.size()));
+        co_await bh::async_read(bridge, buffer, parser, boost::cobalt::use_op);
+        // No pipelining. Refuse unexpected data after the message boundary.
+        if (body.size || buffer.size())
+            throw std::runtime_error("Invalid HTTP range body");
+        co_return parser.keep_alive();
+    }
+
     struct HttpRangeStream::Impl
     {
             net::AnyStream stream_;

@@ -28,6 +28,14 @@ namespace aria2_next::protocol::http
                                     std::string_view target)
         -> boost::cobalt::promise<std::optional<std::string>>;
 
+    // A single identity GET. On success all of out is filled and the result
+    // says whether this connection may serve another request. Discard both
+    // the connection and the unverified bytes on any error.
+    [[nodiscard]] auto getExactRange(net::AnyStream& stream, std::string_view authority,
+                                     std::string_view target, std::uint64_t size,
+                                     std::uint64_t first, std::span<std::byte> out)
+        -> boost::cobalt::promise<bool>;
+
     struct HttpClientConfig
     {
             std::string user_agent_ = "aria2-next/0.1.0";

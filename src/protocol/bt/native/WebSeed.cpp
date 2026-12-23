@@ -1,0 +1,95 @@
+#include "protocol/bt/native/WebSeed.hpp"
+
+#include "protocol/bt/native/PeerProtocol.hpp"
+#include "protocol/bt/native/V1Payload.hpp"
+#include "protocol/http/HttpClient.hpp"
+
+#include <exception>
+#include <utility>
+
+namespace aria2_next::bt::native
+{
+    namespace
+    {
+        namespace co = boost::cobalt;
+
+        void appendEncodedPath(std::string& target, std::string_view path)
+        {
+            constexpr char hex[] = "0123456789ABCDEF";
+            for (;;)
+            {
+                const auto slash = path.find('/');
+                const auto part = path.substr(0, slash);
+                if (part.empty() || part == "." || part == ".." || part.contains('\\') ||
+                    part.contains(char{}))
+                    throw ProtocolError("Invalid WebSeed path component");
+                if (!target.ends_with('/'))
+                    target += '/';
+                for (const unsigned char c : part)
+                {
+                    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~')
+                        target += static_cast<char>(c);
+                    else
+                    {
+                        target += '%';
+                        target += hex[c >> 4];
+                        target += hex[c & 15];
+                    }
+                }
+                if (slash == path.npos)
+                    return;
+                path.remove_prefix(slash + 1);
+            }
+        }
+    } // namespace
+
+    WebSeed::WebSeed(std::string_view url, bool multi, BtHttpTls tls)
+        : connection_(url, BtHttpConnection::Role::web_seed, tls), multi_(multi)
+    {
+    }
+
+    auto WebSeed::target(std::string_view originalPath) const -> std::string
+    {
+        std::string result(connection_.path());
+        if (multi_ || (result.ends_with('/') && connection_.query().empty()))
+        {
+            if (multi_ != originalPath.contains('/'))
+                throw ProtocolError("Expected original WebSeed torrent path");
+            appendEncodedPath(result, originalPath);
+        }
+        result += connection_.query();
+        return result;
+    }
+
+    auto WebSeed::fetch(std::string_view path, std::uint64_t size, std::uint64_t first,
+                        std::span<std::byte> out) -> co::promise<bool>
+    {
+        if (target_.empty() || path != last_path_)
+        {
+            auto next = target(path);
+            last_path_ = path;
+            target_ = std::move(next);
+        }
+        auto* stream = co_await connection_.connect();
+        co_return co_await protocol::http::getExactRange(*stream, connection_.authority(), target_,
+                                                         size, first, out);
+    }
+
+    auto WebSeed::read(std::string_view originalPath, std::uint64_t fileSize, std::uint64_t first,
+                       std::span<std::byte> out, std::chrono::milliseconds timeout)
+        -> co::promise<void>
+    {
+        if (out.empty() || out.size() > V1Payload::max_piece_size || first >= fileSize ||
+            out.size() > fileSize - first || timeout.count() <= 0)
+            throw ProtocolError("Invalid WebSeed request");
+        connection_.begin(timeout);
+        const auto [error, reusable] =
+            co_await co::as_tuple(fetch(originalPath, fileSize, first, out));
+        co_await connection_.finish(!error && reusable);
+        if (error)
+            std::rethrow_exception(error);
+    }
+
+    void WebSeed::cancel() noexcept { connection_.cancel(); }
+} // namespace aria2_next::bt::native

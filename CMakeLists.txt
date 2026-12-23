@@ -147,7 +147,9 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/MetadataDownload.cpp
         src/protocol/bt/native/MetadataSession.cpp
         src/protocol/bt/native/G2Scheduler.cpp
+        src/protocol/bt/native/BtHttpConnection.cpp
         src/protocol/bt/native/HttpTracker.cpp
+        src/protocol/bt/native/WebSeed.cpp
         src/protocol/bt/native/TrackerSession.cpp
         src/protocol/bt/native/UdpTracker.cpp
         src/protocol/bt/native/DhtRpc.cpp
@@ -289,6 +291,8 @@ if(BUILD_TESTING)
         set_tests_properties(aria2_next_bt_peer_wire_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_pex_tests tests/BtPexTest.cpp)
         set_tests_properties(aria2_next_bt_pex_tests PROPERTIES TIMEOUT 30)
+        aria2_next_add_test(aria2_next_bt_web_seed_tests tests/BtWebSeedTest.cpp)
+        set_tests_properties(aria2_next_bt_web_seed_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_lpd_tests tests/BtLpdTest.cpp)
         set_tests_properties(aria2_next_bt_lpd_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_dht_rpc_tests tests/BtDhtRpcTest.cpp)
@@ -353,6 +357,11 @@ if(BUILD_TESTING)
                      $<TARGET_FILE:aria2-next> local bootstrap)
             set_tests_properties(aria2_next_bt_dht_bootstrap_tests PROPERTIES TIMEOUT 100)
             find_program(ARIA2_NEXT_REFERENCE_ARIA2 NAMES aria2c)
+            add_test(NAME aria2_next_bt_web_seed_peer_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtWebSeedTest.py"
+                     $<TARGET_FILE:aria2_next_bt_web_seed_tests>
+                     "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
+            set_tests_properties(aria2_next_bt_web_seed_peer_tests PROPERTIES TIMEOUT 100 SKIP_RETURN_CODE 77)
             add_test(NAME aria2_next_bt_metadata_upload_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataUploadTest.py" $<TARGET_FILE:aria2-next>
                      "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>"
