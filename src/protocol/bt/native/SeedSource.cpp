@@ -11,18 +11,24 @@ namespace aria2_next::bt::native
     namespace co = boost::cobalt;
     namespace fs = std::filesystem;
 
-    void readSeedRange(const fs::path& path, std::uint64_t length, std::uint64_t offset,
-                       std::span<std::byte> buffer, bool strictSize)
+    auto openSeedRange(const fs::path& path, std::uint64_t length, std::uint64_t offset,
+                       bool strictSize) -> std::ifstream
     {
-        if (path.empty() || offset > length || buffer.size() > length - offset)
+        if (path.empty() || offset > length)
             throw ProtocolError("Invalid seed range");
         std::ifstream in(path, std::ios::binary | std::ios::ate);
         const auto size = static_cast<std::streamoff>(in.tellg());
         if (!in || size < 0 || static_cast<std::uint64_t>(size) > length ||
             (strictSize && static_cast<std::uint64_t>(size) != length) ||
-            !in.seekg(static_cast<std::streamoff>(offset))
-                 .read(reinterpret_cast<char*>(buffer.data()),
-                       static_cast<std::streamsize>(buffer.size())))
+            !in.seekg(static_cast<std::streamoff>(offset)))
+            throw ProtocolError("Seed file changed or unreadable");
+        return in;
+    }
+
+    void readSeedRange(std::ifstream& in, std::span<std::byte> buffer)
+    {
+        if (!in.read(reinterpret_cast<char*>(buffer.data()),
+                     static_cast<std::streamsize>(buffer.size())))
             throw ProtocolError("Seed file changed or unreadable");
     }
 
@@ -38,6 +44,17 @@ namespace aria2_next::bt::native
                 paths_.emplace_back();
             else
                 paths_.push_back(root / fs::u8path(file.path_));
+    }
+
+    auto SeedSource::prepareHashes(const fs::path& root, std::span<const File> files)
+        -> co::promise<void>
+    {
+        if (payload_.hybrid_ && !hashes_)
+            co_await pool_.asyncRun(
+                [&]
+                {
+                    hashes_ = std::make_unique<V2HashSource>(*payload_.hybrid_, root, files, true);
+                });
     }
 
     auto SeedSource::pieceLength(std::uint32_t index) const -> std::uint32_t
@@ -167,8 +184,9 @@ namespace aria2_next::bt::native
                     }
                     const auto count =
                         std::min<std::uint64_t>(remaining.size(), layout_.end(i) - offset);
-                    readSeedRange(paths_[i], layout_.end(i) - layout_.begin(i),
-                                  offset - layout_.begin(i), remaining.first(count), strictSize);
+                    auto in = openSeedRange(paths_[i], layout_.end(i) - layout_.begin(i),
+                                            offset - layout_.begin(i), strictSize);
+                    readSeedRange(in, remaining.first(count));
                     remaining = remaining.subspan(count);
                     offset += count;
                 }

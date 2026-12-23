@@ -9,6 +9,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -51,6 +52,11 @@ namespace aria2_next::bt::native
                         std::function<void(std::exception_ptr)> fail,
                         std::function<void()> released = {});
             void detach(const InfoHash& hash) noexcept;
+            // A hybrid seed publishes both identities in one executor turn.
+            void attachSeed(const InfoHash& hash, const std::optional<InfoHash>& alias,
+                            Accept accept, std::function<bool()> available,
+                            std::function<void(std::exception_ptr)> fail);
+            void detachSeed(const InfoHash& hash, const std::optional<InfoHash>& alias) noexcept;
             UploadBudget uploads_;
 
         private:

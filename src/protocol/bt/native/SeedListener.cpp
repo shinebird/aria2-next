@@ -283,4 +283,31 @@ namespace aria2_next::bt::native
             throw ProtocolError("Duplicate native seed");
     }
     void SeedListener::detach(const InfoHash& hash) noexcept { impl_->routes_.erase(hash); }
+
+    void SeedListener::attachSeed(const InfoHash& hash, const std::optional<InfoHash>& alias,
+                                  Accept accept, std::function<bool()> available,
+                                  std::function<void(std::exception_ptr)> fail)
+    {
+        if (!alias)
+            return attach(hash, std::move(accept), std::move(available), std::move(fail));
+        attach(hash, accept, available, std::move(fail));
+        try
+        {
+            // Listener failure is already delivered through the primary route.
+            attach(*alias, std::move(accept), std::move(available), [](std::exception_ptr) {});
+        }
+        catch (...)
+        {
+            detach(hash);
+            throw;
+        }
+    }
+
+    void SeedListener::detachSeed(const InfoHash& hash,
+                                  const std::optional<InfoHash>& alias) noexcept
+    {
+        if (alias)
+            detach(*alias);
+        detach(hash);
+    }
 } // namespace aria2_next::bt::native

@@ -132,7 +132,10 @@ namespace aria2_next::bt::native
                         const asio::ip::tcp::endpoint& remote)
             {
                 const auto& file = swarm_.source_.payload();
-                validateHandshake(hello, file.info_hash_, options_.peer_id_);
+                const auto& expected = swarm_.alias_ && hello.info_hash_ == *swarm_.alias_
+                                           ? *swarm_.alias_
+                                           : file.info_hash_;
+                validateHandshake(hello, expected, options_.peer_id_);
                 auto* slot = freeSlot();
                 if (!slot || !swarm_.budget_->acquire(file.piece_size_))
                     return;
@@ -212,8 +215,11 @@ namespace aria2_next::bt::native
                 {
                     if (!stopping_)
                     {
-                        listener.attach(
-                            file.info_hash_,
+                        if (swarm_.source_.hashes())
+                            swarm_.alias_ =
+                                V2Identity{file.hybrid_->infoHash(), file.info_hash_}.prefix();
+                        listener.attachSeed(
+                            file.info_hash_, swarm_.alias_,
                             [this](std::unique_ptr<PeerWire> wire, const Handshake& hello,
                                    const asio::ip::tcp::endpoint& remote)
                             { accept(std::move(wire), hello, remote); },
@@ -248,7 +254,7 @@ namespace aria2_next::bt::native
                 if (dht_)
                     static_cast<void>(co_await co::as_tuple(*dht_));
                 if (attached)
-                    listener.detach(file.info_hash_);
+                    listener.detachSeed(file.info_hash_, swarm_.alias_);
                 for (auto& slot : slots_)
                     if (slot.task_)
                         co_await *slot.task_;

@@ -2,9 +2,12 @@
 
 #include "protocol/bt/native/MultiFileDisk.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
+#include "protocol/bt/native/V2HashResponder.hpp"
 
 #include <cstdint>
 #include <filesystem>
+#include <iosfwd>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -14,8 +17,9 @@ namespace aria2_next::bt::native
 {
     class VerifiedPieces;
     // Blocking worker only. Paths have already been selected and reserved by the task.
-    void readSeedRange(const std::filesystem::path& path, std::uint64_t length,
-                       std::uint64_t offset, std::span<std::byte> buffer, bool strictSize);
+    auto openSeedRange(const std::filesystem::path& path, std::uint64_t length,
+                       std::uint64_t offset, bool strictSize) -> std::ifstream;
+    void readSeedRange(std::ifstream& in, std::span<std::byte> buffer);
 
     // The caller owns the metadata and has reserved the paths for the entire session.
     // Independent readers never share a file position or a writable buffer.
@@ -24,6 +28,11 @@ namespace aria2_next::bt::native
         public:
             SeedSource(const std::filesystem::path& root, std::span<const File> files,
                        const V1Payload& payload, core::BlockingPool& pool);
+            // Build once from reserved file names, before exposing a hybrid seed.
+            auto prepareHashes(const std::filesystem::path& root, std::span<const File> files)
+                -> boost::cobalt::promise<void>;
+            auto hashes() const noexcept -> const V2HashSource* { return hashes_.get(); }
+            auto pool() const noexcept -> core::BlockingPool& { return pool_; }
             auto payload() const noexcept -> const V1Payload& { return payload_; }
             auto layout() const noexcept -> const FileLayout& { return layout_; }
             auto fileCount() const noexcept -> std::size_t { return paths_.size(); }
@@ -45,5 +54,6 @@ namespace aria2_next::bt::native
             const V1Payload& payload_;
             core::BlockingPool& pool_;
             std::vector<std::filesystem::path> paths_;
+            std::unique_ptr<V2HashSource> hashes_;
     };
 } // namespace aria2_next::bt::native

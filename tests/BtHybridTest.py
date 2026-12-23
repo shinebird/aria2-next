@@ -206,12 +206,12 @@ def changed_seed(root):
         gid = add(call, meta)
         serving(call, gid, len(DATA))
         with socket.create_connection(("127.0.0.1", port), timeout=6) as sock:
-            # A v2-capable remote still gets a v1 handshake.
+            # Upgrade the handshake but retain full hybrid readback checks.
             request = bytearray(hello(digest.hex()))
             request[27] |= 0x10
             sock.sendall(request)
             reply = read(sock, 68)
-            assert not (reply[27] & 0x10) and reply[28:48] == digest, reply
+            assert reply[28:48] == sha(encode(meta[b"info"]))[:20], reply
             assert read(sock, 6) == frame(5, b"\xe0")
             sock.sendall(frame(2))
             assert read(sock, 5) == frame(1)

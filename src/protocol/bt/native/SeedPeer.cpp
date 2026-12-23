@@ -19,8 +19,8 @@ namespace aria2_next::bt::native
 
     SeedPeer::SeedPeer(SeedSwarm& swarm, std::unique_ptr<PeerWire> wire, const Handshake& hello,
                        const asio::ip::tcp::endpoint& endpoint, std::size_t slot)
-        : swarm_(swarm), wire_(std::move(wire)), wake_(co::this_thread::get_executor()),
-          timeout_(co::this_thread::get_executor()),
+        : swarm_(swarm), wire_(std::move(wire)), hello_(hello),
+          wake_(co::this_thread::get_executor()), timeout_(co::this_thread::get_executor()),
           deadline_(Clock::now() + swarm.options_.peer_timeout_), upload_(swarm), slot_(slot)
     {
         stats_.address_ = endpoint.address().to_string();
@@ -57,6 +57,8 @@ namespace aria2_next::bt::native
     void UploadQueue::discard() noexcept
     {
         queue_.clear();
+        if (hashes_)
+            hashes_->requests_.clear();
         cached_.reset();
         current_.reset();
         wake_.cancel();
@@ -71,12 +73,45 @@ namespace aria2_next::bt::native
         }
     }
 
-    void UploadQueue::discardKind(bool metadata) noexcept
+    auto UploadQueue::proofFailure() const noexcept -> std::exception_ptr
     {
-        std::erase_if(queue_, [metadata](const Request& r) { return r.metadata_ == metadata; });
-        if (current_ && current_->metadata_ == metadata)
+        return hashes_ ? hashes_->responder_.failure() : nullptr;
+    }
+
+    auto UploadQueue::pieceBuffer() -> std::span<std::byte>
+    {
+        const auto size = swarm_.source_.payload().piece_size_;
+        if (!reserved_)
         {
-            current_.reset();
+            reserved_ = swarm_.budget_->reservePiece(size);
+            if (!reserved_)
+                return {};
+        }
+        if (!bytes_)
+            bytes_ = std::make_unique_for_overwrite<std::byte[]>(size);
+        return {bytes_.get(), size};
+    }
+
+    void UploadQueue::cancelPieces(bool reject, const BlockRequest* range) noexcept
+    {
+        auto matches = [&](const Request& item)
+        { return item.kind_ == Kind::piece && (!range || item.range_ == *range); };
+        // BEP 52 keeps one reply per request, including cancellation. A frame
+        // already on the wire must finish without a second reply.
+        if (reject)
+        {
+            for (auto& item : queue_)
+                if (matches(item))
+                    item.kind_ = Kind::reject;
+        }
+        else
+            std::erase_if(queue_, matches);
+        if (current_ && !sending_ && matches(*current_))
+        {
+            if (reject)
+                current_->kind_ = Kind::reject;
+            else
+                current_.reset();
             wake_.cancel();
         }
     }
@@ -169,7 +204,15 @@ namespace aria2_next::bt::native
             {
                 // ID changes apply at write time. Withdrawal cancels unsent replies.
                 if (!wire.remoteMetadataId())
-                    discardKind(true);
+                {
+                    std::erase_if(queue_,
+                                  [](const Request& item) { return item.kind_ == Kind::metadata; });
+                    if (current_ && current_->kind_ == Kind::metadata)
+                    {
+                        current_.reset();
+                        wake_.cancel();
+                    }
+                }
                 return false;
             }
             if (!wire.remoteMetadataId())
@@ -185,8 +228,24 @@ namespace aria2_next::bt::native
                     : 0U;
             return enqueue({
                 {view->piece_, 0, length},
-                true
+                Kind::metadata
             });
+        }
+        case MessageId::hash_request:
+        {
+            const auto& source = swarm_.source_;
+            if (!wire.isV2() || !source.hashes())
+                throw ProtocolError("Unexpected seed hash request");
+            if (!hashes_)
+                hashes_.reset(new Hashes{
+                    V2HashResponder(
+                        *source.hashes(), source.pool(), [this](std::uint32_t i)
+                        { return swarm_.verified_->has(i); }, [this] { return pieceBuffer(); }),
+                    {}});
+            const auto request = decodeHashRequest(message);
+            const bool idle = enqueue({{}, Kind::hashes});
+            hashes_->requests_.push_back(request);
+            return idle;
         }
         case MessageId::interested:
             if (!reserved_)
@@ -199,28 +258,27 @@ namespace aria2_next::bt::native
         case MessageId::not_interested:
             interested_ = false;
             cached_.reset();
-            discardKind(false);
+            cancelPieces(wire.isV2());
             return true;
         case MessageId::cancel:
         {
             const auto r = message.request();
-            std::erase_if(queue_,
-                          [&](const Request& item) { return !item.metadata_ && item.range_ == r; });
-            if (current_ && !current_->metadata_ && current_->range_ == r)
-            {
-                current_.reset();
-                wake_.cancel();
-            }
+            cancelPieces(wire.isV2(), &r);
             return true;
         }
         case MessageId::request:
         {
             const auto r = message.request();
-            if (!validRequest(r, swarm_.source_.pieceLength(r.piece_)))
+            if (r.piece_ >= swarm_.verified_->count() ||
+                !validRequest(r, swarm_.source_.pieceLength(r.piece_)))
+            {
+                if (wire.isV2())
+                    return enqueue({r, Kind::reject});
                 throw ProtocolError("Invalid seed request");
+            }
             if (!interested_ || !unchoked_ || !swarm_.verified_->has(r.piece_))
-                return false;
-            return enqueue({r, false});
+                return wire.isV2() && enqueue({r, Kind::reject});
+            return enqueue({r, Kind::piece});
         }
         default:
             return false;
@@ -259,7 +317,7 @@ namespace aria2_next::bt::native
         stop();
     }
 
-    auto UploadQueue::pace() -> co::promise<void>
+    auto UploadQueue::pace(std::uint32_t n) -> co::promise<void>
     {
         // Only the task head competes for shared tokens. A slow task waits
         // outside the shared FIFO, without borrowing credit for a cancelled frame.
@@ -270,12 +328,11 @@ namespace aria2_next::bt::native
         local.push_back(&wake_);
         pacing_ = true;
         bool queued = false;
-        while (current_)
+        while (current_ && current_->kind_ != Kind::reject)
         {
             wake_.expires_at(asio::steady_timer::time_point::max());
             if (local.front() == &wake_)
             {
-                const auto n = current_->range_.length_;
                 const auto delay = rate.availableIn(n);
                 if (delay.count() > 0)
                     wake_.expires_after(delay);
@@ -318,7 +375,22 @@ namespace aria2_next::bt::native
     {
         current_ = queue_.front();
         queue_.pop_front();
-        if (current_->metadata_)
+        if (current_->kind_ == Kind::reject)
+            co_return;
+        if (current_->kind_ == Kind::hashes)
+        {
+            const auto request = hashes_->requests_.front();
+            hashes_->requests_.pop_front();
+            cached_.reset();
+            co_await hashes_->responder_.prepare(request);
+            // A choked hash-only peer needs the reservation only during readback.
+            if (!interested_)
+                releaseBuffer();
+            if (!current_)
+                co_return;
+            current_->range_.length_ = static_cast<std::uint32_t>(hashes_->responder_.size());
+        }
+        if (current_->kind_ == Kind::metadata)
         {
             cached_.reset();
             const auto size = swarm_.source_.payload().info_size_;
@@ -331,13 +403,19 @@ namespace aria2_next::bt::native
         const auto r = current_->range_;
         if (!swarm_.rate_.unlimited() || !swarm_.budget_->rate_.unlimited() ||
             swarm_.budget_->blocked_)
-            co_await pace();
-        if (!current_ || current_->metadata_ || cached_ == r.piece_)
+        {
+            // Proofs can exceed the minimum burst. Compete for one block at a time.
+            for (auto left = r.length_; left && current_ && current_->kind_ != Kind::reject;)
+            {
+                const auto n = std::min(left, block_size);
+                co_await pace(n);
+                left -= n;
+            }
+        }
+        if (!current_ || current_->kind_ != Kind::piece || cached_ == r.piece_)
             co_return;
         const auto& source = swarm_.source_;
-        if (!bytes_)
-            bytes_ = std::make_unique_for_overwrite<std::byte[]>(source.payload().piece_size_);
-        const std::span piece(bytes_.get(), source.pieceLength(r.piece_));
+        const auto piece = pieceBuffer().first(source.pieceLength(r.piece_));
         if (swarm_.growing_)
             co_await source.readVerifiedRange(r.piece_, piece);
         else
@@ -349,7 +427,19 @@ namespace aria2_next::bt::native
     auto UploadQueue::write(PeerWire& wire) -> co::promise<std::uint32_t>
     {
         const auto r = current_->range_;
-        if (current_->metadata_)
+        if (current_->kind_ == Kind::hashes)
+        {
+            co_await hashes_->responder_.write(wire);
+            current_.reset();
+            co_return 0;
+        }
+        if (current_->kind_ == Kind::reject)
+        {
+            co_await wire.writeReject(r);
+            current_.reset();
+            co_return 0;
+        }
+        if (current_->kind_ == Kind::metadata)
         {
             const auto& file = swarm_.source_.payload();
             const auto kind = r.length_ ? MetadataType::data : MetadataType::reject;
@@ -366,12 +456,16 @@ namespace aria2_next::bt::native
         }
         if (!swarm_.verified_->has(r.piece_))
         {
+            if (wire.isV2())
+                co_await wire.writeReject(r);
             current_.reset();
             co_return 0;
         }
         // Cancellation after the frame header can only close the connection or
         // finish this frame. Neither path reuses the buffer until the write returns.
+        sending_ = true;
         co_await wire.writePiece(r, {bytes_.get() + r.offset_, r.length_});
+        sending_ = false;
         current_.reset();
         swarm_.uploaded_ += r.length_;
         if (auto* status = swarm_.options_.status_)
@@ -408,14 +502,16 @@ namespace aria2_next::bt::native
             }
             try
             {
-                co_await upload_.prepare();
+                if (!upload_.ready())
+                    co_await upload_.prepare();
             }
             catch (...)
             {
                 swarm_.fail_(std::current_exception());
                 co_return;
             }
-            if (!upload_.ready())
+            // A choke arriving during disk or token waits must precede rejects.
+            if (!upload_.ready() || (wire_->isV2() && upload_.controlPending()))
                 continue;
             const bool payload = upload_.hasPayload();
             const auto sent = co_await upload_.write(*wire_);
@@ -433,9 +529,13 @@ namespace aria2_next::bt::native
         std::optional<co::promise<void>> reader;
         try
         {
-            const auto& hash = swarm_.source_.payload().info_hash_;
+            const auto& file = swarm_.source_.payload();
             const auto& id = swarm_.options_.peer_id_;
-            co_await wire_->writeHandshake(hash, id);
+            if (swarm_.alias_)
+                co_await wire_->acceptV2({file.hybrid_->infoHash(), file.info_hash_}, id, hello_,
+                                         true);
+            else
+                co_await wire_->writeHandshake(file.info_hash_, id);
             if (wire_->extensionsNegotiated())
             {
                 const auto size = swarm_.source_.payload().info_size_;
@@ -463,5 +563,8 @@ namespace aria2_next::bt::native
             co_await *reader;
         co_await watchdog;
         upload_.releaseBuffer();
+        // Preserve a disk error even when the peer disconnects during the reject.
+        if (auto failure = upload_.proofFailure())
+            swarm_.fail_(failure);
     }
 } // namespace aria2_next::bt::native

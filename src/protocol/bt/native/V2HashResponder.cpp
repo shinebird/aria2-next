@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <exception>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -60,7 +61,8 @@ namespace aria2_next::bt::native
                 const Layer& layer_;
                 HashRequest request_;
                 std::vector<const Copy*> sources_;
-                std::vector<V2Hash> hashes_;
+                std::vector<V2Hash>& hashes_;
+                std::span<std::byte> bytes_;
 
                 auto plan(const V2HashResponder::Available& available) -> bool
                 {
@@ -95,9 +97,7 @@ namespace aria2_next::bt::native
                     const auto& r = request_;
                     const auto width = 1U << layer_.base_;
                     const auto first = r.index_ >> layer_.base_;
-                    // Aligned power-of-two ranges are either inside one piece or a
-                    // sequence of whole pieces. Both shapes fit in at most 16 MiB.
-                    const auto size = payload.pieceSize();
+                    // Reuse the connection's piece buffer, even for a 1024-leaf range.
                     std::vector<V2Hash> nodes(2 * width);
                     if (sources_.empty())
                     {
@@ -107,28 +107,19 @@ namespace aria2_next::bt::native
                     }
                     else
                     {
-                        const auto total = sources_.size() * size;
-                        auto storage = std::make_unique_for_overwrite<std::byte[]>(total);
-                        const std::span bytes(storage.get(), total);
-                        for (std::size_t i = 0; i < sources_.size();)
-                        {
-                            const auto* copy = sources_[i];
-                            auto end = i + 1;
-                            while (end < sources_.size() && sources_[end] == copy)
-                                ++end;
-                            const auto offset = (std::uint64_t(first) + i) * size;
-                            const auto count =
-                                std::min<std::uint64_t>(layer_.length_ - offset, (end - i) * size);
-                            readSeedRange(copy->path_, layer_.length_, offset,
-                                          bytes.subspan(i * size, count), strictSize);
-                            i = end;
-                        }
+                        std::ifstream in;
                         for (std::uint32_t i = 0; i < sources_.size(); ++i)
                         {
-                            const auto index = sources_[i]->first_ + first + i;
+                            const auto* copy = sources_[i];
+                            // A run of adjacent pieces uses one open and one seek.
+                            if (!i || sources_[i - 1] != copy)
+                                in = openSeedRange(copy->path_, layer_.length_,
+                                                   (std::uint64_t(first) + i) * payload.pieceSize(),
+                                                   strictSize);
+                            const auto index = copy->first_ + first + i;
                             const auto piece = payload.piece(index);
-                            const auto data =
-                                bytes.subspan(std::size_t(i) * size, piece.wire_size_);
+                            const auto data = bytes_.first(piece.wire_size_);
+                            readSeedRange(in, data.first(piece.size_));
                             std::ranges::fill(data.subspan(piece.size_), std::byte{});
                             if (payload.checkPiece(index, data, nodes) != V2Payload::Check::valid)
                                 throw ProtocolError("Changed v2 seed piece");
@@ -214,50 +205,53 @@ namespace aria2_next::bt::native
     V2HashSource::~V2HashSource() = default;
 
     V2HashResponder::V2HashResponder(const V2HashSource& source, core::BlockingPool& pool,
-                                     Available available)
-        : source_(source), pool_(pool), available_(std::move(available))
+                                     Available available, Scratch scratch)
+        : source_(source), pool_(pool), available_(std::move(available)),
+          scratch_(std::move(scratch))
     {
     }
 
-    auto V2HashResponder::answer(PeerWire& wire, HashRequest request, const bool& stopping)
-        -> boost::cobalt::promise<void>
+    auto V2HashResponder::prepare(HashRequest request) -> boost::cobalt::promise<void>
     {
-        if (!wire.isV2() || std::exchange(busy_, true))
-            throw std::logic_error("Unexpected v2 hash reply");
-        struct Reset
-        {
-                bool& busy_;
-                ~Reset() { busy_ = false; }
-        } reset{busy_};
-        if (stopping)
-            co_return;
+        if (std::exchange(busy_, true))
+            throw std::logic_error("Overlapping v2 hash replies");
+        request_ = request;
+        failure_ = {};
+        hashes_.clear();
         const auto& source = *source_.impl_;
         const auto it = source.layers_.find(request.root_);
-        std::exception_ptr failure;
-        if (it != source.layers_.end())
+        if (it == source.layers_.end())
+            co_return;
+        Proof proof{it->second, request, {}, hashes_, {}};
+        if (!proof.plan(available_))
+            co_return;
+        if (!proof.sources_.empty())
         {
-            Proof proof{it->second, request, {}, {}};
-            if (proof.plan(available_))
-            {
-                try
-                {
-                    co_await pool_.asyncRun([&] { proof.build(source.payload_, source.strict_); });
-                }
-                catch (const ProtocolError&)
-                {
-                    failure = std::current_exception();
-                }
-                if (stopping)
-                    co_return;
-                if (!failure)
-                {
-                    co_await wire.writeHashes(request, std::as_bytes(std::span(proof.hashes_)));
-                    co_return;
-                }
-            }
+            proof.bytes_ = scratch_();
+            if (proof.bytes_.size() < source.payload_.pieceSize())
+                co_return;
         }
-        co_await wire.writeHashReject(request);
-        if (failure)
-            std::rethrow_exception(failure);
+        try
+        {
+            co_await pool_.asyncRun([&] { proof.build(source.payload_, source.strict_); });
+        }
+        catch (const ProtocolError&)
+        {
+            hashes_.clear();
+            failure_ = std::current_exception();
+        }
+    }
+
+    auto V2HashResponder::write(PeerWire& wire) -> boost::cobalt::promise<void>
+    {
+        if (!busy_ || !wire.isV2())
+            throw std::logic_error("Unexpected v2 hash reply");
+        if (hashes_.empty())
+            co_await wire.writeHashReject(request_);
+        else
+            co_await wire.writeHashes(request_, std::as_bytes(std::span(hashes_)));
+        busy_ = false;
+        if (failure_)
+            std::rethrow_exception(failure_);
     }
 } // namespace aria2_next::bt::native

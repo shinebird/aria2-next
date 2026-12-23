@@ -1,6 +1,7 @@
 #define BOOST_TEST_MODULE Aria2NextBtSeedTests
 
 #include "core/DownloadItem.hpp"
+#include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
 
@@ -9,6 +10,8 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -32,6 +35,35 @@ namespace
         co_await co::as_tuple(control.async_wait(tcp::socket::wait_read, co::use_op));
         seed.cancel();
         seed.cancel();
+    }
+
+    auto routes() -> co::task<void>
+    {
+        SeedListener listener;
+        SeedOptions options;
+        listener.open(options);
+        InfoHash first{}, second{}, other{};
+        second.front() = std::byte{1};
+        other.front() = std::byte{2};
+        const auto bind = [&](const InfoHash& key, const std::optional<InfoHash>& alias)
+        {
+            listener.attachSeed(
+                key, alias,
+                [](std::unique_ptr<PeerWire>, const Handshake&, const tcp::endpoint&) {},
+                [] { return true; }, [](std::exception_ptr) {});
+        };
+        bind(first, second);
+        BOOST_CHECK_THROW(bind(other, second), ProtocolError);
+        BOOST_CHECK_THROW(bind(second, {}), ProtocolError);
+        BOOST_CHECK_THROW(bind(first, other), ProtocolError);
+        // The failed secondary registration must have released only "other".
+        bind(other, {});
+        listener.detachSeed(first, second);
+        BOOST_CHECK_THROW(bind(other, {}), ProtocolError);
+        bind(second, first);
+        listener.detachSeed(second, first);
+        listener.detachSeed(other, {});
+        co_await listener.close();
     }
 
     auto exercise(char** argv) -> co::task<void>
@@ -88,6 +120,8 @@ namespace
         std::cout << "NATIVE UPLOADED " << uploaded << std::endl;
     }
 } // namespace
+
+BOOST_AUTO_TEST_CASE(hybridRoutes) { co::run(routes()); }
 
 BOOST_AUTO_TEST_CASE(pieceBounds)
 {

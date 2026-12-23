@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/promise.hpp>
@@ -33,6 +34,7 @@ namespace aria2_next::bt::native
             std::uint64_t uploaded_{};
             const VerifiedPieces* verified_{};
             bool growing_{};
+            std::optional<InfoHash> alias_{};
             PeerExchange* exchange_{};
             std::function<void()> notify_pex_{};
     };
@@ -53,25 +55,45 @@ namespace aria2_next::bt::native
             void discard() noexcept;
             // Called only after the reader, writer and pending preparation have settled.
             void releaseBuffer() noexcept;
-            auto hasPayload() const -> bool { return current_ && current_->range_.length_; }
+            auto hasPayload() const -> bool
+            {
+                return current_ && current_->kind_ != Kind::reject && current_->range_.length_;
+            }
+            auto proofFailure() const noexcept -> std::exception_ptr;
             auto prepare() -> boost::cobalt::promise<void>;
             auto write(PeerWire& wire) -> boost::cobalt::promise<std::uint32_t>;
 
         private:
+            enum class Kind : std::uint8_t
+            {
+                piece,
+                metadata,
+                hashes,
+                reject
+            };
             struct Request
             {
                     BlockRequest range_;
-                    bool metadata_; // A zero-length metadata reply is a reject.
+                    Kind kind_;
+            };
+            // Keep the common request entry small. Only v2 connections asking
+            // for proofs need the 48-byte descriptors and the reply scratch.
+            struct Hashes
+            {
+                    V2HashResponder responder_;
+                    std::deque<HashRequest> requests_;
             };
             auto enqueue(Request request) -> bool;
-            void discardKind(bool metadata) noexcept;
-            auto pace() -> boost::cobalt::promise<void>;
+            void cancelPieces(bool reject, const BlockRequest* range = nullptr) noexcept;
+            auto pieceBuffer() -> std::span<std::byte>;
+            auto pace(std::uint32_t n) -> boost::cobalt::promise<void>;
             SeedSwarm& swarm_;
             boost::asio::steady_timer wake_;
             std::deque<Request> queue_;
             std::optional<Request> current_;
             std::uint32_t served_{};
-            bool reserved_{};
+            bool reserved_{}, sending_{};
+            std::unique_ptr<Hashes> hashes_;
             std::unique_ptr<std::byte[]> bytes_;
             std::optional<std::uint32_t> cached_;
             bool interested_{}, unchoked_{}, pacing_{};
@@ -98,6 +120,7 @@ namespace aria2_next::bt::native
 
             SeedSwarm& swarm_;
             std::unique_ptr<PeerWire> wire_;
+            Handshake hello_;
             std::uint64_t sent_{};
             Clock::time_point since_{Clock::now()};
             boost::asio::steady_timer wake_, timeout_;

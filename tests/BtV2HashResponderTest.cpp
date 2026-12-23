@@ -97,9 +97,10 @@ namespace
         const auto remote = co_await wire.readHandshake();
         co_await wire.acceptV2(id, local, remote, true);
         BOOST_REQUIRE(wire.isV2());
-        V2HashResponder responder(source, pool,
-                                  [&](std::uint32_t index) { return available.at(index) == '1'; });
-        bool stopping = false;
+        std::vector<std::byte> scratch(payload.pieceSize());
+        V2HashResponder responder(
+            source, pool, [&](std::uint32_t index) { return available.at(index) == '1'; },
+            [&] { return std::span(scratch); });
         // The independent client requests hashes before expressing interest.
         for (;;)
         {
@@ -110,17 +111,16 @@ namespace
             const auto request = decodeHashRequest(msg);
             if (cancel)
             {
-                auto pending = responder.answer(wire, request, stopping);
-                BOOST_CHECK_THROW(co_await responder.answer(wire, request, stopping),
-                                  std::logic_error);
-                stopping = true;
+                auto pending = responder.prepare(request);
+                BOOST_CHECK_THROW(co_await responder.prepare(request), std::logic_error);
                 wire.cancel();
                 co_await pending;
                 co_return;
             }
             try
             {
-                co_await responder.answer(wire, request, stopping);
+                co_await responder.prepare(request);
+                co_await responder.write(wire);
             }
             catch (const ProtocolError& error)
             {

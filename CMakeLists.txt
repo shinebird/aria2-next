@@ -329,6 +329,10 @@ if(BUILD_TESTING)
                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/TorrentTest.py" $<TARGET_FILE:aria2-next>
                  $<BOOL:${ARIA2_NEXT_ENABLE_BT}>)
         if(ARIA2_NEXT_ENABLE_BT)
+            add_test(NAME aria2_next_bt_v2_seed_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2SeedTest.py"
+                     $<TARGET_FILE:aria2-next> local)
+            set_tests_properties(aria2_next_bt_v2_seed_tests PROPERTIES TIMEOUT 120)
             add_test(NAME aria2_next_bt_v2_hash_loopback_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2HashResponderTest.py"
                      $<TARGET_FILE:aria2_next_bt_v2_hash_responder_tests> $<TARGET_FILE:aria2-next>)
