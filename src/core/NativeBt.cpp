@@ -552,7 +552,7 @@ namespace aria2_next::core
         if (useNativeDht(st, opts))
         {
             shared.dht_.start(pool, opts);
-            announce.emplace(shared.dht_, task.dht_nodes_, task.native_file_->info_hash_);
+            announce.emplace(shared.dht_, task.dht_nodes_, *task.native_file_);
             seed.dht_ = &*announce;
         }
         // An exchanging downloader serves proofs even with zero seed time.

@@ -512,11 +512,11 @@ namespace aria2_next::bt::native
                     scheduleProbe();
                 }
 
-                void discovered(TrackerReply reply)
+                void discovered(TrackerReply reply, V2Mode mode = V2Mode::offer_upgrade)
                 {
                     if (cancelled_ || stale_)
                         return;
-                    replenish(reply);
+                    replenish(reply, {}, mode);
                     if (tracker_ && canStartPeer())
                         tracker_->interruptProbe();
                     event_.cancel();
@@ -552,12 +552,13 @@ namespace aria2_next::bt::native
                 {
                     // A failed startup or a closed shared session can leave no source.
                     const boost::scope::scope_exit wake([&] { event_.cancel(); });
-                    co_await upload.options_.dht_->run(attached_ ? &upload.listener_ : nullptr,
-                                                       [this](TrackerReply reply)
-                                                       {
-                                                           first_lookup_ = false;
-                                                           discovered(std::move(reply));
-                                                       });
+                    co_await upload.options_.dht_->runContent(
+                        attached_ ? &upload.listener_ : nullptr,
+                        [this](TrackerReply reply, V2Mode mode, bool initialPending)
+                        {
+                            first_lookup_ = initialPending;
+                            discovered(std::move(reply), mode);
+                        });
                 }
 
                 void startDht()

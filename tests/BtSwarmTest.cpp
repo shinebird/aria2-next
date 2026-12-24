@@ -419,6 +419,28 @@ BOOST_AUTO_TEST_CASE(dhtAnnounceSchedule)
     BOOST_CHECK(schedule.next(false) == at + 16min);
 }
 
+BOOST_AUTO_TEST_CASE(hybridDhtHandoff)
+{
+    const auto start = DhtSchedule::Clock::time_point{} + 10s;
+    DhtSchedule v1, v2;
+    v1.completed(start, true, true);
+    v2.completed(start + 4s, true, false);
+    // The downloader needs peers again. Only the failed identity may announce.
+    const auto retry = start + 1min + 4s;
+    for (auto* route : {&v1, &v2})
+    {
+        BOOST_CHECK(route->next(true) <= retry);
+        const bool due = route->next(false) <= retry;
+        BOOST_CHECK_EQUAL(due, route == &v2);
+        route->completed(retry, due, due);
+    }
+    // A seed stops requesting extra peers without rescheduling either announce.
+    BOOST_CHECK(v1.next(false) == start + 15min);
+    BOOST_CHECK(v2.next(false) == retry + 15min);
+    BOOST_CHECK(v1.next(true) == retry + 1min);
+    BOOST_CHECK(v2.next(true) == retry + 1min);
+}
+
 BOOST_AUTO_TEST_CASE(multiFileBoundaries)
 {
     namespace fs = std::filesystem;

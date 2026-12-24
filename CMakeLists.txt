@@ -331,6 +331,10 @@ if(BUILD_TESTING)
                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/TorrentTest.py" $<TARGET_FILE:aria2-next>
                  $<BOOL:${ARIA2_NEXT_ENABLE_BT}>)
         if(ARIA2_NEXT_ENABLE_BT)
+            add_test(NAME aria2_next_bt_hybrid_dht_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHybridDhtTest.py"
+                     $<TARGET_FILE:aria2-next> local)
+            set_tests_properties(aria2_next_bt_hybrid_dht_tests PROPERTIES TIMEOUT 150)
             add_test(NAME aria2_next_bt_hybrid_tracker_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHybridTrackerTest.py"
                      $<TARGET_FILE:aria2-next> local)

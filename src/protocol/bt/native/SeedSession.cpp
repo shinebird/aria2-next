@@ -239,7 +239,7 @@ namespace aria2_next::bt::native
                             advertising_ = true;
                         }
                         if (options_.dht_)
-                            dht_.emplace(options_.dht_->run(&listener));
+                            dht_.emplace(options_.dht_->runContent(&listener));
                         since_ = Clock::now();
                         if (tracker_)
                             co_await announce(handoff.downloaded_, left);

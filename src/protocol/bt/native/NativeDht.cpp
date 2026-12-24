@@ -4,6 +4,7 @@
 #include "option/OptionStore.hpp"
 #include "pal/Platform.hpp"
 #include "protocol/bt/native/SeedListener.hpp"
+#include "protocol/bt/native/V1Payload.hpp"
 #include "util/Log.hpp"
 #include "util/StringUtil.hpp"
 
@@ -17,6 +18,7 @@
 
 #include <boost/asio/error.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/cobalt/join.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/this_coro.hpp>
 #include <boost/cobalt/this_thread.hpp>
@@ -307,19 +309,89 @@ namespace aria2_next::bt::native
             announce_ = announced ? now + 15min : lookup_;
     }
 
+    DhtAnnounce::DhtAnnounce(NativeDht& owner, const DhtNodes& nodes, const V1Payload& file)
+        : DhtAnnounce(owner, nodes, file.info_hash_)
+    {
+        if (file.v2_ && !file.pureV2())
+        {
+            primary_.mode_ = V2Mode::offer_upgrade;
+            secondary_.emplace(Route{file.identity().prefix(), V2Mode::direct});
+        }
+    }
+
     void DhtAnnounce::search(bool needed)
     {
-        if (std::exchange(searching_, needed) != needed && timer_)
-            timer_->cancel();
+        if (std::exchange(searching_, needed) == needed)
+            return;
+        if (primary_.timer_)
+            primary_.timer_->cancel();
+        if (secondary_ && secondary_->timer_)
+            secondary_->timer_->cancel();
     }
 
     void DhtAnnounce::releasePort() noexcept
     {
-        if (announcing_)
-            announcing_->cancel();
+        if (primary_.announcing_)
+            primary_.announcing_->cancel();
+        if (secondary_ && secondary_->announcing_)
+            secondary_->announcing_->cancel();
     }
 
     auto DhtAnnounce::run(SeedListener* listener, Receive receive) -> co::promise<void>
+    {
+        return runRoute(primary_, listener, std::move(receive));
+    }
+
+    auto DhtAnnounce::runContent(SeedListener* listener, ContentReceive receive)
+        -> co::promise<void>
+    {
+        // A fast empty result cannot exhaust discovery while the other first lookup
+        // is outstanding. Forward usable peers immediately, even before that lookup ends.
+        unsigned pending = secondary_ ? 2 : 1;
+        const auto deliver = [&](V2Mode mode) -> Receive
+        {
+            if (!receive)
+                return {};
+            return [&, mode, first = true](TrackerReply reply) mutable
+            {
+                if (std::exchange(first, false))
+                    --pending;
+                receive(std::move(reply), mode, pending != 0);
+            };
+        };
+        auto first = runRoute(primary_, listener, deliver(primary_.mode_));
+        if (secondary_)
+            co_await co::join(std::move(first),
+                              runRoute(*secondary_, listener, deliver(secondary_->mode_)));
+        else
+            co_await first;
+    }
+
+    // Torrent-provided bootstrap nodes populate the same routing tables for both hashes.
+    auto DhtAnnounce::bootstrapNodes() -> co::promise<void>
+    {
+        if (bootstrapping_)
+        {
+            static_cast<void>(co_await co::as_tuple(bootstrapping_->async_wait(co::use_op)));
+            co_return;
+        }
+        auto& state = *owner_.impl_;
+        asio::steady_timer ready(co::this_thread::get_executor(), Clock::time_point::max());
+        bootstrapping_ = &ready;
+        const boost::scope::scope_exit done(
+            [&]
+            {
+                bootstrapping_ = nullptr;
+                ready.cancel();
+            });
+        auto seeds = co_await state.resolve(nodes_, std::nullopt);
+        if (!state.closing_ && !seeds.empty() &&
+            (co_await co::this_coro::cancelled) == asio::cancellation_type::none)
+            co_await state.session_->bootstrap(std::move(seeds));
+    }
+
+    auto DhtAnnounce::runRoute(Route& route, SeedListener* listener, Receive receive)
+        -> co::promise<void>
     {
         auto& state = *owner_.impl_;
         bool delivered = false;
@@ -334,17 +406,17 @@ namespace aria2_next::bt::native
                 auto& session = *state.session_;
                 asio::steady_timer timer(co::this_thread::get_executor());
                 state.timers_.push_back(&timer);
-                timer_ = &timer;
+                route.timer_ = &timer;
                 const boost::scope::scope_exit remove(
                     [&]
                     {
                         std::erase(state.timers_, &timer);
-                        timer_ = nullptr;
+                        route.timer_ = nullptr;
                     });
                 while (!state.closing_ &&
                        (co_await co::this_coro::cancelled) == asio::cancellation_type::none)
                 {
-                    const auto due = schedule_.next(searching_);
+                    const auto due = route.schedule_.next(searching_);
                     const auto now = Clock::now();
                     if (now < due)
                     {
@@ -362,26 +434,21 @@ namespace aria2_next::bt::native
                         // Demand, cancellation and shutdown all invalidate the old deadline.
                         continue;
                     }
-                    const bool first = schedule_.lookup_ == Clock::time_point{};
+                    const bool first = route.schedule_.lookup_ == Clock::time_point{};
                     if (!first && (!state.entries_[0].empty() || !state.entries_[1].empty()))
                         co_await state.bootstrapEntries(false);
                     if (!nodes_.empty() &&
                         ((state.entries_[0].empty() && state.needsBootstrap(false, first)) ||
                          (state.entries_[1].empty() && state.needsBootstrap(true, first))))
-                    {
-                        auto seeds = co_await state.resolve(nodes_, std::nullopt);
-                        if (!state.closing_ && !seeds.empty() &&
-                            (co_await co::this_coro::cancelled) == asio::cancellation_type::none)
-                            co_await session.bootstrap(std::move(seeds));
-                    }
+                        co_await bootstrapNodes();
                     if (state.closing_ ||
                         (co_await co::this_coro::cancelled) != asio::cancellation_type::none)
                         break;
-                    const bool announceDue = Clock::now() >= schedule_.announce_;
+                    const bool announceDue = Clock::now() >= route.schedule_.announce_;
                     const std::uint16_t port = listener && announceDue ? listener->port() : 0;
-                    auto query = session.getPeers(hash_, port);
-                    announcing_ = port ? &query : nullptr;
-                    const boost::scope::scope_exit clear([&] { announcing_ = nullptr; });
+                    auto query = session.getPeers(route.hash_, port);
+                    route.announcing_ = port ? &query : nullptr;
+                    const boost::scope::scope_exit clear([&] { route.announcing_ = nullptr; });
                     auto [error, result] = co_await co::as_tuple(query);
                     if (state.closing_ ||
                         (co_await co::this_coro::cancelled) != asio::cancellation_type::none)
@@ -394,7 +461,7 @@ namespace aria2_next::bt::native
                     }
                     if (first && result.nodes_.empty())
                         A2_LOG_WARN("Native DHT has no responding nodes");
-                    schedule_.completed(Clock::now(), announceDue, result.announced_ != 0);
+                    route.schedule_.completed(Clock::now(), announceDue, result.announced_ != 0);
                     if (receive)
                     {
                         delivered = true;
