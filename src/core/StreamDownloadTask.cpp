@@ -239,18 +239,18 @@ namespace aria2_next::core
         class MultiProtocolRangeSource
         {
             public:
-                MultiProtocolRangeSource(protocol::http::HttpClient& http_client,
-                                         protocol::ftp::FtpClient& ftp_client,
-                                         protocol::sftp::SftpClient& sftp_client,
-                                         std::vector<std::string> uris, std::size_t initial_uri_idx,
-                                         std::string if_range, segment::UriSelector& selector,
-                                         DownloadRuntime* runtime,
-                                         std::optional<std::uint64_t> expected_length,
-                                         bool* direct_read = nullptr)
+                MultiProtocolRangeSource(
+                    protocol::http::HttpClient& http_client, protocol::ftp::FtpClient& ftp_client,
+                    protocol::sftp::SftpClient& sftp_client, std::vector<std::string> uris,
+                    std::size_t initial_uri_idx, std::string if_range,
+                    segment::UriSelector& selector, DownloadRuntime* runtime,
+                    std::optional<std::uint64_t> expected_length, bool* direct_read = nullptr,
+                    std::optional<protocol::http::HttpRangeStream>* preopened_stream = nullptr)
                     : http_client_(&http_client), ftp_client_(&ftp_client),
                       sftp_client_(&sftp_client), uris_(std::move(uris)), uri_idx_(initial_uri_idx),
                       if_range_(std::move(if_range)), selector_(&selector), runtime_(runtime),
-                      expected_length_(expected_length), direct_read_(direct_read)
+                      expected_length_(expected_length), direct_read_(direct_read),
+                      preopened_stream_(preopened_stream)
                 {
                 }
 
@@ -271,6 +271,24 @@ namespace aria2_next::core
                         {
                             active_bucket_ = (proto == UriProtocol::ftp) ? ProtocolBucket::ftp
                                                                          : ProtocolBucket::http;
+                            if (*selected_ == 0 && preopened_stream_ &&
+                                preopened_stream_->has_value())
+                            {
+                                auto pre = std::move(**preopened_stream_);
+                                preopened_stream_->reset();
+                                if (pre.startOffset() == start &&
+                                    (!expected_length_ || !pre.rangeTotal() ||
+                                     *expected_length_ == *pre.rangeTotal()))
+                                {
+                                    if (direct_read_)
+                                        *direct_read_ = pre.usesDirectRead();
+                                    const bool partial = pre.isPartialContent();
+                                    active_stream_.emplace<protocol::http::HttpRangeStream>(
+                                        std::move(pre));
+                                    co_return partial;
+                                }
+                                pre.close();
+                            }
                             auto stream = co_await http_client_->asyncOpenRange(
                                 uri, start, end_inclusive,
                                 (*selected_ == 0 &&
@@ -413,6 +431,7 @@ namespace aria2_next::core
                 DownloadRuntime* runtime_;
                 std::optional<std::uint64_t> expected_length_;
                 bool* direct_read_;
+                std::optional<protocol::http::HttpRangeStream>* preopened_stream_;
                 std::set<std::size_t> verified_;
                 std::optional<std::size_t> selected_;
                 std::chrono::steady_clock::time_point started_;
@@ -561,6 +580,7 @@ namespace aria2_next::core
         http_cfg.http_no_cache_ = opts.getBool(PrefId::http_no_cache);
         http_cfg.http_auth_challenge_ = opts.getBool(PrefId::http_auth_challenge);
         http_cfg.use_head_ = opts.getBool(PrefId::use_head);
+        http_cfg.keep_alive_ = opts.getBool(PrefId::enable_http_keep_alive);
         http_cfg.connect_timeout_sec_ = static_cast<std::uint32_t>(
             std::max<std::int64_t>(0, opts.getInt64(PrefId::connect_timeout)));
         http_cfg.io_timeout_sec_ =
@@ -626,9 +646,11 @@ namespace aria2_next::core
         std::rotate(uris_.begin(), uris_.begin() + static_cast<std::ptrdiff_t>(preferred),
                     uris_.end());
         const bool conditional_get = opts.getBool(PrefId::conditional_get);
+        const bool dry_run_opt = opts.getBool(PrefId::dry_run);
+        const bool continue_opt = opts.getBool(PrefId::continue_download);
         std::string if_modified_since;
         std::uint64_t conditional_local_size = 0U;
-        if (conditional_get)
+        std::optional<std::uint64_t> preprobe_resume_offset;
         {
             std::string initial_name;
             if (const auto out_opt = opts.getView(PrefId::out); !out_opt.empty())
@@ -642,35 +664,110 @@ namespace aria2_next::core
                 if (!base.empty())
                     initial_name = std::string(base);
             }
-            if (!initial_name.empty())
+            std::filesystem::path inferred_path;
+            bool inferred_exists = false;
+            std::string inferred_norm;
+            if (!initial_name.empty() && (conditional_get || (!http_cfg.use_head_ && !dry_run_opt)))
             {
+                if (stopping())
+                    co_return interrupted();
+                struct InferredFileState
+                {
+                        std::string dir_;
+                        std::string name_;
+                        bool need_absolute_ = false;
+                        bool need_conditional_ = false;
+                        std::filesystem::path path_;
+                        bool exists_ = false;
+                        std::string norm_;
+                        std::uint64_t local_size_ = 0U;
+                        std::string if_modified_since_;
+                };
+                auto state = std::make_shared<InferredFileState>();
+                state->dir_ = std::string(opts.getView(PrefId::dir));
+                state->name_ = initial_name;
+                state->need_absolute_ = (runtime_ != nullptr);
+                state->need_conditional_ = conditional_get;
                 co_await blocking_pool_->asyncRun(
-                    [&]
+                    [state]() -> void
                     {
-                        std::filesystem::path dir_path = toFsPath(opts.getView(PrefId::dir));
+                        std::filesystem::path dir_path = toFsPath(state->dir_);
                         if (dir_path.empty())
                             dir_path = std::filesystem::current_path();
-                        const auto candidate = toFsPath(initial_name);
-                        const auto path =
-                            candidate.is_absolute() ? candidate : (dir_path / candidate);
+                        const auto candidate = toFsPath(state->name_);
+                        state->path_ = candidate.is_absolute() ? candidate : (dir_path / candidate);
                         std::error_code ec;
-                        if (std::filesystem::is_regular_file(path, ec) && !ec)
+                        state->exists_ = std::filesystem::is_regular_file(state->path_, ec) && !ec;
+                        if (state->exists_)
                         {
-                            const auto sz = std::filesystem::file_size(path, ec);
-                            const auto ftime = std::filesystem::last_write_time(path, ec);
-                            if (!ec)
+                            const auto resume_path = state->need_absolute_
+                                                         ? std::filesystem::absolute(state->path_)
+                                                         : state->path_;
+                            state->norm_ = fromFsPath(resume_path.lexically_normal());
+                            if (state->need_conditional_)
                             {
-                                conditional_local_size = sz;
-                                const auto sys_tp = std::chrono::time_point_cast<
-                                    std::chrono::system_clock::duration>(
-                                    ftime - std::filesystem::file_time_type::clock::now() +
-                                    std::chrono::system_clock::now());
-                                if_modified_since = util::formatHttpDate(sys_tp);
+                                const auto sz = std::filesystem::file_size(state->path_, ec);
+                                const auto ftime =
+                                    std::filesystem::last_write_time(state->path_, ec);
+                                if (!ec)
+                                {
+                                    state->local_size_ = sz;
+                                    const auto sys_tp = std::chrono::time_point_cast<
+                                        std::chrono::system_clock::duration>(
+                                        ftime - std::filesystem::file_time_type::clock::now() +
+                                        std::chrono::system_clock::now());
+                                    state->if_modified_since_ = util::formatHttpDate(sys_tp);
+                                }
                             }
                         }
                     });
+                if (stopping())
+                    co_return interrupted();
+                inferred_path = std::move(state->path_);
+                inferred_exists = state->exists_;
+                inferred_norm = std::move(state->norm_);
+                conditional_local_size = state->local_size_;
+                if_modified_since = std::move(state->if_modified_since_);
+            }
+            // Match original aria2: when --use-head=false and resuming, send Range:
+            // bytes=<offset>- on the initial GET instead of probing bytes 0-0.
+            if (!http_cfg.use_head_ && !dry_run_opt && integrity.empty() && inferred_exists)
+            {
+                std::optional<storage::ResumeRecord> hint;
+                if (const auto opt_gid = opts.getView(PrefId::gid); !opt_gid.empty())
+                {
+                    hint = co_await resume_db_->asyncFindByGid(std::string(opt_gid));
+                }
+                if (!hint && !inferred_norm.empty())
+                {
+                    hint = co_await resume_db_->asyncFindByPrimaryPath(inferred_norm);
+                }
+                if (hint && hint->total_length_ > 0U)
+                {
+                    const auto missing = hint->completed_ranges_.missingRanges(hint->total_length_);
+                    if (!missing.empty() && missing.front().offset_ > 0U)
+                    {
+                        preprobe_resume_offset = missing.front().offset_;
+                    }
+                }
+                if (!preprobe_resume_offset && continue_opt)
+                {
+                    const auto legacy_path = toFsPath(fromFsPath(inferred_path) + ".aria2");
+                    if (const auto legacy = co_await storage::asyncLoadLegacyAria2ControlFile(
+                            *blocking_pool_, legacy_path);
+                        legacy.has_value() && legacy->total_length_ > 0U)
+                    {
+                        const auto missing =
+                            legacy->completed_ranges_.missingRanges(legacy->total_length_);
+                        if (!missing.empty() && missing.front().offset_ > 0U)
+                        {
+                            preprobe_resume_offset = missing.front().offset_;
+                        }
+                    }
+                }
             }
         }
+        std::optional<protocol::http::HttpRangeStream> preopened_http_stream;
         const auto max_file_not_found = static_cast<std::uint64_t>(
             std::max<std::int64_t>(0, opts.getInt64(PrefId::max_file_not_found)));
         const auto not_found_wait =
@@ -691,7 +788,19 @@ namespace aria2_next::core
 
                 if (route.use_http_)
                 {
-                    const auto hp = co_await http_client.asyncProbe(uri, if_modified_since);
+                    preopened_http_stream.reset();
+                    protocol::http::HttpProbeResult hp;
+                    if (dry_run_opt || http_cfg.use_head_)
+                    {
+                        hp = co_await http_client.asyncProbe(uri, if_modified_since);
+                    }
+                    else
+                    {
+                        auto opened = co_await http_client.asyncProbeOrOpen(uri, if_modified_since,
+                                                                            preprobe_resume_offset);
+                        hp = std::move(opened.probe_);
+                        preopened_http_stream = std::move(opened.stream_);
+                    }
                     if (conditional_get && hp.status_code_ == 304U)
                     {
                         result.exit_code_ = ExitCode::finished;
@@ -814,9 +923,9 @@ namespace aria2_next::core
             result.manifest_uri_ = probe.final_uri_;
             if (follow == "mem")
             {
-                MultiProtocolRangeSource source(http_client, ftp_client, sftp_client,
-                                                effective_uris, 0, std::string{}, selector,
-                                                runtime_, probe.total_length_);
+                MultiProtocolRangeSource source(
+                    http_client, ftp_client, sftp_client, effective_uris, 0, std::string{},
+                    selector, runtime_, probe.total_length_, nullptr, &preopened_http_stream);
                 co_await source.openRange(0, std::nullopt);
                 std::vector<std::byte> buffer(65536);
                 auto bucket = rate_limiter_->createTaskDownloadBucket(
@@ -863,7 +972,6 @@ namespace aria2_next::core
             co_return result;
         }
         // 3. Check ResumeDatabase or read-only legacy .aria2 migration.
-        const bool continue_opt = opts.getBool(PrefId::continue_download);
         std::filesystem::path candidate_path;
         std::string normalized_primary;
         bool candidate_exists = false;
@@ -1165,8 +1273,14 @@ namespace aria2_next::core
                 std::max<std::int64_t>(1024, opts.getInt64(PrefId::min_split_size)));
             const auto piece_selector =
                 segment::parsePieceSelectorMode(opts.getView(PrefId::stream_piece_selector));
+            const bool eta_tail_split = opts.getBool(PrefId::enable_eta_tail_split);
             segment::SegmentScheduler scheduler(total_len, min_split, completed_ranges,
-                                                piece_selector);
+                                                piece_selector, eta_tail_split);
+            if (runtime_)
+            {
+                runtime_->eta_tail_split_.store(eta_tail_split, std::memory_order_relaxed);
+                scheduler.setEtaTailSplitFlag(&runtime_->eta_tail_split_);
+            }
 
             persisted_task_id = co_await resume_db_->asyncUpsertTask(buildResumeRecord(
                 storage::PersistedTaskState::active, completed_ranges, total_len));
@@ -1258,11 +1372,14 @@ namespace aria2_next::core
             for (std::size_t i = 0U; i < worker_count; ++i)
             {
                 bool* direct_read = direct ? &direct_reads[i] : nullptr;
+                auto* preopened = (i == 0U && preopened_http_stream.has_value())
+                                      ? &preopened_http_stream
+                                      : nullptr;
                 worker_ctx.slot_ = i;
                 worker_ctx.direct_read_ = direct_read;
                 auto source = pro::make_proxy<segment::RangeSourceFacade, MultiProtocolRangeSource>(
                     http_client, ftp_client, sftp_client, effective_uris, i, probe.etag_, selector,
-                    runtime_, probe.total_length_, direct_read);
+                    runtime_, probe.total_length_, direct_read, preopened);
                 tasks.push_back(segment::runSegmentWorker(std::move(source), worker_ctx));
             }
 
@@ -1318,7 +1435,7 @@ namespace aria2_next::core
             // Single-stream fallback (unknown length, gzipped transfer, or server without Range).
             auto source = pro::make_proxy<segment::RangeSourceFacade, MultiProtocolRangeSource>(
                 http_client, ftp_client, sftp_client, effective_uris, 0U, std::string{}, selector,
-                runtime_, probe.total_length_);
+                runtime_, probe.total_length_, nullptr, &preopened_http_stream);
             (void)co_await source->openRange(0U, std::nullopt);
 
             std::vector<std::byte> buf(65536U);

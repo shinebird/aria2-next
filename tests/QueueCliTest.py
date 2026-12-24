@@ -75,8 +75,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def command(*args, directory="."):
     return [str(EXE), "--no-conf", "--no-proxy=127.0.0.1,localhost", "--resume-db=resume.db",
-            f"--dir={directory}", "--file-allocation=none", "--max-tries=1", "--use-head=true",
-            *args]
+            f"--dir={directory}", "--file-allocation=none", "--max-tries=1", *args]
 
 
 def checkpoint(root, target):
@@ -247,7 +246,7 @@ def exercise(root, base):
     alternate = base.replace("127.0.0.1", "localhost")
     for selector, chosen in (("feedback", "preferred"), ("adaptive", "preferred"), ("inorder", "original")):
         PROBES.clear()
-        cli("--split=1", "--server-stat-if=profile", "--uri-selector=" + selector,
+        cli("--split=1", "--use-head=true", "--server-stat-if=profile", "--uri-selector=" + selector,
             "--out=" + selector + ".bin", base + "/original", alternate + "/preferred")
         assert PROBES[0] == "/" + chosen, PROBES
     cli("-Z", "-j2", base + "/sequential-a", base + "/sequential-b")

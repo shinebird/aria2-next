@@ -53,6 +53,7 @@ namespace aria2_next::core
             mutable std::mutex metadata_mutex_;
             std::atomic<std::uint64_t> received_ = 0;
             std::atomic<std::uint64_t> bytes_{0};
+            std::atomic<bool> eta_tail_split_{true};
             std::optional<std::uint64_t> total_;
             std::string output_path_;
     };

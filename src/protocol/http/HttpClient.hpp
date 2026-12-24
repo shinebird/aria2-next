@@ -54,6 +54,7 @@ namespace aria2_next::protocol::http
             bool http_no_cache_ = false;
             bool http_auth_challenge_ = false;
             bool use_head_ = true;
+            bool keep_alive_ = true;
             bool check_certificate_ = true;
             std::size_t tls_split_size_ = 0U;
             net::TlsSplitMode tls_split_mode_ = net::TlsSplitMode::record;
@@ -99,6 +100,7 @@ namespace aria2_next::protocol::http
             [[nodiscard]] auto lastModified() const noexcept -> std::string_view;
 
             [[nodiscard]] auto usesDirectRead() const noexcept -> bool;
+            [[nodiscard]] auto startOffset() const noexcept -> std::uint64_t;
 
             // Returns 0 on clean EOF.
             [[nodiscard]] auto asyncReadChunk(std::span<std::byte> out)
@@ -113,6 +115,14 @@ namespace aria2_next::protocol::http
             explicit HttpRangeStream(std::unique_ptr<Impl> impl) noexcept;
     };
 
+    struct HttpOpenProbeResult
+    {
+            HttpProbeResult probe_;
+            std::optional<HttpRangeStream> stream_;
+    };
+
+    struct HttpConnectionPool;
+
     class HttpClient
     {
         public:
@@ -121,9 +131,17 @@ namespace aria2_next::protocol::http
 
             [[nodiscard]] auto isDirectHttp(std::string_view uri) const -> bool;
             [[nodiscard]] auto usesFtpGetProxy(std::string_view host) const -> bool;
+            [[nodiscard]] auto reusedConnectionCount() const noexcept -> std::size_t;
 
             [[nodiscard]] auto asyncProbe(std::string uri, std::string_view if_modified_since = {})
                 -> boost::cobalt::promise<HttpProbeResult>;
+
+            // When use_head_ is false, sends a single GET (with Range: bytes=<resume_offset>- if
+            // given) and returns the already-open stream alongside parsed probe headers.
+            [[nodiscard]] auto
+            asyncProbeOrOpen(std::string uri, std::string_view if_modified_since = {},
+                             std::optional<std::uint64_t> resume_offset = std::nullopt)
+                -> boost::cobalt::promise<HttpOpenProbeResult>;
 
             [[nodiscard]] auto asyncOpenRange(std::string uri, std::uint64_t range_start,
                                               std::optional<std::uint64_t> range_end_inclusive,
@@ -136,5 +154,6 @@ namespace aria2_next::protocol::http
             net::ClientTlsContext* tls_context_ = nullptr;
             CookieStore* cookie_store_ = nullptr;
             HttpClientConfig config_;
+            std::shared_ptr<HttpConnectionPool> pool_;
     };
 } // namespace aria2_next::protocol::http

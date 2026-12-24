@@ -245,6 +245,7 @@ namespace aria2_next::option
         metalink_version,
 
         // aria2-next modern extensions
+        enable_eta_tail_split,
         resume_db,
         tls_split_client_hello,
         tls_split_mode,

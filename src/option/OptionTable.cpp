@@ -1557,6 +1557,16 @@ namespace aria2_next::option
                                 "via local hash check.", },
 #if defined(ARIA2_NEXT_ENABLE_BT)
             {
+             .id_ = PrefId::enable_eta_tail_split,
+             .name_ = "enable-eta-tail-split",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "true",
+             .help_tags_ = tag::advanced | tag::http | tag::ftp,
+             .flags_ = task_rw,
+             .description_ = "Enable ETA-aware dynamic tail-splitting of slow active segments "
+                                "(applies to all stream-piece-selector modes).", },
+            {
              .id_ = PrefId::bt_enable_upnp,
              .name_ = "bt-enable-upnp",
              .arg_kind_ = ArgKind::opt_arg,

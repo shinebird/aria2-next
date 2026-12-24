@@ -4,6 +4,8 @@
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +20,9 @@ namespace aria2_next::segment
     namespace
     {
         constexpr std::uint64_t min_allowed_split_size = 1024U;
+        constexpr double min_eta_split_threshold_sec = 1.0;
+        constexpr auto speed_sample_window = std::chrono::milliseconds(50);
+        constexpr double speed_ema_alpha = 0.3;
     } // namespace
 
     auto parsePieceSelectorMode(std::string_view value) noexcept -> PieceSelectorMode
@@ -38,12 +43,31 @@ namespace aria2_next::segment
     }
 
     SegmentScheduler::SegmentScheduler(std::uint64_t total_length, std::uint64_t min_split_size,
-                                       ByteRangeSet completed_ranges, PieceSelectorMode mode)
+                                       ByteRangeSet completed_ranges, PieceSelectorMode mode,
+                                       bool eta_tail_split)
         : total_length_(total_length),
           min_split_size_(std::max(min_split_size, min_allowed_split_size)), mode_(mode),
-          rng_(std::random_device{}()), completed_(std::move(completed_ranges))
+          eta_tail_split_(eta_tail_split), rng_(std::random_device{}()),
+          completed_(std::move(completed_ranges))
     {
         pending_ = completed_.missingRanges(total_length_);
+    }
+
+    auto SegmentScheduler::setEtaTailSplit(bool enabled) noexcept -> void
+    {
+        eta_tail_split_ = enabled;
+    }
+
+    auto SegmentScheduler::setEtaTailSplitFlag(const std::atomic<bool>* flag) noexcept -> void
+    {
+        eta_tail_split_flag_ = flag;
+    }
+
+    auto SegmentScheduler::etaTailSplitEnabled() const noexcept -> bool
+    {
+        return eta_tail_split_flag_ != nullptr
+                   ? eta_tail_split_flag_->load(std::memory_order_relaxed)
+                   : eta_tail_split_;
     }
 
     auto SegmentScheduler::claimSegment() -> std::optional<ActiveSegment>
@@ -110,20 +134,69 @@ namespace aria2_next::segment
             return seg;
         }
 
-        // Dynamic tail-splitting: steal the second half of the largest active segment.
+        // Dynamic tail-splitting: steal the second half of the selected active segment.
+        const std::uint64_t min_splittable = min_split_size_ * 2U;
+        const bool use_eta = etaTailSplitEnabled();
         ActiveSegment* best_active = nullptr;
         std::uint64_t best_remaining = 0U;
-        for (auto& seg : active_)
+
+        if (use_eta)
         {
-            const std::uint64_t rem = seg.end_ > seg.cursor_ ? (seg.end_ - seg.cursor_) : 0U;
-            if (rem > best_remaining)
+            ActiveSegment* best_eta_seg = nullptr;
+            double best_eta_sec = 0.0;
+            ActiveSegment* best_unsampled_seg = nullptr;
+            std::uint64_t best_unsampled_rem = 0U;
+
+            for (auto& seg : active_)
             {
-                best_remaining = rem;
-                best_active = &seg;
+                const std::uint64_t rem = seg.end_ > seg.cursor_ ? (seg.end_ - seg.cursor_) : 0U;
+                if (rem < min_splittable)
+                {
+                    continue;
+                }
+                if (seg.smoothed_bps_ > 0.0)
+                {
+                    const double eta_sec = static_cast<double>(rem) / seg.smoothed_bps_;
+                    if (eta_sec >= min_eta_split_threshold_sec && eta_sec > best_eta_sec)
+                    {
+                        best_eta_sec = eta_sec;
+                        best_eta_seg = &seg;
+                    }
+                }
+                else if (rem > best_unsampled_rem)
+                {
+                    best_unsampled_rem = rem;
+                    best_unsampled_seg = &seg;
+                }
+            }
+
+            if (best_eta_seg != nullptr)
+            {
+                best_active = best_eta_seg;
+            }
+            else if (best_unsampled_seg != nullptr)
+            {
+                best_active = best_unsampled_seg;
+            }
+            if (best_active != nullptr)
+            {
+                best_remaining = best_active->end_ - best_active->cursor_;
+            }
+        }
+        else
+        {
+            for (auto& seg : active_)
+            {
+                const std::uint64_t rem = seg.end_ > seg.cursor_ ? (seg.end_ - seg.cursor_) : 0U;
+                if (rem > best_remaining)
+                {
+                    best_remaining = rem;
+                    best_active = &seg;
+                }
             }
         }
 
-        if (best_active == nullptr || best_remaining < (min_split_size_ * 2U))
+        if (best_active == nullptr || best_remaining < min_splittable)
         {
             return std::nullopt;
         }
@@ -142,7 +215,8 @@ namespace aria2_next::segment
         return stolen;
     }
 
-    auto SegmentScheduler::reportProgress(std::uint64_t segment_id, std::uint64_t bytes_written)
+    auto SegmentScheduler::reportProgress(std::uint64_t segment_id, std::uint64_t bytes_written,
+                                          std::chrono::steady_clock::time_point now)
         -> std::uint64_t
     {
         for (auto& seg : active_)
@@ -157,6 +231,36 @@ namespace aria2_next::segment
                 if (actual > 0U)
                 {
                     completed_.add(prev_cursor, actual);
+                    if (etaTailSplitEnabled())
+                    {
+                        if (now.time_since_epoch().count() == 0)
+                        {
+                            now = std::chrono::steady_clock::now();
+                        }
+                        if (seg.last_progress_.time_since_epoch().count() == 0)
+                        {
+                            seg.last_progress_ = now;
+                            seg.sample_bytes_ = actual;
+                        }
+                        else
+                        {
+                            seg.sample_bytes_ += actual;
+                            const auto elapsed = now - seg.last_progress_;
+                            if (elapsed >= speed_sample_window)
+                            {
+                                const double secs = std::chrono::duration<double>(elapsed).count();
+                                const double inst_bps =
+                                    static_cast<double>(seg.sample_bytes_) / secs;
+                                seg.smoothed_bps_ =
+                                    seg.smoothed_bps_ <= 0.0
+                                        ? inst_bps
+                                        : (speed_ema_alpha * inst_bps +
+                                           (1.0 - speed_ema_alpha) * seg.smoothed_bps_);
+                                seg.last_progress_ = now;
+                                seg.sample_bytes_ = 0U;
+                            }
+                        }
+                    }
                 }
                 return seg.end_;
             }

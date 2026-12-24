@@ -6,6 +6,7 @@
 #include "core/StreamDownloadTask.hpp"
 #include "metalink/Metalink.hpp"
 #include "option/InputFileReader.hpp"
+#include "option/OptionSpec.hpp"
 #include "pal/HookProcess.hpp"
 #include "pal/Platform.hpp"
 #include "protocol/bt/BtSession.hpp"
@@ -530,7 +531,24 @@ namespace aria2_next::core
                   magnetPortConflict(*task, opts, bt_session_ || impl_->demand.legacy_active))))
                 throw std::invalid_argument("Re-add the torrent to change native backend policy");
 #endif
-            if (item.state_ == State::active)
+            const bool new_eta = opts.getBool(PrefId::enable_eta_tail_split);
+            bool only_eta_changed =
+                (new_eta != item.request_.options_.getBool(PrefId::enable_eta_tail_split));
+            if (only_eta_changed)
+            {
+                for (const auto& spec : option::allOptionSpecs())
+                {
+                    if (spec.id_ == PrefId::enable_eta_tail_split)
+                        continue;
+                    if (opts.getView(spec.id_) != item.request_.options_.getView(spec.id_))
+                    {
+                        only_eta_changed = false;
+                        break;
+                    }
+                }
+            }
+            item.runtime_.eta_tail_split_.store(new_eta, std::memory_order_relaxed);
+            if (item.state_ == State::active && !only_eta_changed)
             {
                 control(gid, TaskAction::pause);
                 item.requeue_ = true;
@@ -1550,6 +1568,9 @@ namespace aria2_next::core
                     item->state_ = State::active;
                     item->executor_ = io_pool.executor(thread_index);
                     item->runtime_.stopping_ = std::make_shared<bool>(false);
+                    item->runtime_.eta_tail_split_.store(
+                        item->request_.options_.getBool(PrefId::enable_eta_tail_split),
+                        std::memory_order_relaxed);
                     item->finishing_ = false;
                     impl_->emit("aria2.onDownloadStart", *item);
                     ++active;

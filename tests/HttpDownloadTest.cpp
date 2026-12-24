@@ -166,6 +166,12 @@ namespace
             std::filesystem::path watch_ctrl_path_;
             std::atomic<bool> ctrl_existed_on_range_{true};
             std::atomic<std::uint64_t> min_range_start_{UINT64_MAX};
+            std::atomic<std::size_t> ka_accepts_{0U};
+            std::atomic<std::size_t> ka_requests_{0U};
+            std::atomic<std::size_t> stale_hits_{0U};
+            std::atomic<std::size_t> probe_get_count_{0U};
+            std::atomic<std::size_t> probe_head_count_{0U};
+            std::atomic<bool> saw_zero_zero_range_{false};
 
             EmbeddedHttpServer(std::string payload, std::string gzipped_payload)
                 : acceptor_(boost::cobalt::this_thread::get_executor(),
@@ -182,217 +188,84 @@ namespace
 
             auto handleSession(boost::asio::ip::tcp::socket sock) -> boost::cobalt::task<void>
             {
+                const std::size_t accept_id =
+                    ka_accepts_.fetch_add(1U, std::memory_order_relaxed) + 1U;
                 try
                 {
-                    boost::beast::flat_buffer buf;
-                    boost::beast::http::request<boost::beast::http::string_body> req;
-                    co_await boost::beast::http::async_read(sock, buf, req, boost::cobalt::use_op);
+                    for (;;)
+                    {
+                        boost::beast::flat_buffer buf;
+                        boost::beast::http::request<boost::beast::http::string_body> req;
+                        co_await boost::beast::http::async_read(sock, buf, req,
+                                                                boost::cobalt::use_op);
 
-                    boost::beast::http::response<boost::beast::http::string_body> res;
-                    res.version(11);
-                    res.keep_alive(false);
+                        boost::beast::http::response<boost::beast::http::string_body> res;
+                        res.version(11);
+                        res.keep_alive(false);
 
-                    const std::string_view target = req.target();
-                    if (target == "/no-cache")
-                    {
-                        saw_no_cache_ =
-                            (req[boost::beast::http::field::cache_control] == "no-cache" &&
-                             req[boost::beast::http::field::pragma] == "no-cache");
-                        res.result(boost::beast::http::status::ok);
-                        res.set(boost::beast::http::field::content_length, "2");
-                        if (req.method() != boost::beast::http::verb::head)
+                        const std::string_view target = req.target();
+                        if (target == "/keepalive")
                         {
-                            res.body() = "ok";
-                            res.prepare_payload();
-                        }
-                    }
-                    else if (target == "/use-get")
-                    {
-                        if (req.method() == boost::beast::http::verb::head)
-                            saw_head_on_use_get_ = true;
-                        res.result(boost::beast::http::status::ok);
-                        res.set(boost::beast::http::field::content_length, "2");
-                        if (req.method() != boost::beast::http::verb::head)
-                        {
-                            res.body() = "ok";
-                            res.prepare_payload();
-                        }
-                    }
-                    else if (target == "/auth")
-                    {
-                        const auto auth = req[boost::beast::http::field::authorization];
-                        if (auth.empty())
-                        {
-                            auth_unauth_count_.fetch_add(1U, std::memory_order_relaxed);
-                            res.result(boost::beast::http::status::unauthorized);
-                            res.set(boost::beast::http::field::www_authenticate,
-                                    "Basic realm=\"test\"");
-                        }
-                        else
-                        {
-                            auth_ok_count_.fetch_add(1U, std::memory_order_relaxed);
+                            ka_requests_.fetch_add(1U, std::memory_order_relaxed);
+                            res.keep_alive(req.keep_alive());
                             res.result(boost::beast::http::status::ok);
                             res.set(boost::beast::http::field::content_length, "2");
                             if (req.method() != boost::beast::http::verb::head)
-                                res.body() = "ok";
-                        }
-                        res.prepare_payload();
-                    }
-                    else if (target == "/cond")
-                    {
-                        if (!req[boost::beast::http::field::if_modified_since].empty())
-                        {
-                            res.result(boost::beast::http::status::not_modified);
-                        }
-                        else
-                        {
-                            res.result(boost::beast::http::status::ok);
-                            res.set(boost::beast::http::field::content_length, "2");
-                            if (req.method() != boost::beast::http::verb::head)
-                                res.body() = "ok";
-                        }
-                        res.prepare_payload();
-                    }
-                    else if (target == "/flaky404")
-                    {
-                        const auto n = flaky_count_.fetch_add(1U, std::memory_order_relaxed);
-                        if (n < 2U)
-                        {
-                            res.result(boost::beast::http::status::not_found);
-                        }
-                        else
-                        {
-                            res.result(boost::beast::http::status::ok);
-                            res.set(boost::beast::http::field::content_length, "2");
-                            if (req.method() != boost::beast::http::verb::head)
-                                res.body() = "ok";
-                        }
-                        res.prepare_payload();
-                    }
-                    else if (target == "/headers")
-                    {
-                        const auto ua_range =
-                            req.equal_range(boost::beast::http::field::user_agent);
-                        std::size_t ua_count = 0U;
-                        bool ua_ok = false;
-                        for (auto it = ua_range.first; it != ua_range.second; ++it)
-                        {
-                            ++ua_count;
-                            ua_ok = (it->value() == "custom-ua");
-                        }
-                        header_ua_count_ = ua_count;
-                        header_ua_matched_ = (ua_count == 1U && ua_ok);
-
-                        const auto multi_range = req.equal_range("X-Multi");
-                        std::size_t multi_count = 0U;
-                        for (auto it = multi_range.first; it != multi_range.second; ++it)
-                        {
-                            ++multi_count;
-                        }
-                        header_multi_count_ = multi_count;
-
-                        res.result(boost::beast::http::status::ok);
-                        res.set(boost::beast::http::field::content_length, "2");
-                        if (req.method() != boost::beast::http::verb::head)
-                        {
-                            res.body() = "ok";
-                            res.prepare_payload();
-                        }
-                    }
-                    else if (target == "/slow-chunked")
-                    {
-                        const std::string hdr = "HTTP/1.1 200 OK\r\n"
-                                                "Transfer-Encoding: chunked\r\n"
-                                                "Connection: close\r\n\r\n";
-                        co_await boost::asio::async_write(sock, boost::asio::buffer(hdr),
-                                                          boost::cobalt::use_op);
-                        boost::asio::steady_timer wait_timer(
-                            boost::cobalt::this_thread::get_executor());
-                        wait_timer.expires_after(std::chrono::seconds(2));
-                        static_cast<void>(co_await boost::cobalt::as_tuple(
-                            wait_timer.async_wait(boost::cobalt::use_op)));
-                        const std::string body = "2\r\nok\r\n0\r\n\r\n";
-                        co_await boost::asio::async_write(sock, boost::asio::buffer(body),
-                                                          boost::cobalt::use_op);
-                        co_return;
-                    }
-                    else if (target == "/slow")
-                    {
-                        boost::asio::steady_timer wait_timer(
-                            boost::cobalt::this_thread::get_executor());
-                        wait_timer.expires_after(std::chrono::seconds(2));
-                        static_cast<void>(co_await boost::cobalt::as_tuple(
-                            wait_timer.async_wait(boost::cobalt::use_op)));
-                        res.result(boost::beast::http::status::ok);
-                        res.set(boost::beast::http::field::content_length, "2");
-                        if (req.method() != boost::beast::http::verb::head)
-                        {
-                            res.body() = "ok";
-                            res.prepare_payload();
-                        }
-                    }
-                    else if (target == "/redir")
-                    {
-                        res.result(boost::beast::http::status::found);
-                        res.set(boost::beast::http::field::location, "/gzip-data");
-                        res.prepare_payload();
-                    }
-                    else if (target == "/gzip-data")
-                    {
-                        res.result(boost::beast::http::status::ok);
-                        res.set(boost::beast::http::field::content_encoding, "gzip");
-                        res.set(boost::beast::http::field::content_disposition,
-                                "attachment; filename=\"unzipped.bin\"");
-                        if (req.method() == boost::beast::http::verb::head)
-                        {
-                            res.set(boost::beast::http::field::content_length,
-                                    std::to_string(gzipped_payload_.size()));
-                        }
-                        else
-                        {
-                            res.body() = gzipped_payload_;
-                            res.prepare_payload();
-                        }
-                    }
-                    else if (target == "/payload.bin" || target == "/chunked.bin" ||
-                             target == "/fail-range.bin")
-                    {
-                        res.set(boost::beast::http::field::accept_ranges, "bytes");
-                        res.set(boost::beast::http::field::etag, "\"v1-test\"");
-                        res.set(boost::beast::http::field::content_disposition,
-                                "attachment; filename=\"payload.bin\"");
-
-                        const auto range_hdr = req[boost::beast::http::field::range];
-                        if (req.method() == boost::beast::http::verb::head)
-                        {
-                            res.result(boost::beast::http::status::ok);
-                            res.set(boost::beast::http::field::content_length,
-                                    std::to_string(payload_.size()));
-                        }
-                        else if (!range_hdr.empty() && range_hdr.starts_with("bytes="))
-                        {
-                            range_requests_.fetch_add(1U, std::memory_order_relaxed);
-                            const auto spec = range_hdr.substr(6U);
-                            const auto dash = spec.find('-');
-                            const std::uint64_t start =
-                                std::stoull(std::string(spec.substr(0U, dash)));
-                            std::uint64_t cur = min_range_start_.load(std::memory_order_relaxed);
-                            while (start < cur && !min_range_start_.compare_exchange_weak(
-                                                      cur, start, std::memory_order_relaxed))
                             {
-                            }
-                            if (!watch_ctrl_path_.empty())
-                            {
-                                ctrl_existed_on_range_.store(
-                                    std::filesystem::exists(watch_ctrl_path_));
-                            }
-                            if (target == "/fail-range.bin")
-                            {
-                                res.result(boost::beast::http::status::internal_server_error);
+                                res.body() = "ok";
                                 res.prepare_payload();
                             }
-                            else
+                            co_await boost::beast::http::async_write(sock, res,
+                                                                     boost::cobalt::use_op);
+                            if (req.keep_alive())
                             {
+                                continue;
+                            }
+                            co_return;
+                        }
+                        if (target == "/stale-ka")
+                        {
+                            const auto hit = stale_hits_.fetch_add(1U, std::memory_order_relaxed);
+                            res.keep_alive(true);
+                            res.result(boost::beast::http::status::ok);
+                            res.set(boost::beast::http::field::content_length, "2");
+                            if (req.method() != boost::beast::http::verb::head)
+                            {
+                                res.body() = "ok";
+                                res.prepare_payload();
+                            }
+                            co_await boost::beast::http::async_write(sock, res,
+                                                                     boost::cobalt::use_op);
+                            if (hit == 0U && accept_id > 0U)
+                            {
+                                boost::system::error_code ignored;
+                                sock.close(ignored);
+                            }
+                            co_return;
+                        }
+                        if (target == "/no-head-probe")
+                        {
+                            if (req.method() == boost::beast::http::verb::head)
+                                probe_head_count_.fetch_add(1U, std::memory_order_relaxed);
+                            else
+                                probe_get_count_.fetch_add(1U, std::memory_order_relaxed);
+                            const auto range_hdr = req[boost::beast::http::field::range];
+                            if (range_hdr == "bytes=0-0")
+                                saw_zero_zero_range_.store(true, std::memory_order_relaxed);
+                            res.set(boost::beast::http::field::accept_ranges, "bytes");
+                            res.set(boost::beast::http::field::etag, "\"nhp-v1\"");
+                            if (!range_hdr.empty() && range_hdr.starts_with("bytes="))
+                            {
+                                const auto spec = range_hdr.substr(6U);
+                                const auto dash = spec.find('-');
+                                const std::uint64_t start =
+                                    std::stoull(std::string(spec.substr(0U, dash)));
+                                std::uint64_t cur =
+                                    min_range_start_.load(std::memory_order_relaxed);
+                                while (start < cur && !min_range_start_.compare_exchange_weak(
+                                                          cur, start, std::memory_order_relaxed))
+                                {
+                                }
                                 const std::uint64_t end =
                                     (dash + 1U < spec.size())
                                         ? std::stoull(std::string(spec.substr(dash + 1U)))
@@ -403,26 +276,263 @@ namespace
                                         "bytes " + std::to_string(start) + "-" +
                                             std::to_string(end) + "/" +
                                             std::to_string(payload_.size()));
-                                res.body() = payload_.substr(static_cast<std::size_t>(start), len);
+                                if (req.method() != boost::beast::http::verb::head)
+                                {
+                                    res.body() =
+                                        payload_.substr(static_cast<std::size_t>(start), len);
+                                    res.prepare_payload();
+                                }
+                            }
+                            else
+                            {
+                                res.result(boost::beast::http::status::ok);
+                                res.set(boost::beast::http::field::content_length,
+                                        std::to_string(payload_.size()));
+                                if (req.method() != boost::beast::http::verb::head)
+                                {
+                                    res.body() = payload_;
+                                    res.prepare_payload();
+                                }
+                            }
+                            co_await boost::beast::http::async_write(sock, res,
+                                                                     boost::cobalt::use_op);
+                            co_return;
+                        }
+                        if (target == "/no-cache")
+                        {
+                            saw_no_cache_ =
+                                (req[boost::beast::http::field::cache_control] == "no-cache" &&
+                                 req[boost::beast::http::field::pragma] == "no-cache");
+                            res.result(boost::beast::http::status::ok);
+                            res.set(boost::beast::http::field::content_length, "2");
+                            if (req.method() != boost::beast::http::verb::head)
+                            {
+                                res.body() = "ok";
                                 res.prepare_payload();
-                                if (target == "/chunked.bin")
-                                    res.chunked(true);
+                            }
+                        }
+                        else if (target == "/use-get")
+                        {
+                            if (req.method() == boost::beast::http::verb::head)
+                                saw_head_on_use_get_ = true;
+                            res.result(boost::beast::http::status::ok);
+                            res.set(boost::beast::http::field::content_length, "2");
+                            if (req.method() != boost::beast::http::verb::head)
+                            {
+                                res.body() = "ok";
+                                res.prepare_payload();
+                            }
+                        }
+                        else if (target == "/auth")
+                        {
+                            const auto auth = req[boost::beast::http::field::authorization];
+                            if (auth.empty())
+                            {
+                                auth_unauth_count_.fetch_add(1U, std::memory_order_relaxed);
+                                res.result(boost::beast::http::status::unauthorized);
+                                res.set(boost::beast::http::field::www_authenticate,
+                                        "Basic realm=\"test\"");
+                            }
+                            else
+                            {
+                                auth_ok_count_.fetch_add(1U, std::memory_order_relaxed);
+                                res.result(boost::beast::http::status::ok);
+                                res.set(boost::beast::http::field::content_length, "2");
+                                if (req.method() != boost::beast::http::verb::head)
+                                    res.body() = "ok";
+                            }
+                            res.prepare_payload();
+                        }
+                        else if (target == "/cond")
+                        {
+                            if (!req[boost::beast::http::field::if_modified_since].empty())
+                            {
+                                res.result(boost::beast::http::status::not_modified);
+                            }
+                            else
+                            {
+                                res.result(boost::beast::http::status::ok);
+                                res.set(boost::beast::http::field::content_length, "2");
+                                if (req.method() != boost::beast::http::verb::head)
+                                    res.body() = "ok";
+                            }
+                            res.prepare_payload();
+                        }
+                        else if (target == "/flaky404")
+                        {
+                            const auto n = flaky_count_.fetch_add(1U, std::memory_order_relaxed);
+                            if (n < 2U)
+                            {
+                                res.result(boost::beast::http::status::not_found);
+                            }
+                            else
+                            {
+                                res.result(boost::beast::http::status::ok);
+                                res.set(boost::beast::http::field::content_length, "2");
+                                if (req.method() != boost::beast::http::verb::head)
+                                    res.body() = "ok";
+                            }
+                            res.prepare_payload();
+                        }
+                        else if (target == "/headers")
+                        {
+                            const auto ua_range =
+                                req.equal_range(boost::beast::http::field::user_agent);
+                            std::size_t ua_count = 0U;
+                            bool ua_ok = false;
+                            for (auto it = ua_range.first; it != ua_range.second; ++it)
+                            {
+                                ++ua_count;
+                                ua_ok = (it->value() == "custom-ua");
+                            }
+                            header_ua_count_ = ua_count;
+                            header_ua_matched_ = (ua_count == 1U && ua_ok);
+
+                            const auto multi_range = req.equal_range("X-Multi");
+                            std::size_t multi_count = 0U;
+                            for (auto it = multi_range.first; it != multi_range.second; ++it)
+                            {
+                                ++multi_count;
+                            }
+                            header_multi_count_ = multi_count;
+
+                            res.result(boost::beast::http::status::ok);
+                            res.set(boost::beast::http::field::content_length, "2");
+                            if (req.method() != boost::beast::http::verb::head)
+                            {
+                                res.body() = "ok";
+                                res.prepare_payload();
+                            }
+                        }
+                        else if (target == "/slow-chunked")
+                        {
+                            const std::string hdr = "HTTP/1.1 200 OK\r\n"
+                                                    "Transfer-Encoding: chunked\r\n"
+                                                    "Connection: close\r\n\r\n";
+                            co_await boost::asio::async_write(sock, boost::asio::buffer(hdr),
+                                                              boost::cobalt::use_op);
+                            boost::asio::steady_timer wait_timer(
+                                boost::cobalt::this_thread::get_executor());
+                            wait_timer.expires_after(std::chrono::seconds(2));
+                            static_cast<void>(co_await boost::cobalt::as_tuple(
+                                wait_timer.async_wait(boost::cobalt::use_op)));
+                            const std::string body = "2\r\nok\r\n0\r\n\r\n";
+                            co_await boost::asio::async_write(sock, boost::asio::buffer(body),
+                                                              boost::cobalt::use_op);
+                            co_return;
+                        }
+                        else if (target == "/slow")
+                        {
+                            boost::asio::steady_timer wait_timer(
+                                boost::cobalt::this_thread::get_executor());
+                            wait_timer.expires_after(std::chrono::seconds(2));
+                            static_cast<void>(co_await boost::cobalt::as_tuple(
+                                wait_timer.async_wait(boost::cobalt::use_op)));
+                            res.result(boost::beast::http::status::ok);
+                            res.set(boost::beast::http::field::content_length, "2");
+                            if (req.method() != boost::beast::http::verb::head)
+                            {
+                                res.body() = "ok";
+                                res.prepare_payload();
+                            }
+                        }
+                        else if (target == "/redir")
+                        {
+                            res.result(boost::beast::http::status::found);
+                            res.set(boost::beast::http::field::location, "/gzip-data");
+                            res.prepare_payload();
+                        }
+                        else if (target == "/gzip-data")
+                        {
+                            res.result(boost::beast::http::status::ok);
+                            res.set(boost::beast::http::field::content_encoding, "gzip");
+                            res.set(boost::beast::http::field::content_disposition,
+                                    "attachment; filename=\"unzipped.bin\"");
+                            if (req.method() == boost::beast::http::verb::head)
+                            {
+                                res.set(boost::beast::http::field::content_length,
+                                        std::to_string(gzipped_payload_.size()));
+                            }
+                            else
+                            {
+                                res.body() = gzipped_payload_;
+                                res.prepare_payload();
+                            }
+                        }
+                        else if (target == "/payload.bin" || target == "/chunked.bin" ||
+                                 target == "/fail-range.bin")
+                        {
+                            res.set(boost::beast::http::field::accept_ranges, "bytes");
+                            res.set(boost::beast::http::field::etag, "\"v1-test\"");
+                            res.set(boost::beast::http::field::content_disposition,
+                                    "attachment; filename=\"payload.bin\"");
+
+                            const auto range_hdr = req[boost::beast::http::field::range];
+                            if (req.method() == boost::beast::http::verb::head)
+                            {
+                                res.result(boost::beast::http::status::ok);
+                                res.set(boost::beast::http::field::content_length,
+                                        std::to_string(payload_.size()));
+                            }
+                            else if (!range_hdr.empty() && range_hdr.starts_with("bytes="))
+                            {
+                                range_requests_.fetch_add(1U, std::memory_order_relaxed);
+                                const auto spec = range_hdr.substr(6U);
+                                const auto dash = spec.find('-');
+                                const std::uint64_t start =
+                                    std::stoull(std::string(spec.substr(0U, dash)));
+                                std::uint64_t cur =
+                                    min_range_start_.load(std::memory_order_relaxed);
+                                while (start < cur && !min_range_start_.compare_exchange_weak(
+                                                          cur, start, std::memory_order_relaxed))
+                                {
+                                }
+                                if (!watch_ctrl_path_.empty())
+                                {
+                                    ctrl_existed_on_range_.store(
+                                        std::filesystem::exists(watch_ctrl_path_));
+                                }
+                                if (target == "/fail-range.bin")
+                                {
+                                    res.result(boost::beast::http::status::internal_server_error);
+                                    res.prepare_payload();
+                                }
+                                else
+                                {
+                                    const std::uint64_t end =
+                                        (dash + 1U < spec.size())
+                                            ? std::stoull(std::string(spec.substr(dash + 1U)))
+                                            : (payload_.size() - 1U);
+                                    const std::size_t len =
+                                        static_cast<std::size_t>(end - start + 1U);
+                                    res.result(boost::beast::http::status::partial_content);
+                                    res.set(boost::beast::http::field::content_range,
+                                            "bytes " + std::to_string(start) + "-" +
+                                                std::to_string(end) + "/" +
+                                                std::to_string(payload_.size()));
+                                    res.body() =
+                                        payload_.substr(static_cast<std::size_t>(start), len);
+                                    res.prepare_payload();
+                                    if (target == "/chunked.bin")
+                                        res.chunked(true);
+                                }
+                            }
+                            else
+                            {
+                                res.result(boost::beast::http::status::ok);
+                                res.body() = payload_;
+                                res.prepare_payload();
                             }
                         }
                         else
                         {
-                            res.result(boost::beast::http::status::ok);
-                            res.body() = payload_;
+                            res.result(boost::beast::http::status::not_found);
                             res.prepare_payload();
                         }
-                    }
-                    else
-                    {
-                        res.result(boost::beast::http::status::not_found);
-                        res.prepare_payload();
-                    }
 
-                    co_await boost::beast::http::async_write(sock, res, boost::cobalt::use_op);
+                        co_await boost::beast::http::async_write(sock, res, boost::cobalt::use_op);
+                        co_return;
+                    }
                 }
                 catch (...)
                 {
@@ -1079,6 +1189,242 @@ BOOST_AUTO_TEST_CASE(httpM72SemanticsTest)
                 co_await db.asyncFindByPrimaryPath(fail_file.lexically_normal().string());
             BOOST_REQUIRE(saved.has_value());
             BOOST_CHECK_EQUAL(saved->downloaded_bytes_, 128U * 1024U);
+        }
+
+        co_await db.asyncClose();
+        server.stop();
+        std::filesystem::remove_all(tmp_dir);
+    };
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(httpM73EtaKeepAliveAndDirectGetTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        using aria2_next::segment::PieceSelectorMode;
+        using aria2_next::segment::SegmentScheduler;
+        using Clock = std::chrono::steady_clock;
+
+        // 1. ETA-aware dynamic tail-splitting (enabled across all 4 modes, toggleable via flag).
+        {
+            const std::uint64_t seg_size = 4U * 1024U * 1024U;
+            const std::uint64_t min_split = 512U * 1024U;
+            for (const auto mode : {PieceSelectorMode::default_largest, PieceSelectorMode::inorder,
+                                    PieceSelectorMode::random, PieceSelectorMode::geom})
+            {
+                std::atomic<bool> eta_flag{true};
+                ByteRangeSet done;
+                done.add(seg_size, seg_size);
+                SegmentScheduler sched(14U * 1024U * 1024U, min_split, done, mode, true);
+                sched.setEtaTailSplitFlag(&eta_flag);
+
+                const auto s1 = sched.claimSegment();
+                const auto s2 = sched.claimSegment();
+                BOOST_REQUIRE(s1.has_value() && s2.has_value());
+                const auto& fast_seg = (s1->end_ - s1->start_ > s2->end_ - s2->start_) ? *s1 : *s2;
+                const auto& slow_seg = (s1->end_ - s1->start_ > s2->end_ - s2->start_) ? *s2 : *s1;
+
+                const auto t0 = Clock::now();
+                const auto t1 = t0 + std::chrono::milliseconds(100);
+                // Fast: 2 MiB in 100 ms = 20 MiB/s, remaining 4 MiB -> ETA 0.2s (< 1s).
+                static_cast<void>(sched.reportProgress(fast_seg.id_, 1U, t0));
+                static_cast<void>(sched.reportProgress(fast_seg.id_, 2U * 1024U * 1024U, t1));
+                // Slow: 10 KiB in 100 ms = 100 KiB/s, remaining ~4 MiB -> ETA ~40s (>= 1s).
+                static_cast<void>(sched.reportProgress(slow_seg.id_, 1U, t0));
+                static_cast<void>(sched.reportProgress(slow_seg.id_, 10U * 1024U, t1));
+
+                const auto stolen = sched.claimSegment();
+                BOOST_REQUIRE(stolen.has_value());
+                BOOST_CHECK(stolen->start_ >= slow_seg.start_ && stolen->end_ <= slow_seg.end_);
+            }
+
+            // Fast segments with ETA < 1s are NOT split when ETA mode is ON,
+            // and ARE split when turned OFF via atomic flag (RPC toggle).
+            {
+                std::atomic<bool> eta_flag{true};
+                SegmentScheduler sched(8U * 1024U * 1024U, min_split, ByteRangeSet{},
+                                       PieceSelectorMode::default_largest, true);
+                sched.setEtaTailSplitFlag(&eta_flag);
+                const auto s1 = sched.claimSegment();
+                BOOST_REQUIRE(s1.has_value());
+                const auto t0 = Clock::now();
+                const auto t1 = t0 + std::chrono::milliseconds(100);
+                static_cast<void>(sched.reportProgress(s1->id_, 1U, t0));
+                static_cast<void>(sched.reportProgress(s1->id_, 4U * 1024U * 1024U, t1));
+                BOOST_CHECK(!sched.claimSegment().has_value());
+
+                eta_flag.store(false, std::memory_order_relaxed);
+                BOOST_CHECK(sched.claimSegment().has_value());
+            }
+        }
+
+        const std::string payload = makeTestPayload(256U * 1024U);
+        const std::string expected_sha256 = computeSha256Hex(payload);
+        EmbeddedHttpServer server(payload, {});
+        const std::uint16_t port = server.port();
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), server.serveLoop(),
+                             [](std::exception_ptr) -> void {});
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "aria2_next_http_m73_test";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+        BlockingPool pool(2U);
+        ResumeDatabase db(pool);
+        co_await db.asyncOpen((tmp_dir / "resume.db").string());
+        RateLimiter limiter;
+        std::atomic<bool> stop_flag{false};
+        const std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+        // 2. HTTP Keep-Alive reuses connection; disabled keep-alive does not.
+        {
+            aria2_next::net::DnsResolver resolver;
+            aria2_next::net::ClientTlsContext tls(pool, {});
+            CookieStore cookies;
+            aria2_next::protocol::http::HttpClientConfig cfg;
+            cfg.keep_alive_ = true;
+            aria2_next::protocol::http::HttpClient client(resolver, tls, cookies, cfg);
+            server.ka_accepts_.store(0U);
+            server.ka_requests_.store(0U);
+            std::vector<std::byte> buf(64U);
+
+            auto s1 = co_await client.asyncOpenRange(base + "/keepalive", 0U, std::nullopt);
+            while (co_await s1.asyncReadChunk(buf) > 0U)
+            {
+            }
+            s1.close();
+
+            auto s2 = co_await client.asyncOpenRange(base + "/keepalive", 0U, std::nullopt);
+            while (co_await s2.asyncReadChunk(buf) > 0U)
+            {
+            }
+            s2.close();
+
+            BOOST_CHECK_EQUAL(server.ka_requests_.load(), 2U);
+            BOOST_CHECK_EQUAL(server.ka_accepts_.load(), 1U);
+            BOOST_CHECK_GE(client.reusedConnectionCount(), 1U);
+        }
+        {
+            aria2_next::net::DnsResolver resolver;
+            aria2_next::net::ClientTlsContext tls(pool, {});
+            CookieStore cookies;
+            aria2_next::protocol::http::HttpClientConfig cfg;
+            cfg.keep_alive_ = false;
+            aria2_next::protocol::http::HttpClient client(resolver, tls, cookies, cfg);
+            server.ka_accepts_.store(0U);
+            server.ka_requests_.store(0U);
+            std::vector<std::byte> buf(64U);
+
+            auto s1 = co_await client.asyncOpenRange(base + "/keepalive", 0U, std::nullopt);
+            while (co_await s1.asyncReadChunk(buf) > 0U)
+            {
+            }
+            s1.close();
+
+            auto s2 = co_await client.asyncOpenRange(base + "/keepalive", 0U, std::nullopt);
+            while (co_await s2.asyncReadChunk(buf) > 0U)
+            {
+            }
+            s2.close();
+
+            BOOST_CHECK_EQUAL(server.ka_requests_.load(), 2U);
+            BOOST_CHECK_EQUAL(server.ka_accepts_.load(), 2U);
+            BOOST_CHECK_EQUAL(client.reusedConnectionCount(), 0U);
+        }
+
+        // 3. Stale pooled keep-alive connection transparently reconnects.
+        {
+            aria2_next::net::DnsResolver resolver;
+            aria2_next::net::ClientTlsContext tls(pool, {});
+            CookieStore cookies;
+            aria2_next::protocol::http::HttpClientConfig cfg;
+            cfg.keep_alive_ = true;
+            aria2_next::protocol::http::HttpClient client(resolver, tls, cookies, cfg);
+            server.stale_hits_.store(0U);
+            std::vector<std::byte> buf(64U);
+
+            auto s1 = co_await client.asyncOpenRange(base + "/stale-ka", 0U, std::nullopt);
+            while (co_await s1.asyncReadChunk(buf) > 0U)
+            {
+            }
+            s1.close();
+
+            auto s2 = co_await client.asyncOpenRange(base + "/stale-ka", 0U, std::nullopt);
+            std::string body;
+            while (const auto n = co_await s2.asyncReadChunk(buf))
+            {
+                body.append(reinterpret_cast<const char*>(buf.data()), n);
+            }
+            s2.close();
+            BOOST_CHECK_EQUAL(body, "ok");
+            BOOST_CHECK_EQUAL(server.stale_hits_.load(), 2U);
+        }
+
+        // 4. --use-head=false fresh download sends 1 GET (no HEAD, no bytes=0-0 probe).
+        {
+            server.probe_head_count_.store(0U);
+            server.probe_get_count_.store(0U);
+            server.saw_zero_zero_range_.store(false);
+
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, "direct_get.bin");
+            opts.put(PrefId::use_head, "false");
+            opts.put(PrefId::split, "1");
+            opts.put(PrefId::async_dns, "false");
+            opts.put(PrefId::checksum, "sha-256=" + expected_sha256);
+
+            HttpDownloadTask task({base + "/no-head-probe"}, opts, pool, db, limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_REQUIRE(res.exit_code_ == ExitCode::finished);
+            BOOST_CHECK_EQUAL(server.probe_head_count_.load(), 0U);
+            BOOST_CHECK_EQUAL(server.probe_get_count_.load(), 1U);
+            BOOST_CHECK(!server.saw_zero_zero_range_.load());
+        }
+
+        // 5. --use-head=false resume sends GET Range: bytes=131072- directly (no 0-0 probe).
+        {
+            const auto resume_file = tmp_dir / "direct_resume.bin";
+            {
+                std::ofstream out(resume_file, std::ios::binary | std::ios::trunc);
+                out.write(payload.data(), static_cast<std::streamsize>(128U * 1024U));
+                std::string zeros(128U * 1024U, '\0');
+                out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+            }
+            ResumeRecord rec;
+            rec.gid_ = "aabbccddeeff0011";
+            rec.protocol_ = "http";
+            rec.state_ = PersistedTaskState::paused;
+            rec.base_dir_ = tmp_dir.string();
+            rec.primary_path_ = resume_file.lexically_normal().string();
+            rec.total_length_ = payload.size();
+            rec.downloaded_bytes_ = 128U * 1024U;
+            rec.completed_ranges_.add({0U, 128U * 1024U});
+            rec.sources_.push_back({base + "/no-head-probe", "\"nhp-v1\"", ""});
+            co_await db.asyncUpsertTask(rec);
+
+            server.probe_head_count_.store(0U);
+            server.probe_get_count_.store(0U);
+            server.saw_zero_zero_range_.store(false);
+            server.min_range_start_.store(UINT64_MAX);
+
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, "direct_resume.bin");
+            opts.put(PrefId::continue_download, "true");
+            opts.put(PrefId::use_head, "false");
+            opts.put(PrefId::split, "1");
+            opts.put(PrefId::async_dns, "false");
+            opts.put(PrefId::checksum, "sha-256=" + expected_sha256);
+
+            HttpDownloadTask task({base + "/no-head-probe"}, opts, pool, db, limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_REQUIRE(res.exit_code_ == ExitCode::finished);
+            BOOST_CHECK_EQUAL(server.probe_head_count_.load(), 0U);
+            BOOST_CHECK_EQUAL(server.probe_get_count_.load(), 1U);
+            BOOST_CHECK(!server.saw_zero_zero_range_.load());
+            BOOST_CHECK_EQUAL(server.min_range_start_.load(), 128U * 1024U);
         }
 
         co_await db.asyncClose();
