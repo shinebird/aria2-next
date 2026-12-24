@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include <boost/asio/ip/address.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/this_thread.hpp>
@@ -267,20 +268,19 @@ namespace aria2_next::core
              st.pieces_ > static_cast<int>(native::V1Payload::max_pieces) ||
              task.torrent_.size() > 10000000 || (st.trackers_.empty() && !useNativeDht(st, opts))))
             return false;
-        const bool discovery =
-            !st.trackers_.empty() || useNativeDht(st, opts) || useNativeLpd(st, opts);
+        const bool discovery = !st.trackers_.empty() || !task.explicit_peers_.empty() ||
+                               useNativeDht(st, opts) || useNativeLpd(st, opts);
         const bool v2Parent = task.repair_layers_ || (st.metadata_ && !st.hash_v2_.empty());
         const bool check_only = opts.getBool(PrefId::hash_check_only);
         // ws= is a content source, never a source of info or hash proofs.
         if (!check_only &&
-            (v2Parent ? (st.trackers_.empty() && !useNativeDht(st, opts))
-                      : (task.has_web_seeds_ ? task.native_web_seeds_.empty() : !discovery)))
+            (v2Parent
+                 ? (st.trackers_.empty() && task.explicit_peers_.empty() && !useNativeDht(st, opts))
+                 : (task.has_web_seeds_ ? task.native_web_seeds_.empty() : !discovery)))
             return false;
         if (opts.getView(PrefId::bt_backend) != "native" ||
             (!st.metadata_ && !v2Parent && opts.getBool(PrefId::bt_metadata_only)) ||
             opts.getView(PrefId::peer_id_prefix).size() > 20)
-            return false;
-        if (opts.getBool(PrefId::bt_seed_unverified))
             return false;
         if (!parseNetworkOptions(opts))
             return false;
@@ -476,6 +476,16 @@ namespace aria2_next::core
                 peers ? std::min<std::int64_t>(native::G2Scheduler::max_peers, peers)
                       : native::G2Scheduler::max_peers);
             swarm.task_rate_ = opts.getInt64(PrefId::max_download_limit);
+            for (const auto& [host, port] : task.explicit_peers_)
+            {
+                if (!port)
+                    continue;
+                boost::system::error_code ec;
+                const auto addr = boost::asio::ip::make_address(host, ec);
+                if (ec || (addr.is_v6() && swarm.tracker_tls_.network_->disable_ipv6_))
+                    continue;
+                swarm.initial_peers_.emplace_back(addr, port);
+            }
             return swarm;
         }
 
@@ -762,7 +772,8 @@ namespace aria2_next::core
         TokenBucket upload_rate(opts.getInt64(PrefId::max_upload_limit));
         seed.task_upload_ = &upload_rate;
         seed.status_ = &st;
-        seed.incoming_only_ = !swarm.web_seeds_.empty() && swarm.trackers_.empty();
+        seed.incoming_only_ =
+            !swarm.web_seeds_.empty() && swarm.trackers_.empty() && swarm.initial_peers_.empty();
         // The magnet parent has no authenticated privacy flag. Only a parsed
         // public content task can enable exchange, including during seeding.
         seed.pex_ = !check_only && opts.getBool(PrefId::enable_peer_exchange) && !st.metadata_ &&
@@ -796,10 +807,12 @@ namespace aria2_next::core
             co_await source.prepareHashes(root, st.files_);
         native::SwarmUpload upload{source, shared.listener_, seed, events.listening_};
         swarm.upload_ = &upload;
+        const bool seed_unverified = !check_only && opts.getBool(PrefId::bt_seed_unverified);
         swarm.check_only_ = check_only;
+        swarm.skip_verify_ = seed_unverified;
         if (!check_only)
             swarm.priority_pieces_ = priorityPieces(task, opts);
-        if (check_only || resume || opts.getBool(PrefId::check_integrity))
+        if (check_only || resume || seed_unverified || opts.getBool(PrefId::check_integrity))
             swarm.existing_ = &source;
         if (events.listening_ && shared.listener_.port())
             swarm.announce_port_ = shared.listener_.port();

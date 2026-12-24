@@ -62,9 +62,9 @@ def admission(root):
         wrong = uri[:-1] + ("0" if uri[-1] != "0" else "1")
         explicit = uri + "&x.pe=127.0.0.1:1"
         for saved, link, expected, content in (
-                (None, uri, "native", False), (None, explicit, "libtorrent", False),
+                (None, uri, "native", False), (None, explicit, "native", False),
                 (missing, uri, "native", False), (meta, wrong, "native", False),
-                (meta, uri, "native", True), (meta, explicit, "libtorrent", True)):
+                (meta, uri, "native", True), (meta, explicit, "native", True)):
             if saved:
                 cache.write_bytes(encode(saved))
             gid = call("addUri", [link], opts)

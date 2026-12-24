@@ -40,6 +40,9 @@ namespace aria2_next::bt::native
             // Read only complete local ranges. Returns true if an empty member needs creating.
             auto scan(VerifiedPieces& verified, const bool& stopping) const
                 -> boost::cobalt::promise<bool>;
+            // Trust local files at exact expected size without upfront piece hashing.
+            auto assumeComplete(VerifiedPieces& verified, const bool& stopping) const
+                -> boost::cobalt::promise<bool>;
             auto verify(const bool& stopping) const -> boost::cobalt::promise<void>;
             // A downloading member can still be growing beyond the requested range.
             auto readVerifiedRange(std::uint32_t index, std::span<std::byte> buffer) const

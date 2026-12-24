@@ -78,6 +78,7 @@ namespace aria2_next::bt
             std::vector<std::string> native_web_paths_;
             std::vector<int> tracker_tiers_;
             std::vector<std::pair<std::string, std::uint16_t>> dht_nodes_;
+            std::vector<std::pair<std::string, std::uint16_t>> explicit_peers_;
             // Indices in status_.trackers_, used only while the native backend owns the task.
             std::vector<std::size_t> skipped_trackers_;
             std::int64_t db_id_{};

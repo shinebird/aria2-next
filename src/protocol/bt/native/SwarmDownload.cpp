@@ -156,9 +156,9 @@ namespace aria2_next::bt::native
                         else if (!options.upload_ || (!options.upload_->options_.dht_ &&
                                                       !options.upload_->options_.lpd_))
                         {
-                            if (!mirrors_.available())
+                            if (!mirrors_.available() && options.initial_peers_.empty())
                                 throw ProtocolError("No peer discovery source");
-                            web_only_ = true;
+                            web_only_ = options.initial_peers_.empty();
                         }
                     }
                     if (!web_only_ && options.upload_ && options.upload_->options_.pex_)
@@ -220,7 +220,10 @@ namespace aria2_next::bt::native
                             bool missingEmpty = false;
                             if (existing)
                             {
-                                missingEmpty = co_await existing->scan(*verified_, cancelled_);
+                                missingEmpty =
+                                    options_.skip_verify_
+                                        ? co_await existing->assumeComplete(*verified_, cancelled_)
+                                        : co_await existing->scan(*verified_, cancelled_);
                                 check();
                             }
                             result_.written_ = verified_->completedBytes();
@@ -716,6 +719,14 @@ namespace aria2_next::bt::native
                         exchange_->resetBatch();
                     previous_batch_.clear();
                     cursor_ = 0;
+                    if (!resumeRound && !options_.initial_peers_.empty())
+                    {
+                        TrackerReply initial;
+                        initial.peers_ = options_.initial_peers_;
+                        discovered(std::move(initial), file_.v2_ && !file_.pureV2()
+                                                           ? V2Mode::offer_upgrade
+                                                           : V2Mode::direct);
+                    }
                     startDht();
                     if (!tracker_)
                     {
@@ -750,7 +761,8 @@ namespace aria2_next::bt::native
                     for (;;)
                     {
                         check();
-                        if (canStartPeer() && (tracker_->started() || dht_ || lpd_))
+                        if (canStartPeer() && (tracker_->started() || dht_ || lpd_ ||
+                                               !options_.initial_peers_.empty()))
                             co_return;
                         auto next = Clock::time_point::max();
                         bool pending = false;
@@ -791,7 +803,8 @@ namespace aria2_next::bt::native
                             if (!route.busy())
                                 next = Clock::now();
                         }
-                        if (canStartPeer() && (tracker_->started() || dht_ || lpd_))
+                        if (canStartPeer() && (tracker_->started() || dht_ || lpd_ ||
+                                               !options_.initial_peers_.empty()))
                             co_return;
                         if (!pending && next == Clock::time_point::max() && !first_lookup_ && !lpd_)
                         {

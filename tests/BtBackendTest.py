@@ -408,7 +408,7 @@ def dht_policy(root):
                     ("&tr=udp://127.0.0.1:1/announce", {}, "native"),
                     ("&tr=ws://127.0.0.1:1/announce", {}, "libtorrent"),
                     ("&tr=wss://127.0.0.1:1/announce", {}, "libtorrent"),
-                    ("&x.pe=127.0.0.1:5000", {}, "libtorrent"),
+                    ("&x.pe=127.0.0.1:5000", {}, "native"),
                     ("&ws=http://127.0.0.1:1/sample", {}, "libtorrent"),
                     ("", {"bt-backend": "libtorrent"}, "libtorrent")]):
                 uri = "magnet:?xt=urn:btih:" + f"{j + 10:02x}" * 20 + suffix
@@ -469,7 +469,7 @@ def fallback(root):
             options["pause"] = "true"
             key = call("addTorrent", base64.b64encode(raw).decode(), links, options)
             selected = call("tellStatus", key, ["btBackend"])
-            assert selected == {"btBackend": "native" if i in (1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13) else "libtorrent"}, (i, selected)
+            assert selected == {"btBackend": "native" if i in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13) else "libtorrent"}, (i, selected)
             if i in (6, 11):
                 assert call("changeOption", key, {"seed-time": "1"}) == "OK"
                 assert call("changeOption", key, {"bt-tracker-interval": "60"}) == "OK"
@@ -1764,6 +1764,42 @@ def m664_crypto_encryption(root):
     print("m664 MSE/PE RC4 encryption (native<->native, plaintext reject, libtorrent interop) passed", flush=True)
 
 
+def m681_xpe_and_seed_unverified(root):
+    # Verify native x.pe= magnet (no tracker/DHT/LPD) + native --bt-seed-unverified=true.
+    folder = root / "m681"
+    folder.mkdir()
+    seed_dir = folder / "seed"
+    dst_dir = folder / "dst"
+    seed_dir.mkdir()
+    dst_dir.mkdir()
+    with source(folder / "src") as job:
+        (seed_dir / "source.bin").write_bytes(job.data)
+        raw = job.prefix.with_suffix(".torrent").read_bytes()
+        digest_hex = job.digest.hex()
+        sport = free_port()
+        with engine(seed_dir, "--bt-backend=native", "--bt-seed-unverified=true",
+                    "--enable-dht=false", "--enable-dht6=false", "--bt-enable-lpd=false",
+                    listen=sport) as (seed_call, _):
+            sgid = seed_call("addTorrent", base64.b64encode(raw).decode(), [], {})
+            wait(lambda: resume.seeding(seed_call, sgid), 15)
+            assert status(seed_call, sgid)["btBackend"] == "native"
+            magnet = f"magnet:?xt=urn:btih:{digest_hex}&x.pe=127.0.0.1:{sport}"
+            with engine(dst_dir, "--bt-backend=native", "--seed-time=0",
+                        "--enable-dht=false", "--enable-dht6=false",
+                        "--bt-enable-lpd=false") as (down_call, _):
+                parent = down_call("addUri", [magnet], {})
+                pstate = wait(lambda: status(down_call, parent, "complete"), 15)
+                assert pstate["btBackend"] == "native", pstate
+                assert len(pstate.get("followedBy", [])) == 1, pstate
+                child = pstate["followedBy"][0]
+                done = wait(lambda: status(down_call, child, "complete"), 15)
+                assert done["btBackend"] == "native", done
+                verify(dst_dir / "source.bin", job.data)
+            seed_call("remove", sgid)
+            wait(lambda: status(seed_call, sgid, "removed"), 8)
+    print("m681 native x.pe= magnet and bt-seed-unverified passed", flush=True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         cases = [cli, multi_resume, sparse, holes, multi_layout, multi_collision,
@@ -1773,7 +1809,7 @@ if __name__ == "__main__":
                  recovery, restart, ownership,
                  cancel, unlimit, limits, local_check, same_process, queued_resume, direct,
                  m661_options, m662_peer_concurrency, m663_network_and_proxy,
-                 m664_crypto_encryption]
+                 m664_crypto_encryption, m681_xpe_and_seed_unverified]
         if sys.argv[2] != "local":
             cases.extend([multi_reference, mixed])
         for case in cases:

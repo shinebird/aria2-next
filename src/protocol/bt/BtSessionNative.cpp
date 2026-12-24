@@ -499,6 +499,7 @@ namespace aria2_next::bt
             if (!link)
                 throw Error(ExitCode::magnet_parse_error, link.error().message_);
             src.native_magnet_ = *link;
+            task->explicit_peers_ = link->peers_;
             if (!bytes.empty())
             {
                 auto owner = std::make_shared<std::string>(bytes);
@@ -526,7 +527,6 @@ namespace aria2_next::bt
                         {
                             task->repair_layers_ = opts.getView(PrefId::bt_backend) == "native" &&
                                                    cached.info_.hash_v2_.has_value() &&
-                                                   link->peers_.empty() &&
                                                    missingLayers(cached.info_, *owner);
                             if (opts.getBool(PrefId::bt_metadata_only) && !task->repair_layers_)
                             {
@@ -664,8 +664,8 @@ namespace aria2_next::bt
         const auto has_v2 = src.parsed_torrent_
                                 ? src.parsed_torrent_->info_.hash_v2_.has_value()
                                 : (src.native_magnet_ && src.native_magnet_->hash_v2_.has_value());
-        if (!src.peers_.empty() || (!has_v1 && !has_v2))
-            throw native::ProtocolError("Expected a metadata identity without explicit peers");
+        if (!has_v1 && !has_v2)
+            throw native::ProtocolError("Expected a metadata identity");
         task.hybrid_metadata_ = has_v1 && has_v2;
         if (has_v2)
         {
@@ -699,8 +699,6 @@ namespace aria2_next::bt
     auto nativePayload(const Task& task, std::string_view torrent) -> native::V1Payload
     {
         const auto& src = *task.source_;
-        if (!src.peers_.empty())
-            throw native::ProtocolError("Explicit magnet peers require libtorrent");
         if (!src.parsed_torrent_)
             throw native::ProtocolError("Missing torrent metadata");
         const auto& info = src.parsed_torrent_->info_;

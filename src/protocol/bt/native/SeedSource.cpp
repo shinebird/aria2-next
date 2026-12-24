@@ -144,6 +144,42 @@ namespace aria2_next::bt::native
         co_return missingEmpty;
     }
 
+    auto SeedSource::assumeComplete(VerifiedPieces& verified, const bool& stopping) const
+        -> co::promise<bool>
+    {
+        bool all_complete = true;
+        for (std::size_t base = 0; base < paths_.size() && !stopping; base += 64)
+            co_await pool_.asyncRun(
+                [&]
+                {
+                    const auto end = std::min(base + 64, paths_.size());
+                    for (auto i = base; i < end; ++i)
+                    {
+                        if (paths_[i].empty())
+                        {
+                            all_complete = false;
+                            continue;
+                        }
+                        const auto length = layout_.end(i) - layout_.begin(i);
+                        std::error_code ec;
+                        const bool present = fs::is_regular_file(paths_[i], ec);
+                        const auto size = present && !ec ? fs::file_size(paths_[i], ec) : 0;
+                        if (present && !ec && size > length)
+                            throw Error(core::ExitCode::cannot_resume,
+                                        "Native torrent output exceeds expected length");
+                        if (!present || ec || size != length)
+                            all_complete = false;
+                    }
+                });
+        if (!stopping && all_complete)
+        {
+            for (std::uint32_t i = 0; i < verified.count(); ++i)
+                verified.mark(i);
+            co_return false;
+        }
+        co_return co_await scan(verified, stopping);
+    }
+
     auto SeedSource::readVerifiedRange(std::uint32_t index, std::span<std::byte> buffer) const
         -> co::promise<void>
     {

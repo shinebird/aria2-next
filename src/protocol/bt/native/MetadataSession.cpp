@@ -221,8 +221,9 @@ namespace aria2_next::bt::native
                 {
                     if (failure_)
                         std::rethrow_exception(failure_);
-                    throw ProtocolError(search.trackers_ ? "No metadata peers"
-                                                         : "DHT unavailable for magnet");
+                    throw ProtocolError((search.trackers_ || !options_.initial_peers_.empty())
+                                            ? "No metadata peers"
+                                            : "DHT unavailable for magnet");
                 }
                 event_.expires_at(Clock::time_point::max());
                 static_cast<void>(co_await co::as_tuple(event_.async_wait(co::use_op)));
@@ -310,6 +311,16 @@ namespace aria2_next::bt::native
         std::string raw;
         try
         {
+            if (!options_.initial_peers_.empty())
+            {
+                const auto per_search = std::max<std::size_t>(1, max_candidates / searches_.size());
+                for (auto& search : searches_)
+                {
+                    TrackerReply initial;
+                    initial.peers_ = options_.initial_peers_;
+                    receive(search, std::move(initial), false, per_search);
+                }
+            }
             for (auto& search : searches_)
                 start(search, dht, nodes);
             raw = co_await discover(flow, dht, nodes);

@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include <boost/asio/ip/tcp.hpp>
 #include <boost/cobalt/promise.hpp>
 
 #include <proxy/proxy.h>
@@ -70,6 +71,8 @@ namespace aria2_next::bt::native
     struct SwarmOptions
     {
             std::vector<TrackerUrl> trackers_;
+            // Explicit peers (e.g. magnet x.pe=) tried before/alongside dynamic discovery.
+            std::vector<boost::asio::ip::tcp::endpoint> initial_peers_;
             // BEP 19 addresses and original paths are borrowed until the transfer settles.
             std::span<const std::string> web_seeds_, web_paths_;
             std::string web_name_;
@@ -81,7 +84,7 @@ namespace aria2_next::bt::native
                 retry_delay_{250};
             std::chrono::seconds tracker_interval_{};
             std::uint32_t max_discoveries_{3}, max_peers_{4};
-            bool check_only_{};
+            bool check_only_{}, skip_verify_{};
             std::vector<std::uint32_t> priority_pieces_{};
             // A non-null source requests a read-only recheck before any writes.
             // Publish only a finished scan, then credit each successful piece write.
