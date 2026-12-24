@@ -234,7 +234,8 @@ namespace aria2_next::bt::native
                             [this](std::unique_ptr<PeerWire> wire, const Handshake& hello,
                                    const asio::ip::tcp::endpoint& remote)
                             { accept(std::move(wire), hello, remote); },
-                            [this] { return freeSlot() != nullptr; }, swarm_.fail_);
+                            [this] { return freeSlot() != nullptr; }, swarm_.fail_, {},
+                            options_.crypto_);
                         attached = true;
                         if (auto* lpd = options_.lpd_)
                         {

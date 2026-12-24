@@ -2,6 +2,7 @@
 
 #include "core/BlockingPool.hpp"
 #include "core/RateLimiter.hpp"
+#include "protocol/bt/native/PeerCrypto.hpp"
 #include "protocol/bt/native/TrackerSession.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
 #include "storage/DiskAdaptor.hpp"
@@ -73,6 +74,7 @@ namespace aria2_next::bt::native
             std::span<const std::string> web_seeds_, web_paths_;
             std::string web_name_;
             TrackerTls tracker_tls_;
+            CryptoPolicy crypto_{};
             PeerId peer_id_{};
             std::uint16_t announce_port_{};
             std::chrono::milliseconds tracker_timeout_{5000}, peer_timeout_{10000},

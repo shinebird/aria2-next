@@ -127,6 +127,7 @@ if(ARIA2_NEXT_ENABLE_BT)
     target_sources(aria2next_core PRIVATE
         src/core/BtCheckpoint.cpp
         src/protocol/bt/native/PeerProtocol.cpp
+        src/protocol/bt/native/PeerCrypto.cpp
         src/protocol/bt/native/V2PeerProtocol.cpp
         src/protocol/bt/native/V2HashResponder.cpp
         src/protocol/bt/native/PeerWire.cpp

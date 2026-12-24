@@ -880,7 +880,8 @@ namespace aria2_next::bt::native
                             if (auto* dht = options_.upload_->options_.dht_)
                                 dht->releasePort();
                             event_.cancel();
-                        });
+                        },
+                        options_.crypto_);
                     attached_ = true;
                 }
 
@@ -1410,8 +1411,15 @@ namespace aria2_next::bt::native
                             peer.socket_.set_option(asio::ip::tcp::no_delay(true));
                             if (exchange_ && exchange_->port())
                                 local = peer.socket_.local_endpoint();
-                            peer.wire_ = std::make_unique<PeerWire>(
-                                net::wrapTcpSocket(std::move(peer.socket_)));
+                            auto stream = net::wrapTcpSocket(std::move(peer.socket_));
+                            if (options_.crypto_.enabled())
+                            {
+                                stream = co_await initiateMseHandshake(
+                                    std::move(stream), file_.info_hash_, options_.crypto_);
+                                if (!peer.alive_)
+                                    co_return;
+                            }
+                            peer.wire_ = std::make_unique<PeerWire>(std::move(stream));
                         }
                         else
                             peer.state_.incoming_ = true;

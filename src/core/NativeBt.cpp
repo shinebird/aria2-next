@@ -278,13 +278,10 @@ namespace aria2_next::core
             return false;
         if (opts.getView(PrefId::bt_backend) != "native" ||
             (!st.metadata_ && !v2Parent && opts.getBool(PrefId::bt_metadata_only)) ||
-            opts.getView(PrefId::bt_min_crypto_level) != "plain" ||
             opts.getView(PrefId::peer_id_prefix).size() > 20)
             return false;
-        for (auto key :
-             {PrefId::bt_force_encryption, PrefId::bt_require_crypto, PrefId::bt_seed_unverified})
-            if (opts.getBool(key))
-                return false;
+        if (opts.getBool(PrefId::bt_seed_unverified))
+            return false;
         if (!parseNetworkOptions(opts))
             return false;
         auto ports = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
@@ -432,6 +429,11 @@ namespace aria2_next::core
                                       ? net::TlsSplitMode::tcp
                                       : net::TlsSplitMode::record,
                                   *parseNetworkOptions(opts)};
+            swarm.crypto_ = {
+                opts.getBool(PrefId::bt_require_crypto),
+                opts.getBool(PrefId::bt_force_encryption),
+                opts.getView(PrefId::bt_min_crypto_level) == "arc4",
+            };
             if (!task.native_web_seeds_.empty())
             {
                 swarm.web_seeds_ = task.native_web_seeds_;
@@ -756,6 +758,7 @@ namespace aria2_next::core
         native::SeedOptions seed;
         seed.tracker_interval_ = swarm.tracker_interval_;
         seed.tracker_tls_ = swarm.tracker_tls_;
+        seed.crypto_ = swarm.crypto_;
         TokenBucket upload_rate(opts.getInt64(PrefId::max_upload_limit));
         seed.task_upload_ = &upload_rate;
         seed.status_ = &st;

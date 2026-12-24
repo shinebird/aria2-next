@@ -233,7 +233,8 @@ namespace aria2_next::bt::native
             const auto count = std::min(batch_size, search.candidates_.size() - search.cursor_);
             const auto first = search.candidates_.begin() + search.cursor_;
             std::vector<boost::asio::ip::tcp::endpoint> peers(first, first + count);
-            MetadataDownload fetch(budget_, pool_, &flow, options_.tracker_tls_.network_);
+            MetadataDownload fetch(budget_, pool_, &flow, options_.tracker_tls_.network_,
+                                   options_.crypto_);
             active_ = &fetch;
             const boost::scope::scope_exit reset([&] { active_ = nullptr; });
             try

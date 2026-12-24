@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol/bt/native/ContentTrackers.hpp"
+#include "protocol/bt/native/PeerCrypto.hpp"
 #include "protocol/bt/native/PeerProtocol.hpp"
 
 #include <chrono>
@@ -60,6 +61,7 @@ namespace aria2_next::bt::native
             std::chrono::milliseconds peer_timeout_{30000}, tracker_timeout_{5000};
             std::chrono::seconds tracker_interval_{};
             TrackerTls tracker_tls_{};
+            CryptoPolicy crypto_{};
     };
 
     // One torrent, one executor. The caller keeps the source alive until run drains.

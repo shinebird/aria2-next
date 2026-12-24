@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/RateLimiter.hpp"
+#include "protocol/bt/native/PeerCrypto.hpp"
 #include "protocol/bt/native/PeerWire.hpp"
 
 #include <cstddef>
@@ -51,13 +52,13 @@ namespace aria2_next::bt::native
             auto yieldPort() -> bool;
             void attach(const InfoHash& hash, Accept accept, std::function<bool()> available,
                         std::function<void(std::exception_ptr)> fail,
-                        std::function<void()> released = {});
+                        std::function<void()> released = {}, CryptoPolicy crypto = {});
             void detach(const InfoHash& hash) noexcept;
             // A hybrid transfer publishes both identities in one executor turn.
             void attachSeed(const InfoHash& hash, const std::optional<InfoHash>& alias,
                             Accept accept, std::function<bool()> available,
                             std::function<void(std::exception_ptr)> fail,
-                            std::function<void()> released = {});
+                            std::function<void()> released = {}, CryptoPolicy crypto = {});
             void detachSeed(const InfoHash& hash, const std::optional<InfoHash>& alias) noexcept;
             UploadBudget uploads_;
 

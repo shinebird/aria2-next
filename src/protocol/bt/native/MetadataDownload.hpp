@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol/bt/native/BudgetSlot.hpp"
+#include "protocol/bt/native/PeerCrypto.hpp"
 #include "protocol/bt/native/V2Metadata.hpp"
 
 #include <chrono>
@@ -47,7 +48,8 @@ namespace aria2_next::bt::native
         public:
             MetadataDownload(SessionBudget& budget, core::BlockingPool& pool,
                              const MetadataFlow* flow = nullptr,
-                             std::shared_ptr<const BtNetworkOptions> network = {});
+                             std::shared_ptr<const BtNetworkOptions> network = {},
+                             CryptoPolicy crypto = {});
             MetadataDownload(const MetadataDownload&) = delete;
             auto operator=(const MetadataDownload&) -> MetadataDownload& = delete;
             auto run(InfoHash hash, PeerId local, std::vector<boost::asio::ip::tcp::endpoint> peers,
@@ -62,6 +64,7 @@ namespace aria2_next::bt::native
             core::BlockingPool& pool_;
             const MetadataFlow* flow_;
             std::shared_ptr<const BtNetworkOptions> network_;
+            CryptoPolicy crypto_{};
             BudgetSlot* slot_{};
             Attempt* active_{};
             bool started_{}, cancelled_{};

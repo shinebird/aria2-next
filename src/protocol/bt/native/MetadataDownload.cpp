@@ -56,6 +56,7 @@ namespace aria2_next::bt::native
             std::chrono::milliseconds timeout_;
             const MetadataFlow* flow_;
             const BtNetworkOptions* network_;
+            CryptoPolicy crypto_{};
             std::size_t bind_index_{};
             net::CobaltTcpSocket socket_{co::this_thread::get_executor()};
             std::optional<PeerWire> wire_{};
@@ -225,7 +226,10 @@ namespace aria2_next::bt::native
                 -> co::promise<std::string>
             {
                 co_await connectBtPeer(socket_, endpoint, network_, bind_index_);
-                auto& wire = wire_.emplace(net::wrapTcpSocket(std::move(socket_)));
+                auto stream = net::wrapTcpSocket(std::move(socket_));
+                if (crypto_.enabled())
+                    stream = co_await initiateMseHandshake(std::move(stream), hash, crypto_);
+                auto& wire = wire_.emplace(std::move(stream));
                 if (!v2)
                 {
                     co_await wire.writeHandshake(hash, local);
@@ -318,8 +322,9 @@ namespace aria2_next::bt::native
 
     MetadataDownload::MetadataDownload(SessionBudget& budget, core::BlockingPool& pool,
                                        const MetadataFlow* flow,
-                                       std::shared_ptr<const BtNetworkOptions> network)
-        : budget_(budget), pool_(pool), flow_(flow), network_(std::move(network))
+                                       std::shared_ptr<const BtNetworkOptions> network,
+                                       CryptoPolicy crypto)
+        : budget_(budget), pool_(pool), flow_(flow), network_(std::move(network)), crypto_(crypto)
     {
     }
 
@@ -380,7 +385,8 @@ namespace aria2_next::bt::native
                 {
                     Attempt peer{slot,           static_cast<std::uint32_t>(bytes - overhead),
                                  timeout,        flow_,
-                                 network_.get(), connect_seq++};
+                                 network_.get(), crypto_,
+                                 connect_seq++};
                     active_ = &peer;
                     const boost::scope::scope_exit clear([&] { active_ = nullptr; });
                     torrent = co_await peer.fetch(endpoint, hash, local, v2, mode, pool_);

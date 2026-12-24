@@ -73,9 +73,12 @@ namespace aria2_next::bt::native
                     std::function<bool()> available_;
                     std::function<void(std::exception_ptr)> fail_;
                     std::function<void()> released_;
+                    CryptoPolicy crypto_{};
+                    InfoHash req2_{};
             };
             struct Pending
             {
+                    net::AnyStream raw_;
                     std::unique_ptr<PeerWire> wire_;
                     asio::steady_timer timer_{co::this_thread::get_executor()};
                     std::optional<co::promise<void>> job_;
@@ -83,8 +86,13 @@ namespace aria2_next::bt::native
                     auto deadline() -> co::promise<void>
                     {
                         const auto [ec] = co_await co::as_tuple(timer_.async_wait(co::use_op));
-                        if (!ec && wire_)
-                            wire_->cancel();
+                        if (!ec)
+                        {
+                            if (wire_)
+                                wire_->cancel();
+                            else
+                                raw_.close();
+                        }
                     }
             };
             std::function<void(std::uint16_t)> observer_;
@@ -107,10 +115,53 @@ namespace aria2_next::bt::native
                 auto timer = p.deadline();
                 try
                 {
+                    bool plain_inbound = p.wire_ != nullptr;
+                    std::optional<InfoHash> mse_hash;
+                    if (!p.wire_)
+                    {
+                        std::array<std::byte, 20> first{};
+                        std::size_t got = 0;
+                        while (got < first.size())
+                        {
+                            const auto n = co_await p.raw_.readSome(std::span(first).subspan(got));
+                            if (!n)
+                                throw ProtocolError("Incoming handshake EOF");
+                            got += n;
+                        }
+                        constexpr std::string_view proto = "\x13"
+                                                           "BitTorrent protocol";
+                        plain_inbound = std::equal(proto.begin(), proto.end(),
+                                                   reinterpret_cast<const char*>(first.data()));
+                        if (plain_inbound)
+                        {
+                            std::vector<std::byte> prefix(first.begin(), first.end());
+                            p.wire_ = std::make_unique<PeerWire>(
+                                wrapPrefixedStream(std::move(p.raw_), std::move(prefix)));
+                        }
+                        else
+                        {
+                            auto res = co_await acceptMseHandshake(
+                                std::move(p.raw_), first,
+                                [this](const InfoHash& req2)
+                                    -> std::optional<std::pair<InfoHash, CryptoPolicy>>
+                                {
+                                    for (const auto& [hash, route] : routes_)
+                                        if (route.req2_ == req2)
+                                            return std::pair{hash, route.crypto_};
+                                    return std::nullopt;
+                                });
+                            mse_hash = res.info_hash_;
+                            p.wire_ = std::make_unique<PeerWire>(std::move(res.stream_));
+                        }
+                    }
                     const auto hello = co_await p.wire_->readHandshake();
                     auto pos = routes_.find(hello.info_hash_);
                     // A paused GID can re-register while an old handshake is still in flight.
-                    if (!closing_ && pos != routes_.end() && pos->second.generation_ <= generation)
+                    const bool allowed = !closing_ && pos != routes_.end() &&
+                                         pos->second.generation_ <= generation &&
+                                         (!mse_hash || hello.info_hash_ == *mse_hash) &&
+                                         (!plain_inbound || !pos->second.crypto_.enabled());
+                    if (allowed)
                         pos->second.accept_(std::move(p.wire_), hello, endpoint);
                 }
                 catch (const ProtocolError&)
@@ -126,6 +177,7 @@ namespace aria2_next::bt::native
                 p.timer_.cancel();
                 co_await timer;
                 p.wire_.reset();
+                p.raw_.close();
             }
 
             void shutdown() noexcept
@@ -137,8 +189,12 @@ namespace aria2_next::bt::native
                 v4_.close(ignored);
                 v6_.close(ignored);
                 for (auto& p : pending_)
+                {
                     if (p.wire_)
                         p.wire_->cancel();
+                    else
+                        p.raw_.close();
+                }
             }
 
             void fail(std::exception_ptr failure)
@@ -169,8 +225,14 @@ namespace aria2_next::bt::native
                                 continue;
                             if (p.job_)
                                 co_await *p.job_;
-                            p.wire_ =
-                                std::make_unique<PeerWire>(net::wrapTcpSocket(std::move(socket)));
+                            const bool sniff_mse =
+                                std::ranges::any_of(routes_, [](const auto& entry)
+                                                    { return entry.second.crypto_.enabled(); });
+                            auto raw = net::wrapTcpSocket(std::move(socket));
+                            if (sniff_mse)
+                                p.raw_ = std::move(raw);
+                            else
+                                p.wire_ = std::make_unique<PeerWire>(std::move(raw));
                             p.job_.emplace(handshake(p, remote, generation_));
                             break;
                         }
@@ -309,14 +371,14 @@ namespace aria2_next::bt::native
 
     void SeedListener::attach(const InfoHash& hash, Accept accept, std::function<bool()> available,
                               std::function<void(std::exception_ptr)> fail,
-                              std::function<void()> released)
+                              std::function<void()> released, CryptoPolicy crypto)
     {
         if (impl_->failure_)
             std::rethrow_exception(impl_->failure_);
         if (!impl_->routes_
-                 .emplace(hash,
-                          Impl::Route{++impl_->generation_, std::move(accept), std::move(available),
-                                      std::move(fail), std::move(released)})
+                 .emplace(hash, Impl::Route{++impl_->generation_, std::move(accept),
+                                            std::move(available), std::move(fail),
+                                            std::move(released), crypto, computeMseReq2(hash)})
                  .second)
             throw ProtocolError("Duplicate native seed");
     }
@@ -325,17 +387,19 @@ namespace aria2_next::bt::native
     void SeedListener::attachSeed(const InfoHash& hash, const std::optional<InfoHash>& alias,
                                   Accept accept, std::function<bool()> available,
                                   std::function<void(std::exception_ptr)> fail,
-                                  std::function<void()> released)
+                                  std::function<void()> released, CryptoPolicy crypto)
     {
         if (!alias)
             return attach(hash, std::move(accept), std::move(available), std::move(fail),
-                          std::move(released));
+                          std::move(released), crypto);
         // Port release and failure are per transfer, not per identity.
-        attach(hash, accept, available, std::move(fail), std::move(released));
+        attach(hash, accept, available, std::move(fail), std::move(released), crypto);
         try
         {
             // Listener failure is already delivered through the primary route.
-            attach(*alias, std::move(accept), std::move(available), [](std::exception_ptr) {});
+            attach(
+                *alias, std::move(accept), std::move(available), [](std::exception_ptr) {}, {},
+                crypto);
         }
         catch (...)
         {

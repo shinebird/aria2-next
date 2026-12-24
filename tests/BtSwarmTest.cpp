@@ -10,6 +10,7 @@
 #include "protocol/bt/native/LpdSession.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
 #include "protocol/bt/native/NativeDht.hpp"
+#include "protocol/bt/native/PeerCrypto.hpp"
 #include "protocol/bt/native/PieceWindow.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
@@ -1173,6 +1174,74 @@ BOOST_AUTO_TEST_CASE(socks5UdpFraming)
     BOOST_CHECK(decodeSocks5UdpDatagram(bad).empty());
     const std::array<unsigned char, 3> short_buf{0, 0, 0};
     BOOST_CHECK(decodeSocks5UdpDatagram(short_buf).empty());
+}
+
+BOOST_AUTO_TEST_CASE(mseHandshakeLoopback)
+{
+    auto roundtrip = [](CryptoPolicy client_pol, CryptoPolicy server_pol, bool expect_encrypted,
+                        bool wrong_hash = false)
+    {
+        InfoHash hash{};
+        for (std::size_t i = 0; i < hash.size(); ++i)
+            hash[i] = static_cast<std::byte>(0x10 + i);
+        InfoHash other = hash;
+        other[0] ^= std::byte{0xff};
+        const auto req2_expected = computeMseReq2(wrong_hash ? other : hash);
+        std::vector<std::byte> payload(100 * 1024);
+        for (std::size_t i = 0; i < payload.size(); ++i)
+            payload[i] = static_cast<std::byte>((i * 37 + 13) & 0xff);
+
+        auto run = [&]() -> co::task<void>
+        {
+            const auto exec = co::this_thread::get_executor();
+            asio::ip::tcp::acceptor acceptor(exec, {asio::ip::address_v4::loopback(), 0});
+            const auto ep = acceptor.local_endpoint();
+            aria2_next::net::CobaltTcpSocket server_sock(exec), client_sock(exec);
+            auto accept_p = acceptor.async_accept(server_sock, co::use_op);
+            co_await client_sock.async_connect(ep, co::use_op);
+            co_await accept_p;
+
+            auto client_stream = aria2_next::net::wrapTcpSocket(std::move(client_sock));
+            auto server_stream = aria2_next::net::wrapTcpSocket(std::move(server_sock));
+            auto client_hs = initiateMseHandshake(std::move(client_stream), hash, client_pol);
+            std::array<std::byte, 20> first{};
+            std::size_t got = 0;
+            while (got < first.size())
+                got += co_await server_stream.readSome(std::span(first).subspan(got));
+            auto server_hs = co_await co::as_tuple(acceptMseHandshake(
+                std::move(server_stream), first,
+                [&](const InfoHash& r) -> std::optional<std::pair<InfoHash, CryptoPolicy>>
+                {
+                    if (r == req2_expected)
+                        return std::pair{wrong_hash ? other : hash, server_pol};
+                    return std::nullopt;
+                }));
+            if (wrong_hash)
+            {
+                BOOST_CHECK(std::get<0>(server_hs) != nullptr);
+                client_hs.cancel();
+                static_cast<void>(co_await co::as_tuple(client_hs));
+                co_return;
+            }
+            BOOST_REQUIRE(!std::get<0>(server_hs));
+            auto server_res = std::get<1>(std::move(server_hs));
+            auto client_enc = co_await client_hs;
+            BOOST_CHECK_EQUAL(server_res.encrypted_, expect_encrypted);
+            BOOST_CHECK(server_res.info_hash_ == hash);
+
+            std::vector<std::byte> received(payload.size());
+            auto write_p = client_enc.writeAll(payload);
+            std::size_t rpos = 0;
+            while (rpos < received.size())
+                rpos += co_await server_res.stream_.readSome(std::span(received).subspan(rpos));
+            co_await write_p;
+            BOOST_CHECK(received == payload);
+        };
+        co::run(run());
+    };
+    roundtrip({true, true, true}, {true, true, true}, true);
+    roundtrip({true, false, false}, {false, false, false}, false);
+    roundtrip({true, true, true}, {true, true, true}, true, true);
 }
 
 BOOST_AUTO_TEST_CASE(invalidInputs)

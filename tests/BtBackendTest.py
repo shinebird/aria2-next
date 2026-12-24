@@ -1720,6 +1720,50 @@ def m663_network_and_proxy(root):
     print("m663 disable-ipv6, external-ip, interface, http-proxy, socks5 TCP and UDP passed", flush=True)
 
 
+def m664_crypto_encryption(root):
+    from BtContinueTest import tracker as interop_tracker
+    # Full RC4 MSE/PE encryption: native<->native (+ reject plaintext), native<->libtorrent.
+    for label, seed_be, down_be in (
+        ("native-native", "native", "native"),
+        ("native-libtorrent", "native", "libtorrent"),
+        ("libtorrent-native", "libtorrent", "native"),
+    ):
+        folder = root / f"m664-{label}"
+        src_dir, dst_dir = folder / "src", folder / "dst"
+        src_dir.mkdir(parents=True)
+        dst_dir.mkdir(parents=True)
+        sport = free_port()
+        with interop_tracker() as (server, url):
+            server.seed_port = sport
+            raw, info_hex = torrent("source.bin", BODY, url)
+            digest = bytes.fromhex(info_hex)
+            (src_dir / "source.bin").write_bytes(BODY)
+            enc_flags = ["--bt-force-encryption=true", "--bt-require-crypto=true",
+                         "--bt-min-crypto-level=arc4"]
+            with engine(src_dir, f"--bt-backend={seed_be}", "--check-integrity=true",
+                        "--seed-time=15", "--seed-ratio=0", *enc_flags,
+                        listen=sport) as (seed_call, _):
+                sgid = seed_call("addTorrent", base64.b64encode(raw).decode(), [], {})
+                wait(lambda: resume.seeding(seed_call, sgid), 15)
+                assert status(seed_call, sgid)["btBackend"] == seed_be
+                if label == "native-native":
+                    # Plaintext legacy BitTorrent handshake must be rejected.
+                    with socket.create_connection(("127.0.0.1", sport), timeout=3) as raw_sock:
+                        raw_sock.settimeout(3)
+                        raw_sock.sendall(b"\x13BitTorrent protocol" + bytes(8) + digest + b"P" * 20)
+                        assert raw_sock.recv(68) == b""
+                with engine(dst_dir, f"--bt-backend={down_be}", "--seed-time=0",
+                            *enc_flags) as (down_call, _):
+                    dgid = down_call("addTorrent", base64.b64encode(raw).decode(), [], {})
+                    done = wait(lambda: status(down_call, dgid, "complete"), 15)
+                    assert done["btBackend"] == down_be, done
+                    verify(dst_dir / "source.bin", BODY)
+                print("m664 passed", label, flush=True)
+                seed_call("remove", sgid)
+                wait(lambda: status(seed_call, sgid, "removed"), 8)
+    print("m664 MSE/PE RC4 encryption (native<->native, plaintext reject, libtorrent interop) passed", flush=True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         cases = [cli, multi_resume, sparse, holes, multi_layout, multi_collision,
@@ -1728,7 +1772,8 @@ if __name__ == "__main__":
                  failed_transfer, dht_policy, fallback, tiers, tracker_recovery, tracker_cancel,
                  recovery, restart, ownership,
                  cancel, unlimit, limits, local_check, same_process, queued_resume, direct,
-                 m661_options, m662_peer_concurrency, m663_network_and_proxy]
+                 m661_options, m662_peer_concurrency, m663_network_and_proxy,
+                 m664_crypto_encryption]
         if sys.argv[2] != "local":
             cases.extend([multi_reference, mixed])
         for case in cases:
