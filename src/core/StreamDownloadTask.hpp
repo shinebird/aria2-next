@@ -5,6 +5,7 @@
 #include "core/RateLimiter.hpp"
 #include "option/OptionStore.hpp"
 #include "protocol/http/CookieStore.hpp"
+#include "protocol/http/HttpClient.hpp"
 #include "segment/UriSelector.hpp"
 #include "storage/ResumeDatabase.hpp"
 
@@ -50,6 +51,7 @@ namespace aria2_next::core
             segment::ServerStat* stats_ = nullptr;
             OutputReservations* active_paths_ = nullptr;
             protocol::http::CookieStore* cookies_ = nullptr;
+            std::shared_ptr<protocol::http::HttpConnectionPool> http_pool_;
             mutable std::mutex metadata_mutex_;
             std::atomic<std::uint64_t> received_ = 0;
             std::atomic<std::uint64_t> bytes_{0};

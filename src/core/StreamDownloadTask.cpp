@@ -586,6 +586,19 @@ namespace aria2_next::core
         http_cfg.io_timeout_sec_ =
             static_cast<std::uint32_t>(std::max<std::int64_t>(0, opts.getInt64(PrefId::timeout)));
         http_cfg.check_certificate_ = tls_opts.check_certificate_;
+        http_cfg.tls_policy_key_.reserve(tls_opts.min_tls_version_.size() +
+                                         tls_opts.ca_certificate_path_.size() +
+                                         tls_opts.client_certificate_path_.size() +
+                                         tls_opts.client_private_key_path_.size() + 8U);
+        http_cfg.tls_policy_key_.push_back(tls_opts.check_certificate_ ? '1' : '0');
+        http_cfg.tls_policy_key_.push_back('|');
+        http_cfg.tls_policy_key_.append(tls_opts.min_tls_version_);
+        http_cfg.tls_policy_key_.push_back('|');
+        http_cfg.tls_policy_key_.append(tls_opts.ca_certificate_path_);
+        http_cfg.tls_policy_key_.push_back('|');
+        http_cfg.tls_policy_key_.append(tls_opts.client_certificate_path_);
+        http_cfg.tls_policy_key_.push_back('|');
+        http_cfg.tls_policy_key_.append(tls_opts.client_private_key_path_);
         http_cfg.tls_split_size_ = tls_split_size;
         http_cfg.tls_split_mode_ = tls_split_mode;
         http_cfg.http_proxy_ = http_proxy;
@@ -621,7 +634,8 @@ namespace aria2_next::core
         sftp_cfg.no_proxy_ = no_proxy;
 
         net::ClientTlsContext tls_context(*blocking_pool_, std::move(tls_opts));
-        protocol::http::HttpClient http_client(dns_resolver, tls_context, cookie_store, http_cfg);
+        protocol::http::HttpClient http_client(dns_resolver, tls_context, cookie_store, http_cfg,
+                                               runtime_ ? runtime_->http_pool_ : nullptr);
         protocol::ftp::FtpClient ftp_client(dns_resolver, tls_context, ftp_cfg);
         protocol::sftp::SftpClient sftp_client(dns_resolver, sftp_cfg);
 

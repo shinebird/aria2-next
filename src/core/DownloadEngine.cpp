@@ -10,6 +10,7 @@
 #include "pal/HookProcess.hpp"
 #include "pal/Platform.hpp"
 #include "protocol/bt/BtSession.hpp"
+#include "protocol/http/HttpClient.hpp"
 #include "util/AsyncFile.hpp"
 #include "util/Log.hpp"
 #include "util/StringUtil.hpp"
@@ -998,6 +999,7 @@ namespace aria2_next::core
         auto limit = static_cast<std::size_t>(
             std::max<std::int64_t>(1, opts.getInt64(PrefId::max_concurrent_downloads)));
         DownloadIoPool io_pool(static_cast<std::size_t>(opts.getInt64(PrefId::io_threads)), limit);
+        std::vector<std::shared_ptr<protocol::http::HttpConnectionPool>> http_pools;
         auto target = limit;
 
 #if defined(ARIA2_NEXT_ENABLE_BT)
@@ -1440,7 +1442,10 @@ namespace aria2_next::core
                 if (std::exchange(item.requeue_, false))
                     waiting.resume(item);
                 if (!item.request_.torrent_)
+                {
+                    item.runtime_.http_pool_.reset();
                     io_pool.release(thread_index);
+                }
                 --active;
                 wake.cancel();
                 co_return;
@@ -1480,7 +1485,10 @@ namespace aria2_next::core
                             : "aria2.onDownloadError",
                         item);
             if (!item.request_.torrent_)
+            {
+                item.runtime_.http_pool_.reset();
                 io_pool.release(thread_index);
+            }
             --active;
             wake.cancel();
         };
@@ -1567,6 +1575,14 @@ namespace aria2_next::core
                     auto thread_index = item->request_.torrent_ ? 0 : io_pool.acquire();
                     item->state_ = State::active;
                     item->executor_ = io_pool.executor(thread_index);
+                    if (!item->request_.torrent_)
+                    {
+                        if (http_pools.size() <= thread_index)
+                            http_pools.resize(thread_index + 1);
+                        if (!http_pools[thread_index])
+                            http_pools[thread_index] = protocol::http::createHttpConnectionPool();
+                        item->runtime_.http_pool_ = http_pools[thread_index];
+                    }
                     item->runtime_.stopping_ = std::make_shared<bool>(false);
                     item->runtime_.eta_tail_split_.store(
                         item->request_.options_.getBool(PrefId::enable_eta_tail_split),
@@ -1677,6 +1693,31 @@ namespace aria2_next::core
         for (auto& item : items)
             if (item.job_)
                 co_await std::move(*item.job_);
+        for (std::size_t i = 0; i < http_pools.size(); ++i)
+        {
+            auto pool_ptr = std::move(http_pools[i]);
+            if (!pool_ptr)
+                continue;
+            if (i == 0)
+            {
+                protocol::http::clearHttpConnectionPool(*pool_ptr);
+            }
+            else
+            {
+                auto clear_task =
+                    [](std::shared_ptr<protocol::http::HttpConnectionPool> pool_to_clear)
+                    -> boost::cobalt::task<void>
+                {
+                    protocol::http::clearHttpConnectionPool(*pool_to_clear);
+                    co_return;
+                };
+                co_await boost::cobalt::spawn(
+                    io_pool.executor(i), clear_task(std::move(pool_ptr)),
+                    boost::asio::bind_allocator(
+                        std::allocator<void>{},
+                        boost::asio::bind_executor(io_pool.executor(0), boost::cobalt::use_op)));
+            }
+        }
         try
         {
             co_await cleanup();

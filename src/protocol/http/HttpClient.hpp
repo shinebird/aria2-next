@@ -56,6 +56,7 @@ namespace aria2_next::protocol::http
             bool use_head_ = true;
             bool keep_alive_ = true;
             bool check_certificate_ = true;
+            std::string tls_policy_key_;
             std::size_t tls_split_size_ = 0U;
             net::TlsSplitMode tls_split_mode_ = net::TlsSplitMode::record;
             net::ProxyConfig http_proxy_;
@@ -123,11 +124,15 @@ namespace aria2_next::protocol::http
 
     struct HttpConnectionPool;
 
+    [[nodiscard]] auto createHttpConnectionPool() -> std::shared_ptr<HttpConnectionPool>;
+    auto clearHttpConnectionPool(HttpConnectionPool& pool) -> void;
+
     class HttpClient
     {
         public:
             HttpClient(net::DnsResolver& resolver, net::ClientTlsContext& tls_context,
-                       CookieStore& cookie_store, HttpClientConfig config);
+                       CookieStore& cookie_store, HttpClientConfig config,
+                       std::shared_ptr<HttpConnectionPool> pool = nullptr);
 
             [[nodiscard]] auto isDirectHttp(std::string_view uri) const -> bool;
             [[nodiscard]] auto usesFtpGetProxy(std::string_view host) const -> bool;

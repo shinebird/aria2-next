@@ -477,11 +477,13 @@ namespace aria2_next::protocol::http
                 std::string host_;
                 std::uint16_t port_ = 80U;
                 std::string proxy_key_;
+                std::string tls_key_;
 
                 auto operator==(const PoolKey&) const -> bool = default;
         };
 
-        auto makePoolKey(const ParsedHttpUri& parsed, const net::ProxyConfig& proxy) -> PoolKey
+        auto makePoolKey(const ParsedHttpUri& parsed, const net::ProxyConfig& proxy,
+                         const HttpClientConfig& cfg) -> PoolKey
         {
             PoolKey key;
             key.is_https_ = parsed.is_https_;
@@ -499,6 +501,10 @@ namespace aria2_next::protocol::http
                 key.proxy_key_.append(std::to_string(proxy.port_));
                 key.proxy_key_.push_back('|');
                 key.proxy_key_.append(proxy.username_);
+            }
+            if (parsed.is_https_)
+            {
+                key.tls_key_ = cfg.tls_policy_key_;
             }
             return key;
         }
@@ -597,15 +603,25 @@ namespace aria2_next::protocol::http
                 entries_.push_back(Entry{std::move(key), std::move(stream), now});
             }
 
-            ~HttpConnectionPool()
+            auto clear() noexcept -> void
             {
                 std::lock_guard lock(mutex_);
                 for (auto& e : entries_)
                 {
                     e.stream_.close();
                 }
+                entries_.clear();
             }
+
+            ~HttpConnectionPool() { clear(); }
     };
+
+    auto createHttpConnectionPool() -> std::shared_ptr<HttpConnectionPool>
+    {
+        return std::make_shared<HttpConnectionPool>();
+    }
+
+    auto clearHttpConnectionPool(HttpConnectionPool& pool) -> void { pool.clear(); }
 
     namespace
     {
@@ -1058,9 +1074,11 @@ namespace aria2_next::protocol::http
     }
 
     HttpClient::HttpClient(net::DnsResolver& resolver, net::ClientTlsContext& tls_context,
-                           CookieStore& cookie_store, HttpClientConfig config)
+                           CookieStore& cookie_store, HttpClientConfig config,
+                           std::shared_ptr<HttpConnectionPool> pool)
         : resolver_(&resolver), tls_context_(&tls_context), cookie_store_(&cookie_store),
-          config_(std::move(config)), pool_(std::make_shared<HttpConnectionPool>())
+          config_(std::move(config)),
+          pool_(pool ? std::move(pool) : std::make_shared<HttpConnectionPool>())
     {
     }
 
@@ -1096,7 +1114,7 @@ namespace aria2_next::protocol::http
         {
             const auto parsed = parseHttpUri(current_uri);
             const auto proxy = selectProxy(config_, parsed);
-            const auto pool_key = makePoolKey(parsed, proxy);
+            const auto pool_key = makePoolKey(parsed, proxy, config_);
 
             net::AnyStream stream;
             bool reused = false;
@@ -1272,7 +1290,7 @@ namespace aria2_next::protocol::http
         {
             const auto parsed = parseHttpUri(current_uri);
             const auto proxy = selectProxy(config_, parsed);
-            const auto pool_key = makePoolKey(parsed, proxy);
+            const auto pool_key = makePoolKey(parsed, proxy, config_);
 
             auto impl = std::make_unique<HttpRangeStream::Impl>();
             impl->io_timeout_sec_ = config_.io_timeout_sec_;
@@ -1463,7 +1481,7 @@ namespace aria2_next::protocol::http
         {
             const auto parsed = parseHttpUri(current_uri);
             const auto proxy = selectProxy(config_, parsed);
-            const auto pool_key = makePoolKey(parsed, proxy);
+            const auto pool_key = makePoolKey(parsed, proxy, config_);
             auto impl = std::make_unique<HttpRangeStream::Impl>();
             impl->io_timeout_sec_ = config_.io_timeout_sec_;
             impl->pool_ = pool_;

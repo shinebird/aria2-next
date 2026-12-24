@@ -1433,3 +1433,57 @@ BOOST_AUTO_TEST_CASE(httpM73EtaKeepAliveAndDirectGetTest)
     };
     boost::cobalt::run(run());
 }
+
+BOOST_AUTO_TEST_CASE(httpSharedCrossTaskPoolTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        const std::string payload = makeTestPayload(16U * 1024U);
+        EmbeddedHttpServer server(payload, {});
+        const std::uint16_t port = server.port();
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), server.serveLoop(),
+                             [](std::exception_ptr) -> void {});
+
+        BlockingPool pool(2U);
+        aria2_next::net::DnsResolver resolver;
+        aria2_next::net::ClientTlsContext tls(pool, {});
+        CookieStore cookies;
+        auto shared_pool = aria2_next::protocol::http::createHttpConnectionPool();
+        const std::string base = "http://127.0.0.1:" + std::to_string(port);
+        std::vector<std::byte> buf(64U);
+
+        // Two distinct HttpClient instances (simulating two tasks on the same I/O executor)
+        // share the same idle TCP connection through shared_pool.
+        server.ka_accepts_.store(0U);
+        server.ka_requests_.store(0U);
+        {
+            aria2_next::protocol::http::HttpClientConfig cfg;
+            cfg.keep_alive_ = true;
+            aria2_next::protocol::http::HttpClient client1(resolver, tls, cookies, cfg,
+                                                           shared_pool);
+            auto s1 = co_await client1.asyncOpenRange(base + "/keepalive", 0U, std::nullopt);
+            while (co_await s1.asyncReadChunk(buf) > 0U)
+            {
+            }
+            s1.close();
+        }
+        {
+            aria2_next::protocol::http::HttpClientConfig cfg;
+            cfg.keep_alive_ = true;
+            aria2_next::protocol::http::HttpClient client2(resolver, tls, cookies, cfg,
+                                                           shared_pool);
+            auto s2 = co_await client2.asyncOpenRange(base + "/keepalive", 0U, std::nullopt);
+            while (co_await s2.asyncReadChunk(buf) > 0U)
+            {
+            }
+            s2.close();
+            BOOST_CHECK_GE(client2.reusedConnectionCount(), 1U);
+        }
+        BOOST_CHECK_EQUAL(server.ka_requests_.load(), 2U);
+        BOOST_CHECK_EQUAL(server.ka_accepts_.load(), 1U);
+
+        aria2_next::protocol::http::clearHttpConnectionPool(*shared_pool);
+        server.stop();
+    };
+    boost::cobalt::run(run());
+}
