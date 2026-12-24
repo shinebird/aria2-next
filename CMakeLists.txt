@@ -84,6 +84,8 @@ add_library(
     src/net/HandshakeSplit.cpp
     src/net/TlsStream.cpp
     src/net/ProxyTunnel.cpp
+    src/net/UtpPacket.cpp
+    src/net/UtpContext.cpp
     src/protocol/http/CookieStore.cpp
     src/protocol/http/HttpAuth.cpp
     src/protocol/http/ContentDisposition.cpp
@@ -579,6 +581,7 @@ if(BUILD_TESTING)
     aria2_next_add_test(aria2_next_option_tests tests/OptionParserTest.cpp)
     aria2_next_add_test(aria2_next_storage_tests tests/StorageAndResumeTest.cpp)
     aria2_next_add_test(aria2_next_net_tests tests/NetAndTlsSplitTest.cpp)
+    aria2_next_add_test(aria2_next_utp_tests tests/UtpTest.cpp)
     aria2_next_add_test(aria2_next_http_tests tests/HttpDownloadTest.cpp)
     aria2_next_add_test(aria2_next_async_io_tests tests/AsyncFileIoTest.cpp)
     aria2_next_add_test(aria2_next_ftp_sftp_tests tests/FtpAndSftpTest.cpp)
