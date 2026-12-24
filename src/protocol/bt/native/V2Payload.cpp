@@ -1,4 +1,6 @@
 #include "protocol/bt/native/V2Payload.hpp"
+#include "protocol/bt/native/Bencode.hpp"
+#include "protocol/bt/native/TorrentInfo.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
 #include "protocol/bt/native/V2PeerProtocol.hpp"
 
@@ -9,10 +11,6 @@
 #include <iterator>
 #include <map>
 #include <string_view>
-
-#include <libtorrent/bdecode.hpp>
-#include <libtorrent/hasher.hpp>
-#include <libtorrent/torrent_info.hpp>
 
 namespace aria2_next::bt::native
 {
@@ -33,9 +31,8 @@ namespace aria2_next::bt::native
                 auto block(std::span<const std::byte> data) -> V2Hash
                 {
                     hasher_.reset();
-                    hasher_.update(reinterpret_cast<const char*>(data.data()),
-                                   static_cast<int>(data.size()));
-                    return asHash(hasher_.final().data());
+                    hasher_.update(data);
+                    return hasher_.finalize();
                 }
 
                 void append(V2Hash node, unsigned level = 0)
@@ -73,15 +70,13 @@ namespace aria2_next::bt::native
                 auto parent(const V2Hash& left, const V2Hash& right) -> V2Hash
                 {
                     hasher_.reset();
-                    hasher_.update(reinterpret_cast<const char*>(left.data()),
-                                   static_cast<int>(left.size()));
-                    hasher_.update(reinterpret_cast<const char*>(right.data()),
-                                   static_cast<int>(right.size()));
-                    return asHash(hasher_.final().data());
+                    hasher_.update(left);
+                    hasher_.update(right);
+                    return hasher_.finalize();
                 }
 
             private:
-                lt::hasher256 hasher_;
+                Sha256Hasher hasher_;
                 std::uint32_t count_{};
                 std::array<V2Hash, std::bit_width(V1Payload::max_pieces)> stack_;
         };
@@ -93,17 +88,18 @@ namespace aria2_next::bt::native
                 std::uint64_t length_{};
         };
 
-        auto readLayers(const lt::bdecode_node& layers) -> std::map<std::string_view, Layer>
+        auto readLayers(BencodeView layers) -> std::map<std::string_view, Layer>
         {
             std::map<std::string_view, Layer> result;
             if (!layers)
                 return result;
-            if (layers.type() != lt::bdecode_node::dict_t)
+            if (layers.type() != BencodeView::Type::dict)
                 throw ProtocolError("Invalid v2 piece layers");
-            for (const auto& [key, value] : layers.dict_items())
+            for (std::size_t i = 0; i < layers.dictSize(); ++i)
             {
-                if (key.size() != V2Hash{}.size() || value.type() != lt::bdecode_node::string_t ||
-                    !result.try_emplace(key, Layer{value.string_value(), {}}).second)
+                const auto [key, value] = layers.dictAt(i);
+                if (key.size() != V2Hash{}.size() || value.type() != BencodeView::Type::string ||
+                    !result.try_emplace(key, Layer{value.stringValue(), {}}).second)
                     throw ProtocolError("Invalid or duplicate v2 piece layer");
             }
             return result;
@@ -152,21 +148,19 @@ namespace aria2_next::bt::native
 
     V2Payload::V2Payload(std::span<const std::byte> torrent)
     {
-        lt::load_torrent_limits limits;
-        limits.max_pieces = static_cast<int>(V1Payload::max_pieces);
-        if (torrent.empty() || torrent.size() > static_cast<std::size_t>(limits.max_buffer_size))
+        constexpr std::size_t max_buffer_size = 10'000'000;
+        if (torrent.empty() || torrent.size() > max_buffer_size)
             throw ProtocolError("Invalid v2 torrent size");
-        lt::error_code ec;
-        const lt::span<const char> bytes(reinterpret_cast<const char*>(torrent.data()),
-                                         static_cast<std::ptrdiff_t>(torrent.size()));
-        const auto top =
-            lt::bdecode(bytes, ec, nullptr, limits.max_decode_depth, limits.max_decode_tokens);
-        if (ec || top.type() != lt::bdecode_node::dict_t ||
-            top.data_section().size() != bytes.size())
+        const std::string_view bytes(reinterpret_cast<const char*>(torrent.data()), torrent.size());
+        const auto doc = bdecode(bytes, {100, 1'000'000, false});
+        if (!doc || doc->root().type() != BencodeView::Type::dict ||
+            doc->root().raw().size() != bytes.size())
             throw ProtocolError("Invalid v2 metainfo");
-        lt::bdecode_node section, encodedLayers;
-        for (const auto& [key, value] : top.dict_items())
+        const auto top = doc->root();
+        BencodeView section, encodedLayers;
+        for (std::size_t i = 0; i < top.dictSize(); ++i)
         {
+            const auto [key, value] = top.dictAt(i);
             if (key != "info" && key != "piece layers")
                 continue;
             auto& field = key == "info" ? section : encodedLayers;
@@ -174,60 +168,56 @@ namespace aria2_next::bt::native
                 throw ProtocolError("Duplicate v2 metainfo field");
             field = value;
         }
-        if (section.type() != lt::bdecode_node::dict_t)
+        if (section.type() != BencodeView::Type::dict)
             throw ProtocolError("Missing v2 info");
-        // Parse only info with libtorrent. Avoid materializing a separate sparse
-        // Merkle tree for every copy of the same file.
-        const lt::torrent_info info(section, ec, limits, lt::from_info_section);
-        if (ec || info.num_pieces() <= 0 || info.num_pieces() > limits.max_pieces ||
-            info.piece_length() < static_cast<int>(block_size) ||
-            info.piece_length() > static_cast<int>(V1Payload::max_piece_size) ||
-            !std::has_single_bit(static_cast<unsigned>(info.piece_length())))
+        const auto parsed = parseInfoSection(section, V1Payload::max_pieces);
+        if (!parsed || !parsed->hash_v2_ || parsed->piece_count_ <= 0 ||
+            parsed->piece_count_ > static_cast<std::int32_t>(V1Payload::max_pieces) ||
+            parsed->piece_length_ < static_cast<std::int64_t>(block_size) ||
+            parsed->piece_length_ > static_cast<std::int64_t>(V1Payload::max_piece_size) ||
+            !std::has_single_bit(static_cast<std::uint64_t>(parsed->piece_length_)))
             throw ProtocolError("Unsupported v2 piece geometry");
 
-        const auto ids = info.info_hashes();
-        const auto raw = section.data_section();
-        if (!ids.has_v2() || lt::hasher256(raw).final() != ids.v2 ||
-            (ids.has_v1() && lt::hasher(raw).final() != ids.v1))
-            throw ProtocolError("Invalid v2 info hash");
-        info_hash_ = asHash(ids.v2.data());
-        piece_size_ = static_cast<std::uint32_t>(info.piece_length());
-        count_ = static_cast<std::uint32_t>(info.num_pieces());
-        wire_length_ = static_cast<std::uint64_t>(info.total_size());
-        if (ids.has_v1())
+        const auto& info = *parsed;
+        info_hash_ = *info.hash_v2_;
+        piece_size_ = static_cast<std::uint32_t>(info.piece_length_);
+        count_ = static_cast<std::uint32_t>(info.piece_count_);
+        wire_length_ = static_cast<std::uint64_t>(info.total_length_);
+        if (info.hash_v1_)
         {
-            auto& hash = v1_hash_.emplace();
-            std::memcpy(hash.data(), ids.v1.data(), hash.size());
+            v1_hash_ = *info.hash_v1_;
             v1_pieces_.reserve(count_);
-            for (auto i : info.piece_range())
+            for (std::uint32_t i = 0; i < count_; ++i)
             {
                 auto& piece = v1_pieces_.emplace_back();
-                std::memcpy(piece.data(), info.hash_for_piece_ptr(i), piece.size());
+                std::memcpy(piece.data(), info.v1_pieces_.data() + i * piece.size(), piece.size());
             }
         }
 
         auto layers = readLayers(encodedLayers);
-        const auto& layout = info.layout();
         std::uint32_t next = 0;
-        for (auto slot : layout.file_range())
+        for (std::size_t slot = 0; slot < info.files_.size(); ++slot)
         {
-            if (layout.file_flags(slot) & lt::file_storage::flag_symlink)
+            const auto& f = info.files_[slot];
+            if (f.symlink_)
                 throw ProtocolError("Unsupported v2 symlink");
-            if (layout.pad_file_at(slot) || !layout.file_size(slot))
+            if (f.pad_ || !f.length_)
                 continue;
-            const auto length = static_cast<std::uint64_t>(layout.file_size(slot));
+            const auto length = static_cast<std::uint64_t>(f.length_);
             const auto pieces = (length - 1) / piece_size_ + 1;
-            if (pieces > count_ - next || static_cast<std::uint64_t>(layout.file_offset(slot)) !=
-                                              std::uint64_t(next) * piece_size_)
+            if (pieces > count_ - next ||
+                static_cast<std::uint64_t>(f.offset_) != std::uint64_t(next) * piece_size_ ||
+                !f.pieces_root_)
                 throw ProtocolError("Inconsistent v2 file alignment");
 
-            const auto root = layout.root(slot);
+            const auto root = *f.pieces_root_;
             auto start = static_cast<std::uint32_t>(hashes_.size());
             if (pieces == 1)
-                hashes_.push_back(asHash(root.data()));
+                hashes_.push_back(root);
             else
             {
-                const auto it = layers.find({root.data(), V2Hash{}.size()});
+                const auto it =
+                    layers.find({reinterpret_cast<const char*>(root.data()), root.size()});
                 if (it == layers.end() || it->second.bytes_.size() != pieces * V2Hash{}.size())
                     throw ProtocolError("Missing or incomplete v2 piece layer");
                 auto& layer = it->second;
@@ -247,14 +237,13 @@ namespace aria2_next::bt::native
                         tree.append(hashes_.back());
                     }
                     if (tree.finish(std::bit_ceil(static_cast<std::uint32_t>(pieces)),
-                                    piece_size_ / block_size) != asHash(root.data()))
+                                    piece_size_ / block_size) != root)
                         throw ProtocolError("Incorrect v2 piece layer");
                     layer.start_ = start;
                     layer.length_ = length;
                 }
             }
-            files_.push_back({length, static_cast<std::uint32_t>(static_cast<int>(slot)), next,
-                              start, asHash(root.data())});
+            files_.push_back({length, static_cast<std::uint32_t>(slot), next, start, root});
             next += static_cast<std::uint32_t>(pieces);
             length_ += length;
         }
@@ -349,11 +338,8 @@ namespace aria2_next::bt::native
             return v2 ? Check::valid : Check::corrupt;
         // A single matching digest identifies contradictory metainfo, not a
         // bad source. Evaluate v1 even when the file tree check failed.
-        const auto digest =
-            lt::hasher(reinterpret_cast<const char*>(data.data()), static_cast<int>(data.size()))
-                .final();
-        const bool v1 =
-            std::memcmp(digest.data(), v1_pieces_[index].data(), InfoHash{}.size()) == 0;
+        const auto digest = sha1Digest(data);
+        const bool v1 = digest == v1_pieces_[index];
         if (v1 != v2)
             return Check::inconsistent;
         return v1 ? Check::valid : Check::corrupt;

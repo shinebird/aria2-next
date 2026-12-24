@@ -133,8 +133,11 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/PeerWire.cpp
         src/protocol/bt/native/SingleFileDownload.cpp
     )
-    # Keep libtorrent's bdecode definitions confined to the protocol parsers.
+    # Native bencode, torrent, and magnet parsers have zero libtorrent dependency.
     add_library(aria2next_tracker_reply STATIC
+        src/protocol/bt/native/Bencode.cpp
+        src/protocol/bt/native/TorrentInfo.cpp
+        src/protocol/bt/native/MagnetUri.cpp
         src/protocol/bt/native/TrackerReply.cpp
         src/protocol/bt/native/PeerExtensions.cpp
         src/protocol/bt/native/PeerExchange.cpp
@@ -144,7 +147,8 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/V2Metadata.cpp
     )
     target_include_directories(aria2next_tracker_reply PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(aria2next_tracker_reply PRIVATE LibtorrentRasterbar::torrent-rasterbar)
+    target_link_libraries(aria2next_tracker_reply PRIVATE Boost::headers OpenSSL::Crypto)
+    target_link_libraries(aria2next_bt PRIVATE aria2next_tracker_reply)
     target_sources(aria2next_core PRIVATE
         src/core/NativeBt.cpp
         src/protocol/bt/upnp/Gateway.cpp

@@ -1,5 +1,6 @@
 #include "protocol/bt/native/TrackerReply.hpp"
 
+#include "protocol/bt/native/Bencode.hpp"
 #include "protocol/bt/native/PeerProtocol.hpp"
 
 #include <algorithm>
@@ -10,8 +11,6 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/endian/conversion.hpp>
 #include <boost/system/error_code.hpp>
-
-#include <libtorrent/bdecode.hpp>
 
 namespace aria2_next::bt::native
 {
@@ -68,14 +67,13 @@ namespace aria2_next::bt::native
             }
         }
 
-        void appendField(TrackerPeers& peers, const lt::bdecode_node& node, std::size_t width)
+        void appendField(TrackerPeers& peers, BencodeView node, std::size_t width)
         {
             if (!node)
                 return;
-            if (node.type() != lt::bdecode_node::string_t)
+            if (node.type() != BencodeView::Type::string)
                 throw ProtocolError("Expected compact tracker addresses");
-            const auto bytes = node.string_value();
-            appendCompact(peers, {bytes.data(), bytes.size()}, width);
+            appendCompact(peers, node.stringValue(), width);
         }
 
         void addHost(std::vector<TrackerHost>& hosts, std::string_view value, std::uint16_t port)
@@ -116,20 +114,18 @@ namespace aria2_next::bt::native
                 ports.push_back(port);
         }
 
-        void appendList(TrackerPeers& peers, const lt::bdecode_node& list,
-                        std::vector<TrackerHost>& hosts)
+        void appendList(TrackerPeers& peers, BencodeView list, std::vector<TrackerHost>& hosts)
         {
-            const auto count = list.list_size();
-            for (int i = 0; i < count; ++i)
+            const auto count = list.listSize();
+            for (std::size_t i = 0; i < count; ++i)
             {
-                const auto entry = list.list_at(i);
-                if (entry.type() != lt::bdecode_node::dict_t)
+                const auto entry = list.listAt(i);
+                if (entry.type() != BencodeView::Type::dict)
                     continue;
-                const auto raw = entry.dict_find_string_value("ip");
-                const auto number = entry.dict_find_int_value("port");
-                if (raw.empty() || raw.size() > 253 || number < 1 || number > 65535)
+                const auto value = entry.dictFindString("ip");
+                const auto number = entry.dictFindInt("port");
+                if (value.empty() || value.size() > 253 || number < 1 || number > 65535)
                     continue;
-                const std::string_view value(raw.data(), raw.size());
                 if (value.contains('\0') || value.contains('%'))
                     continue;
                 const auto port = static_cast<std::uint16_t>(number);
@@ -152,24 +148,24 @@ namespace aria2_next::bt::native
 
     auto decodeTrackerReply(std::string_view body, std::vector<TrackerHost>* hosts) -> TrackerReply
     {
-        lt::error_code ec;
-        const auto root = lt::bdecode(
-            lt::span<const char>(body.data(), static_cast<std::ptrdiff_t>(body.size())), ec);
-        if (ec || root.type() != lt::bdecode_node::dict_t || root.dict_find("failure reason"))
+        const auto doc = bdecode(body, {100, 1'000'000, false});
+        if (!doc || doc->root().type() != BencodeView::Type::dict ||
+            doc->root().dictFind("failure reason"))
             throw ProtocolError("Tracker reply rejected");
+        const auto root = doc->root();
         TrackerPeers peers;
         std::vector<TrackerHost> names;
-        const auto field = root.dict_find("peers");
-        const bool list = field && field.type() == lt::bdecode_node::list_t;
+        const auto field = root.dictFind("peers");
+        const bool list = field && field.type() == BencodeView::Type::list;
         if (list)
             appendList(peers, field, names);
         else
             appendField(peers, field, 4);
-        appendField(peers, root.dict_find("peers6"), 16);
-        const auto wait = std::max(root.dict_find_int_value("interval", 0),
-                                   root.dict_find_int_value("min interval", 0));
+        appendField(peers, root.dictFind("peers6"), 16);
+        const auto wait =
+            std::max(root.dictFindInt("interval", 0), root.dictFindInt("min interval", 0));
         auto reply = peers.finish(wait);
-        if (reply.peers_.empty() && list && field.list_size() && names.empty())
+        if (reply.peers_.empty() && list && field.listSize() && names.empty())
             throw ProtocolError("No valid tracker addresses");
         if (hosts)
         {

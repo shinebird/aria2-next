@@ -1,21 +1,16 @@
 #include "protocol/bt/TorrentMetadata.hpp"
 
+#include "protocol/bt/native/TorrentInfo.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
-
-#include <libtorrent/add_torrent_params.hpp>
-#include <libtorrent/bdecode.hpp>
-#include <libtorrent/file_storage.hpp>
-#include <libtorrent/load_torrent.hpp>
-#include <libtorrent/torrent_info.hpp>
 
 namespace aria2_next::bt
 {
@@ -28,17 +23,31 @@ namespace aria2_next::bt
             std::ranges::replace_if(value, [](unsigned char c) { return c < 32 || c == 127; }, '?');
             return value;
         }
+
+        auto hexEncode(std::span<const std::byte> bytes) -> std::string
+        {
+            constexpr char digits[] = "0123456789abcdef";
+            std::string out;
+            out.reserve(bytes.size() * 2);
+            for (const auto b : bytes)
+            {
+                const auto v = std::to_integer<unsigned>(b);
+                out.push_back(digits[v >> 4]);
+                out.push_back(digits[v & 15]);
+            }
+            return out;
+        }
     } // namespace
 
     auto inspect(const std::string& path) -> Inspection
     {
-        const lt::load_torrent_limits limits;
+        constexpr std::size_t max_torrent_bytes = 10'000'000;
         const auto file = std::filesystem::u8path(path);
         std::error_code io_error;
         const auto length = std::filesystem::file_size(file, io_error);
         if (io_error)
             return std::unexpected(MetadataError{ExitCode::file_open_error, io_error.message()});
-        if (length > static_cast<std::uintmax_t>(limits.max_buffer_size))
+        if (length > max_torrent_bytes)
             return std::unexpected(MetadataError{ExitCode::bittorrent_parse_error,
                                                  "Torrent exceeds the metadata size limit"});
         if (!length)
@@ -49,40 +58,32 @@ namespace aria2_next::bt
         if (!input)
             return std::unexpected(
                 MetadataError{ExitCode::file_open_error, "Cannot open torrent file"});
-        std::vector<char> bytes(static_cast<std::size_t>(length));
+        std::string bytes(static_cast<std::size_t>(length), '\0');
         if (!input.read(bytes.data(), static_cast<std::streamsize>(length)))
             return std::unexpected(
                 MetadataError{ExitCode::file_io_error, "Cannot read torrent file"});
 
-        lt::error_code ec;
-        const auto params = lt::load_torrent_buffer(bytes, ec, limits);
-        if (ec || !params.ti)
-        {
-            const auto code = ec.category() == lt::bdecode_category()
-                                  ? ExitCode::bencode_parse_error
-                                  : ExitCode::bittorrent_parse_error;
-            return std::unexpected(MetadataError{code, ec ? ec.message() : "Missing torrent info"});
-        }
+        auto parsed = native::parseTorrent(bytes, max_torrent_bytes);
+        if (!parsed)
+            return std::unexpected(MetadataError{parsed.error().code_, parsed.error().message_});
 
-        const auto& info = *params.ti;
-        const auto& layout = info.layout();
+        const auto& info = parsed->info_;
         TorrentMetadata result;
-        result.name_ = displayText(info.name());
-        const auto hashes = info.info_hashes();
-        if (hashes.has_v1())
-            result.hash_v1_ = (std::ostringstream{} << hashes.v1).str();
-        if (hashes.has_v2())
-            result.hash_v2_ = (std::ostringstream{} << hashes.v2).str();
-        result.piece_length_ = info.piece_length();
-        result.piece_count_ = info.num_pieces();
-        result.files_.reserve(static_cast<std::size_t>(info.num_files()));
+        result.name_ = displayText(info.name_);
+        if (info.hash_v1_)
+            result.hash_v1_ = hexEncode(*info.hash_v1_);
+        if (info.hash_v2_)
+            result.hash_v2_ = hexEncode(*info.hash_v2_);
+        result.piece_length_ = static_cast<int>(info.piece_length_);
+        result.piece_count_ = info.piece_count_;
+        result.files_.reserve(info.files_.size());
         // Repeated directory prefixes can expand far beyond the encoded metadata.
         std::size_t remaining = 64UZ * 1024 * 1024;
-        for (auto index : layout.file_range())
+        for (const auto& entry : info.files_)
         {
-            if (layout.pad_file_at(index))
+            if (entry.pad_)
                 continue;
-            auto name = layout.file_path(index);
+            auto name = entry.path_;
             if (name.size() > remaining)
                 return std::unexpected(
                     MetadataError{ExitCode::bittorrent_parse_error, "Torrent file list too large"});
@@ -90,9 +91,8 @@ namespace aria2_next::bt
 #ifdef _WIN32
             std::ranges::replace(name, '\\', '/');
 #endif
-            const auto size = layout.file_size(index);
-            result.total_length_ += size;
-            result.files_.push_back({displayText(std::move(name)), size});
+            result.total_length_ += entry.length_;
+            result.files_.push_back({displayText(std::move(name)), entry.length_});
         }
         return result;
     }

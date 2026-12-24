@@ -1,5 +1,7 @@
 #include "protocol/bt/native/DhtProtocol.hpp"
 
+#include "protocol/bt/native/Bencode.hpp"
+
 #include <algorithm>
 #include <charconv>
 #include <cstring>
@@ -9,14 +11,12 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/endian/conversion.hpp>
 
-#include <libtorrent/bdecode.hpp>
-
 namespace aria2_next::bt::native
 {
     namespace
     {
         namespace ip = boost::asio::ip;
-        using Field = lt::bdecode_node;
+        using Field = BencodeView;
         constexpr std::size_t max_transaction = 32, max_token = 256, max_contacts = 64;
 
         auto binary(const NodeId& id) -> std::string_view
@@ -27,12 +27,12 @@ namespace aria2_next::bt::native
         void checkDict(const Field& dict)
         {
             std::array<std::string_view, 32> seen;
-            if (dict.type() != Field::dict_t || dict.dict_size() > static_cast<int>(seen.size()))
+            if (dict.type() != Field::Type::dict || dict.dictSize() > seen.size())
                 throw ProtocolError("Invalid DHT dictionary");
             auto end = seen.begin();
-            for (const auto& [key, value] : dict.dict_items())
+            for (std::size_t i = 0; i < dict.dictSize(); ++i)
             {
-                const std::string_view name(key.data(), key.size());
+                const auto [name, value] = dict.dictAt(i);
                 if (name.size() > 64 || std::find(seen.begin(), end, name) != end)
                     throw ProtocolError("Invalid or duplicate DHT key");
                 *end++ = name;
@@ -41,12 +41,12 @@ namespace aria2_next::bt::native
 
         auto bytes(const Field& field, std::size_t min, std::size_t max) -> std::string_view
         {
-            if (field.type() != Field::string_t)
+            if (field.type() != Field::Type::string)
                 throw ProtocolError("Expected DHT string");
-            const auto s = field.string_value();
+            const auto s = field.stringValue();
             if (s.size() < min || s.size() > max)
                 throw ProtocolError("Invalid DHT string length");
-            return {s.data(), s.size()};
+            return s;
         }
 
         auto contact(std::string_view packed) -> ip::udp::endpoint
@@ -90,22 +90,22 @@ namespace aria2_next::bt::native
 
         auto decodeError(const Field& error) -> DhtError
         {
-            if (error.type() != Field::list_t || error.list_size() != 2 ||
-                error.list_at(0).type() != Field::int_t)
+            if (error.type() != Field::Type::list || error.listSize() != 2 ||
+                error.listAt(0).type() != Field::Type::integer)
                 throw ProtocolError("Invalid DHT error");
-            const auto raw = error.list_at(0).data_section();
+            const auto raw = error.listAt(0).raw();
             int code{};
             const auto* end = raw.data() + raw.size() - 1;
             const auto parsed = std::from_chars(raw.data() + 1, end, code);
             if (parsed.ec != std::errc{} || parsed.ptr != end || code <= 0)
                 throw ProtocolError("Invalid DHT error code");
-            return {code, std::string(bytes(error.list_at(1), 0, 256))};
+            return {code, std::string(bytes(error.listAt(1), 0, 256))};
         }
         auto unsignedValue(const Field& field) -> unsigned
         {
-            if (field.type() != Field::int_t)
+            if (field.type() != Field::Type::integer)
                 throw ProtocolError("Expected DHT integer");
-            const auto raw = field.data_section();
+            const auto raw = field.raw();
             unsigned value{};
             const auto* end = raw.data() + raw.size() - 1;
             const auto parsed = std::from_chars(raw.data() + 1, end, value);
@@ -116,15 +116,15 @@ namespace aria2_next::bt::native
 
         auto decodeRequest(const Field& root, std::string tx) -> DhtRequest
         {
-            const auto args = root.dict_find("a");
+            const auto args = root.dictFind("a");
             checkDict(args);
             DhtRequest req;
             req.transaction_ = std::move(tx);
-            const auto id = bytes(args.dict_find("id"), 20, 20);
+            const auto id = bytes(args.dictFind("id"), 20, 20);
             std::memcpy(req.id_.data(), id.data(), id.size());
-            if (auto ro = root.dict_find("ro"))
+            if (auto ro = root.dictFind("ro"))
                 req.read_only_ = unsignedValue(ro) != 0;
-            const auto method = bytes(root.dict_find("q"), 1, 64);
+            const auto method = bytes(root.dictFind("q"), 1, 64);
             auto& query = req.query_;
             if (method == "ping")
                 return req;
@@ -140,28 +140,28 @@ namespace aria2_next::bt::native
                 return req;
             }
             const auto target =
-                bytes(args.dict_find(method == "find_node" ? "target" : "info_hash"), 20, 20);
+                bytes(args.dictFind(method == "find_node" ? "target" : "info_hash"), 20, 20);
             std::memcpy(query.target_.data(), target.data(), target.size());
             if (method == "announce_peer")
             {
-                if (auto port = args.dict_find("implied_port"))
+                if (auto port = args.dictFind("implied_port"))
                     req.implied_port_ = unsignedValue(port) != 0;
                 if (!req.implied_port_)
                 {
-                    const auto port = unsignedValue(args.dict_find("port"));
+                    const auto port = unsignedValue(args.dictFind("port"));
                     if (!port || port > 65535)
                         throw ProtocolError("Invalid DHT announce port");
                     query.port_ = static_cast<std::uint16_t>(port);
                 }
-                query.token_ = bytes(args.dict_find("token"), 1, max_token);
+                query.token_ = bytes(args.dictFind("token"), 1, max_token);
             }
-            else if (auto want = args.dict_find("want"))
+            else if (auto want = args.dictFind("want"))
             {
-                if (want.type() != Field::list_t || want.list_size() > 16)
+                if (want.type() != Field::Type::list || want.listSize() > 16)
                     throw ProtocolError("Invalid DHT want");
-                for (int i = 0; i < want.list_size(); ++i)
+                for (std::size_t i = 0; i < want.listSize(); ++i)
                 {
-                    auto name = bytes(want.list_at(i), 1, 32);
+                    auto name = bytes(want.listAt(i), 1, 32);
                     req.want4_ |= name == "n4";
                     req.want6_ |= name == "n6";
                 }
@@ -246,18 +246,16 @@ namespace aria2_next::bt::native
     {
         if (packet.empty() || packet.size() > max_dht_reply_bytes)
             throw ProtocolError("Invalid DHT packet size");
-        lt::error_code ec;
-        const auto size = static_cast<std::ptrdiff_t>(packet.size());
-        const auto root =
-            lt::bdecode(lt::span<const char>(packet.data(), size), ec, nullptr, 8, 256);
-        if (ec || root.data_section().size() != size)
+        const auto doc = bdecode(packet, {8, 256, false});
+        if (!doc || doc->root().raw().size() != packet.size())
             throw ProtocolError("Malformed DHT packet");
+        const auto root = doc->root();
         checkDict(root);
         DhtReply reply;
-        reply.transaction_ = bytes(root.dict_find("t"), 1, max_transaction);
-        const auto type = bytes(root.dict_find("y"), 1, 1);
-        const auto result = root.dict_find("r");
-        const auto error = root.dict_find("e");
+        reply.transaction_ = bytes(root.dictFind("t"), 1, max_transaction);
+        const auto type = bytes(root.dictFind("y"), 1, 1);
+        const auto result = root.dictFind("r");
+        const auto error = root.dictFind("e");
         if (type == "q" && !result && !error)
             return decodeRequest(root, std::move(reply.transaction_));
         if (type == "e" && !result)
@@ -268,23 +266,22 @@ namespace aria2_next::bt::native
         if (type != "r" || error)
             throw ProtocolError("Expected a DHT reply");
         checkDict(result);
-        const auto id = bytes(result.dict_find("id"), reply.id_.size(), reply.id_.size());
+        const auto id = bytes(result.dictFind("id"), reply.id_.size(), reply.id_.size());
         std::memcpy(reply.id_.data(), id.data(), id.size());
-        if (const auto token = result.dict_find("token"))
+        if (const auto token = result.dictFind("token"))
             reply.token_ = bytes(token, 1, max_token);
-        nodes(reply, result.dict_find("nodes"), 26);
-        nodes(reply, result.dict_find("nodes6"), 38);
-        if (const auto values = result.dict_find("values"))
+        nodes(reply, result.dictFind("nodes"), 26);
+        nodes(reply, result.dictFind("nodes6"), 38);
+        if (const auto values = result.dictFind("values"))
         {
-            if (values.type() != Field::list_t ||
-                values.list_size() > static_cast<int>(max_contacts))
+            if (values.type() != Field::Type::list || values.listSize() > max_contacts)
                 throw ProtocolError("Invalid DHT values");
             reply.has_values_ = true;
-            const auto count = values.list_size();
-            reply.peers_.reserve(static_cast<std::size_t>(count));
-            for (int i = 0; i < count; ++i)
+            const auto count = values.listSize();
+            reply.peers_.reserve(count);
+            for (std::size_t i = 0; i < count; ++i)
             {
-                const auto packed = bytes(values.list_at(i), 6, 18);
+                const auto packed = bytes(values.listAt(i), 6, 18);
                 if (packed.size() != 6 && packed.size() != 18)
                     throw ProtocolError("Invalid compact DHT peer");
                 const auto ep = contact(packed);

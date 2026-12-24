@@ -1,4 +1,6 @@
 #include "protocol/bt/native/V2Metadata.hpp"
+#include "protocol/bt/native/Bencode.hpp"
+#include "protocol/bt/native/TorrentInfo.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
 #include "protocol/bt/native/V2Payload.hpp"
 
@@ -8,101 +10,92 @@
 #include <map>
 #include <utility>
 
-#include <libtorrent/bdecode.hpp>
-#include <libtorrent/hasher.hpp>
-#include <libtorrent/torrent_info.hpp>
-
 namespace aria2_next::bt::native
 {
     void V2Metadata::prepare(std::string_view torrent, std::size_t limit, bool cached)
     {
-        lt::load_torrent_limits limits;
-        limits.max_pieces = static_cast<int>(V1Payload::max_pieces);
-        lt::error_code ec;
-        const lt::span<const char> bytes(torrent.data(),
-                                         static_cast<std::ptrdiff_t>(torrent.size()));
-        const auto top =
-            lt::bdecode(bytes, ec, nullptr, limits.max_decode_depth, limits.max_decode_tokens);
-        if (ec || top.type() != lt::bdecode_node::dict_t ||
-            top.data_section().size() != bytes.size())
+        const auto doc = bdecode(torrent, {100, 1'000'000, false});
+        if (!doc || doc->root().type() != BencodeView::Type::dict ||
+            doc->root().raw().size() != torrent.size())
             throw ProtocolError("Invalid v2 metadata");
-        const auto section = top.dict_find_dict("info");
-        if (!section || (!cached && top.dict_size() != 1))
+        const auto top = doc->root();
+        const auto section = top.dictFindDict("info");
+        if (!section || (!cached && top.dictSize() != 1))
             throw ProtocolError("Invalid v2 info section");
-        const auto raw = section.data_section();
+        const auto raw = section.raw();
+        const std::span<const std::byte> raw_bytes(reinterpret_cast<const std::byte*>(raw.data()),
+                                                   raw.size());
         // Both magnet identities must describe these exact bytes before any root can
         // anchor a hash request, including when the handshake stayed on v1.
-        if (std::memcmp(lt::hasher256(raw).final().data(), identity_.hash_.data(),
-                        sizeof(V2Hash)) ||
-            (identity_.v1_ &&
-             std::memcmp(lt::hasher(raw).final().data(), identity_.v1_->data(), sizeof(InfoHash))))
+        if (sha256Digest(raw_bytes) != identity_.hash_ ||
+            (identity_.v1_ && sha1Digest(raw_bytes) != *identity_.v1_))
             throw ProtocolError("Metadata info-hash mismatch");
-        const lt::torrent_info info(section, ec, limits, lt::from_info_section);
-        if (ec || (identity_.v1_ && !info.info_hashes().has_v1()) || !info.info_hashes().has_v2() ||
-            info.num_pieces() <= 0 || info.num_pieces() > limits.max_pieces ||
-            info.piece_length() < static_cast<int>(block_size) ||
-            info.piece_length() > static_cast<int>(V1Payload::max_piece_size) ||
-            !std::has_single_bit(static_cast<unsigned>(info.piece_length())))
+        const auto parsed = parseInfoSection(section, V1Payload::max_pieces);
+        if (!parsed || (identity_.v1_ && !parsed->hash_v1_) || !parsed->hash_v2_ ||
+            parsed->piece_count_ <= 0 ||
+            parsed->piece_count_ > static_cast<std::int32_t>(V1Payload::max_pieces) ||
+            parsed->piece_length_ < static_cast<std::int64_t>(block_size) ||
+            parsed->piece_length_ > static_cast<std::int64_t>(V1Payload::max_piece_size) ||
+            !std::has_single_bit(static_cast<std::uint64_t>(parsed->piece_length_)))
             throw ProtocolError("Unexpected v2 metadata layout");
 
-        const auto size = static_cast<std::uint32_t>(info.piece_length());
+        const auto& info = *parsed;
+        const auto size = static_cast<std::uint32_t>(info.piece_length_);
         std::map<V2Hash, std::uint64_t> roots;
-        const auto& layout = info.layout();
-        for (auto slot : layout.file_range())
+        for (const auto& f : info.files_)
         {
-            if (layout.file_flags(slot) & lt::file_storage::flag_symlink)
+            if (f.symlink_)
                 throw ProtocolError("Unsupported v2 symlink");
-            if (layout.pad_file_at(slot) || layout.file_size(slot) <= info.piece_length())
+            if (f.pad_ || f.length_ <= info.piece_length_ || !f.pieces_root_)
                 continue;
-            V2Hash root;
-            std::memcpy(root.data(), layout.root(slot).data(), root.size());
-            const auto length = static_cast<std::uint64_t>(layout.file_size(slot));
-            if (roots.try_emplace(root, length).first->second != length)
+            const auto length = static_cast<std::uint64_t>(f.length_);
+            if (roots.try_emplace(*f.pieces_root_, length).first->second != length)
                 throw ProtocolError("Inconsistent shared v2 root");
         }
 
-        // The cache has already passed load_torrent_buffer. Check each reused layer
+        // The cache has already passed validation. Check each reused layer
         // independently before treating it as complete. Views expire before return.
         std::map<std::string_view, std::string_view> saved;
-        if (const auto layers = top.dict_find_dict("piece layers"))
-            for (const auto& [key, value] : layers.dict_items())
-                if (value.type() != lt::bdecode_node::string_t ||
-                    !saved.emplace(key, value.string_value()).second)
+        if (const auto layers = top.dictFindDict("piece layers"))
+            for (std::size_t i = 0; i < layers.dictSize(); ++i)
+            {
+                const auto [key, value] = layers.dictAt(i);
+                if (value.type() != BencodeView::Type::string ||
+                    !saved.emplace(key, value.stringValue()).second)
                     throw ProtocolError("Invalid cached v2 layer");
+            }
 
         // Compute the complete encoded size before allocating or issuing any queries.
         // The sorted keys let replies go directly into their final byte ranges.
-        const auto suffix = top.dict_find("url-list");
+        const auto suffix = top.dictFind("url-list");
         // A direct torrent is also the checkpoint. Splice the new layer dictionary
         // into its original top level without re-encoding info, sources or extra keys.
         std::string_view before, after;
         if (preserve_outer_)
         {
             std::size_t insert = torrent.size() - 1, skip = 0;
-            for (int i = 0; i < top.dict_size(); ++i)
+            for (std::size_t i = 0; i < top.dictSize(); ++i)
             {
-                const auto [key, value] = top.dict_at_node(i);
-                const auto pos = static_cast<std::size_t>(key.data_offset());
-                if (key.string_value() == "piece layers")
+                const auto [key, value] = top.dictAtNodes(i);
+                const auto pos = key.offset();
+                if (key.stringValue() == "piece layers")
                 {
                     insert = pos;
-                    skip = static_cast<std::size_t>(value.data_offset() +
-                                                    value.data_section().size()) -
-                           pos;
+                    skip = value.offset() + value.raw().size() - pos;
                     break;
                 }
-                if (key.string_value() > "piece layers")
+                if (key.stringValue() > "piece layers")
                     insert = std::min(insert, pos);
             }
             before = torrent.substr(0, insert);
             after = torrent.substr(insert + skip);
         }
         constexpr std::string_view prefix = "d4:info", header = "12:piece layersd";
-        auto total = prefix.size() + static_cast<std::size_t>(raw.size()) + header.size() + 2;
+        auto total = prefix.size() + raw.size() + header.size() + 2;
         if (preserve_outer_)
             total = before.size() + header.size() + 1 + after.size();
         else if (suffix)
-            total += 10 + static_cast<std::size_t>(suffix.data_section().size());
+            total += 10 + suffix.raw().size();
         for (const auto& [root, length] : roots)
         {
             const auto n = ((length - 1) / size + 1) * sizeof(V2Hash);
@@ -150,16 +143,15 @@ namespace aria2_next::bt::native
         else if (suffix)
         {
             result += "8:url-list";
-            result.append(suffix.data_section().data(), suffix.data_section().size());
+            result.append(suffix.raw().data(), suffix.raw().size());
         }
         if (!preserve_outer_)
             result += 'e';
         // A btmh-only URI may authenticate a hybrid. Publish its v1 identity
         // only after validating the exact info bytes and the layout above.
-        if (info.info_hashes().has_v1() && !identity_.v1_)
-            std::memcpy(identity_.v1_.emplace().data(), info.info_hashes().v1.data(),
-                        sizeof(InfoHash));
-        private_ = info.priv();
+        if (info.hash_v1_ && !identity_.v1_)
+            identity_.v1_ = *info.hash_v1_;
+        private_ = info.private_;
         base_ = base;
         missing_ = std::move(missing);
         torrent_ = std::move(result);

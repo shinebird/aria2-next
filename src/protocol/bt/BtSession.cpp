@@ -1,4 +1,6 @@
 #include "protocol/bt/BtSession.hpp"
+#include "protocol/bt/native/MagnetUri.hpp"
+#include "protocol/bt/native/TorrentInfo.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
 #include "util/StringUtil.hpp"
 
@@ -42,6 +44,7 @@ namespace aria2_next::bt
     {
             lt::add_torrent_params params;
             std::optional<lt::add_torrent_params> metadata;
+            std::optional<native::ParsedMagnet> native_magnet;
             std::string repair_key;
             bool peers_pending{}, files_pending{};
             bool saving{}, paused{}, final_save{}, checked{};
@@ -551,6 +554,10 @@ namespace aria2_next::bt
         const bool magnet = task->location_.starts_with("magnet:");
         if (magnet)
         {
+            const auto native_link = native::parseMagnetUri(task->location_);
+            if (!native_link)
+                throw Error(ExitCode::magnet_parse_error, native_link.error().message_);
+            task->source_->native_magnet = *native_link;
             lt::error_code ec;
             auto link = lt::parse_magnet_uri(task->location_, ec);
             if (ec || (!link.info_hashes.has_v1() && !link.info_hashes.has_v2()))
@@ -810,24 +817,31 @@ namespace aria2_next::bt
     }
     auto native::parseSingleFileV1(std::span<const std::byte> torrent) -> V1Payload
     {
-        const lt::load_torrent_limits limits;
-        if (torrent.empty() || torrent.size() > static_cast<std::size_t>(limits.max_buffer_size))
+        constexpr std::size_t max_bytes = 10'000'000;
+        if (torrent.empty() || torrent.size() > max_bytes)
             throw ProtocolError("Invalid torrent size");
-        lt::error_code ec;
-        const lt::span<const char> bytes{reinterpret_cast<const char*>(torrent.data()),
-                                         static_cast<std::ptrdiff_t>(torrent.size())};
-        const auto params = lt::load_torrent_buffer(bytes, ec, limits);
-        if (ec || !params.ti)
-            throw ProtocolError("Invalid torrent metadata");
-
-        const auto& info = *params.ti;
+        const std::string_view view(reinterpret_cast<const char*>(torrent.data()), torrent.size());
+        const auto parsed = parseTorrent(view, max_bytes, V1Payload::max_pieces);
+        if (!parsed)
+            throw ProtocolError(parsed.error().message_);
+        const auto& info = parsed->info_;
         // A multi-file torrent may contain just one directory entry.
-        const auto dict = lt::bdecode(info.info_section(), ec);
-        if (ec || info.num_files() != 1 || dict.dict_find("files") ||
-            dict.dict_find_int_value("length", -1) != info.total_size())
+        if (!info.hash_v1_ || info.multi_ || info.files_.size() != 1 || info.files_.front().pad_ ||
+            info.files_.front().length_ != info.total_length_ || info.total_length_ <= 0 ||
+            info.piece_length_ <= 0 || info.piece_count_ <= 0 ||
+            static_cast<std::size_t>(info.piece_count_) > V1Payload::max_pieces ||
+            static_cast<std::uint64_t>(info.piece_length_) > V1Payload::max_piece_size)
             throw ProtocolError("Expected a single-file layout");
-
-        return pieces(params.ti);
+        V1Payload payload;
+        payload.info_hash_ = *info.hash_v1_;
+        payload.length_ = static_cast<std::uint64_t>(info.total_length_);
+        payload.piece_size_ = static_cast<std::uint32_t>(info.piece_length_);
+        payload.piece_hashes_.resize(static_cast<std::size_t>(info.piece_count_));
+        for (int i = 0; i < info.piece_count_; ++i)
+            std::memcpy(payload.piece_hashes_[i].data(),
+                        info.v1_pieces_.data() + static_cast<std::size_t>(i) * InfoHash{}.size(),
+                        InfoHash{}.size());
+        return payload;
     }
     auto encodeResume(const Resume& data) -> std::vector<std::byte>
     {

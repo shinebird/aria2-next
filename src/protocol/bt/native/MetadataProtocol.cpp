@@ -1,15 +1,13 @@
 #include "protocol/bt/native/MetadataProtocol.hpp"
 
+#include "protocol/bt/native/Bencode.hpp"
+#include "protocol/bt/native/TorrentInfo.hpp"
+
 #include <algorithm>
 #include <charconv>
 #include <cstring>
 #include <format>
 #include <system_error>
-
-#include <libtorrent/add_torrent_params.hpp>
-#include <libtorrent/bdecode.hpp>
-#include <libtorrent/load_torrent.hpp>
-#include <libtorrent/torrent_info.hpp>
 
 namespace aria2_next::bt::native
 {
@@ -42,23 +40,22 @@ namespace aria2_next::bt::native
 
     auto decodeMetadata(std::span<const std::byte> body) -> std::optional<MetadataView>
     {
-        lt::error_code ec;
-        const auto dict =
-            lt::bdecode(lt::span<const char>(reinterpret_cast<const char*>(body.data()),
-                                             static_cast<std::ptrdiff_t>(body.size())),
-                        ec, nullptr, 16, 1024);
-        if (ec || dict.type() != lt::bdecode_node::dict_t)
+        const std::string_view view(reinterpret_cast<const char*>(body.data()), body.size());
+        const auto doc = bdecode(view, {16, 1024, false});
+        if (!doc || doc->root().type() != BencodeView::Type::dict)
             throw ProtocolError("Invalid metadata header");
-        const auto type = dict.dict_find("msg_type");
-        if (type.type() != lt::bdecode_node::int_t)
+        const auto dict = doc->root();
+        const auto type = dict.dictFind("msg_type");
+        if (type.type() != BencodeView::Type::integer)
             throw ProtocolError("Missing metadata message type");
-        if (type.int_value() < 0 || type.int_value() > 2)
+        if (type.intValue() < 0 || type.intValue() > 2)
             return std::nullopt;
 
         std::optional<std::uint32_t> piece, total;
         bool typed = false;
-        for (const auto& [key, value] : dict.dict_items())
+        for (std::size_t i = 0; i < dict.dictSize(); ++i)
         {
+            const auto [key, value] = dict.dictAt(i);
             if (key == "msg_type")
             {
                 if (typed)
@@ -70,12 +67,12 @@ namespace aria2_next::bt::native
             auto& field = key == "piece" ? piece : total;
             if (field)
                 throw ProtocolError("Duplicate metadata field");
-            field = metadataInteger(value.data_section());
+            field = metadataInteger(value.raw());
         }
         if (!piece)
             throw ProtocolError("Missing metadata piece");
-        const auto block = body.subspan(static_cast<std::size_t>(dict.data_section().size()));
-        const auto kind = static_cast<MetadataType>(metadataInteger(type.data_section()));
+        const auto block = body.subspan(dict.raw().size());
+        const auto kind = static_cast<MetadataType>(metadataInteger(type.raw()));
         if (kind == MetadataType::data)
         {
             const auto offset = static_cast<std::uint64_t>(*piece) * block_size;
@@ -91,20 +88,9 @@ namespace aria2_next::bt::native
     auto validateMetadataTorrent(std::string_view torrent, const InfoHash& expected)
         -> std::optional<V2Hash>
     {
-        lt::error_code ec;
-        const auto params = lt::load_torrent_buffer(
-            lt::span<const char>(torrent.data(), static_cast<std::ptrdiff_t>(torrent.size())), ec,
-            {});
-        if (ec || !params.ti)
-            throw ProtocolError("Invalid metadata torrent");
-        const auto hashes = params.ti->info_hashes();
-        if (!hashes.has_v1() ||
-            std::memcmp(hashes.v1.data(), expected.data(), expected.size()) != 0)
-            throw ProtocolError("Expected v1 metadata");
-        if (!hashes.has_v2())
-            return std::nullopt;
-        V2Hash full;
-        std::memcpy(full.data(), hashes.v2.data(), full.size());
-        return full;
+        const auto parsed = parseTorrent(torrent, 10'000'000, 100'000);
+        if (!parsed || !parsed->info_.hash_v1_ || *parsed->info_.hash_v1_ != expected)
+            throw ProtocolError("Invalid or mismatched v1 metadata torrent");
+        return parsed->info_.hash_v2_;
     }
 } // namespace aria2_next::bt::native

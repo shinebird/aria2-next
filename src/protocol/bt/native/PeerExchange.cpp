@@ -1,5 +1,7 @@
 #include "protocol/bt/native/PeerExchange.hpp"
 
+#include "protocol/bt/native/Bencode.hpp"
+
 #include <algorithm>
 #include <cstring>
 #include <string_view>
@@ -7,8 +9,6 @@
 
 #include <boost/asio/ip/address.hpp>
 #include <boost/endian/conversion.hpp>
-
-#include <libtorrent/bdecode.hpp>
 
 namespace aria2_next::bt::native
 {
@@ -96,25 +96,23 @@ namespace aria2_next::bt::native
         {
             if (body.size() > max_extension_bytes)
                 throw ProtocolError("Oversize PEX message");
-            lt::error_code ec;
-            const auto root =
-                lt::bdecode(lt::span<const char>(reinterpret_cast<const char*>(body.data()),
-                                                 static_cast<std::ptrdiff_t>(body.size())),
-                            ec, nullptr, 8, 128);
-            if (ec || root.type() != lt::bdecode_node::dict_t ||
-                root.data_section().size() != static_cast<std::ptrdiff_t>(body.size()))
+            const std::string_view view(reinterpret_cast<const char*>(body.data()), body.size());
+            const auto doc = bdecode(view, {8, 128, false});
+            if (!doc || doc->root().type() != BencodeView::Type::dict ||
+                doc->root().raw().size() != view.size())
                 throw ProtocolError("Invalid PEX dictionary");
+            const auto root = doc->root();
             Fields result{};
-            for (const auto& [k, v] : root.dict_items())
+            for (std::size_t i = 0; i < root.dictSize(); ++i)
             {
+                const auto [k, v] = root.dictAt(i);
                 const auto it = std::ranges::find(keys, k);
                 if (it == keys.end())
                     continue;
                 auto& entry = result[static_cast<std::size_t>(it - keys.begin())];
-                if (entry.data() || v.type() != lt::bdecode_node::string_t)
+                if (entry.data() || v.type() != BencodeView::Type::string)
                     throw ProtocolError("Invalid PEX field");
-                const auto value = v.string_value();
-                entry = {value.data(), value.size()};
+                entry = v.stringValue();
             }
             if (!result[0].data() && !result[2].data() && !result[4].data() && !result[5].data())
                 throw ProtocolError("Missing PEX contacts");

@@ -5,9 +5,11 @@
 #include "net/ProxyTunnel.hpp"
 #include "option/OptionStore.hpp"
 #include "protocol/bt/BtSession.hpp"
+#include "protocol/bt/native/Bencode.hpp"
 #include "protocol/bt/native/BudgetSlot.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
 #include "protocol/bt/native/LpdSession.hpp"
+#include "protocol/bt/native/MagnetUri.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
 #include "protocol/bt/native/NativeDht.hpp"
 #include "protocol/bt/native/PeerCrypto.hpp"
@@ -15,6 +17,7 @@
 #include "protocol/bt/native/SeedSession.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
 #include "protocol/bt/native/SwarmDownload.hpp"
+#include "protocol/bt/native/TorrentInfo.hpp"
 #include "protocol/bt/native/TrackerReply.hpp"
 #include "protocol/bt/native/TrackerSession.hpp"
 #include "protocol/bt/native/UdpTracker.hpp"
@@ -1242,6 +1245,92 @@ BOOST_AUTO_TEST_CASE(mseHandshakeLoopback)
     roundtrip({true, true, true}, {true, true, true}, true);
     roundtrip({true, false, false}, {false, false, false}, false);
     roundtrip({true, true, true}, {true, true, true}, true, true);
+}
+
+BOOST_AUTO_TEST_CASE(bencodeStrictAndLenient)
+{
+    using namespace std::string_view_literals;
+    const auto doc = bdecode("d1:ai42e1:bl1:xi-7e3:a\0be1:ci0ee"sv, {10, 32, true});
+    BOOST_REQUIRE(doc.has_value());
+    const auto root = doc->root();
+    BOOST_CHECK_EQUAL(root.dictFindInt("a"), 42);
+    BOOST_CHECK_EQUAL(root.dictFindInt("c"), 0);
+    const auto list = root.dictFind("b");
+    BOOST_REQUIRE_EQUAL(list.listSize(), 3U);
+    BOOST_CHECK_EQUAL(list.listAt(0).stringValue(), "x");
+    BOOST_CHECK_EQUAL(list.listAt(1).intValue(), -7);
+    BOOST_CHECK_EQUAL(list.listAt(2).stringValue(), std::string_view("a\0b", 3));
+
+    // Unordered keys: rejected in strict mode, accepted in lenient mode.
+    BOOST_CHECK(!bdecode("d1:bi1e1:ai2ee", {10, 32, true}).has_value());
+    BOOST_CHECK(bdecode("d1:bi1e1:ai2ee", {10, 32, false}).has_value());
+    // Duplicate keys in strict mode.
+    BOOST_CHECK(!bdecode("d1:ai1e1:ai2ee", {10, 32, true}).has_value());
+    // Non-canonical ints / strings / limits.
+    for (const auto* bad :
+         {"", "i-0e", "i01e", "i-01e", "ie", "01:a", "5:abc", "i999999999999999999999e", "e"})
+        BOOST_CHECK(!bdecode(bad, {10, 32, true}).has_value());
+    BOOST_CHECK(!bdecode("llllleeeee", {3, 32, true}).has_value());
+    BOOST_CHECK(!bdecode("li1ei2ei3ei4ee", {10, 3, true}).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(torrentInfoParsing)
+{
+    const std::string data = "hello world";
+    const auto piece_hash = sha1Digest(std::as_bytes(std::span(data)));
+    std::string raw = "d8:announce20:http://127.0.0.1/ann4:infod6:lengthi11e4:name8:test.bin"
+                      "12:piece lengthi16384e6:pieces20:";
+    raw.append(reinterpret_cast<const char*>(piece_hash.data()), piece_hash.size());
+    raw += "7:privatei1ee8:url-list21:http://127.0.0.1/filee";
+    const auto parsed = parseTorrent(raw);
+    BOOST_REQUIRE(parsed.has_value());
+    BOOST_CHECK(parsed->info_.hash_v1_.has_value());
+    BOOST_CHECK(!parsed->info_.hash_v2_.has_value());
+    BOOST_CHECK_EQUAL(parsed->info_.name_, "test.bin");
+    BOOST_CHECK_EQUAL(parsed->info_.total_length_, 11);
+    BOOST_CHECK_EQUAL(parsed->info_.piece_length_, 16384);
+    BOOST_CHECK_EQUAL(parsed->info_.piece_count_, 1);
+    BOOST_CHECK(parsed->info_.private_);
+    BOOST_CHECK(!parsed->info_.multi_);
+    BOOST_REQUIRE_EQUAL(parsed->trackers_.size(), 1U);
+    BOOST_CHECK_EQUAL(parsed->trackers_[0], "http://127.0.0.1/ann");
+    BOOST_REQUIRE_EQUAL(parsed->web_seeds_.size(), 1U);
+
+    // Path traversal inside multi-file torrent must be rejected.
+    std::string bad = "d4:infod5:filesld6:lengthi0e4:pathl2:..4:evil.txteee4:name3:dir"
+                      "12:piece lengthi16384e6:pieces0:ee";
+    BOOST_CHECK(!parseTorrent(bad).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(magnetUriParsing)
+{
+    // Base32 for 0x0102030405060708090a0b0c0d0e0f1011121314:
+    const auto hex = parseMagnetUri(
+        "magnet:?xt=urn:btih:0102030405060708090a0b0c0d0e0f1011121314"
+        "&xt=urn:btmh:1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "&dn=hello+world%21&tr=http%3A%2F%2F127.0.0.1%2Fann&ws=http%3A%2F%2F127.0.0.1%2Ff"
+        "&x.pe=[::1]:6881&so=0,2-3");
+    BOOST_REQUIRE(hex.has_value());
+    BOOST_REQUIRE(hex->hash_v1_.has_value());
+    BOOST_REQUIRE(hex->hash_v2_.has_value());
+    BOOST_CHECK_EQUAL(hex->name_, "hello world!");
+    BOOST_REQUIRE_EQUAL(hex->trackers_.size(), 1U);
+    BOOST_CHECK_EQUAL(hex->trackers_[0], "http://127.0.0.1/ann");
+    BOOST_REQUIRE_EQUAL(hex->web_seeds_.size(), 1U);
+    BOOST_REQUIRE_EQUAL(hex->peers_.size(), 1U);
+    BOOST_CHECK_EQUAL(hex->peers_[0].first, "::1");
+    BOOST_CHECK_EQUAL(hex->peers_[0].second, 6881);
+    const std::vector<std::uint32_t> expected_so{0, 2, 3};
+    BOOST_CHECK(hex->selected_files_ == expected_so);
+
+    const auto b32 = parseMagnetUri("magnet:?xt=urn:btih:AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU");
+    BOOST_REQUIRE(b32.has_value());
+    BOOST_REQUIRE(b32->hash_v1_.has_value());
+    BOOST_CHECK(*b32->hash_v1_ == *hex->hash_v1_);
+
+    BOOST_CHECK(!parseMagnetUri("http://example.com").has_value());
+    BOOST_CHECK(!parseMagnetUri("magnet:?dn=missing_hash").has_value());
+    BOOST_CHECK(!parseMagnetUri("magnet:?xt=urn:btih:short").has_value());
 }
 
 BOOST_AUTO_TEST_CASE(invalidInputs)
