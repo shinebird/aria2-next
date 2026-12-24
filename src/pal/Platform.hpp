@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -23,4 +24,5 @@ namespace aria2_next::pal
     [[nodiscard]] auto defaultNetrcPath() -> std::string;
     [[nodiscard]] auto defaultDhtFilePath(bool ipv6) -> std::string;
     [[nodiscard]] auto expandHomePlaceholder(std::string_view raw_path) -> std::string;
+    [[nodiscard]] auto isProcessAlive(std::uint64_t pid) noexcept -> bool;
 } // namespace aria2_next::pal

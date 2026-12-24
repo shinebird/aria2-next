@@ -7,6 +7,7 @@
 #include "metalink/Metalink.hpp"
 #include "option/InputFileReader.hpp"
 #include "pal/HookProcess.hpp"
+#include "pal/Platform.hpp"
 #include "protocol/bt/BtSession.hpp"
 #include "util/AsyncFile.hpp"
 #include "util/Log.hpp"
@@ -1503,11 +1504,32 @@ namespace aria2_next::core
             }
         };
         std::uint64_t previous_bytes = 0;
+        const auto watch_pid = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(0, opts.getInt64(PrefId::stop_with_process)));
+        auto last_watch = Clock::time_point::min();
+        auto check_watched_process = [&](Clock::time_point now)
+        {
+            if (watch_pid == 0U || stop)
+                return;
+            if (last_watch != Clock::time_point::min() &&
+                now - last_watch < std::chrono::seconds(1))
+                return;
+            last_watch = now;
+            if (!pal::isProcessAlive(watch_pid))
+            {
+                A2_LOG_NOTICE("Watched process {} exited; shutting down", watch_pid);
+                stop = true;
+                for (auto& item : items)
+                    if (item.state_ == State::active && item.job_)
+                        interrupt(item);
+            }
+        };
         try
         {
             while (active ||
                    (!stop && (reader || waiting.runnable || opts.getBool(PrefId::enable_rpc))))
             {
+                check_watched_process(Clock::now());
                 limit = static_cast<std::size_t>(opts.getInt64(PrefId::max_concurrent_downloads));
                 if (!opts.getBool(PrefId::optimize_concurrent_downloads))
                     target = limit;
@@ -1537,9 +1559,13 @@ namespace aria2_next::core
                 {
                     if (!stop && opts.getBool(PrefId::enable_rpc) && !waiting.runnable && !reader)
                     {
-                        wake.expires_at(Clock::time_point::max());
+                        if (watch_pid > 0U)
+                            wake.expires_after(std::chrono::seconds(1));
+                        else
+                            wake.expires_at(Clock::time_point::max());
                         (void)co_await boost::cobalt::as_tuple(
                             wake.async_wait(boost::cobalt::use_op));
+                        check_watched_process(Clock::now());
                     }
                     continue;
                 }
@@ -1553,6 +1579,7 @@ namespace aria2_next::core
                 wake.expires_after(std::chrono::milliseconds(200));
                 (void)co_await boost::cobalt::as_tuple(wake.async_wait(boost::cobalt::use_op));
                 auto now = Clock::now();
+                check_watched_process(now);
                 if (now - last_display >= std::chrono::seconds(1))
                 {
 #if defined(ARIA2_NEXT_ENABLE_BT)

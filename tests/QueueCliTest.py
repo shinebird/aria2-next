@@ -75,7 +75,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def command(*args, directory="."):
     return [str(EXE), "--no-conf", "--no-proxy=127.0.0.1,localhost", "--resume-db=resume.db",
-            f"--dir={directory}", "--file-allocation=none", "--max-tries=1", *args]
+            f"--dir={directory}", "--file-allocation=none", "--max-tries=1", "--use-head=true",
+            *args]
 
 
 def checkpoint(root, target):
@@ -299,6 +300,28 @@ def exercise(root, base):
         if proc.poll() is None:
             proc.kill()
         proc.communicate()
+
+    # --stop-with-process exits cleanly when the watched PID terminates (even with --quiet).
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        watch_port = probe.getsockname()[1]
+    sentinel = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+    try:
+        with subprocess.Popen(
+            command("--quiet", "--enable-rpc", "--rpc-listen-all=false",
+                    f"--rpc-listen-port={watch_port}", f"--stop-with-process={sentinel.pid}"),
+            cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as watcher:
+            time.sleep(0.3)
+            assert watcher.poll() is None, watcher.returncode
+            sentinel.terminate()
+            sentinel.wait(timeout=5)
+            code = watcher.wait(timeout=7)
+            assert code == 0, code
+    finally:
+        if sentinel.poll() is None:
+            sentinel.kill()
+            sentinel.wait()
 
 
 def check_interrupt(executable):

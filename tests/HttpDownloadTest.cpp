@@ -15,6 +15,7 @@
 #include "protocol/http/HttpClient.hpp"
 #include "segment/ByteRangeSet.hpp"
 #include "segment/HttpSegmentGate.hpp"
+#include "segment/SegmentScheduler.hpp"
 #include "storage/ResumeDatabase.hpp"
 
 #include <atomic>
@@ -32,6 +33,7 @@
 
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/write.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http/field.hpp>
 #include <boost/beast/http/message.hpp>
@@ -136,7 +138,7 @@ namespace
         pushBe32(raw, 0U); // infoHashLength = 0
         pushBe32(raw, piece_len);
         pushBe64(raw, total_len);
-        pushBe32(raw, 0U); // uploadLength = 0
+        pushBe64(raw, 0U); // uploadLength = 0
         pushBe32(raw, static_cast<std::uint32_t>(bitfield.size()));
         raw.insert(raw.end(), bitfield.begin(), bitfield.end());
         pushBe32(raw, 0U); // numInFlight = 0
@@ -158,6 +160,9 @@ namespace
             std::atomic<std::size_t> auth_unauth_count_{0U};
             std::atomic<std::size_t> auth_ok_count_{0U};
             std::atomic<std::size_t> flaky_count_{0U};
+            std::atomic<std::size_t> header_ua_count_{0U};
+            std::atomic<bool> header_ua_matched_{false};
+            std::atomic<std::size_t> header_multi_count_{0U};
 
             EmbeddedHttpServer(std::string payload, std::string gzipped_payload)
                 : acceptor_(boost::cobalt::this_thread::get_executor(),
@@ -193,8 +198,10 @@ namespace
                         res.result(boost::beast::http::status::ok);
                         res.set(boost::beast::http::field::content_length, "2");
                         if (req.method() != boost::beast::http::verb::head)
+                        {
                             res.body() = "ok";
-                        res.prepare_payload();
+                            res.prepare_payload();
+                        }
                     }
                     else if (target == "/use-get")
                     {
@@ -203,8 +210,10 @@ namespace
                         res.result(boost::beast::http::status::ok);
                         res.set(boost::beast::http::field::content_length, "2");
                         if (req.method() != boost::beast::http::verb::head)
+                        {
                             res.body() = "ok";
-                        res.prepare_payload();
+                            res.prepare_payload();
+                        }
                     }
                     else if (target == "/auth")
                     {
@@ -257,6 +266,53 @@ namespace
                         }
                         res.prepare_payload();
                     }
+                    else if (target == "/headers")
+                    {
+                        const auto ua_range =
+                            req.equal_range(boost::beast::http::field::user_agent);
+                        std::size_t ua_count = 0U;
+                        bool ua_ok = false;
+                        for (auto it = ua_range.first; it != ua_range.second; ++it)
+                        {
+                            ++ua_count;
+                            ua_ok = (it->value() == "custom-ua");
+                        }
+                        header_ua_count_ = ua_count;
+                        header_ua_matched_ = (ua_count == 1U && ua_ok);
+
+                        const auto multi_range = req.equal_range("X-Multi");
+                        std::size_t multi_count = 0U;
+                        for (auto it = multi_range.first; it != multi_range.second; ++it)
+                        {
+                            ++multi_count;
+                        }
+                        header_multi_count_ = multi_count;
+
+                        res.result(boost::beast::http::status::ok);
+                        res.set(boost::beast::http::field::content_length, "2");
+                        if (req.method() != boost::beast::http::verb::head)
+                        {
+                            res.body() = "ok";
+                            res.prepare_payload();
+                        }
+                    }
+                    else if (target == "/slow-chunked")
+                    {
+                        const std::string hdr = "HTTP/1.1 200 OK\r\n"
+                                                "Transfer-Encoding: chunked\r\n"
+                                                "Connection: close\r\n\r\n";
+                        co_await boost::asio::async_write(sock, boost::asio::buffer(hdr),
+                                                          boost::cobalt::use_op);
+                        boost::asio::steady_timer wait_timer(
+                            boost::cobalt::this_thread::get_executor());
+                        wait_timer.expires_after(std::chrono::seconds(2));
+                        static_cast<void>(co_await boost::cobalt::as_tuple(
+                            wait_timer.async_wait(boost::cobalt::use_op)));
+                        const std::string body = "2\r\nok\r\n0\r\n\r\n";
+                        co_await boost::asio::async_write(sock, boost::asio::buffer(body),
+                                                          boost::cobalt::use_op);
+                        co_return;
+                    }
                     else if (target == "/slow")
                     {
                         boost::asio::steady_timer wait_timer(
@@ -267,8 +323,10 @@ namespace
                         res.result(boost::beast::http::status::ok);
                         res.set(boost::beast::http::field::content_length, "2");
                         if (req.method() != boost::beast::http::verb::head)
+                        {
                             res.body() = "ok";
-                        res.prepare_payload();
+                            res.prepare_payload();
+                        }
                     }
                     else if (target == "/redir")
                     {
@@ -553,6 +611,7 @@ namespace
                                   stop_flag);
             const auto res = co_await task.asyncRun();
             BOOST_REQUIRE(res.exit_code_ == ExitCode::finished);
+            BOOST_CHECK(std::filesystem::exists(legacy_ctrl));
             BOOST_CHECK(!std::filesystem::exists(tmp_dir / "multi.bin.aria2"));
         }
 
@@ -786,6 +845,156 @@ BOOST_AUTO_TEST_CASE(httpM71SemanticsTest)
                 threw = true;
             }
             BOOST_CHECK(threw);
+        }
+
+        co_await db.asyncClose();
+        server.stop();
+        std::filesystem::remove_all(tmp_dir);
+    };
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(httpM72SemanticsTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        using aria2_next::segment::parsePieceSelectorMode;
+        using aria2_next::segment::PieceSelectorMode;
+        using aria2_next::segment::SegmentScheduler;
+
+        // 1. SegmentScheduler piece selector modes
+        {
+            BOOST_CHECK(parsePieceSelectorMode("default") == PieceSelectorMode::default_largest);
+            BOOST_CHECK(parsePieceSelectorMode("inorder") == PieceSelectorMode::inorder);
+            BOOST_CHECK(parsePieceSelectorMode("random") == PieceSelectorMode::random);
+            BOOST_CHECK(parsePieceSelectorMode("geom") == PieceSelectorMode::geom);
+            BOOST_CHECK(parsePieceSelectorMode("unknown") == PieceSelectorMode::default_largest);
+
+            // Missing ranges: [0, 4096), [8192, 24576), [28672, 36864)
+            ByteRangeSet done;
+            done.add(4096U, 4096U);
+            done.add(24576U, 4096U);
+
+            SegmentScheduler def_sched(36864U, 1024U, done, PieceSelectorMode::default_largest);
+            const auto def_seg = def_sched.claimSegment();
+            BOOST_REQUIRE(def_seg.has_value());
+            BOOST_CHECK_EQUAL(def_seg->start_, 8192U);
+
+            SegmentScheduler in_sched(36864U, 1024U, done, PieceSelectorMode::inorder);
+            const auto in_seg = in_sched.claimSegment();
+            BOOST_REQUIRE(in_seg.has_value());
+            BOOST_CHECK_EQUAL(in_seg->start_, 0U);
+
+            SegmentScheduler rand_sched(36864U, 1024U, done, PieceSelectorMode::random);
+            const auto rand_seg = rand_sched.claimSegment();
+            BOOST_REQUIRE(rand_seg.has_value());
+            BOOST_CHECK(rand_seg->start_ == 0U || rand_seg->start_ == 8192U ||
+                        rand_seg->start_ == 28672U);
+
+            // geom is heavily biased toward the earliest pending offset (50% per draw).
+            std::size_t first_hits = 0U;
+            for (int trial = 0; trial < 40; ++trial)
+            {
+                SegmentScheduler geom_sched(36864U, 1024U, done, PieceSelectorMode::geom);
+                const auto geom_seg = geom_sched.claimSegment();
+                BOOST_REQUIRE(geom_seg.has_value());
+                BOOST_CHECK(geom_seg->start_ == 0U || geom_seg->start_ == 8192U ||
+                            geom_seg->start_ == 28672U);
+                if (geom_seg->start_ == 0U)
+                {
+                    ++first_hits;
+                }
+            }
+            BOOST_CHECK_GT(first_hits, 0U);
+        }
+
+        const std::string payload = makeTestPayload(256U * 1024U);
+        const std::string expected_sha256 = computeSha256Hex(payload);
+        EmbeddedHttpServer server(payload, {});
+        const std::uint16_t port = server.port();
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), server.serveLoop(),
+                             [](std::exception_ptr) -> void {});
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "aria2_next_http_m72_test";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+        BlockingPool pool(2U);
+        ResumeDatabase db(pool);
+        co_await db.asyncOpen((tmp_dir / "resume.db").string());
+        RateLimiter limiter;
+        std::atomic<bool> stop_flag{false};
+        const std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+        // 2. Custom headers replace defaults (case-insensitive) and preserve duplicate custom keys
+        {
+            aria2_next::net::DnsResolver resolver;
+            aria2_next::net::ClientTlsContext tls(pool, {});
+            CookieStore cookies;
+            aria2_next::protocol::http::HttpClientConfig cfg;
+            cfg.user_agent_ = "default-ua";
+            cfg.custom_headers_.emplace_back("user-agent", "custom-ua");
+            cfg.custom_headers_.emplace_back("X-Multi", "v1");
+            cfg.custom_headers_.emplace_back("x-multi", "v2");
+            aria2_next::protocol::http::HttpClient client(resolver, tls, cookies, cfg);
+            const auto probe = co_await client.asyncProbe(base + "/headers");
+            BOOST_CHECK_EQUAL(probe.total_length_.value_or(0U), 2U);
+            BOOST_CHECK_EQUAL(server.header_ua_count_.load(), 1U);
+            BOOST_CHECK(server.header_ua_matched_.load());
+            BOOST_CHECK_EQUAL(server.header_multi_count_.load(), 2U);
+        }
+
+        // 3. Non-direct chunked asyncReadChunk respects io_timeout_sec_
+        {
+            aria2_next::net::DnsResolver resolver;
+            aria2_next::net::ClientTlsContext tls(pool, {});
+            CookieStore cookies;
+            aria2_next::protocol::http::HttpClientConfig cfg;
+            cfg.io_timeout_sec_ = 1U;
+            aria2_next::protocol::http::HttpClient client(resolver, tls, cookies, cfg);
+            auto stream = co_await client.asyncOpenRange(base + "/slow-chunked", 0U, std::nullopt);
+            std::vector<std::byte> buf(1024U);
+            bool timed_out = false;
+            try
+            {
+                static_cast<void>(co_await stream.asyncReadChunk(buf));
+            }
+            catch (const std::exception& ex)
+            {
+                timed_out = std::string_view(ex.what()).find("timed out") != std::string_view::npos;
+            }
+            stream.close();
+            BOOST_CHECK(timed_out);
+        }
+
+        // 4. --remove-control-file=true deletes imported legacy .aria2 after completion
+        {
+            const auto legacy_file = tmp_dir / "rm_ctrl.bin";
+            const auto legacy_ctrl = tmp_dir / "rm_ctrl.bin.aria2";
+            {
+                std::ofstream out(legacy_file, std::ios::binary | std::ios::trunc);
+                out.write(payload.data(), static_cast<std::streamsize>(128U * 1024U));
+                std::string zeros(128U * 1024U, '\0');
+                out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+            }
+            writeLegacyAria2V1(legacy_ctrl, 32U * 1024U, payload.size(), {0xF0U});
+
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, "rm_ctrl.bin");
+            opts.put(PrefId::continue_download, "true");
+            opts.put(PrefId::remove_control_file, "true");
+            opts.put(PrefId::split, "2");
+            opts.put(PrefId::max_connection_per_server, "2");
+            opts.put(PrefId::min_split_size, "32768");
+            opts.put(PrefId::stream_piece_selector, "inorder");
+            opts.put(PrefId::async_dns, "false");
+            opts.put(PrefId::checksum, "sha-256=" + expected_sha256);
+
+            HttpDownloadTask task({base + "/payload.bin"}, opts, pool, db, limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_REQUIRE(res.exit_code_ == ExitCode::finished);
+            BOOST_CHECK(std::filesystem::exists(legacy_file));
+            BOOST_CHECK(!std::filesystem::exists(legacy_ctrl));
         }
 
         co_await db.asyncClose();

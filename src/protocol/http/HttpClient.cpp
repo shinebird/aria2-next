@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -389,9 +390,22 @@ namespace aria2_next::protocol::http
                 req.set(boost::beast::http::field::cookie, cookie_hdr);
             }
 
-            for (const auto& [name, val] : cfg.custom_headers_)
+            if (!cfg.custom_headers_.empty())
             {
-                req.insert(name, val);
+                std::unordered_set<std::string> replaced;
+                replaced.reserve(cfg.custom_headers_.size());
+                for (const auto& [name, val] : cfg.custom_headers_)
+                {
+                    auto lower_name = util::toLowerAscii(name);
+                    if (replaced.insert(std::move(lower_name)).second)
+                    {
+                        req.set(name, val);
+                    }
+                    else
+                    {
+                        req.insert(name, val);
+                    }
+                }
             }
             return req;
         }
@@ -689,7 +703,9 @@ namespace aria2_next::protocol::http
                 body.size = raw_buf.size();
 
                 PrivateBeastStreamBridge bridge{impl_->stream_};
+                StreamDeadline deadline{impl_->stream_, impl_->io_timeout_sec_};
                 boost::system::error_code ec;
+                std::exception_ptr err_ptr;
                 try
                 {
                     co_await boost::beast::http::async_read_some(
@@ -697,12 +713,25 @@ namespace aria2_next::protocol::http
                 }
                 catch (const boost::system::system_error& se)
                 {
-                    ec = se.code();
-                    if (ec != boost::beast::http::error::need_buffer &&
-                        ec != boost::beast::http::error::end_of_stream)
+                    if (deadline.timed_out_)
                     {
-                        throw;
+                        err_ptr =
+                            std::make_exception_ptr(std::runtime_error("HTTP read timed out"));
                     }
+                    else
+                    {
+                        ec = se.code();
+                        if (ec != boost::beast::http::error::need_buffer &&
+                            ec != boost::beast::http::error::end_of_stream)
+                        {
+                            err_ptr = std::current_exception();
+                        }
+                    }
+                }
+                co_await deadline.finish();
+                if (err_ptr)
+                {
+                    std::rethrow_exception(err_ptr);
                 }
 
                 const std::size_t raw_got = raw_buf.size() - body.size;
@@ -735,6 +764,8 @@ namespace aria2_next::protocol::http
         {
             body.data = out.data();
             body.size = out.size();
+            StreamDeadline deadline{impl_->stream_, impl_->io_timeout_sec_};
+            std::exception_ptr err_ptr;
             try
             {
                 co_await boost::beast::http::async_read_some(
@@ -742,10 +773,20 @@ namespace aria2_next::protocol::http
             }
             catch (const boost::system::system_error& se)
             {
-                if (se.code() != boost::beast::http::error::need_buffer || body.size == out.size())
+                if (deadline.timed_out_)
                 {
-                    throw;
+                    err_ptr = std::make_exception_ptr(std::runtime_error("HTTP read timed out"));
                 }
+                else if (se.code() != boost::beast::http::error::need_buffer ||
+                         body.size == out.size())
+                {
+                    err_ptr = std::current_exception();
+                }
+            }
+            co_await deadline.finish();
+            if (err_ptr)
+            {
+                std::rethrow_exception(err_ptr);
             }
             // Beast can consume just the chunk header. Only a complete message signals EOF.
             if (body.size != out.size())

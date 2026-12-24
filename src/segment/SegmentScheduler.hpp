@@ -5,10 +5,22 @@
 
 #include <cstdint>
 #include <optional>
+#include <random>
+#include <string_view>
 #include <vector>
 
 namespace aria2_next::segment
 {
+    enum class PieceSelectorMode : std::uint8_t
+    {
+        default_largest = 0,
+        inorder = 1,
+        random = 2,
+        geom = 3,
+    };
+
+    [[nodiscard]] auto parsePieceSelectorMode(std::string_view value) noexcept -> PieceSelectorMode;
+
     struct ActiveSegment
     {
             std::uint64_t id_ = 0U;
@@ -21,7 +33,8 @@ namespace aria2_next::segment
     {
         public:
             SegmentScheduler(std::uint64_t total_length, std::uint64_t min_split_size,
-                             ByteRangeSet completed_ranges);
+                             ByteRangeSet completed_ranges,
+                             PieceSelectorMode mode = PieceSelectorMode::default_largest);
 
             // Claim next pending range, or dynamically tail-split the largest active range.
             [[nodiscard]] auto claimSegment() -> std::optional<ActiveSegment>;
@@ -46,6 +59,8 @@ namespace aria2_next::segment
             std::uint64_t total_length_ = 0U;
             std::uint64_t min_split_size_ = 1048576U;
             std::uint64_t next_segment_id_ = 1U;
+            PieceSelectorMode mode_ = PieceSelectorMode::default_largest;
+            std::mt19937_64 rng_;
             ByteRangeSet completed_;
             std::vector<ByteRange> pending_;
             std::vector<ActiveSegment> active_;

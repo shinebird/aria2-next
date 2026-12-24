@@ -1,15 +1,21 @@
 #include "pal/Platform.hpp"
 
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
+
+#include <signal.h>
+#include <sys/types.h>
 
 namespace aria2_next::pal
 {
@@ -149,5 +155,18 @@ namespace aria2_next::pal
             out.replace(pos, placeholder.size(), home);
         }
         return out;
+    }
+
+    auto isProcessAlive(std::uint64_t pid) noexcept -> bool
+    {
+        if (pid == 0U || pid > static_cast<std::uint64_t>(std::numeric_limits<pid_t>::max()))
+        {
+            return false;
+        }
+        if (::kill(static_cast<pid_t>(pid), 0) == 0)
+        {
+            return true;
+        }
+        return errno == EPERM;
     }
 } // namespace aria2_next::pal

@@ -1,10 +1,15 @@
 #include "segment/SegmentScheduler.hpp"
 #include "segment/ByteRange.hpp"
 #include "segment/ByteRangeSet.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <random>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -15,11 +20,28 @@ namespace aria2_next::segment
         constexpr std::uint64_t min_allowed_split_size = 1024U;
     } // namespace
 
+    auto parsePieceSelectorMode(std::string_view value) noexcept -> PieceSelectorMode
+    {
+        if (util::iequalsAscii(value, "inorder"))
+        {
+            return PieceSelectorMode::inorder;
+        }
+        if (util::iequalsAscii(value, "random"))
+        {
+            return PieceSelectorMode::random;
+        }
+        if (util::iequalsAscii(value, "geom"))
+        {
+            return PieceSelectorMode::geom;
+        }
+        return PieceSelectorMode::default_largest;
+    }
+
     SegmentScheduler::SegmentScheduler(std::uint64_t total_length, std::uint64_t min_split_size,
-                                       ByteRangeSet completed_ranges)
+                                       ByteRangeSet completed_ranges, PieceSelectorMode mode)
         : total_length_(total_length),
-          min_split_size_(std::max(min_split_size, min_allowed_split_size)),
-          completed_(std::move(completed_ranges))
+          min_split_size_(std::max(min_split_size, min_allowed_split_size)), mode_(mode),
+          rng_(std::random_device{}()), completed_(std::move(completed_ranges))
     {
         pending_ = completed_.missingRanges(total_length_);
     }
@@ -28,10 +50,54 @@ namespace aria2_next::segment
     {
         if (!pending_.empty())
         {
-            // Pop the largest pending range so workers get substantial chunks first.
-            auto best_it = std::ranges::max_element(
-                pending_, [](const ByteRange& a, const ByteRange& b) -> bool
-                { return a.length_ < b.length_; });
+            auto best_it = pending_.begin();
+            switch (mode_)
+            {
+            case PieceSelectorMode::default_largest:
+                best_it = std::ranges::max_element(
+                    pending_, [](const ByteRange& a, const ByteRange& b) -> bool
+                    { return a.length_ < b.length_; });
+                break;
+            case PieceSelectorMode::inorder:
+                best_it = std::ranges::min_element(
+                    pending_, [](const ByteRange& a, const ByteRange& b) -> bool
+                    { return a.offset_ < b.offset_; });
+                break;
+            case PieceSelectorMode::random:
+            {
+                std::uniform_int_distribution<std::size_t> dist(0U, pending_.size() - 1U);
+                best_it = pending_.begin() + static_cast<std::ptrdiff_t>(dist(rng_));
+                break;
+            }
+            case PieceSelectorMode::geom:
+            {
+                std::ranges::sort(pending_, [](const ByteRange& a, const ByteRange& b) noexcept
+                                  { return a.offset_ < b.offset_; });
+                const std::size_t count = pending_.size();
+                if (count > 1U)
+                {
+                    const std::size_t capped = std::min<std::size_t>(count, 64U);
+                    const double total_weight = 2.0 - std::ldexp(1.0, 1 - static_cast<int>(capped));
+                    std::uniform_real_distribution<double> dist(0.0, total_weight);
+                    const double pick = dist(rng_);
+                    double accum = 0.0;
+                    double weight = 1.0;
+                    std::size_t chosen = 0U;
+                    for (std::size_t i = 0U; i < capped; ++i)
+                    {
+                        accum += weight;
+                        if (pick <= accum)
+                        {
+                            chosen = i;
+                            break;
+                        }
+                        weight *= 0.5;
+                    }
+                    best_it = pending_.begin() + static_cast<std::ptrdiff_t>(chosen);
+                }
+                break;
+            }
+            }
             const ByteRange range = *best_it;
             pending_.erase(best_it);
 

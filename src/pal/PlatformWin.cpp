@@ -1,8 +1,10 @@
 #include "pal/Platform.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -261,5 +263,23 @@ namespace aria2_next::pal
             out.replace(pos, placeholder.size(), home);
         }
         return out;
+    }
+
+    auto isProcessAlive(std::uint64_t pid) noexcept -> bool
+    {
+        if (pid == 0U || pid > static_cast<std::uint64_t>(std::numeric_limits<DWORD>::max()))
+        {
+            return false;
+        }
+        HANDLE proc =
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+        if (proc == nullptr)
+        {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        DWORD exit_code = 0;
+        const BOOL ok = GetExitCodeProcess(proc, &exit_code);
+        CloseHandle(proc);
+        return ok != 0 && exit_code == STILL_ACTIVE;
     }
 } // namespace aria2_next::pal

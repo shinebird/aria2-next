@@ -899,6 +899,7 @@ namespace aria2_next::core
         }
         std::int64_t persisted_task_id = 0;
         bool resumed = false;
+        std::optional<std::filesystem::path> imported_legacy_ctrl;
 
         auto existing = co_await resume_db_->asyncFindByGid(gid);
         if (stopping())
@@ -981,6 +982,7 @@ namespace aria2_next::core
             {
                 completed_ranges = legacy->completed_ranges_;
                 resumed = true;
+                imported_legacy_ctrl = legacy_path;
                 A2_LOG_NOTICE("Imported legacy .aria2 control file for {} ({}/{} bytes)",
                               normalized_primary, completed_ranges.completedBytes(),
                               *probe.total_length_);
@@ -1161,7 +1163,10 @@ namespace aria2_next::core
 
             const auto min_split = static_cast<std::uint64_t>(
                 std::max<std::int64_t>(1024, opts.getInt64(PrefId::min_split_size)));
-            segment::SegmentScheduler scheduler(total_len, min_split, completed_ranges);
+            const auto piece_selector =
+                segment::parsePieceSelectorMode(opts.getView(PrefId::stream_piece_selector));
+            segment::SegmentScheduler scheduler(total_len, min_split, completed_ranges,
+                                                piece_selector);
 
             persisted_task_id = co_await resume_db_->asyncUpsertTask(buildResumeRecord(
                 storage::PersistedTaskState::active, completed_ranges, total_len));
@@ -1455,6 +1460,15 @@ namespace aria2_next::core
         if (persisted_task_id > 0LL)
         {
             co_await resume_db_->asyncDeleteTask(persisted_task_id);
+        }
+        if (imported_legacy_ctrl.has_value() && opts.getBool(PrefId::remove_control_file))
+        {
+            co_await blocking_pool_->asyncRun(
+                [&]() -> void
+                {
+                    std::error_code ec;
+                    std::filesystem::remove(*imported_legacy_ctrl, ec);
+                });
         }
         if (const auto save_cookies = opts.getView(PrefId::save_cookies);
             !save_cookies.empty() && &cookie_store == &local_cookies)
