@@ -43,7 +43,8 @@ def engine(folder, *extra, restore=(), listen=None, exe=EXE):
     folder.mkdir(exist_ok=True)
     port = free_port()
     args = [exe, *COMMON, "--enable-rpc", "--rpc-secret=local", f"--rpc-listen-port={port}",
-            f"--listen-port={listen or free_port()}", *(["--resume-db=state.db"] if exe == EXE else []), "--save-session=state",
+            f"--listen-port={listen or free_port()}",
+            *(["--resume-db=state.db", *LEGACY_BACKEND] if exe == EXE else []), "--save-session=state",
             "--rpc-save-upload-metadata=false", "--auto-save-interval=1", "--seed-ratio=0",
             *(["-i", "state"] if restore else []), *extra]
     rpc = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -381,7 +382,12 @@ def timed_seed(root, path):
         print("seed-time=0.04 minutes", elapsed, flush=True)
 
 
+LEGACY_BACKEND = []
+
+
 if __name__ == "__main__":
+    # BtResumeTest specifically verifies legacy libtorrent bt.resume persistence.
+    LEGACY_BACKEND = ["--bt-backend=libtorrent"]
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin) as tracker:
         threading.Thread(target=tracker.serve_forever, daemon=True).start()
         try:

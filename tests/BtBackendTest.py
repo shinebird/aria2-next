@@ -469,7 +469,7 @@ def fallback(root):
             options["pause"] = "true"
             key = call("addTorrent", base64.b64encode(raw).decode(), links, options)
             selected = call("tellStatus", key, ["btBackend"])
-            assert selected == {"btBackend": "native" if i in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13) else "libtorrent"}, (i, selected)
+            assert selected == {"btBackend": "native" if i in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13) else "libtorrent"}, (i, selected)
             if i in (6, 11):
                 assert call("changeOption", key, {"seed-time": "1"}) == "OK"
                 assert call("changeOption", key, {"bt-tracker-interval": "60"}) == "OK"

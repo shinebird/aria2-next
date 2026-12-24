@@ -133,7 +133,7 @@ def duplex(root):
 
 def selected(root):
     folder = root / "selected"
-    with tracker() as (server, url), engine(folder, *LOCAL, "--seed-time=0",
+    with tracker() as (server, url), engine(folder, *LOCAL, "--seed-time=0", "--bt-max-peers=4",
                                            listen=server.seed_port) as (call, _):
         raw, digest = torrent("bundle", BODY, url, True)
         # Even an intact unselected file is not part of the native upload source.
@@ -356,7 +356,7 @@ def pipeline(root):
     size = 128 * BLOCK
     data = (BODY * (2 * size // len(BODY) + 1))[:2 * size]
     folder = root / "pipeline"
-    with tracker() as (server, url), engine(folder, *LOCAL, "--seed-time=0",
+    with tracker() as (server, url), engine(folder, *LOCAL, "--seed-time=0", "--bt-max-peers=4",
                                            listen=server.seed_port) as (call, _):
         digest = metadata(folder, data, size, url).hex()
         (folder / "source.bin").write_bytes(data[:size])
@@ -421,7 +421,7 @@ def reference(root):
     folder = root / "reference"
     consumer = folder / "consumer"
     consumer.mkdir(parents=True)
-    with tracker() as (server, url), engine(folder, *LOCAL, "--seed-time=0",
+    with tracker() as (server, url), engine(folder, *LOCAL, "--seed-time=0", "--bt-max-peers=4",
                                            listen=server.seed_port) as (call, _):
         raw, _ = torrent("sample", BODY, url)
         (folder / "sample").write_bytes(partial(0))
@@ -447,7 +447,7 @@ def reference(root):
 
 def peers(root):
     folder = root / "peers"
-    with tracker() as (server, url), engine(folder, *LOCAL, "--seed-time=0",
+    with tracker() as (server, url), engine(folder, *LOCAL, "--seed-time=0", "--bt-max-peers=4",
                                            listen=server.seed_port) as (call, _):
         raw, digest = torrent("partial", BODY, url)
         (folder / "partial").write_bytes(partial(0))

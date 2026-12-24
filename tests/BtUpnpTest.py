@@ -216,7 +216,7 @@ def expect(call, keys, state="mapped"):
 def seed(folder, call, name="one", data=DATA, native=True):
     (folder / name).write_bytes(data)
     raw, _ = torrent(name, data, URL)
-    gid = add(call, raw)
+    gid = add(call, raw) if native else add(call, raw, **{"bt-backend": "libtorrent"})
     if native:
         serving(call, gid, len(data))
     else:

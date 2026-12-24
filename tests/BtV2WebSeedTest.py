@@ -46,12 +46,13 @@ def admission(root):
         cache = folder / (digest(meta).hex() + ".torrent")
         opts = {"bt-load-saved-metadata": "true", "pause": "true"}
         uri = magnet(meta, url)
-        for saved, suffix, hit in ((pure([SMALL]), "", False), (missing, "", True),
-                                   (meta, "&x.pe=127.0.0.1:1", True)):
+        for saved, suffix, hit, expected in ((pure([SMALL]), "", False, "libtorrent"),
+                                             (missing, "", True, "libtorrent"),
+                                             (meta, "&x.pe=127.0.0.1:1", True, "native")):
             cache.write_bytes(encode(saved))
             gid = call("addUri", [uri + suffix], opts)
             s = status(call, gid, "paused")
-            assert s["btBackend"] == "libtorrent" and bool(s["files"]) == hit, s
+            assert s["btBackend"] == expected and bool(s["files"]) == hit, s
             remove(call, gid)
 
         # ws= can supply content, but the parent still needs a peer for layers.

@@ -356,7 +356,7 @@ def run(root, server):
         download("escape", "--index-out=1=../outside", path, code=28)
         assert not (root / "outside").exists()
         download("duplicate", path, path, code=12)
-        download("proxy", "--all-proxy=http://127.0.0.1:1", path, code=28)
+        download("proxy", "--bt-backend=libtorrent", "--all-proxy=http://127.0.0.1:1", path, code=28)
         download("invalid-magnet", "magnet:?xt=urn:btih:bad", code=27)
     with seeder(src, path, server):
         collision(root, base, download, path)

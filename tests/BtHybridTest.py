@@ -46,9 +46,11 @@ def admission(root):
     uri = magnet(digest, TRACKER) + "&xt=urn:btmh:1220" + sha(raw).hex()
     with engine(folder, "--seed-time=0") as (call, _):
         for t, opts, expected in (
-                (meta, {}, "libtorrent"),
+                (meta, {}, "native"),
+                (meta, {"bt-backend": "libtorrent"}, "libtorrent"),
                 (meta, {"bt-backend": "native"}, "native"),
-                (pure, {}, "libtorrent"),
+                (pure, {}, "native"),
+                (pure, {"bt-backend": "libtorrent"}, "libtorrent"),
                 (pure, {"bt-backend": "native"}, "native"),
                 (missing, {"bt-backend": "native"}, "native"),
                 ({**missing, b"piece layers": {}}, {"bt-backend": "native"}, "native"),

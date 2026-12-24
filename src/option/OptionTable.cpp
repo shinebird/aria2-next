@@ -1757,18 +1757,14 @@ namespace aria2_next::option
              .id_ = PrefId::bt_backend,
              .name_ = "bt-backend",
              .validator_ = ValidatorKind::enumeration,
-#if defined(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)
-             .default_value_ = "libtorrent",
-#else
-                .default_value_ = "native",
-#endif
+             .default_value_ = "native",
              .allowed_values_ = bt_backend_values,
              .help_tags_ = tag::bittorrent,
              .flags_ = task_rw,
              .description_ =
 #if defined(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)
-                    "Prefer the native BitTorrent backend for eligible v1, v2 and hybrid "
-                    "downloads, magnets and seeding; otherwise use libtorrent.",
+                    "Select the BitTorrent backend (defaults to native; falls back to "
+                    "libtorrent for unsupported tasks when available).",
 #else
                     "Select the BitTorrent backend (this build only includes native).",
 #endif
