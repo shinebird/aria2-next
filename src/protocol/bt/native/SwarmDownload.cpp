@@ -44,11 +44,19 @@ namespace aria2_next::bt::native
         using Endpoint = asio::ip::tcp::endpoint;
         using Disk = pro::proxy<storage::DiskAdaptorFacade>;
 
+        enum class Failure : std::uint8_t
+        {
+            none,
+            connect,
+            handshake
+        };
+
         struct Candidate
         {
                 Endpoint endpoint_;
                 V2Mode mode_;
-                bool alternate_{}, failed_{}, retried_{};
+                bool alternate_{}, pex_{}, retried_{};
+                Failure failure_{};
                 auto operator==(const Endpoint& ep) const -> bool { return endpoint_ == ep; }
         };
 
@@ -359,15 +367,17 @@ namespace aria2_next::bt::native
                     return nullptr;
                 }
 
-                // Both identities can recommend the same endpoint in either order. Reuse its
-                // consumed slot only after the first handshake failed, never while it is live.
+                // A PEX contact has no swarm identity. Try the other hash only after
+                // TCP succeeded, unless both hashes explicitly supplied this endpoint.
                 void tryAlternate(Candidate& c)
                 {
-                    if (!c.failed_ || !c.alternate_ || c.retried_)
+                    const bool fallback = c.pex_ && c.failure_ == Failure::handshake;
+                    if (c.retried_ || c.failure_ == Failure::none || (!c.alternate_ && !fallback))
                         return;
                     const auto mode =
                         c.mode_ == V2Mode::direct ? V2Mode::offer_upgrade : V2Mode::direct;
-                    const Candidate retry{c.endpoint_, mode, false, false, true};
+                    const Candidate retry{
+                        .endpoint_ = c.endpoint_, .mode_ = mode, .retried_ = true};
                     c.retried_ = true;
                     const auto end = candidates_.begin() + static_cast<std::ptrdiff_t>(cursor_);
                     auto it = std::find(candidates_.begin(), end, retry.endpoint_);
@@ -400,11 +410,11 @@ namespace aria2_next::bt::native
                         {
                             if (auto* entry = known(ep))
                             {
-                                if (entry->mode_ != mode)
-                                {
+                                if (source)
+                                    entry->pex_ = true;
+                                else if (entry->mode_ != mode)
                                     entry->alternate_ = true;
-                                    tryAlternate(*entry);
-                                }
+                                tryAlternate(*entry);
                                 return true;
                             }
                             return std::ranges::any_of(
@@ -423,7 +433,8 @@ namespace aria2_next::bt::native
                     }
                     const auto count = std::min(fresh.size(), limit - candidates_.size());
                     for (const auto& ep : std::span(fresh).first(count))
-                        candidates_.push_back({ep, mode});
+                        candidates_.push_back(
+                            {.endpoint_ = ep, .mode_ = mode, .pex_ = source.has_value()});
                     if (source)
                         exchange_->remember(std::span(fresh).first(count), *source);
                     if (count && (canStartPeer() || probe_after_ != Clock::time_point::max()))
@@ -896,7 +907,7 @@ namespace aria2_next::bt::native
                         !file_.pureV2())
                         if (auto* entry = known(peer.endpoint_))
                         {
-                            entry->failed_ = true;
+                            entry->failure_ = peer.wire_ ? Failure::handshake : Failure::connect;
                             tryAlternate(*entry);
                         }
                     --live_;
