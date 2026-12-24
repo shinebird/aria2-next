@@ -5,6 +5,7 @@
 #include "option/OptionSpec.hpp"
 #include "option/OptionStore.hpp"
 #include "option/PrefId.hpp"
+#include "option/UriExpander.hpp"
 
 #include <memory>
 #include <sstream>
@@ -242,4 +243,58 @@ BOOST_AUTO_TEST_CASE(versionAndHelpRenderingTest)
         BOOST_CHECK(outcome.action_ == ImmediateAction::printed_help);
         BOOST_CHECK(out.str().find("--tls-split-client-hello") != std::string::npos);
     }
+}
+
+BOOST_AUTO_TEST_CASE(parameterizedUriExpanderTest)
+{
+    using aria2_next::option::expandParameterizedUri;
+    using aria2_next::option::expandParameterizedUris;
+
+    const auto brace = expandParameterizedUri("https://example.com/{a,b,c}.bin");
+    BOOST_REQUIRE_EQUAL(brace.size(), 3U);
+    BOOST_CHECK_EQUAL(brace[0], "https://example.com/a.bin");
+    BOOST_CHECK_EQUAL(brace[1], "https://example.com/b.bin");
+    BOOST_CHECK_EQUAL(brace[2], "https://example.com/c.bin");
+
+    const auto padded = expandParameterizedUri("https://example.com/f[01-05:2].bin");
+    BOOST_REQUIRE_EQUAL(padded.size(), 3U);
+    BOOST_CHECK_EQUAL(padded[0], "https://example.com/f01.bin");
+    BOOST_CHECK_EQUAL(padded[1], "https://example.com/f03.bin");
+    BOOST_CHECK_EQUAL(padded[2], "https://example.com/f05.bin");
+
+    const auto mixed = expandParameterizedUri("https://example.com/f[5-10:5].bin");
+    BOOST_REQUIRE_EQUAL(mixed.size(), 2U);
+    BOOST_CHECK_EQUAL(mixed[0], "https://example.com/f5.bin");
+    BOOST_CHECK_EQUAL(mixed[1], "https://example.com/f10.bin");
+
+    const auto desc = expandParameterizedUri("https://example.com/f[05-01:2].bin");
+    BOOST_REQUIRE_EQUAL(desc.size(), 3U);
+    BOOST_CHECK_EQUAL(desc[0], "https://example.com/f05.bin");
+    BOOST_CHECK_EQUAL(desc[1], "https://example.com/f03.bin");
+    BOOST_CHECK_EQUAL(desc[2], "https://example.com/f01.bin");
+
+    const auto alpha = expandParameterizedUri("https://example.com/[a-c].bin");
+    BOOST_REQUIRE_EQUAL(alpha.size(), 3U);
+    BOOST_CHECK_EQUAL(alpha[0], "https://example.com/a.bin");
+    BOOST_CHECK_EQUAL(alpha[1], "https://example.com/b.bin");
+    BOOST_CHECK_EQUAL(alpha[2], "https://example.com/c.bin");
+
+    const auto product = expandParameterizedUri("https://{s1,s2}/[0-1]");
+    BOOST_REQUIRE_EQUAL(product.size(), 4U);
+    BOOST_CHECK_EQUAL(product[0], "https://s1/0");
+    BOOST_CHECK_EQUAL(product[1], "https://s1/1");
+    BOOST_CHECK_EQUAL(product[2], "https://s2/0");
+    BOOST_CHECK_EQUAL(product[3], "https://s2/1");
+
+    const auto ipv6 = expandParameterizedUri("http://[::1]:8080/{x,y}");
+    BOOST_REQUIRE_EQUAL(ipv6.size(), 2U);
+    BOOST_CHECK_EQUAL(ipv6[0], "http://[::1]:8080/x");
+    BOOST_CHECK_EQUAL(ipv6[1], "http://[::1]:8080/y");
+
+    const auto unclosed = expandParameterizedUri("http://example.com/{abc");
+    BOOST_REQUIRE_EQUAL(unclosed.size(), 1U);
+    BOOST_CHECK_EQUAL(unclosed[0], "http://example.com/{abc");
+
+    BOOST_CHECK_THROW(static_cast<void>(expandParameterizedUris({"http://example.com/[0-9]"}, 5U)),
+                      std::invalid_argument);
 }

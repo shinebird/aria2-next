@@ -581,6 +581,8 @@ namespace aria2_next::core
         http_cfg.http_auth_challenge_ = opts.getBool(PrefId::http_auth_challenge);
         http_cfg.use_head_ = opts.getBool(PrefId::use_head);
         http_cfg.keep_alive_ = opts.getBool(PrefId::enable_http_keep_alive);
+        http_cfg.content_disposition_default_utf8_ =
+            opts.getBool(PrefId::content_disposition_default_utf8);
         http_cfg.connect_timeout_sec_ = static_cast<std::uint32_t>(
             std::max<std::int64_t>(0, opts.getInt64(PrefId::connect_timeout)));
         http_cfg.io_timeout_sec_ =
@@ -649,7 +651,10 @@ namespace aria2_next::core
         const auto cap = static_cast<std::size_t>(
             std::max<std::int64_t>(1, opts.getInt64(PrefId::max_connection_per_server)));
         auto mode = std::string(opts.getView(PrefId::uri_selector));
-        segment::UriSelector probe_selector(uris_, stats, mode, cap);
+        const bool reuse_uri = opts.getBool(PrefId::reuse_uri);
+        const bool select_least_used_host = opts.getBool(PrefId::select_least_used_host);
+        segment::UriSelector probe_selector(uris_, stats, mode, cap, reuse_uri,
+                                            select_least_used_host);
         auto integrity = opts.getView(PrefId::metalink_integrity);
         std::istringstream metadata{std::string(integrity)};
         std::optional<uint64_t> declared;
@@ -919,7 +924,8 @@ namespace aria2_next::core
         }
         std::vector<std::string> effective_uris = uris_;
         effective_uris.front() = probe.final_uri_;
-        segment::UriSelector selector(effective_uris, stats, mode, cap);
+        segment::UriSelector selector(effective_uris, stats, mode, cap, reuse_uri,
+                                      select_least_used_host);
 
         const bool metalink = probe.suggested_filename_.ends_with(".meta4") ||
                               probe.suggested_filename_.ends_with(".metalink") ||

@@ -7,6 +7,7 @@
 #include "metalink/Metalink.hpp"
 #include "option/InputFileReader.hpp"
 #include "option/OptionSpec.hpp"
+#include "option/UriExpander.hpp"
 #include "pal/HookProcess.hpp"
 #include "pal/Platform.hpp"
 #include "protocol/bt/BtSession.hpp"
@@ -698,6 +699,10 @@ namespace aria2_next::core
                 first_gid = gid;
             waiting.add(item);
         };
+        if (!req.torrent_ && req.options_.getBool(PrefId::parameterized_uri))
+        {
+            req.uris_ = option::expandParameterizedUris(req.uris_);
+        }
         if (req.uris_.empty() && !req.torrent_)
             throw std::invalid_argument("Empty URI group");
         if (!req.torrent_ && req.options_.getBool(PrefId::force_sequential))

@@ -300,6 +300,17 @@ def exercise(root, base):
             proc.kill()
         proc.communicate()
 
+    # --parameterized-uri / -P expands brace sets and numeric ranges into separate downloads with -Z.
+    param_dir = root / "param"
+    param_dir.mkdir(exist_ok=True)
+    res_param = subprocess.run(
+        command("-P", "-Z", f"{base}/p{{a,b}}.bin", directory=param_dir),
+        cwd=root, capture_output=True, text=True, timeout=15,
+    )
+    assert res_param.returncode == 0, (res_param.stdout, res_param.stderr)
+    assert (param_dir / "pa.bin").read_bytes() == DATA
+    assert (param_dir / "pb.bin").read_bytes() == DATA
+
     # --stop-with-process exits cleanly when the watched PID terminates (even with --quiet).
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))

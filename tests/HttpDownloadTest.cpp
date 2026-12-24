@@ -16,6 +16,7 @@
 #include "segment/ByteRangeSet.hpp"
 #include "segment/HttpSegmentGate.hpp"
 #include "segment/SegmentScheduler.hpp"
+#include "segment/UriSelector.hpp"
 #include "storage/ResumeDatabase.hpp"
 
 #include <atomic>
@@ -459,6 +460,21 @@ namespace
                                 res.prepare_payload();
                             }
                         }
+                        else if (target == "/cd-utf8")
+                        {
+                            res.result(boost::beast::http::status::ok);
+                            res.set(boost::beast::http::field::content_disposition,
+                                    "attachment; filename=\"caf\xC3\xA9.txt\"");
+                            if (req.method() == boost::beast::http::verb::head)
+                            {
+                                res.set(boost::beast::http::field::content_length, "2");
+                            }
+                            else
+                            {
+                                res.body() = "ok";
+                                res.prepare_payload();
+                            }
+                        }
                         else if (target == "/payload.bin" || target == "/chunked.bin" ||
                                  target == "/fail-range.bin")
                         {
@@ -819,6 +835,23 @@ BOOST_AUTO_TEST_CASE(httpHelpersUnitTest)
         "attachment; filename=\"fallback.txt\"; filename*=UTF-8''hello%20world.bin");
     BOOST_REQUIRE(cd1.has_value());
     BOOST_CHECK_EQUAL(*cd1, "hello world.bin");
+
+    // Plain filename parameter: default ISO-8859-1 vs UTF-8 opt-in.
+    const auto cd_latin1 =
+        parseContentDispositionFilename("attachment; filename=\"caf\xE9.txt\"", false);
+    BOOST_REQUIRE(cd_latin1.has_value());
+    BOOST_CHECK_EQUAL(*cd_latin1, "caf\xC3\xA9.txt");
+
+    const auto cd_utf8 =
+        parseContentDispositionFilename("attachment; filename=\"caf\xC3\xA9.txt\"", true);
+    BOOST_REQUIRE(cd_utf8.has_value());
+    BOOST_CHECK_EQUAL(*cd_utf8, "caf\xC3\xA9.txt");
+
+    // RFC 5987 explicit ISO-8859-1 charset is always transcoded to UTF-8.
+    const auto cd_ext_latin1 =
+        parseContentDispositionFilename("attachment; filename*=ISO-8859-1''caf%E9.txt", true);
+    BOOST_REQUIRE(cd_ext_latin1.has_value());
+    BOOST_CHECK_EQUAL(*cd_ext_latin1, "caf\xC3\xA9.txt");
 
     CookieStore jar;
     jar.ingestSetCookie("sid=abc123; Domain=example.com; Path=/dl; Secure", "sub.example.com",
@@ -1484,6 +1517,132 @@ BOOST_AUTO_TEST_CASE(httpSharedCrossTaskPoolTest)
 
         aria2_next::protocol::http::clearHttpConnectionPool(*shared_pool);
         server.stop();
+    };
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(uriSelectorReuseAndLeastUsedHostTest)
+{
+    using aria2_next::segment::NoAvailableUriError;
+    using aria2_next::segment::ServerStat;
+    using aria2_next::segment::UriSelector;
+
+    ServerStat stats;
+    const std::vector<std::string> uris{"http://host-a.example/f", "http://host-b.example/f"};
+
+    // Least-used host across distinct UriSelector instances sharing ServerStat.
+    {
+        UriSelector s1(uris, stats, "inorder", 2U, true, true);
+        const auto first = s1.pick(0U, false);
+        BOOST_CHECK_EQUAL(first, 0U);
+        BOOST_CHECK_EQUAL(stats.activeHostCount("host-a.example"), 1U);
+
+        UriSelector s2_least(uris, stats, "inorder", 2U, true, true);
+        BOOST_CHECK_EQUAL(s2_least.pick(0U, true), 1U);
+
+        UriSelector s2_plain(uris, stats, "inorder", 2U, true, false);
+        BOOST_CHECK_EQUAL(s2_plain.pick(0U, true), 0U);
+
+        // Destroying s1 without explicit release() must return its active host count.
+    }
+    BOOST_CHECK_EQUAL(stats.activeHostCount("host-a.example"), 0U);
+
+    // reuse_uri=false: probe does not consume URIs; non-probe consumes each URI once.
+    {
+        UriSelector no_reuse(uris, stats, "inorder", 4U, false, true);
+        BOOST_CHECK_EQUAL(no_reuse.capacity(), 2U);
+        BOOST_CHECK_EQUAL(no_reuse.pick(0U, true), 0U);
+        BOOST_CHECK_EQUAL(no_reuse.pick(0U, false), 0U);
+        BOOST_CHECK_EQUAL(no_reuse.pick(0U, false), 1U);
+        BOOST_CHECK_THROW(static_cast<void>(no_reuse.pick(0U, false)), NoAvailableUriError);
+        no_reuse.release(0U, 0U, std::chrono::milliseconds(1), true);
+        no_reuse.release(1U, 0U, std::chrono::milliseconds(1), true);
+        BOOST_CHECK_THROW(static_cast<void>(no_reuse.pick(0U, false)), NoAvailableUriError);
+    }
+    BOOST_CHECK_EQUAL(stats.activeHostCount("host-a.example"), 0U);
+    BOOST_CHECK_EQUAL(stats.activeHostCount("host-b.example"), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(httpContentDispositionUtf8AndReuseUriIntegrationTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        const std::string payload = makeTestPayload(16U * 1024U);
+        EmbeddedHttpServer server(payload, {});
+        const std::uint16_t port = server.port();
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), server.serveLoop(),
+                             [](std::exception_ptr) -> void {});
+
+        const auto tmp_dir =
+            std::filesystem::temp_directory_path() / "aria2_next_cd_reuse_unit_test";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+
+        BlockingPool pool(2U);
+        RateLimiter limiter;
+        std::atomic<bool> stop_flag{false};
+        ResumeDatabase db(pool);
+        co_await db.asyncOpen(":memory:");
+        const std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+        // 1. --content-disposition-default-utf8=false vs true
+        {
+            OptionStore opts;
+            aria2_next::option::applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::file_allocation, "none");
+            opts.put(PrefId::no_proxy, "127.0.0.1");
+            opts.put(PrefId::use_head, "true");
+            opts.put(PrefId::content_disposition_default_utf8, "false");
+            aria2_next::core::HttpDownloadTask task({base + "/cd-utf8"}, opts, pool, db, limiter,
+                                                    stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_CHECK(res.exit_code_ == ExitCode::finished);
+            const auto name = std::filesystem::u8path(res.output_path_).filename().u8string();
+            const std::string utf8_name(reinterpret_cast<const char*>(name.data()), name.size());
+            BOOST_CHECK_EQUAL(utf8_name, "caf\xC3\x83\xC2\xA9.txt");
+        }
+        {
+            OptionStore opts;
+            aria2_next::option::applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::file_allocation, "none");
+            opts.put(PrefId::no_proxy, "127.0.0.1");
+            opts.put(PrefId::use_head, "true");
+            opts.put(PrefId::content_disposition_default_utf8, "true");
+            aria2_next::core::HttpDownloadTask task({base + "/cd-utf8"}, opts, pool, db, limiter,
+                                                    stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_CHECK(res.exit_code_ == ExitCode::finished);
+            const auto name = std::filesystem::u8path(res.output_path_).filename().u8string();
+            const std::string utf8_name(reinterpret_cast<const char*>(name.data()), name.size());
+            BOOST_CHECK_EQUAL(utf8_name, "caf\xC3\xA9.txt");
+        }
+
+        // 2. --reuse-uri=false stops after single failed attempt instead of looping max_tries.
+        {
+            server.range_requests_.store(0U);
+            OptionStore opts;
+            aria2_next::option::applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, "fail.bin");
+            opts.put(PrefId::file_allocation, "none");
+            opts.put(PrefId::no_proxy, "127.0.0.1");
+            opts.put(PrefId::use_head, "true");
+            opts.put(PrefId::split, "1");
+            opts.put(PrefId::max_tries, "5");
+            opts.put(PrefId::retry_wait, "0");
+            opts.put(PrefId::reuse_uri, "false");
+            aria2_next::core::HttpDownloadTask task({base + "/fail-range.bin"}, opts, pool, db,
+                                                    limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_CHECK(res.exit_code_ != ExitCode::finished);
+            BOOST_CHECK_EQUAL(server.range_requests_.load(), 1U);
+        }
+
+        co_await db.asyncClose();
+        server.stop();
+        std::filesystem::remove_all(tmp_dir);
     };
     boost::cobalt::run(run());
 }

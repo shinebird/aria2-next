@@ -2,8 +2,8 @@
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <sstream>
-#include <stdexcept>
 #include <tuple>
 
 #include <boost/url/parse.hpp>
@@ -18,8 +18,36 @@ namespace aria2_next::segment
                        std::chrono::system_clock::now().time_since_epoch())
                 .count();
         }
+
+        auto decrementHostLocked(std::map<std::string, std::size_t>& active_hosts,
+                                 const std::string& host, std::size_t amount) noexcept -> void
+        {
+            if (amount == 0U)
+            {
+                return;
+            }
+            const auto it = active_hosts.find(host);
+            if (it == active_hosts.end())
+            {
+                return;
+            }
+            if (it->second <= amount)
+            {
+                active_hosts.erase(it);
+            }
+            else
+            {
+                it->second -= amount;
+            }
+        }
     } // namespace
     auto ServerStat::sample(const std::string& key) -> ServerSample& { return samples_[key]; }
+    auto ServerStat::activeHostCount(const std::string& host) const -> std::size_t
+    {
+        std::lock_guard lock(mutex_);
+        const auto it = active_hosts_.find(host);
+        return it == active_hosts_.end() ? 0U : it->second;
+    }
     void ServerStat::load(std::string_view text, std::int64_t timeout)
     {
         std::lock_guard lock(mutex_);
@@ -67,8 +95,10 @@ namespace aria2_next::segment
         return out.str();
     }
     UriSelector::UriSelector(const std::vector<std::string>& uris, ServerStat& stats,
-                             std::string mode, std::size_t cap)
-        : stats_(&stats), mode_(std::move(mode)), cap_(cap)
+                             std::string mode, std::size_t cap, bool reuse_uri,
+                             bool select_least_used_host)
+        : stats_(&stats), used_(uris.size(), false), mode_(std::move(mode)), cap_(cap),
+          reuse_uri_(reuse_uri), select_least_used_host_(select_least_used_host)
     {
         for (const auto& uri : uris)
         {
@@ -79,6 +109,18 @@ namespace aria2_next::segment
             active_.try_emplace(host, 0);
         }
     }
+    UriSelector::~UriSelector()
+    {
+        if (!stats_)
+        {
+            return;
+        }
+        std::lock_guard lock(stats_->mutex_);
+        for (const auto& [host, count] : active_)
+        {
+            decrementHostLocked(stats_->active_hosts_, host, count);
+        }
+    }
     void UriSelector::probeFailed(std::size_t index)
     {
         std::lock_guard lock(stats_->mutex_);
@@ -86,16 +128,33 @@ namespace aria2_next::segment
         stat.failed_ = true;
         stat.updated_ = secondsNow();
     }
-    auto UriSelector::capacity() const -> std::size_t { return cap_ * active_.size(); }
+    auto UriSelector::capacity() const -> std::size_t
+    {
+        const std::size_t host_cap = cap_ * active_.size();
+        return reuse_uri_ ? host_cap : std::min(host_cap, keys_.size());
+    }
     auto UriSelector::pick(std::size_t start, bool probe) -> std::size_t
     {
         std::lock_guard lock(stats_->mutex_);
         std::optional<std::size_t> best;
+        auto hostUsed = [&](const std::string& host) -> std::size_t
+        {
+            const auto it = stats_->active_hosts_.find(host);
+            return it == stats_->active_hosts_.end() ? 0U : it->second;
+        };
         auto rank = [&](std::size_t i)
         {
             auto& s = stats_->sample(keys_[i]);
             auto used = active_.at(hosts_[i]);
-            return std::tuple{!s.failed_,
+            const std::size_t host_score =
+                select_least_used_host_
+                    ? (std::numeric_limits<std::size_t>::max() - hostUsed(hosts_[i]))
+                    : std::size_t{0};
+            if (mode_ == "inorder")
+            {
+                return std::tuple{!s.failed_, host_score, false, std::uint64_t{0}};
+            }
+            return std::tuple{!s.failed_, host_score,
                               mode_ == "adaptive" && start > 0 &&
                                   (!s.count_ || secondsNow() - s.updated_ > 3600) && !used,
                               s.speed_};
@@ -103,26 +162,37 @@ namespace aria2_next::segment
         for (std::size_t j = 0; j < keys_.size(); ++j)
         {
             auto i = (start + j) % keys_.size();
-            if (active_.at(hosts_[i]) >= cap_)
+            if (active_.at(hosts_[i]) >= cap_ || (!reuse_uri_ && used_[i]))
                 continue;
-            if (!best || (mode_ != "inorder" && rank(i) > rank(*best)))
+            if (!best || ((mode_ != "inorder" || select_least_used_host_) && rank(i) > rank(*best)))
                 best = i;
         }
         if (!best)
-            throw std::logic_error("No available mirror connection");
+        {
+            throw NoAvailableUriError(reuse_uri_
+                                          ? "No available mirror connection"
+                                          : "No unused mirror URI available (--reuse-uri=false)");
+        }
         if (!probe)
+        {
             ++active_.at(hosts_[*best]);
+            ++stats_->active_hosts_[hosts_[*best]];
+            used_[*best] = true;
+        }
         return *best;
     }
     void UriSelector::release(std::size_t i, std::uint64_t bytes,
                               std::chrono::steady_clock::duration elapsed, bool failed)
     {
         auto& used = active_.at(hosts_[i]);
+        if (used == 0U)
+            return;
         auto multi = used > 1;
         --used;
+        std::lock_guard lock(stats_->mutex_);
+        decrementHostLocked(stats_->active_hosts_, hosts_[i], 1U);
         if (!failed && !bytes)
             return;
-        std::lock_guard lock(stats_->mutex_);
         auto& s = stats_->sample(keys_[i]);
         s.updated_ = secondsNow();
         s.failed_ = failed;

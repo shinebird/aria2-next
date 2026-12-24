@@ -48,6 +48,39 @@ namespace aria2_next::protocol::http
             }
             return out;
         }
+
+        auto iso88591ToUtf8(std::string_view bytes) -> std::string
+        {
+            bool ascii = true;
+            for (const char ch : bytes)
+            {
+                if (static_cast<unsigned char>(ch) >= 0x80U)
+                {
+                    ascii = false;
+                    break;
+                }
+            }
+            if (ascii)
+            {
+                return std::string(bytes);
+            }
+            std::string out;
+            out.reserve(bytes.size() * 2U);
+            for (const char ch : bytes)
+            {
+                const auto b = static_cast<unsigned char>(ch);
+                if (b < 0x80U)
+                {
+                    out.push_back(ch);
+                }
+                else
+                {
+                    out.push_back(static_cast<char>(0xC0U | (b >> 6U)));
+                    out.push_back(static_cast<char>(0x80U | (b & 0x3FU)));
+                }
+            }
+            return out;
+        }
     } // namespace
 
     auto sanitizeFilename(std::string_view raw_name) -> std::string
@@ -80,7 +113,7 @@ namespace aria2_next::protocol::http
         return out;
     }
 
-    auto parseContentDispositionFilename(std::string_view header_value)
+    auto parseContentDispositionFilename(std::string_view header_value, bool default_utf8)
         -> std::optional<std::string>
     {
         std::optional<std::string> plain_filename;
@@ -113,8 +146,15 @@ namespace aria2_next::protocol::http
                 const auto q1 = val.find('\'');
                 const auto q2 =
                     q1 == std::string_view::npos ? std::string_view::npos : val.find('\'', q1 + 1U);
+                const auto charset =
+                    q1 == std::string_view::npos ? std::string_view{} : val.substr(0U, q1);
                 const auto encoded = q2 == std::string_view::npos ? val : val.substr(q2 + 1U);
-                const auto cleaned = sanitizeFilename(percentDecode(encoded));
+                auto decoded = percentDecode(encoded);
+                if (util::iequalsAscii(charset, "iso-8859-1"))
+                {
+                    decoded = iso88591ToUtf8(decoded);
+                }
+                const auto cleaned = sanitizeFilename(decoded);
                 if (!cleaned.empty())
                 {
                     ext_filename = cleaned;
@@ -122,7 +162,8 @@ namespace aria2_next::protocol::http
             }
             else if (util::iequalsAscii(key, "filename"))
             {
-                const auto cleaned = sanitizeFilename(val);
+                const auto decoded = default_utf8 ? std::string(val) : iso88591ToUtf8(val);
+                const auto cleaned = sanitizeFilename(decoded);
                 if (!cleaned.empty())
                 {
                     plain_filename = cleaned;

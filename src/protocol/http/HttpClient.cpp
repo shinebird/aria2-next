@@ -627,7 +627,8 @@ namespace aria2_next::protocol::http
     {
         auto populateProbeFromMessage(
             HttpProbeResult& out, const std::string& current_uri, const ParsedHttpUri& parsed,
-            const boost::beast::http::header<false, boost::beast::http::fields>& msg) -> void
+            const boost::beast::http::header<false, boost::beast::http::fields>& msg,
+            bool content_disposition_default_utf8) -> void
         {
             const std::uint32_t status = msg.result_int();
             out.final_uri_ = current_uri;
@@ -660,7 +661,8 @@ namespace aria2_next::protocol::http
             }
 
             const auto cd = msg[boost::beast::http::field::content_disposition];
-            if (const auto cd_name = parseContentDispositionFilename(cd))
+            if (const auto cd_name =
+                    parseContentDispositionFilename(cd, content_disposition_default_utf8))
             {
                 out.suggested_filename_ = *cd_name;
             }
@@ -1254,7 +1256,8 @@ namespace aria2_next::protocol::http
             }
 
             HttpProbeResult out;
-            populateProbeFromMessage(out, current_uri, parsed, msg);
+            populateProbeFromMessage(out, current_uri, parsed, msg,
+                                     config_.content_disposition_default_utf8_);
             finish_stream();
 
             if (!use_get_probe && !out.total_length_.has_value() && status >= 200U && status < 300U)
@@ -1418,7 +1421,8 @@ namespace aria2_next::protocol::http
                 co_return result;
             }
 
-            populateProbeFromMessage(result.probe_, current_uri, parsed, msg);
+            populateProbeFromMessage(result.probe_, current_uri, parsed, msg,
+                                     config_.content_disposition_default_utf8_);
             if (status != 200U && status != 206U)
             {
                 impl->releaseStream();

@@ -60,6 +60,7 @@ add_library(
     src/core/DownloadEngine.cpp
     src/core/OutputReservations.cpp
     src/option/InputFileReader.cpp
+    src/option/UriExpander.cpp
     src/pal/HookProcess.cpp
     src/util/AsyncFile.cpp
     src/util/Netrc.cpp

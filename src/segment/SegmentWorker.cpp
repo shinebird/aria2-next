@@ -1,5 +1,6 @@
 #include "segment/SegmentWorker.hpp"
 #include "segment/HttpSegmentGate.hpp"
+#include "segment/UriSelector.hpp"
 #include "util/Compiler.hpp"
 #include "util/Log.hpp"
 
@@ -161,6 +162,13 @@ namespace aria2_next::segment
                     consecutive_errors = 0U;
                     succeeded = true;
                 }
+            }
+            catch (const NoAvailableUriError&)
+            {
+                lane.release();
+                source->close();
+                ctx.scheduler_->releaseSegment(seg_id);
+                throw;
             }
             catch (const std::exception& ex)
             {
