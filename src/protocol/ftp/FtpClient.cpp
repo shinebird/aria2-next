@@ -765,7 +765,8 @@ namespace aria2_next::protocol::ftp
             }
 
             data_tcp = co_await net::connectThroughProxy(*impl_->resolver_, proxy, data_host,
-                                                         pasv_ep->port_);
+                                                         pasv_ep->port_,
+                                                         impl_->config_.socket_recv_buffer_size_);
 
             if (range_start > 0U)
             {
@@ -876,6 +877,7 @@ namespace aria2_next::protocol::ftp
             { co_return co_await sess->sendCommand(retr_cmd); };
 
             const auto [_, retr_rep] = co_await boost::cobalt::join(accept_coro(), retr_coro());
+            net::applySocketRecvBufferSize(data_tcp, impl_->config_.socket_recv_buffer_size_);
             if (retr_rep.code_ != 150U && retr_rep.code_ != 125U)
             {
                 auto msg = [&]() NO_INLINE

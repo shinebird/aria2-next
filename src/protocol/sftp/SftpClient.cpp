@@ -501,8 +501,8 @@ namespace aria2_next::protocol::sftp
             ensureLibssh2Initialized();
 
             const auto proxy = selectProxy(cfg, uri.host_);
-            auto tcp_sock =
-                co_await net::connectThroughProxy(resolver, proxy, uri.host_, uri.port_);
+            auto tcp_sock = co_await net::connectThroughProxy(resolver, proxy, uri.host_, uri.port_,
+                                                              cfg.socket_recv_buffer_size_);
             boost::system::error_code nb_ec;
             tcp_sock.non_blocking(true, nb_ec);
 

@@ -54,8 +54,11 @@ namespace aria2_next::core
             const auto https_proxy = opts.getView(PrefId::https_proxy);
             const auto udp_proxy = opts.getView(PrefId::bt_udp_socks_proxy);
             const auto no_proxy = opts.getView(PrefId::no_proxy);
+            const auto socket_recv_buffer_size = static_cast<std::size_t>(
+                std::max<std::int64_t>(0, opts.getInt64(PrefId::socket_recv_buffer_size)));
             if (!disable_ipv6 && external_ip.empty() && iface.empty() && multi_iface.empty() &&
-                all_proxy.empty() && http_proxy.empty() && https_proxy.empty() && udp_proxy.empty())
+                all_proxy.empty() && http_proxy.empty() && https_proxy.empty() &&
+                udp_proxy.empty() && socket_recv_buffer_size == 0U)
                 return std::shared_ptr<const native::BtNetworkOptions>{};
 
             auto net = std::make_shared<native::BtNetworkOptions>();
@@ -63,6 +66,7 @@ namespace aria2_next::core
             net->async_dns_ = opts.getBool(PrefId::async_dns);
             net->async_dns_server_ = std::string(opts.getView(PrefId::async_dns_server));
             net->no_proxy_ = std::string(no_proxy);
+            net->socket_recv_buffer_size_ = socket_recv_buffer_size;
 
             if (!external_ip.empty())
             {

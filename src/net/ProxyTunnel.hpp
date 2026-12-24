@@ -46,14 +46,20 @@ namespace aria2_next::net
                                         std::uint16_t port)
         -> boost::cobalt::promise<CobaltTcpSocket>;
 
+    auto applySocketRecvBufferSize(CobaltTcpSocket& socket, std::size_t recv_buf_bytes) noexcept
+        -> void;
+
     [[nodiscard]] auto connectThroughProxy(DnsResolver& resolver, const ProxyConfig& proxy,
-                                           std::string_view target_host, std::uint16_t target_port)
+                                           std::string_view target_host, std::uint16_t target_port,
+                                           std::size_t recv_buffer_size = 0U)
         -> boost::cobalt::promise<CobaltTcpSocket>;
 
-    [[nodiscard]] auto connectThroughProxyOnSocket(
-        CobaltTcpSocket& socket, DnsResolver& resolver, const ProxyConfig& proxy,
-        std::string_view target_host, std::uint16_t target_port,
-        const boost::asio::ip::address* bind_local = nullptr) -> boost::cobalt::promise<void>;
+    [[nodiscard]] auto
+    connectThroughProxyOnSocket(CobaltTcpSocket& socket, DnsResolver& resolver,
+                                const ProxyConfig& proxy, std::string_view target_host,
+                                std::uint16_t target_port,
+                                const boost::asio::ip::address* bind_local = nullptr,
+                                std::size_t recv_buffer_size = 0U) -> boost::cobalt::promise<void>;
 
     [[nodiscard]] auto openSocks5UdpAssociate(CobaltTcpSocket& control, DnsResolver& resolver,
                                               const ProxyConfig& proxy,

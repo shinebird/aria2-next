@@ -431,8 +431,8 @@ namespace aria2_next::protocol::http
                                       const net::ProxyConfig& proxy)
             -> boost::cobalt::promise<net::AnyStream>
         {
-            auto tcp_sock =
-                co_await net::connectThroughProxy(resolver, proxy, parsed.host_, parsed.port_);
+            auto tcp_sock = co_await net::connectThroughProxy(
+                resolver, proxy, parsed.host_, parsed.port_, cfg.socket_recv_buffer_size_);
             if (!parsed.is_https_)
             {
                 co_return net::wrapTcpSocket(std::move(tcp_sock));

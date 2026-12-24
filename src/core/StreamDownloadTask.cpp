@@ -583,6 +583,9 @@ namespace aria2_next::core
         http_cfg.keep_alive_ = opts.getBool(PrefId::enable_http_keep_alive);
         http_cfg.content_disposition_default_utf8_ =
             opts.getBool(PrefId::content_disposition_default_utf8);
+        const auto socket_recv_buffer_size = static_cast<std::size_t>(
+            std::max<std::int64_t>(0, opts.getInt64(PrefId::socket_recv_buffer_size)));
+        http_cfg.socket_recv_buffer_size_ = socket_recv_buffer_size;
         http_cfg.connect_timeout_sec_ = static_cast<std::uint32_t>(
             std::max<std::int64_t>(0, opts.getInt64(PrefId::connect_timeout)));
         http_cfg.io_timeout_sec_ =
@@ -624,6 +627,7 @@ namespace aria2_next::core
         ftp_cfg.tls_split_mode_ = tls_split_mode;
         ftp_cfg.proxy_ = ftp_proxy;
         ftp_cfg.no_proxy_ = no_proxy;
+        ftp_cfg.socket_recv_buffer_size_ = socket_recv_buffer_size;
 
         protocol::sftp::SftpClientConfig sftp_cfg;
         sftp_cfg.user_ = std::string(opts.getView(PrefId::ftp_user));
@@ -634,6 +638,7 @@ namespace aria2_next::core
         sftp_cfg.expected_host_key_md_ = std::string(opts.getView(PrefId::ssh_host_key_md));
         sftp_cfg.proxy_ = ftp_proxy;
         sftp_cfg.no_proxy_ = no_proxy;
+        sftp_cfg.socket_recv_buffer_size_ = socket_recv_buffer_size;
 
         net::ClientTlsContext tls_context(*blocking_pool_, std::move(tls_opts));
         protocol::http::HttpClient http_client(dns_resolver, tls_context, cookie_store, http_cfg,

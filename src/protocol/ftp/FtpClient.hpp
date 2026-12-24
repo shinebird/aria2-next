@@ -33,6 +33,7 @@ namespace aria2_next::protocol::ftp
             net::TlsSplitMode tls_split_mode_ = net::TlsSplitMode::record;
             net::ProxyConfig proxy_;
             std::string no_proxy_;
+            std::size_t socket_recv_buffer_size_ = 0U;
     };
 
     struct FtpProbeResult

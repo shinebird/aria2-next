@@ -65,6 +65,7 @@ namespace aria2_next::bt::native
         if (net && net->disable_ipv6_ && v6)
             throw ProtocolError("IPv6 disabled");
         const auto target_ip = endpoint.address().to_string();
+        const std::size_t recv_buf_bytes = net ? net->socket_recv_buffer_size_ : 0U;
         if (net && net->peer_proxy_.kind_ != net::ProxyKind::none &&
             !net::matchesNoProxy(target_ip, net->no_proxy_))
         {
@@ -76,9 +77,10 @@ namespace aria2_next::bt::native
             if (!local)
                 local = net->bindAddress(true, bind_index);
             co_await net::connectThroughProxyOnSocket(socket, resolver, proxy, target_ip,
-                                                      endpoint.port(), local);
+                                                      endpoint.port(), local, recv_buf_bytes);
             co_return;
         }
+        bool recv_buf_applied = false;
         if (net)
         {
             if (const auto* local = net->bindAddress(v6, bind_index))
@@ -86,10 +88,30 @@ namespace aria2_next::bt::native
                 boost::system::error_code ec;
                 socket.close(ec);
                 socket.open(v6 ? asio::ip::tcp::v6() : asio::ip::tcp::v4());
+                if (recv_buf_bytes > 0U)
+                {
+                    net::applySocketRecvBufferSize(socket, recv_buf_bytes);
+                    recv_buf_applied = true;
+                }
                 socket.bind({*local, 0});
             }
         }
+        if (recv_buf_bytes > 0U && !recv_buf_applied)
+        {
+            boost::system::error_code ec;
+            socket.close(ec);
+            socket.open(v6 ? asio::ip::tcp::v6() : asio::ip::tcp::v4(), ec);
+            if (!ec)
+            {
+                net::applySocketRecvBufferSize(socket, recv_buf_bytes);
+                recv_buf_applied = true;
+            }
+        }
         co_await socket.async_connect(endpoint, co::use_op);
+        if (recv_buf_bytes > 0U && !recv_buf_applied)
+        {
+            net::applySocketRecvBufferSize(socket, recv_buf_bytes);
+        }
     }
 
     struct BtHttpConnection::State

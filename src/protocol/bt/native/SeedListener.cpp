@@ -1,5 +1,5 @@
 #include "protocol/bt/native/SeedListener.hpp"
-
+#include "net/ProxyTunnel.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 
 #include <algorithm>
@@ -102,6 +102,7 @@ namespace aria2_next::bt::native
             std::array<Pending, 8> pending_;
             std::map<InfoHash, Route> routes_;
             std::chrono::milliseconds timeout_;
+            std::size_t recv_buffer_size_{};
             std::exception_ptr failure_;
             std::uint64_t generation_{};
             std::uint16_t port_{};
@@ -216,6 +217,7 @@ namespace aria2_next::bt::native
                         net::CobaltTcpSocket socket(co::this_thread::get_executor());
                         tcp::endpoint remote;
                         co_await listener.async_accept(socket, remote, co::use_op);
+                        net::applySocketRecvBufferSize(socket, recv_buffer_size_);
                         if (closing_ || std::ranges::none_of(routes_, [](const auto& entry)
                                                              { return entry.second.available_(); }))
                             continue;
@@ -247,6 +249,9 @@ namespace aria2_next::bt::native
             void bind(const SeedOptions& options)
             {
                 timeout_ = options.peer_timeout_;
+                recv_buffer_size_ = options.tracker_tls_.network_
+                                        ? options.tracker_tls_.network_->socket_recv_buffer_size_
+                                        : 0U;
                 const auto single = std::pair<std::uint16_t, std::uint16_t>{
                     options.port_, options.last_port_ ? options.last_port_ : options.port_};
                 const auto ranges =

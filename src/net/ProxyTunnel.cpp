@@ -19,6 +19,7 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/read.hpp>
 #include <boost/asio/read_until.hpp>
+#include <boost/asio/socket_base.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
@@ -525,31 +526,88 @@ namespace aria2_next::net
         co_return socket;
     }
 
+    auto applySocketRecvBufferSize(CobaltTcpSocket& socket, std::size_t recv_buf_bytes) noexcept
+        -> void
+    {
+        if (recv_buf_bytes == 0U || !socket.is_open())
+        {
+            return;
+        }
+        const auto clamped = static_cast<int>(std::min<std::size_t>(
+            recv_buf_bytes, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+        boost::system::error_code ec;
+        socket.set_option(boost::asio::socket_base::receive_buffer_size(clamped), ec);
+    }
+
     auto connectThroughProxyOnSocket(CobaltTcpSocket& socket, DnsResolver& resolver,
                                      const ProxyConfig& proxy, std::string_view target_host,
                                      std::uint16_t target_port,
-                                     const boost::asio::ip::address* bind_local)
-        -> boost::cobalt::promise<void>
+                                     const boost::asio::ip::address* bind_local,
+                                     std::size_t recv_buffer_size) -> boost::cobalt::promise<void>
     {
         const bool direct = proxy.kind_ == ProxyKind::none;
         const auto endpoints = co_await resolver.asyncResolve(direct ? target_host : proxy.host_,
                                                               direct ? target_port : proxy.port_);
-        if (bind_local && !bind_local->is_unspecified())
+        const bool has_bind = bind_local && !bind_local->is_unspecified();
+        if (has_bind || recv_buffer_size > 0U)
         {
-            const auto target_family =
-                bind_local->is_v6() ? boost::asio::ip::tcp::v6() : boost::asio::ip::tcp::v4();
             std::vector<boost::asio::ip::tcp::endpoint> filtered;
-            filtered.reserve(endpoints.size());
-            for (const auto& ep : endpoints)
-                if (ep.address().is_v6() == bind_local->is_v6())
-                    filtered.push_back(ep);
-            if (filtered.empty())
-                throw std::runtime_error("No resolved address matches local bind family");
-            boost::system::error_code ec;
-            socket.close(ec);
-            socket.open(target_family);
-            socket.bind({*bind_local, 0});
-            co_await boost::asio::async_connect(socket, filtered, boost::cobalt::use_op);
+            const auto& targets = [&]() -> const std::vector<boost::asio::ip::tcp::endpoint>&
+            {
+                if (!has_bind)
+                {
+                    return endpoints;
+                }
+                filtered.reserve(endpoints.size());
+                for (const auto& ep : endpoints)
+                {
+                    if (ep.address().is_v6() == bind_local->is_v6())
+                    {
+                        filtered.push_back(ep);
+                    }
+                }
+                if (filtered.empty())
+                {
+                    throw std::runtime_error("No resolved address matches local bind family");
+                }
+                return filtered;
+            }();
+            // Boost.Asio's range async_connect closes and re-opens the socket per attempt,
+            // which discards SO_RCVBUF (and bind state). Connect per-endpoint instead.
+            boost::system::error_code last_ec = boost::asio::error::host_not_found;
+            for (const auto& ep : targets)
+            {
+                boost::system::error_code op_ec;
+                socket.close(op_ec);
+                socket.open(ep.protocol(), op_ec);
+                if (op_ec)
+                {
+                    last_ec = op_ec;
+                    continue;
+                }
+                applySocketRecvBufferSize(socket, recv_buffer_size);
+                if (has_bind)
+                {
+                    socket.bind({*bind_local, 0}, op_ec);
+                    if (op_ec)
+                    {
+                        last_ec = op_ec;
+                        continue;
+                    }
+                }
+                auto [conn_ec] = co_await boost::cobalt::as_tuple(
+                    socket.async_connect(ep, boost::cobalt::use_op));
+                if (!conn_ec)
+                {
+                    last_ec.clear();
+                    break;
+                }
+                last_ec = conn_ec;
+            }
+            if (last_ec)
+            {
+                throw boost::system::system_error(last_ec);
+            }
         }
         else
         {
@@ -569,11 +627,13 @@ namespace aria2_next::net
     }
 
     auto connectThroughProxy(DnsResolver& resolver, const ProxyConfig& proxy,
-                             std::string_view target_host, std::uint16_t target_port)
+                             std::string_view target_host, std::uint16_t target_port,
+                             std::size_t recv_buffer_size)
         -> boost::cobalt::promise<CobaltTcpSocket>
     {
         CobaltTcpSocket socket(boost::cobalt::this_thread::get_executor());
-        co_await connectThroughProxyOnSocket(socket, resolver, proxy, target_host, target_port);
+        co_await connectThroughProxyOnSocket(socket, resolver, proxy, target_host, target_port,
+                                             nullptr, recv_buffer_size);
         co_return socket;
     }
 

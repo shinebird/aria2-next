@@ -30,6 +30,7 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/read.hpp>
+#include <boost/asio/socket_base.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/ssl/stream_base.hpp>
@@ -742,6 +743,52 @@ BOOST_AUTO_TEST_CASE(blockingPoolLazyCancellationAndTlsRaceTest)
             tls.reset();
         }
         pool2.stop();
+    };
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(socketRecvBufferSizeTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        // Direct applySocketRecvBufferSize() on an open TCP socket.
+        CobaltTcpSocket sock(boost::cobalt::this_thread::get_executor());
+        sock.open(boost::asio::ip::tcp::v4());
+        boost::asio::socket_base::receive_buffer_size before;
+        sock.get_option(before);
+        aria2_next::net::applySocketRecvBufferSize(sock, 0U);
+        boost::asio::socket_base::receive_buffer_size unchanged;
+        sock.get_option(unchanged);
+        BOOST_CHECK_EQUAL(unchanged.value(), before.value());
+
+        constexpr int requested = 262144;
+        aria2_next::net::applySocketRecvBufferSize(sock, static_cast<std::size_t>(requested));
+        boost::asio::socket_base::receive_buffer_size after;
+        sock.get_option(after);
+        BOOST_CHECK_GE(after.value(), requested);
+        sock.close();
+
+        // connectThroughProxy() propagates recv_buffer_size to the connected socket.
+        boost::asio::ip::tcp::acceptor acceptor(
+            boost::cobalt::this_thread::get_executor(),
+            boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address_v4("127.0.0.1"), 0U));
+        const auto port = acceptor.local_endpoint().port();
+        auto accept_one = [&]() -> boost::cobalt::promise<void>
+        {
+            CobaltTcpSocket peer(boost::cobalt::this_thread::get_executor());
+            co_await acceptor.async_accept(peer, boost::cobalt::use_op);
+            peer.close();
+        };
+        auto server_job = accept_one();
+        DnsResolver resolver;
+        auto client_sock = co_await connectThroughProxy(resolver, {}, "127.0.0.1", port,
+                                                        static_cast<std::size_t>(requested));
+        boost::asio::socket_base::receive_buffer_size connected_buf;
+        client_sock.get_option(connected_buf);
+        BOOST_CHECK_GE(connected_buf.value(), requested);
+        client_sock.close();
+        co_await std::move(server_job);
+        acceptor.close();
     };
     boost::cobalt::run(run());
 }

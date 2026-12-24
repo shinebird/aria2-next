@@ -67,6 +67,7 @@ namespace aria2_next::protocol::http
             std::uint32_t max_redirects_ = 10U;
             std::uint32_t connect_timeout_sec_ = 60U;
             std::uint32_t io_timeout_sec_ = 60U;
+            std::size_t socket_recv_buffer_size_ = 0U;
     };
 
     struct HttpProbeResult

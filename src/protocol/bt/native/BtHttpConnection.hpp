@@ -36,6 +36,7 @@ namespace aria2_next::bt::native
             net::ProxyConfig peer_proxy_;
             net::ProxyConfig udp_socks_proxy_;
             std::string no_proxy_;
+            std::size_t socket_recv_buffer_size_{};
 
             [[nodiscard]] auto bindAddress(bool v6, std::size_t index) const
                 -> const boost::asio::ip::address*

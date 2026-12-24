@@ -26,6 +26,7 @@ namespace aria2_next::protocol::sftp
             std::string expected_host_key_md_;
             net::ProxyConfig proxy_;
             std::string no_proxy_;
+            std::size_t socket_recv_buffer_size_ = 0U;
     };
 
     struct SftpProbeResult
