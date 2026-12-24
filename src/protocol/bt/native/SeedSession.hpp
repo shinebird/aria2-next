@@ -1,7 +1,7 @@
 #pragma once
 
+#include "protocol/bt/native/ContentTrackers.hpp"
 #include "protocol/bt/native/PeerProtocol.hpp"
-#include "protocol/bt/native/TrackerSession.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -31,7 +31,7 @@ namespace aria2_next::bt::native
     class VerifiedPieces;
     struct TrackerHandoff
     {
-            std::unique_ptr<TrackerSession> session_;
+            std::unique_ptr<ContentTrackers> session_;
             std::uint64_t downloaded_{}, uploaded_{};
     };
 

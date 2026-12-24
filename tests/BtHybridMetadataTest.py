@@ -248,6 +248,7 @@ def interop(root, backend):
                                             "--check-integrity=true", listen=seed_port) as (seed, _):
         server.seed_port = seed_port
         meta = hybrid()
+        server.only_hash = identities(meta)[1]
         gid = add(seed, {**meta, b"announce": url.encode()})
         wait(lambda: seeding(seed, gid))
         assert status(seed, gid)["btBackend"] == backend
@@ -260,13 +261,15 @@ def interop(root, backend):
             call("unpause", child)
             serving(call, child, len(DATA))
             verify(dest / "a", DATA)
+            started = [r[1] for r in server.history if r[0] == port and r[3] == "started"]
+            assert all(started.count(key) == 2 for key in identities(meta)), server.history
             with peer(port, meta, mode="upgrade", host="::1") as reader:
                 proof(reader, layers(DATA), (2, 0, 4, 1))
                 unchoke(reader)
                 check_block(reader, block(2, 0, 7), DATA[-7:])
             remove(call, child)
         remove(seed, gid)
-    print("PASS", backend, "to native hybrid parent, child download and seeding", flush=True)
+    print("PASS", backend, "to native hybrid parent, v2-only child source and seeding", flush=True)
 
 
 if __name__ == "__main__":

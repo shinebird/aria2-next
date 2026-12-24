@@ -33,7 +33,10 @@ class Download(Job):
         self.exchange = True
 
     def announce(self, values, server):
-        assert values["info_hash"][0].encode("latin1") == self.digest
+        key = values["info_hash"][0].encode("latin1")
+        if key == getattr(self, "empty_hash", None):
+            return {b"interval": 120, b"peers": b""}
+        assert key == self.digest
         self.peer_id = values["peer_id"][0].encode("latin1")
         assert len(self.peer_id) == 20 and values["compact"] == ["1"]
         event = values.get("event", ["update"])[0]

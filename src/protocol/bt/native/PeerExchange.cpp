@@ -306,22 +306,15 @@ namespace aria2_next::bt::native
             pending_.push_back({ep, 1U << source});
     }
 
-    void PeerExchange::withdraw(std::uint8_t source, std::span<const Endpoint> dropped,
-                                std::vector<Endpoint>& queue, std::size_t cursor)
+    auto PeerExchange::withdrawLast(std::uint8_t source, const Endpoint& ep) -> bool
     {
-        for (const auto& ep : dropped)
-        {
-            auto it = std::ranges::find(pending_, ep, &Recommendation::endpoint_);
-            if (it == pending_.end())
-                continue;
-            it->mask_ &= ~(1U << source);
-            if (it->mask_)
-                continue;
-            pending_.erase(it);
-            const auto queued =
-                std::find(queue.begin() + static_cast<std::ptrdiff_t>(cursor), queue.end(), ep);
-            if (queued != queue.end())
-                queue.erase(queued);
-        }
+        const auto it = std::ranges::find(pending_, ep, &Recommendation::endpoint_);
+        if (it == pending_.end())
+            return false;
+        it->mask_ &= ~(1U << source);
+        if (it->mask_)
+            return false;
+        pending_.erase(it);
+        return true;
     }
 } // namespace aria2_next::bt::native

@@ -122,8 +122,10 @@ def coexist(root):
             wait(lambda: int(status(call, gid)["uploadLength"]) == BLOCK + 21, 5)
         remove(call, gid)
         history = [r for r in server.history if r[0] == port]
-        assert {r[1] for r in history} == {identities(meta)[0]}, history
-        assert history[-1][3] == "stopped" and history[-1][6] == BLOCK + 21, history
+        assert {r[1] for r in history} == set(identities(meta)), history
+        for key in identities(meta):
+            last = [r for r in history if r[1] == key][-1]
+            assert last[3] == "stopped" and last[6] == BLOCK + 21, history
     print("PASS three handshakes, shared slots, proofs and tracker accounting", flush=True)
 
 

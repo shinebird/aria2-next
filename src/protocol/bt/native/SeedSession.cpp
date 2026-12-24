@@ -37,7 +37,7 @@ namespace aria2_next::bt::native
             std::unique_ptr<PeerExchange> exchange_;
             std::array<Slot, 4> slots_;
             asio::steady_timer update_{co::this_thread::get_executor()};
-            std::unique_ptr<TrackerSession> tracker_;
+            std::unique_ptr<ContentTrackers> tracker_;
             std::optional<co::promise<void>> dht_;
             bool advertising_{};
             std::exception_ptr failure_;
@@ -153,27 +153,36 @@ namespace aria2_next::bt::native
                 }
             }
 
+            auto update(TrackerSession& session, AnnounceStats stats) -> co::promise<void>
+            {
+                try
+                {
+                    co_await session.announce(stats);
+                }
+                catch (...)
+                {
+                    // A failed identity has its own backoff. Keep serving both.
+                }
+                update_.cancel();
+            }
+
             auto announce(std::uint64_t downloaded, std::uint64_t left) -> co::promise<void>
             {
                 while (!stopping_)
                 {
-                    if (tracker_->next() > Clock::now())
+                    auto next = Clock::time_point::max();
+                    for (auto& route : tracker_->routes())
                     {
-                        update_.expires_at(tracker_->next());
-                        const auto [ec] = co_await co::as_tuple(update_.async_wait(co::use_op));
-                        if (ec || stopping_)
-                            break;
+                        if (route.busy())
+                            continue;
+                        if (route.session_.next() <= Clock::now())
+                            route.pending_.emplace(
+                                update(route.session_, {downloaded, left, swarm_.uploaded_}));
+                        if (!route.busy())
+                            next = std::min(next, route.session_.next());
                     }
-                    try
-                    {
-                        co_await tracker_->announce({downloaded, left, swarm_.uploaded_});
-                    }
-                    catch (...)
-                    {
-                        // Keep serving peers during an outage. The session sets the retry time.
-                        if (stopping_)
-                            break;
-                    }
+                    update_.expires_at(next);
+                    static_cast<void>(co_await co::as_tuple(update_.async_wait(co::use_op)));
                 }
             }
 
@@ -202,9 +211,8 @@ namespace aria2_next::bt::native
                     const std::array urls{
                         TrackerUrl{options_.tracker_, 0}
                     };
-                    tracker_ = std::make_unique<TrackerSession>(urls, file.info_hash_,
-                                                                options_.peer_id_, listener.port(),
-                                                                options_.tracker_timeout_);
+                    tracker_ = std::make_unique<ContentTrackers>(
+                        file, urls, options_.peer_id_, listener.port(), options_.tracker_timeout_);
                 }
                 // A WebSeed disappears at handoff. Direct peers can still use the
                 // listening port without a tracker, DHT or local discovery.
@@ -250,6 +258,8 @@ namespace aria2_next::bt::native
                         stop(std::current_exception());
                 }
                 stop();
+                if (tracker_)
+                    co_await tracker_->drain();
                 if (dht_)
                     static_cast<void>(co_await co::as_tuple(*dht_));
                 if (attached)

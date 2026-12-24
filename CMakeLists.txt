@@ -172,6 +172,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/SeedPeer.cpp
         src/protocol/bt/native/SeedSession.cpp
         src/protocol/bt/native/SeedSource.cpp
+        src/protocol/bt/native/ContentTrackers.cpp
         src/protocol/bt/native/SwarmDownload.cpp
     )
     target_link_libraries(aria2next_core PRIVATE aria2next_tracker_reply
@@ -330,6 +331,10 @@ if(BUILD_TESTING)
                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/TorrentTest.py" $<TARGET_FILE:aria2-next>
                  $<BOOL:${ARIA2_NEXT_ENABLE_BT}>)
         if(ARIA2_NEXT_ENABLE_BT)
+            add_test(NAME aria2_next_bt_hybrid_tracker_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHybridTrackerTest.py"
+                     $<TARGET_FILE:aria2-next> local)
+            set_tests_properties(aria2_next_bt_hybrid_tracker_tests PROPERTIES TIMEOUT 150)
             add_test(NAME aria2_next_bt_hybrid_metadata_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHybridMetadataTest.py"
                      $<TARGET_FILE:aria2-next> local)

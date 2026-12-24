@@ -2,6 +2,7 @@
 
 #include "protocol/bt/native/PeerProtocol.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -43,8 +44,19 @@ namespace aria2_next::bt::native
             // confirmation or starting the connection removes the bookkeeping.
             void endorse(const Endpoint& ep, std::optional<std::uint8_t> source);
             void remember(std::span<const Endpoint> batch, std::uint8_t source);
+            template <class Candidate>
             void withdraw(std::uint8_t source, std::span<const Endpoint> dropped,
-                          std::vector<Endpoint>& queue, std::size_t cursor);
+                          std::vector<Candidate>& queue, std::size_t cursor)
+            {
+                for (const auto& ep : dropped)
+                    if (withdrawLast(source, ep))
+                    {
+                        const auto it = std::find(
+                            queue.begin() + static_cast<std::ptrdiff_t>(cursor), queue.end(), ep);
+                        if (it != queue.end())
+                            queue.erase(it);
+                    }
+            }
             void resetBatch() noexcept { pending_.clear(); }
 
         private:
@@ -61,6 +73,7 @@ namespace aria2_next::bt::native
                     Endpoint endpoint_;
                     unsigned mask_;
             };
+            auto withdrawLast(std::uint8_t source, const Endpoint&) -> bool;
             void changed() noexcept;
             [[nodiscard]] auto eligible(const Link& recipient, const Endpoint& ep) const -> bool;
             std::array<Link, 4> links_{};

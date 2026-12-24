@@ -1,4 +1,4 @@
-"""Hybrid torrents with v1 discovery. Tracker, peers and WebSeeds stay on loopback."""
+"""Hybrid torrents with dual discovery. Tracker, peers and WebSeeds stay on loopback."""
 import hashlib
 import os
 from pathlib import Path
@@ -81,6 +81,7 @@ def retry(root):
         meta = torrent([job.data], job.size, True)[0]
         meta[b"announce"] = job.url.encode()
         job.digest = hashlib.sha1(encode(meta[b"info"])).digest()
+        job.empty_hash = sha(encode(meta[b"info"]))[:20]
         seed = Seed(job, "127.0.0.1", "corrupt")
         job.seeds.append(seed)
         gid = add(call, meta)
@@ -106,6 +107,7 @@ def upgraded_conflict(folder, meta):
         seed.listen()
         seed.settimeout(8)
         server.seed_port = seed.getsockname()[1]
+        server.only_hash = hashlib.sha1(encode(meta[b"info"])).digest()
         gid = add(call, {**meta, b"announce": url.encode()})
         with seed.accept()[0] as sock:
             sock.settimeout(6)
@@ -306,10 +308,13 @@ def relay(root):
             serving(call, gid, len(DATA))
             remove(call, gid)
         records = [r for r in server.history if r[0] == port]
-        assert {r[1] for r in records} == {digest}, records
-        assert [r[3] for r in records if r[3] != "update"] == ["started", "completed", "stopped"]
-        assert records[-1][4:] == (len(DATA), 0, len(DATA)), records
-    print("PASS aria2c to native to aria2c, v1 announces and continued seeding", flush=True)
+        keys = {digest, sha(encode(meta[b"info"]))[:20]}
+        assert {r[1] for r in records} == keys, records
+        for key in keys:
+            events = [r for r in records if r[1] == key and r[3] != "update"]
+            assert [r[3] for r in events] == ["started", "completed", "stopped"], records
+            assert events[-1][4:] == (len(DATA), 0, len(DATA)), records
+    print("PASS aria2c to native to aria2c, dual announces and continued seeding", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 #include "protocol/bt/native/SwarmDownload.hpp"
 
 #include "protocol/bt/native/BudgetSlot.hpp"
+#include "protocol/bt/native/ContentTrackers.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
 #include "protocol/bt/native/LpdSession.hpp"
 #include "protocol/bt/native/NativeDht.hpp"
@@ -42,6 +43,14 @@ namespace aria2_next::bt::native
         using Clock = G2Scheduler::Clock;
         using Endpoint = asio::ip::tcp::endpoint;
         using Disk = pro::proxy<storage::DiskAdaptorFacade>;
+
+        struct Candidate
+        {
+                Endpoint endpoint_;
+                V2Mode mode_;
+                bool alternate_{}, failed_{}, retried_{};
+                auto operator==(const Endpoint& ep) const -> bool { return endpoint_ == ep; }
+        };
 
         struct Incoming
         {
@@ -96,7 +105,7 @@ namespace aria2_next::bt::native
                 SwarmPeer state_;
                 std::size_t available_{};
                 bool pacing_{};
-                bool alive_{true}, choked_{true}, announced_{}, waiting_{};
+                bool alive_{true}, handshaken_{}, choked_{true}, announced_{}, waiting_{};
                 std::optional<co::promise<void>> reader_, writer_;
         };
 
@@ -126,9 +135,9 @@ namespace aria2_next::bt::native
                             throw ProtocolError("Missing original WebSeed paths");
                     }
                     if (!options.trackers_.empty())
-                        tracker_ = std::make_unique<TrackerSession>(
-                            options.trackers_, file.info_hash_, options.peer_id_,
-                            options.announce_port_, options.tracker_timeout_, options.tracker_tls_);
+                        tracker_ = std::make_unique<ContentTrackers>(
+                            file, options.trackers_, options.peer_id_, options.announce_port_,
+                            options.tracker_timeout_, options.tracker_tls_);
                     else if (!options.upload_ ||
                              (!options.upload_->options_.dht_ && !options.upload_->options_.lpd_))
                     {
@@ -339,10 +348,46 @@ namespace aria2_next::bt::native
                     return {result_.received_, file_.length_ - verified_->bytes(), uploaded()};
                 }
 
+                auto known(const Endpoint& ep) -> Candidate*
+                {
+                    for (auto* batch : {&candidates_, &previous_batch_})
+                    {
+                        const auto it = std::ranges::find(*batch, ep, &Candidate::endpoint_);
+                        if (it != batch->end())
+                            return &*it;
+                    }
+                    return nullptr;
+                }
+
+                // Both identities can recommend the same endpoint in either order. Reuse its
+                // consumed slot only after the first handshake failed, never while it is live.
+                void tryAlternate(Candidate& c)
+                {
+                    if (!c.failed_ || !c.alternate_ || c.retried_)
+                        return;
+                    const auto mode =
+                        c.mode_ == V2Mode::direct ? V2Mode::offer_upgrade : V2Mode::direct;
+                    const Candidate retry{c.endpoint_, mode, false, false, true};
+                    c.retried_ = true;
+                    const auto end = candidates_.begin() + static_cast<std::ptrdiff_t>(cursor_);
+                    auto it = std::find(candidates_.begin(), end, retry.endpoint_);
+                    if (it != end)
+                    {
+                        *it = candidates_[--cursor_];
+                        candidates_[cursor_] = retry;
+                    }
+                    else if (candidates_.size() < PeerExchange::capacity)
+                        candidates_.push_back(retry);
+                    event_.cancel();
+                }
+
                 // Filter before reclaiming space. On overflow remember one batch of
                 // tried endpoints so later refreshes cannot immediately requeue them.
-                void replenish(TrackerReply& reply, std::optional<std::uint8_t> source = {})
+                void replenish(TrackerReply& reply, std::optional<std::uint8_t> source = {},
+                               V2Mode mode = V2Mode::offer_upgrade)
                 {
+                    if (file_.pureV2())
+                        mode = V2Mode::direct;
                     auto& fresh = reply.peers_;
                     if (fresh.empty())
                         return;
@@ -353,12 +398,18 @@ namespace aria2_next::bt::native
                         fresh,
                         [&](const auto& ep)
                         {
-                            return std::ranges::find(candidates_, ep) != candidates_.end() ||
-                                   std::ranges::find(previous_batch_, ep) !=
-                                       previous_batch_.end() ||
-                                   std::ranges::any_of(
-                                       peers_, [&](const auto& peer)
-                                       { return peer && peer->alive_ && peer->endpoint_ == ep; });
+                            if (auto* entry = known(ep))
+                            {
+                                if (entry->mode_ != mode)
+                                {
+                                    entry->alternate_ = true;
+                                    tryAlternate(*entry);
+                                }
+                                return true;
+                            }
+                            return std::ranges::any_of(
+                                peers_, [&](const auto& peer)
+                                { return peer && peer->alive_ && peer->endpoint_ == ep; });
                         });
                     constexpr auto limit = PeerExchange::capacity;
                     if (cursor_ && candidates_.size() + fresh.size() > limit)
@@ -371,8 +422,8 @@ namespace aria2_next::bt::native
                         cursor_ = 0;
                     }
                     const auto count = std::min(fresh.size(), limit - candidates_.size());
-                    candidates_.insert(candidates_.end(), fresh.begin(),
-                                       fresh.begin() + static_cast<std::ptrdiff_t>(count));
+                    for (const auto& ep : std::span(fresh).first(count))
+                        candidates_.push_back({ep, mode});
                     if (source)
                         exchange_->remember(std::span(fresh).first(count), *source);
                     if (count && (canStartPeer() || probe_after_ != Clock::time_point::max()))
@@ -467,12 +518,7 @@ namespace aria2_next::bt::native
                         return;
                     replenish(reply);
                     if (tracker_ && canStartPeer())
-                    {
                         tracker_->interruptProbe();
-                        // An exhausted batch may be waiting for an update to drain.
-                        if (refresh_ && !refreshing_)
-                            tracker_->cancel();
-                    }
                     event_.cancel();
                 }
 
@@ -534,64 +580,70 @@ namespace aria2_next::bt::native
                     first_lookup_ = false;
                 }
 
-                // If discovery wins, let registration finish alongside the transfer. Only the
-                // refresh coroutine may consume that request after discovery returns.
-                auto registration(TrackerSession::Mode mode) -> co::promise<void>
+                using Route = ContentTrackers::Route;
+                using Mode = TrackerSession::Mode;
+
+                // Each identity owns its in-flight request across the transition from
+                // discovery to periodic updates. Only the collector starts connections.
+                auto query(Route& route, Mode mode) -> co::promise<void>
                 {
-                    const boost::scope::scope_exit wake([&] { event_.cancel(); });
-                    auto reply = co_await tracker_->announce(stats(), mode);
-                    replenish(reply);
+                    const boost::scope::scope_exit wake(
+                        [&]
+                        {
+                            if (refreshing_)
+                                refresh_timer_.cancel();
+                            else
+                                event_.cancel();
+                        });
+                    try
+                    {
+                        auto reply = co_await route.session_.announce(stats(), mode);
+                        route.failure_ = {};
+                        if (!cancelled_ && !stale_)
+                        {
+                            replenish(reply, {}, route.mode_);
+                            if (canStartPeer())
+                                probe_after_ = Clock::time_point::max();
+                        }
+                    }
+                    catch (...)
+                    {
+                        route.failure_ = std::current_exception();
+                    }
+                    route.retry_ =
+                        std::max(route.session_.discovery(), Clock::now() + options_.retry_delay_);
                 }
 
                 auto refresh() -> co::promise<void>
                 {
-                    using Mode = TrackerSession::Mode;
-                    if (opening_)
+                    while (refreshing_ && !cancelled_ && !stale_ &&
+                           result_.written_ != file_.targetLength())
                     {
-                        static_cast<void>(co_await co::as_tuple(*opening_));
-                        opening_.reset();
-                    }
-                    while (refreshing_ && !cancelled_)
-                    {
-                        // A periodic update takes priority when both are due. Recheck
-                        // the window after every wait, including a timer reschedule.
-                        refresh_timer_.expires_at(std::min(tracker_->next(), probeAt()));
+                        auto next = Clock::time_point::max();
+                        for (auto& route : tracker_->routes())
+                        {
+                            if (route.busy())
+                                continue;
+                            const auto now = Clock::now();
+                            auto& session = route.session_;
+                            if (session.next() <= now)
+                                route.pending_.emplace(query(route, Mode::refresh));
+                            else if (probeAt() <= now && session.nextUntried() <= now)
+                            {
+                                if (needsSource())
+                                    route.pending_.emplace(query(route, Mode::resume));
+                                else
+                                    probe_after_ = Clock::time_point::max();
+                            }
+                            if (!route.busy())
+                                next = std::min({next, session.next(),
+                                                 std::max(probeAt(), session.nextUntried())});
+                        }
+                        refresh_timer_.expires_at(next);
                         const auto [ec] =
                             co_await co::as_tuple(refresh_timer_.async_wait(co::use_op));
-                        if (!refreshing_ || cancelled_ || stale_ ||
-                            result_.written_ == file_.targetLength())
+                        if (ec && ec != asio::error::operation_aborted)
                             break;
-                        if (ec == asio::error::operation_aborted)
-                            continue;
-                        if (ec)
-                            break;
-                        const auto now = Clock::now();
-                        auto mode = Mode::refresh;
-                        if (now < tracker_->next())
-                        {
-                            if (now < probeAt())
-                                continue;
-                            if (!needsSource())
-                            {
-                                probe_after_ = Clock::time_point::max();
-                                continue;
-                            }
-                            mode = Mode::resume;
-                        }
-                        TrackerReply reply;
-                        try
-                        {
-                            reply = co_await tracker_->announce(stats(), mode);
-                        }
-                        catch (...)
-                        {
-                            // A failed round schedules a bounded backoff. Existing
-                            // connections do not consume the rediscovery retry budget.
-                            continue;
-                        }
-                        replenish(reply);
-                        if (canStartPeer())
-                            probe_after_ = Clock::time_point::max();
                     }
                 }
 
@@ -607,22 +659,14 @@ namespace aria2_next::bt::native
                 {
                     refreshing_ = false;
                     probe_after_ = Clock::time_point::max();
-                    if (!refresh_)
+                    if (refresh_)
                     {
-                        // Opening the output may fail after a DHT peer has arrived.
-                        if (opening_)
-                        {
-                            tracker_->cancel();
-                            static_cast<void>(co_await co::as_tuple(*opening_));
-                            opening_.reset();
-                        }
-                        co_return;
+                        refresh_timer_.cancel();
+                        co_await *refresh_;
+                        refresh_.reset();
                     }
-                    refresh_timer_.cancel();
-                    if (abort)
-                        tracker_->cancel();
-                    co_await *refresh_;
-                    refresh_.reset();
+                    if (abort && tracker_)
+                        co_await tracker_->drain();
                 }
 
                 auto waitUntil(Clock::time_point deadline) -> co::promise<void>
@@ -636,7 +680,6 @@ namespace aria2_next::bt::native
 
                 auto discover(bool resumeRound = false) -> co::promise<void>
                 {
-                    using Mode = TrackerSession::Mode;
                     candidates_.clear();
                     if (exchange_)
                         exchange_->resetBatch();
@@ -668,65 +711,67 @@ namespace aria2_next::bt::native
                         }
                         co_return;
                     }
-                    auto next = tracker_->discovery();
-                    while (resumeRound || result_.discoveries_ < options_.max_discoveries_)
+                    for (auto& route : tracker_->routes())
+                    {
+                        route.resume_ = resumeRound;
+                        route.retry_ = route.session_.discovery();
+                    }
+                    for (;;)
                     {
                         check();
-                        if ((tracker_->started() && !incoming_.empty()) ||
-                            ((dht_ || lpd_) && canStartPeer()))
+                        if (canStartPeer() && (tracker_->started() || dht_ || lpd_))
                             co_return;
-                        if (!resumeRound && Clock::now() < next)
+                        auto next = Clock::time_point::max();
+                        bool pending = false;
+                        std::exception_ptr failure;
+                        for (auto& route : tracker_->routes())
                         {
-                            co_await waitUntil(next);
-                            continue;
-                        }
-                        auto mode = Mode::resume;
-                        if (!resumeRound)
-                        {
-                            ++result_.discoveries_;
-                            mode = incoming_.empty() ? Mode::discover : Mode::refresh;
-                        }
-                        resumeRound = false;
-                        try
-                        {
-                            if (dht_ || lpd_)
+                            if (route.busy())
                             {
-                                opening_.emplace(registration(mode));
-                                while (!opening_->ready() && !canStartPeer())
-                                    co_await waitUntil(Clock::time_point::max());
-                                if (!opening_->ready())
+                                pending = true;
+                                continue;
+                            }
+                            if (route.pending_)
+                            {
+                                route.pending_.reset();
+                                if (mirrors_.available() && !route.resume_)
                                     co_return;
-                                const auto error = co_await co::as_tuple(*opening_);
-                                opening_.reset();
-                                if (error)
-                                    std::rethrow_exception(error);
                             }
-                            else
+                            auto mode = Mode::resume;
+                            if (!std::exchange(route.resume_, false))
                             {
-                                auto reply = co_await tracker_->announce(stats(), mode);
-                                candidates_ = std::move(reply.peers_);
+                                if (route.rounds_ >= options_.max_discoveries_)
+                                {
+                                    if (route.failure_)
+                                        failure = route.failure_;
+                                    continue;
+                                }
+                                if (Clock::now() < route.retry_)
+                                {
+                                    next = std::min(next, route.retry_);
+                                    continue;
+                                }
+                                result_.discoveries_ =
+                                    std::max(result_.discoveries_, ++route.rounds_);
+                                mode = incoming_.empty() ? Mode::discover : Mode::refresh;
                             }
-                            if (canStartPeer())
-                                co_return;
+                            route.pending_.emplace(query(route, mode));
+                            pending = true;
+                            if (!route.busy())
+                                next = Clock::now();
                         }
-                        catch (...)
-                        {
-                            check();
-                            if (result_.discoveries_ >= options_.max_discoveries_ &&
-                                !first_lookup_ && !lpd_ && !canStartPeer() && !mirrors_.available())
-                                throw;
-                        }
-                        // Before waiting for another round, try an HTTP source. Keep
-                        // the registration and periodic updates alive during these reads.
-                        if (mirrors_.available())
+                        if (canStartPeer() && (tracker_->started() || dht_ || lpd_))
                             co_return;
-                        next =
-                            std::max(tracker_->discovery(), Clock::now() + options_.retry_delay_);
+                        if (!pending && next == Clock::time_point::max() && !first_lookup_ && !lpd_)
+                        {
+                            if (canStartPeer() || mirrors_.available())
+                                co_return;
+                            if (failure)
+                                std::rethrow_exception(failure);
+                            throw ProtocolError("Tracker discovery exhausted");
+                        }
+                        co_await waitUntil(next);
                     }
-                    while ((first_lookup_ || lpd_) && !canStartPeer())
-                        co_await waitUntil(Clock::time_point::max());
-                    if (!canStartPeer())
-                        throw ProtocolError("Tracker discovery exhausted");
                 }
 
                 auto capacity() const -> std::size_t
@@ -843,6 +888,13 @@ namespace aria2_next::bt::native
                         return;
                     if (failed)
                         ++result_.dropped_;
+                    if (failed && !peer.handshaken_ && !peer.state_.incoming_ && file_.v2_ &&
+                        !file_.pureV2())
+                        if (auto* entry = known(peer.endpoint_))
+                        {
+                            entry->failed_ = true;
+                            tryAlternate(*entry);
+                        }
                     --live_;
                     if (exchange_)
                         exchange_->disconnected(peer.slot_);
@@ -1308,7 +1360,7 @@ namespace aria2_next::bt::native
                     wakeSenders();
                 }
 
-                auto receive(Peer& peer, Endpoint endpoint, Handshake remote = {})
+                auto receive(Peer& peer, Endpoint endpoint, V2Mode mode, Handshake remote = {})
                     -> co::promise<void>
                 {
                     const boost::scope::scope_exit leave([&] { wakeRefill(peer); });
@@ -1334,7 +1386,7 @@ namespace aria2_next::bt::native
                         if (file_.pureV2() || (uploads_ && uploads_->alias_))
                         {
                             const auto id = file_.identity();
-                            const auto mode = id.v1_ ? V2Mode::offer_upgrade : V2Mode::direct;
+
                             if (outbound)
                                 remote = co_await wire.initiateV2(id, options_.peer_id_, mode);
                             else
@@ -1350,6 +1402,7 @@ namespace aria2_next::bt::native
                                 validateHandshake(remote, file_.info_hash_, options_.peer_id_);
                             }
                         }
+                        peer.handshaken_ = true;
                         if (wire.extensionsNegotiated())
                         {
                             const auto size = uploads_ ? file_.info_size_ : 0U;
@@ -1433,17 +1486,18 @@ namespace aria2_next::bt::native
                         ++live_;
                         if (incoming_.empty())
                         {
-                            const auto ep = candidates_[cursor_++];
+                            const auto candidate = candidates_[cursor_++];
                             if (exchange_)
-                                exchange_->endorse(ep, std::nullopt);
-                            p->reader_.emplace(receive(*p, ep));
+                                exchange_->endorse(candidate.endpoint_, std::nullopt);
+                            p->reader_.emplace(receive(*p, candidate.endpoint_, candidate.mode_));
                         }
                         else
                         {
                             auto incoming = std::move(incoming_.front());
                             incoming_.pop_front();
                             p->wire_ = std::move(incoming.wire_);
-                            p->reader_.emplace(receive(*p, incoming.endpoint_, incoming.hello_));
+                            p->reader_.emplace(
+                                receive(*p, incoming.endpoint_, V2Mode::direct, incoming.hello_));
                         }
                     }
                 }
@@ -1457,7 +1511,8 @@ namespace aria2_next::bt::native
                     if (!canStartPeer() && (!mirrors_.available() ||
                                             (tracker_ && tracker_->nextUntried() <= Clock::now())))
                     {
-                        // Consume an in-flight update before starting a discovery round.
+                        // Discovery takes over pending updates without waiting for the other
+                        // identity.
                         co_await endRefresh(false);
                         check();
                         if (cursor_ == candidates_.size() && incoming_.empty())
@@ -1824,18 +1879,18 @@ namespace aria2_next::bt::native
                 std::shared_ptr<VerifiedPieces> verified_;
                 PieceWindow pieces_;
                 G2Scheduler scheduler_;
-                std::unique_ptr<TrackerSession> tracker_;
+                std::unique_ptr<ContentTrackers> tracker_;
                 WebSeedMirrors mirrors_;
                 bool web_only_{}, web_reading_{};
                 Clock::time_point probe_after_{Clock::time_point::max()};
                 asio::steady_timer refresh_timer_{co::this_thread::get_executor()};
-                std::optional<co::promise<void>> refresh_, opening_, dht_;
+                std::optional<co::promise<void>> refresh_, dht_;
                 LpdSession* lpd_{};
                 bool first_lookup_{};
                 bool refreshing_{};
                 asio::steady_timer event_{co::this_thread::get_executor()};
                 std::array<std::unique_ptr<Peer>, G2Scheduler::max_peers> peers_;
-                std::vector<Endpoint> candidates_, previous_batch_;
+                std::vector<Candidate> candidates_, previous_batch_;
                 std::size_t cursor_{}, live_{};
                 Clock::time_point last_data_{};
                 SwarmResult result_;

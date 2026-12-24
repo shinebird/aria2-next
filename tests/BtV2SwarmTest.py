@@ -47,10 +47,11 @@ def download(folder, *options):
     with tracker() as (server, url), listener(server) as bridge, \
             engine(folder, "--bt-backend=native", "--seed-time=0",
                    *options, listen=port) as (call, _):
+        server.only_hash = identities(meta)[0]
         meta[b"announce"] = url.encode()
         gid = add(call, meta)
         yield call, gid, bridge, port, meta
-        assert {r[1] for r in server.history} == {identities(meta)[0]}, server.history
+        assert {r[1] for r in server.history} == set(identities(meta)), server.history
 
 
 @contextmanager
@@ -175,6 +176,7 @@ def interop(root):
             seed_gid = add(seed_call, meta)
             wait(lambda: seeding(seed_call, seed_gid))
             assert status(seed_call, seed_gid)["btBackend"] == backend
+            server.only_hash = identities(meta)[0]
             meta[b"announce"] = url.encode()
             gid = add(call, meta)
             with bridge.accept()[0] as remote, socket.create_connection(("127.0.0.1", port),
@@ -204,7 +206,7 @@ def interop(root):
             result = wait(lambda: status(call, gid, "complete"), 6)
             assert result["btBackend"] == "native" and result["infoHash"] == first.hex(), result
             verify(dest / "a", DATA)
-            assert {r[1] for r in server.history} == {first}, server.history
+            assert {r[1] for r in server.history} == {first, second}, server.history
             assert server.history[-1][3:] == ("stopped", len(DATA), 0, 0), server.history
             remove(seed_call, seed_gid)
         print("PASS confirmed upgrade from native downloader to", backend, flush=True)
@@ -214,6 +216,7 @@ def recovery(root):
     folder, port = root / "recovery", free_port()
     meta = hybrid()
     with tracker() as (server, url), listener(server) as bridge:
+        server.only_hash = identities(meta)[0]
         meta[b"announce"] = url.encode()
         with engine(folder, "--bt-backend=native", listen=port) as (call, _):
             gid = add(call, meta)
@@ -244,7 +247,7 @@ def recovery(root):
                 unchoke(sock)
                 check_block(sock, block(2, 0, 7), DATA[-7:])
             remove(call, gid)
-        assert {r[1] for r in server.history} == {identities(meta)[0]}
+        assert {r[1] for r in server.history} == set(identities(meta))
     print("PASS pause, restart, incoming upgrade and seed handoff", flush=True)
 
 
@@ -333,6 +336,7 @@ def partial(root):
     with tracker() as (server, url), listener(server) as bridge, \
             engine(folder, "--bt-backend=native", "--seed-time=0", "--allow-overwrite=true",
                    listen=port) as (call, _):
+        server.only_hash = identities(meta)[0]
         meta[b"announce"] = url.encode()
         gid = add(call, meta, **{"select-file": "1,3", "index-out": "3=renamed.bin"})
         with outgoing(bridge, meta, b"\xf0") as sock:

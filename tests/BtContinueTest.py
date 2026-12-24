@@ -30,6 +30,15 @@ class Recorder(Tracker):
                                         q["peer_id"][0], q.get("event", ["update"])[0],
                                         int(q["downloaded"][0]), int(q["left"][0]),
                                         int(q["uploaded"][0])))
+            # Control which swarm supplies the endpoint independently of reply order.
+            key = getattr(self.server, "only_hash", None)
+            if key is not None and q["info_hash"][0].encode("latin1") != key:
+                body = encode({b"interval": 120, b"peers": b""})
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
         super().request_data()
 
 
