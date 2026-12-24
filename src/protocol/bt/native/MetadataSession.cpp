@@ -28,7 +28,8 @@ namespace aria2_next::bt::native
     {
         if (!options.trackers_.empty())
             trackers_.emplace(options.trackers_, hash, options.peer_id_, options.announce_port_,
-                              options.tracker_timeout_, options.tracker_tls_);
+                              options.tracker_timeout_, options.tracker_tls_,
+                              options.tracker_interval_);
     }
 
     MetadataSession::MetadataSession(SessionBudget& budget, core::BlockingPool& pool, InfoHash hash,

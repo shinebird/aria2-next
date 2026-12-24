@@ -48,8 +48,9 @@ namespace aria2_next::bt::native
 
     TrackerSession::TrackerSession(std::span<const TrackerUrl> urls, const InfoHash& hash,
                                    const PeerId& id, std::uint16_t port,
-                                   std::chrono::milliseconds timeout, TrackerTls tls)
-        : timeout_(timeout)
+                                   std::chrono::milliseconds timeout, TrackerTls tls,
+                                   std::chrono::seconds interval_override)
+        : timeout_(timeout), interval_override_(interval_override)
     {
         if (urls.empty())
             throw ProtocolError("No tracker");
@@ -177,9 +178,11 @@ namespace aria2_next::bt::native
                 ++started_;
             }
             const auto now = Clock::now();
-            it->due_ = now + reply.interval_;
+            const auto interval =
+                interval_override_.count() > 0 ? interval_override_ : reply.interval_;
+            it->due_ = now + interval;
             // Missing/zero intervals permit on-demand rediscovery, never a busy refresh loop.
-            const auto refresh = reply.interval_ > 0s ? it->due_ : now + 30min;
+            const auto refresh = interval > 0s ? it->due_ : now + 30min;
             backoff_ = 1s;
             if (mode != Mode::refresh && reply.peers_.empty())
             {
@@ -232,7 +235,9 @@ namespace aria2_next::bt::native
                 const auto reply = co_await request(entry, event, stats, bound);
                 if (event == "completed")
                 {
-                    entry.due_ = Clock::now() + (reply.interval_ > 0s ? reply.interval_ : 30min);
+                    const auto interval =
+                        interval_override_.count() > 0 ? interval_override_ : reply.interval_;
+                    entry.due_ = Clock::now() + (interval > 0s ? interval : 30min);
                     // Lower-tier acknowledgements must not postpone the preferred URL.
                     if (!scheduled)
                     {

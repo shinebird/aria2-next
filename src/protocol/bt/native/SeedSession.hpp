@@ -8,6 +8,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <boost/asio/ip/address.hpp>
 #include <boost/cobalt/promise.hpp>
@@ -47,6 +49,8 @@ namespace aria2_next::bt::native
             bool ipv6_{};
             boost::asio::ip::address_v6 address6_ = boost::asio::ip::address_v6::loopback();
             std::uint16_t port_{}, last_port_{};
+            // Empty falls back to the single [port_, last_port_] range.
+            std::vector<std::pair<std::uint16_t, std::uint16_t>> port_ranges_{};
             std::uint32_t max_peers_{4};
             Status* status_{};
             std::function<bool()> goal_reached_;
@@ -54,6 +58,7 @@ namespace aria2_next::bt::native
             // Borrow the same task bucket across download and seeding.
             core::TokenBucket* task_upload_{};
             std::chrono::milliseconds peer_timeout_{30000}, tracker_timeout_{5000};
+            std::chrono::seconds tracker_interval_{};
     };
 
     // One torrent, one executor. The caller keeps the source alive until run drains.

@@ -25,18 +25,46 @@ namespace aria2_next::bt::native
             throw std::length_error("Piece exceeds task budget");
     }
     auto PieceWindow::bytes() const -> std::uint64_t { return std::uint64_t(count_) * size_; }
-    void PieceWindow::allocate(const VerifiedPieces& verified)
+    void PieceWindow::allocate(const VerifiedPieces& verified,
+                               std::span<const std::uint32_t> priority)
     {
         verified_ = &verified;
         head_ = next_ = 0;
+        priority_pos_ = 0;
+        priority_.clear();
+        in_priority_.clear();
+        if (!priority.empty())
+        {
+            in_priority_.assign(file_.pieceCount(), 0);
+            priority_.reserve(priority.size());
+            for (const auto p : priority)
+            {
+                if (p >= file_.pieceCount() || in_priority_[p])
+                    continue;
+                in_priority_[p] = 1;
+                priority_.push_back(p);
+            }
+            if (priority_.empty())
+                in_priority_.clear();
+        }
         slots_.resize(count_);
         for (auto& slot : slots_)
             fill(slot);
     }
     void PieceWindow::fill(Piece& slot)
     {
+        while (priority_pos_ < priority_.size())
+        {
+            const auto candidate = priority_[priority_pos_++];
+            if (verified_->has(candidate) ||
+                (file_.selection_ && !file_.selection_->wanted_[candidate]))
+                continue;
+            reset(slot, candidate);
+            return;
+        }
         while (next_ < file_.pieceCount() &&
-               (verified_->has(next_) || (file_.selection_ && !file_.selection_->wanted_[next_])))
+               (verified_->has(next_) || (file_.selection_ && !file_.selection_->wanted_[next_]) ||
+                (!in_priority_.empty() && in_priority_[next_])))
             ++next_;
         if (next_ == file_.pieceCount())
         {
@@ -122,10 +150,18 @@ namespace aria2_next::bt::native
         const auto* p = reinterpret_cast<const unsigned char*>(message.payload_.data());
         const auto i = boost::endian::load_big_u32(p);
         // A late duplicate can land in a gap between two active slots.
-        if (i < index() || verified_->has(i))
-            return 0;
-        if (i >= next_)
-            throw ProtocolError("Piece outside current window");
+        if (!in_priority_.empty())
+        {
+            if (verified_->has(i))
+                return 0;
+        }
+        else
+        {
+            if (i < index() || verified_->has(i))
+                return 0;
+            if (i >= next_)
+                throw ProtocolError("Piece outside current window");
+        }
         auto it = std::ranges::find(slots_, i, &Piece::index_);
         if (it == slots_.end())
             throw ProtocolError("Piece outside current window");

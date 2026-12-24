@@ -212,7 +212,8 @@ namespace aria2_next::bt::native
                         TrackerUrl{options_.tracker_, 0}
                     };
                     tracker_ = std::make_unique<ContentTrackers>(
-                        file, urls, options_.peer_id_, listener.port(), options_.tracker_timeout_);
+                        file, urls, options_.peer_id_, listener.port(), options_.tracker_timeout_,
+                        TrackerTls{}, options_.tracker_interval_);
                 }
                 // A WebSeed disappears at handoff. Direct peers can still use the
                 // listening port without a tracker, DHT or local discovery.

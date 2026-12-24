@@ -77,7 +77,10 @@ namespace aria2_next::bt::native
             std::uint16_t announce_port_{};
             std::chrono::milliseconds tracker_timeout_{5000}, peer_timeout_{10000},
                 retry_delay_{250};
+            std::chrono::seconds tracker_interval_{};
             std::uint32_t max_discoveries_{3}, max_peers_{4};
+            bool check_only_{};
+            std::vector<std::uint32_t> priority_pieces_{};
             // A non-null source requests a read-only recheck before any writes.
             // Publish only a finished scan, then credit each successful piece write.
             std::function<boost::cobalt::promise<void>(std::shared_ptr<const VerifiedPieces>)>

@@ -123,7 +123,8 @@ namespace aria2_next::core
         std::vector<std::string> hashes{status.hash_};
         if (!status.hash_v2_.empty() && status.hash_ != status.hash_v2_)
             hashes.push_back(status.hash_v2_);
-        const bool existing = status.restored_ || options.getBool(PrefId::check_integrity);
+        const bool existing = status.restored_ || options.getBool(PrefId::check_integrity) ||
+                              options.getBool(PrefId::hash_check_only);
         const bool allow = !existing && options.getBool(PrefId::auto_file_renaming);
         for (int attempt = 0; attempt < 1000; ++attempt)
         {

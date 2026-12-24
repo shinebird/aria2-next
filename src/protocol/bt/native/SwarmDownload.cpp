@@ -142,16 +142,20 @@ namespace aria2_next::bt::native
                               options.upload_->source_.fileCount() != 1)))
                             throw ProtocolError("Missing original WebSeed paths");
                     }
-                    if (!options.trackers_.empty())
-                        tracker_ = std::make_unique<ContentTrackers>(
-                            file, options.trackers_, options.peer_id_, options.announce_port_,
-                            options.tracker_timeout_, options.tracker_tls_);
-                    else if (!options.upload_ ||
-                             (!options.upload_->options_.dht_ && !options.upload_->options_.lpd_))
+                    if (!options.check_only_)
                     {
-                        if (!mirrors_.available())
-                            throw ProtocolError("No peer discovery source");
-                        web_only_ = true;
+                        if (!options.trackers_.empty())
+                            tracker_ = std::make_unique<ContentTrackers>(
+                                file, options.trackers_, options.peer_id_, options.announce_port_,
+                                options.tracker_timeout_, options.tracker_tls_,
+                                options.tracker_interval_);
+                        else if (!options.upload_ || (!options.upload_->options_.dht_ &&
+                                                      !options.upload_->options_.lpd_))
+                        {
+                            if (!mirrors_.available())
+                                throw ProtocolError("No peer discovery source");
+                            web_only_ = true;
+                        }
                     }
                     if (!web_only_ && options.upload_ && options.upload_->options_.pex_)
                     {
@@ -189,8 +193,11 @@ namespace aria2_next::bt::native
                 auto run() -> co::promise<SwarmResult>
                 {
                     const auto capacity = web_only_ ? webCapacity() : pieces_.bytes();
-                    co_await slot_.acquire(capacity, cancelled_);
-                    check();
+                    if (!options_.check_only_)
+                    {
+                        co_await slot_.acquire(capacity, cancelled_);
+                        check();
+                    }
                     bool opened = false;
                     std::exception_ptr failure;
                     try
@@ -218,6 +225,8 @@ namespace aria2_next::bt::native
                                 co_await options_.ready_(verified_);
                                 check();
                             }
+                            if (options_.check_only_)
+                                co_return result_;
                             if (missingEmpty ||
                                 (existing && result_.written_ < file_.targetLength()))
                             {
@@ -236,7 +245,7 @@ namespace aria2_next::bt::native
                                 co_await collectWeb(capacity, opened);
                                 break;
                             }
-                            pieces_.allocate(*verified_);
+                            pieces_.allocate(*verified_, options_.priority_pieces_);
                             attach();
                             startLpd();
                             if (!repair || candidates_.empty())

@@ -18,7 +18,8 @@ namespace aria2_next::bt::native
         public:
             explicit PieceWindow(const V1Payload& file, std::uint64_t budget);
             [[nodiscard]] auto bytes() const -> std::uint64_t;
-            void allocate(const VerifiedPieces& verified);
+            void allocate(const VerifiedPieces& verified,
+                          std::span<const std::uint32_t> priority = {});
             [[nodiscard]] auto canSupply(std::span<const std::byte> available) const -> bool;
             auto pick(std::uint8_t peer, std::span<const std::byte> available)
                 -> std::optional<BlockRequest>;
@@ -54,6 +55,9 @@ namespace aria2_next::bt::native
             const V1Payload& file_;
             const VerifiedPieces* verified_{};
             std::uint32_t size_, count_, head_{}, next_{};
+            std::size_t priority_pos_{};
+            std::vector<std::uint32_t> priority_;
+            std::vector<std::uint8_t> in_priority_;
             std::vector<Piece> slots_;
     };
 } // namespace aria2_next::bt::native

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <map>
 #include <optional>
+#include <span>
 #include <utility>
 
 #include <boost/asio/ip/v6_only.hpp>
@@ -184,32 +185,48 @@ namespace aria2_next::bt::native
             void bind(const SeedOptions& options)
             {
                 timeout_ = options.peer_timeout_;
-                // Try the high end first. libtorrent starts at the low end.
-                for (unsigned n = options.last_port_ ? options.last_port_ : options.port_;; --n)
+                const auto single = std::pair<std::uint16_t, std::uint16_t>{
+                    options.port_, options.last_port_ ? options.last_port_ : options.port_};
+                const auto ranges =
+                    options.port_ranges_.empty()
+                        ? std::span<const std::pair<std::uint16_t, std::uint16_t>>(&single, 1)
+                        : std::span<const std::pair<std::uint16_t, std::uint16_t>>(
+                              options.port_ranges_);
+                // Try the high end of each segment first. libtorrent starts at the low end.
+                for (std::size_t idx = 0; idx < ranges.size(); ++idx)
                 {
-                    try
+                    const auto [first, last] = ranges[idx];
+                    const bool more_ranges = idx + 1 < ranges.size();
+                    for (unsigned n = last;; --n)
                     {
-                        v4_.open(tcp::v4());
-                        v4_.bind({options.address_, static_cast<std::uint16_t>(n)});
-                        port_ = v4_.local_endpoint().port();
-                        if (options.ipv6_)
+                        try
                         {
-                            v6_.open(tcp::v6());
-                            v6_.set_option(asio::ip::v6_only(true));
-                            v6_.bind({options.address6_, port_});
-                            v6_.listen();
+                            v4_.open(tcp::v4());
+                            v4_.bind({options.address_, static_cast<std::uint16_t>(n)});
+                            port_ = v4_.local_endpoint().port();
+                            if (options.ipv6_)
+                            {
+                                v6_.open(tcp::v6());
+                                v6_.set_option(asio::ip::v6_only(true));
+                                v6_.bind({options.address6_, port_});
+                                v6_.listen();
+                            }
+                            v4_.listen();
+                            return;
                         }
-                        v4_.listen();
-                        break;
-                    }
-                    catch (const boost::system::system_error& ex)
-                    {
-                        if (n <= options.port_ || (ex.code() != asio::error::address_in_use &&
-                                                   ex.code() != asio::error::access_denied))
-                            throw;
-                        boost::system::error_code ignored;
-                        v4_.close(ignored);
-                        v6_.close(ignored);
+                        catch (const boost::system::system_error& ex)
+                        {
+                            const bool can_retry = (ex.code() == asio::error::address_in_use ||
+                                                    ex.code() == asio::error::access_denied) &&
+                                                   (n > first || more_ranges);
+                            if (!can_retry)
+                                throw;
+                            boost::system::error_code ignored;
+                            v4_.close(ignored);
+                            v6_.close(ignored);
+                            if (n <= first)
+                                break;
+                        }
                     }
                 }
             }
@@ -240,8 +257,18 @@ namespace aria2_next::bt::native
         }
         if (impl_->failure_)
             std::rethrow_exception(impl_->failure_);
-        if (options.port_ && (port() < options.port_ ||
-                              port() > (options.last_port_ ? options.last_port_ : options.port_)))
+        const bool port_allowed = [&]
+        {
+            if (!options.port_ranges_.empty())
+            {
+                return std::ranges::any_of(options.port_ranges_, [&](const auto& r)
+                                           { return port() >= r.first && port() <= r.second; });
+            }
+            return !options.port_ ||
+                   (port() >= options.port_ &&
+                    port() <= (options.last_port_ ? options.last_port_ : options.port_));
+        }();
+        if (!port_allowed)
             throw ProtocolError("Incompatible native listen port");
         if (impl_->closing_)
             throw ProtocolError("Native listen port released");

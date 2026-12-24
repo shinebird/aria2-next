@@ -38,7 +38,7 @@ namespace aria2_next::bt::native
             static auto validate(std::span<const std::string> urls) -> std::vector<std::size_t>;
             TrackerSession(std::span<const TrackerUrl> urls, const InfoHash& hash, const PeerId& id,
                            std::uint16_t port, std::chrono::milliseconds timeout,
-                           TrackerTls tls = {});
+                           TrackerTls tls = {}, std::chrono::seconds interval_override = {});
             [[nodiscard]] auto started() const -> bool { return started_ != 0; }
             [[nodiscard]] auto next() const -> Clock::time_point { return next_; }
             [[nodiscard]] auto discovery() const -> Clock::time_point { return discovery_; }
@@ -74,6 +74,7 @@ namespace aria2_next::bt::native
             std::vector<Entry> entries_;
             std::unique_ptr<UdpTracker> udp_;
             std::chrono::milliseconds timeout_;
+            std::chrono::seconds interval_override_{};
             Clock::time_point next_{}, discovery_{};
             std::chrono::seconds backoff_{1};
             std::size_t started_{};

@@ -69,15 +69,19 @@ namespace aria2_next::core
         const bool required = SeedPolicy(opts).limit_ != 0;
         const auto ports = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
         auto [first, last] = ports->front();
-        if (legacy && first == last)
+        if (legacy && ports->size() == 1 && first == last)
         {
             if (!required)
                 return false;
             throw bt::Error(ExitCode::network_problem, "BT listen port reserved by libtorrent");
         }
         native::SeedOptions config;
-        config.port_ = static_cast<std::uint16_t>(first);
-        config.last_port_ = static_cast<std::uint16_t>(last);
+        config.port_ranges_.reserve(ports->size());
+        for (const auto& [lo, hi] : *ports)
+            config.port_ranges_.emplace_back(static_cast<std::uint16_t>(lo),
+                                             static_cast<std::uint16_t>(hi));
+        config.port_ = config.port_ranges_.front().first;
+        config.last_port_ = config.port_ranges_.front().second;
         config.address_ = boost::asio::ip::address_v4::any();
         config.address6_ = boost::asio::ip::address_v6::any();
         config.ipv6_ = true;
@@ -141,30 +145,28 @@ namespace aria2_next::core
         const bool discovery =
             !st.trackers_.empty() || useNativeDht(st, opts) || useNativeLpd(st, opts);
         const bool v2Parent = task.repair_layers_ || (st.metadata_ && !st.hash_v2_.empty());
+        const bool check_only = opts.getBool(PrefId::hash_check_only);
         // ws= is a content source, never a source of info or hash proofs.
-        if (v2Parent ? (st.trackers_.empty() && !useNativeDht(st, opts))
-                     : (task.has_web_seeds_ ? task.native_web_seeds_.empty() : !discovery))
+        if (!check_only &&
+            (v2Parent ? (st.trackers_.empty() && !useNativeDht(st, opts))
+                      : (task.has_web_seeds_ ? task.native_web_seeds_.empty() : !discovery)))
             return false;
         if (opts.getView(PrefId::bt_backend) != "native" ||
             (!st.metadata_ && !v2Parent && opts.getBool(PrefId::bt_metadata_only)) ||
             opts.getView(PrefId::bt_min_crypto_level) != "plain" ||
-            opts.getInt64(PrefId::bt_tracker_interval) ||
-            opts.getInt64(PrefId::bt_tracker_timeout) > 3600 ||
-            opts.getInt64(PrefId::bt_request_timeout) > 3600 ||
             opts.getView(PrefId::peer_id_prefix).size() > 20)
             return false;
-        for (auto key :
-             {PrefId::disable_ipv6, PrefId::bt_force_encryption, PrefId::bt_require_crypto,
-              PrefId::bt_seed_unverified, PrefId::hash_check_only})
+        for (auto key : {PrefId::disable_ipv6, PrefId::bt_force_encryption,
+                         PrefId::bt_require_crypto, PrefId::bt_seed_unverified})
             if (opts.getBool(key))
                 return false;
         for (auto key : {PrefId::interface_addr, PrefId::multiple_interface, PrefId::bt_external_ip,
-                         PrefId::bt_prioritize_piece, PrefId::all_proxy, PrefId::http_proxy,
-                         PrefId::https_proxy, PrefId::bt_udp_socks_proxy})
+                         PrefId::all_proxy, PrefId::http_proxy, PrefId::https_proxy,
+                         PrefId::bt_udp_socks_proxy})
             if (!opts.isBlank(key))
                 return false;
         auto ports = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
-        return ports && ports->size() == 1;
+        return ports && !ports->empty();
     }
 
     // The metadata parent may have left the shared libtorrent session
@@ -172,7 +174,7 @@ namespace aria2_next::core
     auto magnetPortConflict(const bt::Task& task, const OptionStore& opts, bool legacy) -> bool
     {
         if (!legacy || task.status_.metadata_ || !task.location_.starts_with("magnet:") ||
-            SeedPolicy(opts).limit_ == 0)
+            SeedPolicy(opts).limit_ == 0 || opts.getBool(PrefId::hash_check_only))
             return false;
         const auto ports = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
         return ports && ports->size() == 1 && ports->front().first == ports->front().second;
@@ -224,6 +226,79 @@ namespace aria2_next::core
             return tls_opts;
         }
 
+        auto priorityPieces(const bt::Task& task, const OptionStore& opts)
+            -> std::vector<std::uint32_t>
+        {
+            const auto spec = opts.getView(PrefId::bt_prioritize_piece);
+            if (spec.empty() || !task.native_file_ || !task.native_file_->piece_size_)
+                return {};
+            constexpr std::uint64_t default_size = 1024ULL * 1024ULL;
+            std::uint64_t head = 0, tail = 0;
+            std::size_t cursor = 0;
+            while (cursor <= spec.size())
+            {
+                const auto comma = spec.find(',', cursor);
+                const auto part = util::trim(spec.substr(cursor, comma == std::string_view::npos
+                                                                     ? spec.size() - cursor
+                                                                     : comma - cursor));
+                if (!part.empty())
+                {
+                    const auto eq = part.find('=');
+                    const auto key = eq == std::string_view::npos ? part : part.substr(0, eq);
+                    std::uint64_t size = default_size;
+                    if (eq != std::string_view::npos)
+                    {
+                        if (auto parsed = util::parseUnitNumber(part.substr(eq + 1));
+                            parsed && *parsed >= 0)
+                            size = static_cast<std::uint64_t>(*parsed);
+                    }
+                    if (key == "head")
+                        head = size;
+                    else if (key == "tail")
+                        tail = size;
+                }
+                if (comma == std::string_view::npos)
+                    break;
+                cursor = comma + 1;
+            }
+            if (!head && !tail)
+                return {};
+            const auto& st = task.status_;
+            const auto pl = static_cast<std::uint64_t>(task.native_file_->piece_size_);
+            const auto offsets = task.native_file_->offsets();
+            const auto piece_count = static_cast<std::uint32_t>(task.native_file_->pieceCount());
+            std::vector<std::uint32_t> result;
+            std::uint64_t running = 0;
+            const auto addRange = [&](std::uint64_t begin, std::uint64_t end)
+            {
+                if (begin >= end)
+                    return;
+                const auto first = static_cast<std::uint32_t>(begin / pl);
+                const auto last =
+                    std::min(piece_count - 1, static_cast<std::uint32_t>((end - 1) / pl));
+                for (auto p = first; p <= last; ++p)
+                    result.push_back(p);
+            };
+            for (std::size_t i = 0; i < st.files_.size(); ++i)
+            {
+                const auto& file = st.files_[i];
+                const auto length = static_cast<std::uint64_t>(file.length_);
+                const auto begin = offsets.empty() ? running : offsets[i];
+                running = begin + length;
+                if (!file.selected_ || !length)
+                    continue;
+                const auto end = begin + length;
+                if (head)
+                    addRange(begin, std::min(end, begin + std::min(head, length)));
+                if (tail)
+                    addRange(end - std::min(tail, length), end);
+            }
+            std::ranges::sort(result);
+            const auto unique = std::ranges::unique(result);
+            result.erase(unique.begin(), unique.end());
+            return result;
+        }
+
         auto swarmOptions(const bt::Task& task, const OptionStore& opts, net::ClientTlsContext& tls)
             -> native::SwarmOptions
         {
@@ -267,6 +342,8 @@ namespace aria2_next::core
             swarm.tracker_timeout_ =
                 std::chrono::seconds(std::min(opts.getInt64(PrefId::bt_tracker_timeout),
                                               opts.getInt64(PrefId::bt_tracker_connect_timeout)));
+            swarm.tracker_interval_ = std::chrono::seconds(
+                std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_tracker_interval)));
             swarm.peer_timeout_ = std::chrono::seconds(std::min(
                 opts.getInt64(PrefId::bt_timeout), opts.getInt64(PrefId::bt_request_timeout)));
             if (auto peers = opts.getInt64(PrefId::bt_max_peers))
@@ -547,18 +624,21 @@ namespace aria2_next::core
         net::ClientTlsContext tls(pool, trackerTlsOptions(opts));
         auto swarm = swarmOptions(task, opts, tls);
         const SeedPolicy policy(opts);
-        const bool continuing = policy.limit_ != 0;
+        const bool check_only = opts.getBool(PrefId::hash_check_only);
+        const bool continuing = !check_only && policy.limit_ != 0;
         native::TrackerHandoff handoff;
         native::SeedSource source(root, st.files_, *task.native_file_, pool);
         native::SeedOptions seed;
+        seed.tracker_interval_ = swarm.tracker_interval_;
         TokenBucket upload_rate(opts.getInt64(PrefId::max_upload_limit));
         seed.task_upload_ = &upload_rate;
         seed.status_ = &st;
         seed.incoming_only_ = !swarm.web_seeds_.empty() && swarm.trackers_.empty();
         // The magnet parent has no authenticated privacy flag. Only a parsed
         // public content task can enable exchange, including during seeding.
-        seed.pex_ = opts.getBool(PrefId::enable_peer_exchange) && !st.metadata_ && !st.private_;
-        if (useNativeLpd(st, opts))
+        seed.pex_ = !check_only && opts.getBool(PrefId::enable_peer_exchange) && !st.metadata_ &&
+                    !st.private_;
+        if (!check_only && useNativeLpd(st, opts))
         {
             const auto device = opts.getView(PrefId::bt_lpd_interface);
             try
@@ -575,19 +655,22 @@ namespace aria2_next::core
             }
         }
         std::optional<native::DhtAnnounce> announce;
-        if (useNativeDht(st, opts))
+        if (!check_only && useNativeDht(st, opts))
         {
             shared.dht_.start(pool, opts);
             announce.emplace(shared.dht_, task.dht_nodes_, *task.native_file_);
             seed.dht_ = &*announce;
         }
         // An exchanging downloader serves proofs even with zero seed time.
-        if (task.native_file_->v2_ &&
+        if (!check_only && task.native_file_->v2_ &&
             (continuing || !swarm.trackers_.empty() || seed.dht_ || seed.lpd_))
             co_await source.prepareHashes(root, st.files_);
         native::SwarmUpload upload{source, shared.listener_, seed, events.listening_};
         swarm.upload_ = &upload;
-        if (resume || opts.getBool(PrefId::check_integrity))
+        swarm.check_only_ = check_only;
+        if (!check_only)
+            swarm.priority_pieces_ = priorityPieces(task, opts);
+        if (check_only || resume || opts.getBool(PrefId::check_integrity))
             swarm.existing_ = &source;
         if (events.listening_ && shared.listener_.port())
             swarm.announce_port_ = shared.listener_.port();
@@ -666,6 +749,13 @@ namespace aria2_next::core
                               root, st.files_, pool, cancelled, task.native_file_->offsets());
                 const auto result =
                     co_await op.runShared(task.native_file_, std::move(swarm), std::move(disk));
+                if (check_only)
+                {
+                    task.local_completion_ = true;
+                    done = true;
+                    event.cancel();
+                    co_return;
+                }
                 if (continuing &&
                     (!task.verified_ ||
                      task.verified_->completedBytes() != task.native_file_->targetLength() ||
@@ -720,7 +810,7 @@ namespace aria2_next::core
         result.total_bytes_ = st.total_;
         result.downloaded_bytes_ = st.completed_;
         result.output_path_ = rt.output_path_;
-        if (!failure && !timed_out && !cancelled())
+        if (!failure && !timed_out && !cancelled() && !check_only)
         {
             // A selection made entirely of discarded boundaries cannot serve any real data.
             if (continuing && task.verified_->hasUploadableData() && !policy.reached(task))

@@ -998,6 +998,72 @@ BOOST_AUTO_TEST_CASE(udpCompactPeers)
     BOOST_CHECK_THROW(static_cast<void>(decodeUdpPeers("", false, 86401)), ProtocolError);
 }
 
+BOOST_AUTO_TEST_CASE(priorityOrder)
+{
+    V1Payload file;
+    file.piece_size_ = 4;
+    file.length_ = 24;
+    file.piece_hashes_.resize(6);
+    VerifiedPieces verified(file);
+    PieceWindow window(file, 12); // 3 slots
+    const std::array<std::uint32_t, 4> priority{5, 0, 5, 3};
+    window.allocate(verified, priority);
+    const std::array peer{std::byte{0xfc}};
+    std::vector<std::byte> storage(12);
+    const auto makePiece = [&](std::uint32_t index) -> MessageView
+    {
+        storage.assign(12, std::byte{0x42});
+        storage[0] = static_cast<std::byte>((index >> 24) & 0xff);
+        storage[1] = static_cast<std::byte>((index >> 16) & 0xff);
+        storage[2] = static_cast<std::byte>((index >> 8) & 0xff);
+        storage[3] = static_cast<std::byte>(index & 0xff);
+        storage[4] = storage[5] = storage[6] = storage[7] = std::byte{0};
+        return {MessageId::piece, storage};
+    };
+    std::vector<std::uint32_t> picked;
+    std::array<std::uint32_t, 3> expected_first{5, 0, 3};
+    for (auto exp : expected_first)
+    {
+        const auto req = window.pick(0, peer);
+        BOOST_REQUIRE(req);
+        BOOST_CHECK_EQUAL(req->piece_, exp);
+        BOOST_CHECK_EQUAL(req->offset_, 0U);
+        BOOST_CHECK_EQUAL(req->length_, 4U);
+        picked.push_back(req->piece_);
+    }
+    BOOST_CHECK(!window.pick(0, peer));
+    BOOST_CHECK_THROW(window.accept(0, makePiece(4)), ProtocolError);
+    BOOST_CHECK_EQUAL(window.accept(0, makePiece(5)), 4U);
+    BOOST_CHECK_EQUAL(window.accept(0, makePiece(5)), 0U);
+    BOOST_CHECK_EQUAL(window.index(), 5U);
+    BOOST_CHECK_EQUAL(window.front().size(), 4U);
+    verified.mark(5);
+    window.advance();
+    BOOST_CHECK_EQUAL(window.accept(0, makePiece(5)), 0U);
+    const auto after_five = window.pick(0, peer);
+    BOOST_REQUIRE(after_five);
+    BOOST_CHECK_EQUAL(after_five->piece_, 1U);
+    picked.push_back(after_five->piece_);
+    BOOST_CHECK_EQUAL(window.accept(0, makePiece(0)), 4U);
+    verified.mark(0);
+    window.advance();
+    const auto after_zero = window.pick(0, peer);
+    BOOST_REQUIRE(after_zero);
+    BOOST_CHECK_EQUAL(after_zero->piece_, 2U);
+    picked.push_back(after_zero->piece_);
+    BOOST_CHECK_EQUAL(window.accept(0, makePiece(3)), 4U);
+    verified.mark(3);
+    window.advance();
+    const auto after_three = window.pick(0, peer);
+    BOOST_REQUIRE(after_three);
+    BOOST_CHECK_EQUAL(after_three->piece_, 4U);
+    picked.push_back(after_three->piece_);
+    BOOST_CHECK(!window.pick(0, peer));
+    std::ranges::sort(picked);
+    const std::vector<std::uint32_t> all{0, 1, 2, 3, 4, 5};
+    BOOST_CHECK(picked == all);
+}
+
 BOOST_AUTO_TEST_CASE(invalidInputs)
 {
     BOOST_CHECK_THROW(static_cast<void>(SessionBudget({2, 1, 2, 1024})), std::invalid_argument);

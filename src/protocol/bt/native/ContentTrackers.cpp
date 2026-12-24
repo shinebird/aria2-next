@@ -11,12 +11,16 @@ namespace aria2_next::bt::native
 
     ContentTrackers::ContentTrackers(const V1Payload& file, std::span<const TrackerUrl> urls,
                                      const PeerId& id, std::uint16_t port,
-                                     std::chrono::milliseconds timeout, TrackerTls tls)
+                                     std::chrono::milliseconds timeout, TrackerTls tls,
+                                     std::chrono::seconds interval_override)
     {
         const bool hybrid = file.v2_ && !file.pureV2();
         routes_.reserve(hybrid ? 2 : 1);
         const auto add = [&](const InfoHash& hash, V2Mode mode)
-        { routes_.push_back({TrackerSession(urls, hash, id, port, timeout, tls), mode}); };
+        {
+            routes_.push_back(
+                {TrackerSession(urls, hash, id, port, timeout, tls, interval_override), mode});
+        };
         add(file.info_hash_, hybrid ? V2Mode::offer_upgrade : V2Mode::direct);
         if (hybrid)
             add(file.identity().prefix(), V2Mode::direct);

@@ -469,14 +469,15 @@ def fallback(root):
             options["pause"] = "true"
             key = call("addTorrent", base64.b64encode(raw).decode(), links, options)
             selected = call("tellStatus", key, ["btBackend"])
-            assert selected == {"btBackend": "native" if i in (1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13) else "libtorrent"}, (i, selected)
+            assert selected == {"btBackend": "native" if i in (1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13) else "libtorrent"}, (i, selected)
             if i in (6, 11):
                 assert call("changeOption", key, {"seed-time": "1"}) == "OK"
+                assert call("changeOption", key, {"bt-tracker-interval": "60"}) == "OK"
                 before = call("getOption", key)
                 assert float(before["seed-time"]) == 1
-                call("changeOption", key, {"bt-tracker-interval": "60"}, error=True)
-                assert call("getOption", key) == before
+                assert before["bt-tracker-interval"] == "60"
                 assert status(call, key, "paused")["btBackend"] == "native"
+                assert call("changeOption", key, {"bt-tracker-interval": "0"}) == "OK"
             call("remove", key)
         udp = "udp://127.0.0.1:12345/announce"
         udp6 = "udp://[::1]:23456/announce"
@@ -1357,6 +1358,85 @@ def mixed(root):
             server.shutdown()
 
 
+def m661_options(root):
+    # 1. hash-check-only on missing and complete files: zero tracker traffic, no created files.
+    missing_dir = root / "m661-check-missing"
+    with source(missing_dir) as job, engine(missing_dir, *NATIVE) as (call, _):
+        gid = job.add(call, **{"hash-check-only": "true"})
+        done = wait(lambda: status(call, gid, "complete"), 10)
+        assert done["btBackend"] == "native", done
+        assert done["completedLength"] == "0" and done["seeder"] == "false", done
+        assert not (missing_dir / "source.bin").exists()
+        assert job.events == [], job.events
+    done_dir = root / "m661-check-done"
+    with source(done_dir) as job, engine(done_dir, *NATIVE) as (call, _):
+        (done_dir / "source.bin").write_bytes(job.data)
+        gid = job.add(call, **{"hash-check-only": "true"})
+        done = wait(lambda: status(call, gid, "complete"), 10)
+        assert done["btBackend"] == "native", done
+        assert done["completedLength"] == str(len(job.data)) and done["seeder"] == "false", done
+        assert job.events == [], job.events
+
+    # 2. multi-segment listen-port skips occupied first segment and binds in the second.
+    port_dir = root / "m661-ports"
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen(1)
+        first = busy.getsockname()[1]
+        second = free_port()
+        with source(port_dir) as job:
+            with engine(port_dir, *NATIVE, f"--listen-port={first},{second}-{second}",
+                        "--seed-time=10", "--seed-ratio=0") as (call, _):
+                gid = job.add(call)
+                wait(lambda: status(call, gid, "active"), 10)
+                with socket.create_connection(("127.0.0.1", second), timeout=3):
+                    pass
+                wait(lambda: call("tellStatus", gid, ["seeder"])["seeder"] == "true", 15)
+                verify(port_dir / "source.bin", job.data)
+                call("remove", gid)
+                wait(lambda: status(call, gid, "removed"), 8)
+
+    # 3. bt-tracker-interval=1 overrides the tracker's 120s interval.
+    class SlowIntervalDownload(Download):
+        def announce(self, values, server):
+            reply = super().announce(values, server)
+            reply[b"interval"] = 120
+            return reply
+
+    int_dir = root / "m661-interval"
+    int_dir.mkdir()
+    with tracker(False) as (server, base):
+        job = SlowIntervalDownload(int_dir, 0, "empty", base, False)
+        server.jobs.append(job)
+        try:
+            seed = MeteredSeed(job, "127.0.0.1", "even")
+            job.seeds.append(seed)
+            with engine(int_dir, *NATIVE) as (call, _):
+                gid = job.add(call, **{"bt-tracker-interval": "1"})
+                wait(lambda: len([e for e in job.events if e[0] == "update"]) >= 1, 8)
+                call("remove", gid)
+                wait(lambda: status(call, gid, "removed"), 8)
+        finally:
+            job.close()
+
+    # 4. bt-prioritize-piece=head=16K,tail=16K requests piece 0 and last piece before middle.
+    prio_dir = root / "m661-priority"
+    with source(prio_dir) as job, engine(prio_dir, *NATIVE) as (call, _):
+        gid = job.add(call, **{"bt-prioritize-piece": "head=16K,tail=16K"})
+        wait(lambda: status(call, gid, "complete"), 15)
+        verify(prio_dir / "source.bin", job.data)
+        order = []
+        for idx, _ in job.seeds[0].requests:
+            if idx not in order:
+                order.append(idx)
+        last_piece = job.count - 1
+        tail_first = (len(job.data) - 16384) // job.size
+        expected = [0, *range(tail_first, last_piece + 1)]
+        assert last_piece >= 2 and expected == [0, last_piece - 1, last_piece], (order, expected)
+        assert order[:len(expected)] == expected, order
+    print("m661 hash-check-only, multi-port, tracker-interval and prioritize-piece passed", flush=True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         cases = [cli, multi_resume, sparse, holes, multi_layout, multi_collision,
@@ -1364,7 +1444,8 @@ if __name__ == "__main__":
                  peer_rates, stopped_rates,
                  failed_transfer, dht_policy, fallback, tiers, tracker_recovery, tracker_cancel,
                  recovery, restart, ownership,
-                 cancel, unlimit, limits, local_check, same_process, queued_resume, direct]
+                 cancel, unlimit, limits, local_check, same_process, queued_resume, direct,
+                 m661_options]
         if sys.argv[2] != "local":
             cases.extend([multi_reference, mixed])
         for case in cases:

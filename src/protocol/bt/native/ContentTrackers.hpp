@@ -40,7 +40,7 @@ namespace aria2_next::bt::native
 
             ContentTrackers(const V1Payload& file, std::span<const TrackerUrl> urls,
                             const PeerId& id, std::uint16_t port, std::chrono::milliseconds timeout,
-                            TrackerTls tls = {});
+                            TrackerTls tls = {}, std::chrono::seconds interval_override = {});
             auto routes() -> std::span<Route> { return routes_; }
             [[nodiscard]] auto started() const -> bool;
             [[nodiscard]] auto nextUntried() const -> Clock::time_point;

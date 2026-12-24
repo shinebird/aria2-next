@@ -189,8 +189,9 @@ namespace aria2_next::core
                 task->native_file_.reset();
             }
         }
-        bool clean =
-            st.restored_ && r.state_ == State::paused && !opts.getBool(PrefId::check_integrity);
+        bool clean = st.restored_ && r.state_ == State::paused &&
+                     !opts.getBool(PrefId::check_integrity) &&
+                     !opts.getBool(PrefId::hash_check_only);
         // Never use a cached bitmap to skip the read-only scan on unpause.
         std::shared_ptr<bt::native::VerifiedPieces> sparse;
         if (clean && task->native_ && (mapped || prefix != r.downloaded_bytes_ || !bits.empty()))

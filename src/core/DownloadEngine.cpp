@@ -1161,7 +1161,9 @@ namespace aria2_next::core
                     wake.cancel();
                 }
             };
-            auto* mappings = st.metadata_ ? nullptr : demand.mappings.get();
+            auto* mappings = (st.metadata_ || options.getBool(PrefId::hash_check_only))
+                                 ? nullptr
+                                 : demand.mappings.get();
             const bool tcp = !task->native_ || listening;
             const bool udp = !st.private_ && options.getBool(PrefId::enable_dht);
             if (mappings)
@@ -1308,7 +1310,8 @@ namespace aria2_next::core
 #if defined(ARIA2_NEXT_ENABLE_BT)
                 if (item.request_.torrent_)
                 {
-                    if (is_native && !item.request_.torrent_->status_.metadata_)
+                    if (is_native && !item.request_.torrent_->status_.metadata_ &&
+                        !attempt_options.getBool(PrefId::hash_check_only))
                     {
                         required = SeedPolicy(attempt_options).limit_ != 0;
                         listening = openNativePort(attempt_options, demand.native,
