@@ -50,7 +50,11 @@ namespace aria2_next::option
         constexpr std::array<std::string_view, 2> ftp_type_values{"binary", "ascii"};
         constexpr std::array<std::string_view, 2> proxy_method_values{"get", "tunnel"};
         constexpr std::array<std::string_view, 2> bt_crypto_values{"plain", "arc4"};
+#if defined(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)
         constexpr std::array<std::string_view, 2> bt_backend_values{"libtorrent", "native"};
+#else
+        constexpr std::array<std::string_view, 1> bt_backend_values{"native"};
+#endif
         constexpr std::array<std::string_view, 3> follow_mode_values{"true", "mem", "false"};
         constexpr std::array<std::string_view, 4> metalink_proto_values{"http", "https", "ftp",
                                                                         "none"};
@@ -1753,13 +1757,22 @@ namespace aria2_next::option
              .id_ = PrefId::bt_backend,
              .name_ = "bt-backend",
              .validator_ = ValidatorKind::enumeration,
+#if defined(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)
              .default_value_ = "libtorrent",
+#else
+                .default_value_ = "native",
+#endif
              .allowed_values_ = bt_backend_values,
              .help_tags_ = tag::bittorrent,
              .flags_ = task_rw,
              .description_ =
+#if defined(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)
                     "Prefer the native BitTorrent backend for eligible v1, v2 and hybrid "
-                    "downloads, magnets and seeding; otherwise use libtorrent.", },
+                    "downloads, magnets and seeding; otherwise use libtorrent.",
+#else
+                    "Select the BitTorrent backend (this build only includes native).",
+#endif
+             },
             {
              .id_ = PrefId::bt_stop_timeout,
              .name_ = "bt-stop-timeout",

@@ -17,6 +17,7 @@ include(CTest)
 include(GNUInstallDirs)
 
 option(ARIA2_NEXT_ENABLE_BT "Enable BitTorrent metadata, transfers and seeding" ON)
+option(ARIA2_NEXT_ENABLE_BT_LIBTORRENT "Enable legacy libtorrent backend fallback" ON)
 
 find_package(
     Boost 1.93 CONFIG REQUIRED
@@ -114,25 +115,6 @@ target_compile_definitions(
 )
 
 if(ARIA2_NEXT_ENABLE_BT)
-    if(POLICY CMP0167)
-        cmake_policy(SET CMP0167 NEW)
-    endif()
-    find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)
-    # Keep libtorrent's Asio and OpenSSL definitions out of the download engine.
-    add_library(aria2next_bt STATIC src/protocol/bt/TorrentMetadata.cpp src/protocol/bt/BtSession.cpp)
-    target_include_directories(aria2next_bt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(aria2next_bt PRIVATE LibtorrentRasterbar::torrent-rasterbar)
-    # Static WebTorrent builds embed Boost.JSON. Resolve them before Boost::json.
-    target_link_libraries(aria2next_core PRIVATE aria2next_bt)
-    target_sources(aria2next_core PRIVATE
-        src/core/BtCheckpoint.cpp
-        src/protocol/bt/native/PeerProtocol.cpp
-        src/protocol/bt/native/PeerCrypto.cpp
-        src/protocol/bt/native/V2PeerProtocol.cpp
-        src/protocol/bt/native/V2HashResponder.cpp
-        src/protocol/bt/native/PeerWire.cpp
-        src/protocol/bt/native/SingleFileDownload.cpp
-    )
     # Native bencode, torrent, and magnet parsers have zero libtorrent dependency.
     add_library(aria2next_tracker_reply STATIC
         src/protocol/bt/native/Bencode.cpp
@@ -148,7 +130,34 @@ if(ARIA2_NEXT_ENABLE_BT)
     )
     target_include_directories(aria2next_tracker_reply PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(aria2next_tracker_reply PRIVATE Boost::headers OpenSSL::Crypto)
+
+    # Keep libtorrent's Asio and OpenSSL definitions out of the download engine.
+    add_library(aria2next_bt STATIC src/protocol/bt/TorrentMetadata.cpp)
+    target_include_directories(aria2next_bt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    if(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)
+        if(POLICY CMP0167)
+            cmake_policy(SET CMP0167 NEW)
+        endif()
+        find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)
+        target_sources(aria2next_bt PRIVATE src/protocol/bt/BtSession.cpp)
+        target_link_libraries(aria2next_bt PRIVATE LibtorrentRasterbar::torrent-rasterbar)
+        target_compile_definitions(aria2next_core PRIVATE ARIA2_NEXT_ENABLE_BT_LIBTORRENT=1)
+    else()
+        target_sources(aria2next_bt PRIVATE src/protocol/bt/BtSessionNative.cpp)
+        target_link_libraries(aria2next_bt PRIVATE Boost::headers)
+    endif()
     target_link_libraries(aria2next_bt PRIVATE aria2next_tracker_reply)
+    # Static WebTorrent builds embed Boost.JSON. Resolve them before Boost::json.
+    target_link_libraries(aria2next_core PRIVATE aria2next_bt)
+    target_sources(aria2next_core PRIVATE
+        src/core/BtCheckpoint.cpp
+        src/protocol/bt/native/PeerProtocol.cpp
+        src/protocol/bt/native/PeerCrypto.cpp
+        src/protocol/bt/native/V2PeerProtocol.cpp
+        src/protocol/bt/native/V2HashResponder.cpp
+        src/protocol/bt/native/PeerWire.cpp
+        src/protocol/bt/native/SingleFileDownload.cpp
+    )
     target_sources(aria2next_core PRIVATE
         src/core/NativeBt.cpp
         src/protocol/bt/upnp/Gateway.cpp
@@ -330,9 +339,11 @@ if(BUILD_TESTING)
         set_tests_properties(aria2_next_bt_swarm_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_seed_tests tests/BtSeedTest.cpp)
         set_tests_properties(aria2_next_bt_seed_tests PROPERTIES TIMEOUT 30)
-        # Exercise the allocator boundary with the same build flags as the BT target.
-        aria2_next_add_test(aria2_next_bt_disk_buffer_tests tests/BtDiskBufferTest.cpp
-                            LibtorrentRasterbar::torrent-rasterbar)
+        if(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)
+            # Exercise the allocator boundary with the same build flags as the BT target.
+            aria2_next_add_test(aria2_next_bt_disk_buffer_tests tests/BtDiskBufferTest.cpp
+                                LibtorrentRasterbar::torrent-rasterbar)
+        endif()
     endif()
 
     find_package(Python3 QUIET COMPONENTS Interpreter)
@@ -349,46 +360,6 @@ if(BUILD_TESTING)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHybridTrackerTest.py"
                      $<TARGET_FILE:aria2-next> local)
             set_tests_properties(aria2_next_bt_hybrid_tracker_tests PROPERTIES TIMEOUT 150)
-            add_test(NAME aria2_next_bt_hybrid_metadata_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHybridMetadataTest.py"
-                     $<TARGET_FILE:aria2-next> local)
-            set_tests_properties(aria2_next_bt_hybrid_metadata_tests PROPERTIES TIMEOUT 150)
-            add_test(NAME aria2_next_bt_v2_compatibility_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2CompatibilityTest.py"
-                     $<TARGET_FILE:aria2-next> local)
-            set_tests_properties(aria2_next_bt_v2_compatibility_tests PROPERTIES TIMEOUT 180)
-            add_test(NAME aria2_next_bt_v2_metadata_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2MetadataTest.py"
-                     $<TARGET_FILE:aria2-next> local)
-            set_tests_properties(aria2_next_bt_v2_metadata_tests PROPERTIES TIMEOUT 150)
-            add_test(NAME aria2_next_bt_v2_web_seed_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2WebSeedTest.py"
-                     $<TARGET_FILE:aria2-next> local)
-            set_tests_properties(aria2_next_bt_v2_web_seed_tests PROPERTIES TIMEOUT 120)
-            add_test(NAME aria2_next_bt_v2_backend_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2BackendTest.py"
-                     $<TARGET_FILE:aria2-next> local)
-            set_tests_properties(aria2_next_bt_v2_backend_tests PROPERTIES TIMEOUT 120)
-            add_test(NAME aria2_next_bt_v2_swarm_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2SwarmTest.py"
-                     $<TARGET_FILE:aria2-next> local)
-            set_tests_properties(aria2_next_bt_v2_swarm_tests PROPERTIES TIMEOUT 120)
-            add_test(NAME aria2_next_bt_v2_seed_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2SeedTest.py"
-                     $<TARGET_FILE:aria2-next> local)
-            set_tests_properties(aria2_next_bt_v2_seed_tests PROPERTIES TIMEOUT 120)
-            add_test(NAME aria2_next_bt_v2_hash_loopback_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2HashResponderTest.py"
-                     $<TARGET_FILE:aria2_next_bt_v2_hash_responder_tests> $<TARGET_FILE:aria2-next>)
-            set_tests_properties(aria2_next_bt_v2_hash_loopback_tests PROPERTIES TIMEOUT 120)
-            add_test(NAME aria2_next_bt_v2_peer_loopback_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2PeerTest.py"
-                     $<TARGET_FILE:aria2_next_bt_v2_peer_tests> $<TARGET_FILE:aria2-next>)
-            set_tests_properties(aria2_next_bt_v2_peer_loopback_tests PROPERTIES TIMEOUT 90)
-            add_test(NAME aria2_next_bt_v2_fixture_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2PayloadTest.py"
-                     $<TARGET_FILE:aria2_next_bt_v2_payload_tests> $<TARGET_FILE:aria2-next>)
-            set_tests_properties(aria2_next_bt_v2_fixture_tests PROPERTIES TIMEOUT 90)
             add_test(NAME aria2_next_bt_metadata_download_peer_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataDownloadTest.py"
                      $<TARGET_FILE:aria2_next_bt_metadata_download_tests> local)
@@ -435,45 +406,16 @@ if(BUILD_TESTING)
                      $<TARGET_FILE:aria2_next_bt_web_seed_tests>
                      "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
             set_tests_properties(aria2_next_bt_web_seed_peer_tests PROPERTIES TIMEOUT 100 SKIP_RETURN_CODE 77)
-            add_test(NAME aria2_next_bt_web_seed_backend_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtWebSeedBackendTest.py"
-                     $<TARGET_FILE:aria2-next>
-                     "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
-            set_tests_properties(aria2_next_bt_web_seed_backend_tests PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
-            add_test(NAME aria2_next_bt_web_seed_multi_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtWebSeedMultiTest.py"
-                     $<TARGET_FILE:aria2-next>
-                     "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
-            set_tests_properties(aria2_next_bt_web_seed_multi_tests PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
             add_test(NAME aria2_next_bt_web_seed_mixed_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtWebSeedMixedTest.py"
                      $<TARGET_FILE:aria2-next>
                      "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
             set_tests_properties(aria2_next_bt_web_seed_mixed_tests PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
-            add_executable(aria2_next_bt_upnp_fixture src/app/Main.cpp tests/BtUpnpGateway.cpp)
-            target_link_libraries(aria2_next_bt_upnp_fixture PRIVATE aria2next_core)
-            add_test(NAME aria2_next_bt_upnp_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtUpnpTest.py"
-                     $<TARGET_FILE:aria2_next_bt_upnp_fixture> $<TARGET_FILE:aria2-next>)
-            set_tests_properties(aria2_next_bt_upnp_tests PROPERTIES TIMEOUT 120)
-            add_test(NAME aria2_next_bt_hybrid_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHybridTest.py"
-                     $<TARGET_FILE:aria2-next>
-                     "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
-            set_tests_properties(aria2_next_bt_hybrid_tests PROPERTIES TIMEOUT 120)
             add_test(NAME aria2_next_bt_metadata_upload_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataUploadTest.py" $<TARGET_FILE:aria2-next>
                      "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>"
                      $<TARGET_FILE:aria2_next_bt_metadata_download_tests>)
             set_tests_properties(aria2_next_bt_metadata_upload_tests PROPERTIES TIMEOUT 120)
-            add_test(NAME aria2_next_bt_backend_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtBackendTest.py" $<TARGET_FILE:aria2-next>
-                     "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
-            set_tests_properties(aria2_next_bt_backend_tests PROPERTIES TIMEOUT 150)
-            add_test(NAME aria2_next_bt_metadata_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataTest.py" $<TARGET_FILE:aria2-next>
-                     "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
-            set_tests_properties(aria2_next_bt_metadata_tests PROPERTIES TIMEOUT 120)
             add_test(NAME aria2_next_bt_metadata_session_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataSessionTest.py" $<TARGET_FILE:aria2-next>
                      "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
@@ -495,10 +437,6 @@ if(BUILD_TESTING)
             add_test(NAME aria2_next_bt_mixed_tracker_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMixedTrackerTest.py" $<TARGET_FILE:aria2-next> local)
             set_tests_properties(aria2_next_bt_mixed_tracker_tests PROPERTIES TIMEOUT 120)
-            add_test(NAME aria2_next_bt_exchange_tests COMMAND Python3::Interpreter -B
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtExchangeTest.py" $<TARGET_FILE:aria2-next>
-                     "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
-            set_tests_properties(aria2_next_bt_exchange_tests PROPERTIES TIMEOUT 120)
             add_test(NAME aria2_next_bt_swarm_peer_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSwarmTest.py"
                      $<TARGET_FILE:aria2_next_bt_swarm_tests> local)
@@ -507,11 +445,88 @@ if(BUILD_TESTING)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSeedTest.py"
                      $<TARGET_FILE:aria2_next_bt_seed_tests> local)
             set_tests_properties(aria2_next_bt_seed_peer_tests PROPERTIES TIMEOUT 90)
+            if(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)
+                add_test(NAME aria2_next_bt_hybrid_metadata_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHybridMetadataTest.py"
+                         $<TARGET_FILE:aria2-next> local)
+                set_tests_properties(aria2_next_bt_hybrid_metadata_tests PROPERTIES TIMEOUT 150)
+                add_test(NAME aria2_next_bt_v2_compatibility_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2CompatibilityTest.py"
+                         $<TARGET_FILE:aria2-next> local)
+                set_tests_properties(aria2_next_bt_v2_compatibility_tests PROPERTIES TIMEOUT 180)
+                add_test(NAME aria2_next_bt_v2_metadata_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2MetadataTest.py"
+                         $<TARGET_FILE:aria2-next> local)
+                set_tests_properties(aria2_next_bt_v2_metadata_tests PROPERTIES TIMEOUT 150)
+                add_test(NAME aria2_next_bt_v2_web_seed_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2WebSeedTest.py"
+                         $<TARGET_FILE:aria2-next> local)
+                set_tests_properties(aria2_next_bt_v2_web_seed_tests PROPERTIES TIMEOUT 120)
+                add_test(NAME aria2_next_bt_v2_backend_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2BackendTest.py"
+                         $<TARGET_FILE:aria2-next> local)
+                set_tests_properties(aria2_next_bt_v2_backend_tests PROPERTIES TIMEOUT 120)
+                add_test(NAME aria2_next_bt_v2_swarm_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2SwarmTest.py"
+                         $<TARGET_FILE:aria2-next> local)
+                set_tests_properties(aria2_next_bt_v2_swarm_tests PROPERTIES TIMEOUT 120)
+                add_test(NAME aria2_next_bt_v2_seed_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2SeedTest.py"
+                         $<TARGET_FILE:aria2-next> local)
+                set_tests_properties(aria2_next_bt_v2_seed_tests PROPERTIES TIMEOUT 120)
+                add_test(NAME aria2_next_bt_v2_hash_loopback_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2HashResponderTest.py"
+                         $<TARGET_FILE:aria2_next_bt_v2_hash_responder_tests> $<TARGET_FILE:aria2-next>)
+                set_tests_properties(aria2_next_bt_v2_hash_loopback_tests PROPERTIES TIMEOUT 120)
+                add_test(NAME aria2_next_bt_v2_peer_loopback_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2PeerTest.py"
+                         $<TARGET_FILE:aria2_next_bt_v2_peer_tests> $<TARGET_FILE:aria2-next>)
+                set_tests_properties(aria2_next_bt_v2_peer_loopback_tests PROPERTIES TIMEOUT 90)
+                add_test(NAME aria2_next_bt_v2_fixture_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2PayloadTest.py"
+                         $<TARGET_FILE:aria2_next_bt_v2_payload_tests> $<TARGET_FILE:aria2-next>)
+                set_tests_properties(aria2_next_bt_v2_fixture_tests PROPERTIES TIMEOUT 90)
+                add_test(NAME aria2_next_bt_web_seed_backend_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtWebSeedBackendTest.py"
+                         $<TARGET_FILE:aria2-next>
+                         "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
+                set_tests_properties(aria2_next_bt_web_seed_backend_tests PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+                add_test(NAME aria2_next_bt_web_seed_multi_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtWebSeedMultiTest.py"
+                         $<TARGET_FILE:aria2-next>
+                         "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
+                set_tests_properties(aria2_next_bt_web_seed_multi_tests PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+                add_executable(aria2_next_bt_upnp_fixture src/app/Main.cpp tests/BtUpnpGateway.cpp)
+                target_link_libraries(aria2_next_bt_upnp_fixture PRIVATE aria2next_core)
+                add_test(NAME aria2_next_bt_upnp_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtUpnpTest.py"
+                         $<TARGET_FILE:aria2_next_bt_upnp_fixture> $<TARGET_FILE:aria2-next>)
+                set_tests_properties(aria2_next_bt_upnp_tests PROPERTIES TIMEOUT 120)
+                add_test(NAME aria2_next_bt_hybrid_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHybridTest.py"
+                         $<TARGET_FILE:aria2-next>
+                         "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
+                set_tests_properties(aria2_next_bt_hybrid_tests PROPERTIES TIMEOUT 120)
+                add_test(NAME aria2_next_bt_backend_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtBackendTest.py" $<TARGET_FILE:aria2-next>
+                         "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
+                set_tests_properties(aria2_next_bt_backend_tests PROPERTIES TIMEOUT 150)
+                add_test(NAME aria2_next_bt_metadata_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtMetadataTest.py" $<TARGET_FILE:aria2-next>
+                         "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
+                set_tests_properties(aria2_next_bt_metadata_tests PROPERTIES TIMEOUT 120)
+                add_test(NAME aria2_next_bt_exchange_tests COMMAND Python3::Interpreter -B
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtExchangeTest.py" $<TARGET_FILE:aria2-next>
+                         "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
+                set_tests_properties(aria2_next_bt_exchange_tests PROPERTIES TIMEOUT 120)
+            endif()
             if(ARIA2_NEXT_REFERENCE_ARIA2)
-                add_test(NAME aria2_next_bt_continue_tests COMMAND Python3::Interpreter -B
-                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtContinueTest.py"
-                         $<TARGET_FILE:aria2-next> "${ARIA2_NEXT_REFERENCE_ARIA2}")
-                set_tests_properties(aria2_next_bt_continue_tests PROPERTIES TIMEOUT 150)
+                if(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)
+                    add_test(NAME aria2_next_bt_continue_tests COMMAND Python3::Interpreter -B
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtContinueTest.py"
+                             $<TARGET_FILE:aria2-next> "${ARIA2_NEXT_REFERENCE_ARIA2}")
+                    set_tests_properties(aria2_next_bt_continue_tests PROPERTIES TIMEOUT 150)
+                endif()
                 add_test(NAME aria2_next_bt_seed_aria2_tests COMMAND Python3::Interpreter -B
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSeedTest.py"
                          $<TARGET_FILE:aria2_next_bt_seed_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")
@@ -540,14 +555,16 @@ if(BUILD_TESTING)
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtSingleFileTest.py"
                          $<TARGET_FILE:aria2_next_bt_single_file_tests> "${ARIA2_NEXT_REFERENCE_ARIA2}")
                 set_tests_properties(aria2_next_bt_single_file_aria2_tests PROPERTIES TIMEOUT 90)
-                add_test(NAME aria2_next_bt_transfer_tests COMMAND Python3::Interpreter -B
-                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BitTorrentTransferTest.py"
-                         $<TARGET_FILE:aria2-next> "${ARIA2_NEXT_REFERENCE_ARIA2}" both)
-                set_tests_properties(aria2_next_bt_transfer_tests PROPERTIES TIMEOUT 180)
-                add_test(NAME aria2_next_bt_resume_tests COMMAND Python3::Interpreter -B
-                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtResumeTest.py"
-                         $<TARGET_FILE:aria2-next> "${ARIA2_NEXT_REFERENCE_ARIA2}")
-                set_tests_properties(aria2_next_bt_resume_tests PROPERTIES TIMEOUT 180)
+                if(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)
+                    add_test(NAME aria2_next_bt_transfer_tests COMMAND Python3::Interpreter -B
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/BitTorrentTransferTest.py"
+                             $<TARGET_FILE:aria2-next> "${ARIA2_NEXT_REFERENCE_ARIA2}" both)
+                    set_tests_properties(aria2_next_bt_transfer_tests PROPERTIES TIMEOUT 180)
+                    add_test(NAME aria2_next_bt_resume_tests COMMAND Python3::Interpreter -B
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtResumeTest.py"
+                             $<TARGET_FILE:aria2-next> "${ARIA2_NEXT_REFERENCE_ARIA2}")
+                    set_tests_properties(aria2_next_bt_resume_tests PROPERTIES TIMEOUT 180)
+                endif()
             endif()
         endif()
         add_test(NAME aria2_next_metalink_tests COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/MetalinkTest.py" $<TARGET_FILE:aria2-next>)

@@ -89,8 +89,10 @@ namespace aria2_next::bt::native
         -> std::optional<V2Hash>
     {
         const auto parsed = parseTorrent(torrent, 10'000'000, 100'000);
-        if (!parsed || !parsed->info_.hash_v1_ || *parsed->info_.hash_v1_ != expected)
-            throw ProtocolError("Invalid or mismatched v1 metadata torrent");
+        if (!parsed)
+            throw ProtocolError("Invalid metadata torrent");
+        if (!parsed->info_.hash_v1_ || *parsed->info_.hash_v1_ != expected)
+            throw ProtocolError("Expected v1 metadata");
         return parsed->info_.hash_v2_;
     }
 } // namespace aria2_next::bt::native
