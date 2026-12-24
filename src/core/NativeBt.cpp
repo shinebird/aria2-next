@@ -1,6 +1,7 @@
 #include "core/NativeBt.hpp"
 #include "core/BtCheckpoint.hpp"
 #include "net/TlsContextFactory.hpp"
+#include "protocol/bt/native/G2Scheduler.hpp"
 #include "protocol/bt/native/MetadataSession.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
@@ -346,8 +347,10 @@ namespace aria2_next::core
                 std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_tracker_interval)));
             swarm.peer_timeout_ = std::chrono::seconds(std::min(
                 opts.getInt64(PrefId::bt_timeout), opts.getInt64(PrefId::bt_request_timeout)));
-            if (auto peers = opts.getInt64(PrefId::bt_max_peers))
-                swarm.max_peers_ = static_cast<std::uint32_t>(std::min<std::int64_t>(4, peers));
+            const auto peers = opts.getInt64(PrefId::bt_max_peers);
+            swarm.max_peers_ = static_cast<std::uint32_t>(
+                peers ? std::min<std::int64_t>(native::G2Scheduler::max_peers, peers)
+                      : native::G2Scheduler::max_peers);
             swarm.task_rate_ = opts.getInt64(PrefId::max_download_limit);
             return swarm;
         }
@@ -367,8 +370,8 @@ namespace aria2_next::core
         }
     } // namespace
 
-    NativePeerStats::NativePeerStats(bt::Status& status)
-        : status_(status), since_(Clock::now()), uploaded_(status.uploaded_)
+    NativePeerStats::NativePeerStats(bt::Status& status, std::size_t max_peers)
+        : slots_(max_peers), status_(status), since_(Clock::now()), uploaded_(status.uploaded_)
     {
         status_.peers_.clear();
         status_.connections_ = status_.seeds_ = 0;
@@ -693,7 +696,7 @@ namespace aria2_next::core
         // A queued or interrupted scan must not shorten the previous checkpoint.
         bool checking = resume;
         st.received_ = 0;
-        NativePeerStats peers(st);
+        NativePeerStats peers(st, swarm.max_peers_);
         const bool was_download = task.notified_ && !task.local_completion_;
         swarm.shared_rate_ = &shared.shared_rate_;
         swarm.ready_ =

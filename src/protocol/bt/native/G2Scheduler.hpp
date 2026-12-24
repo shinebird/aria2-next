@@ -1,9 +1,9 @@
 #pragma once
 
-#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace aria2_next::bt::native
 {
@@ -12,8 +12,8 @@ namespace aria2_next::bt::native
     {
         public:
             using Clock = std::chrono::steady_clock;
-            static constexpr std::size_t max_peers = 4;
-            explicit G2Scheduler(std::uint32_t window);
+            static constexpr std::size_t max_peers = 254;
+            explicit G2Scheduler(std::uint32_t window, std::size_t max_peers = 4);
             void enable(std::size_t peer, bool ready);
             void reset(std::size_t peer);
             void begin(std::size_t peer, Clock::time_point now);
@@ -29,7 +29,7 @@ namespace aria2_next::bt::native
                     double cost_{};
             };
             void plan();
-            std::array<Source, max_peers> sources_{};
+            std::vector<Source> sources_;
             std::uint32_t window_, until_plan_{64};
     };
 } // namespace aria2_next::bt::native

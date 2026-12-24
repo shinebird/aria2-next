@@ -34,7 +34,7 @@ namespace aria2_next::bt::native
 
     auto UploadBudget::acquire(std::size_t size) -> bool
     {
-        if (connections_ >= 16)
+        if (connections_ >= 256)
             return false;
         ++connections_;
         capacity_ += size;

@@ -33,7 +33,7 @@ namespace aria2_next::bt::native
     class SessionBudget
     {
         public:
-            explicit SessionBudget(BudgetUsage limits = {4, 16, 512, 64ULL * 1024 * 1024});
+            explicit SessionBudget(BudgetUsage limits = {4, 256, 2048, 64ULL * 1024 * 1024});
             ~SessionBudget();
             [[nodiscard]] auto used() const -> BudgetUsage;
             [[nodiscard]] auto peak() const -> BudgetUsage;

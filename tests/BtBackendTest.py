@@ -1380,7 +1380,7 @@ def m661_options(root):
     # 2. multi-segment listen-port skips occupied first segment and binds in the second.
     port_dir = root / "m661-ports"
     with socket.socket() as busy:
-        busy.bind(("127.0.0.1", 0))
+        busy.bind(("0.0.0.0", 0))
         busy.listen(1)
         first = busy.getsockname()[1]
         second = free_port()
@@ -1388,10 +1388,9 @@ def m661_options(root):
             with engine(port_dir, *NATIVE, f"--listen-port={first},{second}-{second}",
                         "--seed-time=10", "--seed-ratio=0") as (call, _):
                 gid = job.add(call)
-                wait(lambda: status(call, gid, "active"), 10)
+                wait(lambda: call("tellStatus", gid, ["seeder"])["seeder"] == "true", 15)
                 with socket.create_connection(("127.0.0.1", second), timeout=3):
                     pass
-                wait(lambda: call("tellStatus", gid, ["seeder"])["seeder"] == "true", 15)
                 verify(port_dir / "source.bin", job.data)
                 call("remove", gid)
                 wait(lambda: status(call, gid, "removed"), 8)
@@ -1437,6 +1436,29 @@ def m661_options(root):
     print("m661 hash-check-only, multi-port, tracker-interval and prioritize-piece passed", flush=True)
 
 
+def m662_peer_concurrency(root):
+    for label, limit in (("eight", 8), ("capped-six", 6)):
+        folder = root / f"m662-{label}"
+        with source(folder, "empty") as job:
+            seeds = [MeteredSeed(job, "127.0.0.1", "plain") for _ in range(8)]
+            job.seeds.extend(seeds)
+            with engine(folder, *NATIVE, f"--bt-max-peers={limit}") as (call, _):
+                gid = job.add(call)
+                wait(lambda: len(call("getPeers", gid)) == limit, 12)
+                if limit == 6:
+                    time.sleep(0.4)
+                peers = call("getPeers", gid)
+                assert len(peers) == limit, peers
+                assert len({int(p["port"]) for p in peers}) == limit, peers
+                for s in seeds:
+                    s.commands.put("finish")
+                done = wait(lambda: status(call, gid, "complete"), 15)
+                assert done["btBackend"] == "native", done
+                assert call("getPeers", gid) == []
+                verify(folder / "source.bin", job.data)
+    print("m662 peer concurrency (8 active, 6 capped) passed", flush=True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         cases = [cli, multi_resume, sparse, holes, multi_layout, multi_collision,
@@ -1445,7 +1467,7 @@ if __name__ == "__main__":
                  failed_transfer, dht_policy, fallback, tiers, tracker_recovery, tracker_cancel,
                  recovery, restart, ownership,
                  cancel, unlimit, limits, local_check, same_process, queued_resume, direct,
-                 m661_options]
+                 m661_options, m662_peer_concurrency]
         if sys.argv[2] != "local":
             cases.extend([multi_reference, mixed])
         for case in cases:

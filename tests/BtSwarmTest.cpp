@@ -4,6 +4,7 @@
 #include "core/NativeBt.hpp"
 #include "option/OptionStore.hpp"
 #include "protocol/bt/BtSession.hpp"
+#include "protocol/bt/native/BudgetSlot.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
 #include "protocol/bt/native/LpdSession.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
@@ -1062,6 +1063,92 @@ BOOST_AUTO_TEST_CASE(priorityOrder)
     std::ranges::sort(picked);
     const std::vector<std::uint32_t> all{0, 1, 2, 3, 4, 5};
     BOOST_CHECK(picked == all);
+}
+
+BOOST_AUTO_TEST_CASE(g2HighPeerCount)
+{
+    BOOST_CHECK_EQUAL(G2Scheduler::max_peers, 254U);
+    G2Scheduler scheduler(64, 12);
+    for (std::size_t i = 0; i < 8; ++i)
+        scheduler.enable(i, true);
+    std::uint32_t sum = 0;
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        BOOST_CHECK_GT(scheduler.quota(i), 0U);
+        sum += scheduler.quota(i);
+    }
+    BOOST_CHECK_EQUAL(sum, 64U);
+
+    // active > window must fall back to 1 slot each without stalling at quota 0.
+    G2Scheduler tight(4, 8);
+    for (std::size_t i = 0; i < 8; ++i)
+        tight.enable(i, true);
+    std::uint32_t tight_sum = 0, nonzero = 0;
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        const auto q = tight.quota(i);
+        tight_sum += q;
+        if (q)
+            ++nonzero;
+        BOOST_CHECK_LE(q, 1U);
+    }
+    BOOST_CHECK_EQUAL(nonzero, 4U);
+    BOOST_CHECK_EQUAL(tight_sum, 4U);
+
+    BOOST_CHECK_THROW(static_cast<void>(G2Scheduler(0, 4)), std::invalid_argument);
+    BOOST_CHECK_THROW(static_cast<void>(G2Scheduler(513, 4)), std::invalid_argument);
+    BOOST_CHECK_THROW(static_cast<void>(G2Scheduler(4, 0)), std::invalid_argument);
+    BOOST_CHECK_THROW(static_cast<void>(G2Scheduler(4, 255)), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(peerStatsHighSlots)
+{
+    using aria2_next::core::NativePeerStats;
+    using namespace std::chrono_literals;
+    aria2_next::bt::Status status;
+    NativePeerStats stats(status, 10);
+    NativePeerStats::Time start{};
+    std::vector<SwarmPeer> peers;
+    peers.reserve(8);
+    for (std::size_t i = 0; i < 8; ++i)
+        peers.push_back({"127.0.0.1", {}, static_cast<std::uint16_t>(2000 + i)});
+    for (std::uint8_t i = 0; i < 8; ++i)
+        stats.change(i, &peers[i], start);
+    for (auto& p : peers)
+        p.received_ = 2 * block_size;
+    stats.sample(start + 1s);
+    BOOST_REQUIRE_EQUAL(status.connections_, 8);
+    BOOST_REQUIRE_EQUAL(status.peers_.size(), 8U);
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        BOOST_CHECK_EQUAL(status.peers_[i].port_, 2000 + i);
+        BOOST_CHECK_EQUAL(status.peers_[i].down_, 2 * block_size);
+    }
+    stats.change(3, nullptr, start + 1500ms);
+    BOOST_REQUIRE_EQUAL(status.connections_, 7);
+    BOOST_CHECK_EQUAL(status.peers_[3].port_, 2004);
+    BOOST_CHECK_EQUAL(status.peers_[3].down_, 2 * block_size);
+}
+
+BOOST_AUTO_TEST_CASE(budgetDefaultHighPeers)
+{
+    SessionBudget budget{};
+    auto check = [&]() -> co::task<void>
+    {
+        BudgetSlot slot(budget);
+        BOOST_CHECK_EQUAL(slot.limits().peers_, 64U);
+        BOOST_CHECK_EQUAL(slot.limits().requests_, 512U);
+        bool cancelled = false;
+        co_await slot.acquire(1024, cancelled);
+        for (std::uint32_t i = 0; i < 8; ++i)
+            slot.openPeer();
+        BOOST_CHECK_EQUAL(budget.used().peers_, 8U);
+        for (std::uint32_t i = 0; i < 8; ++i)
+            slot.closePeer();
+        BOOST_CHECK_EQUAL(budget.peak().peers_, 8U);
+    };
+    co::run(check());
+    BOOST_CHECK(budget.used() == BudgetUsage{});
 }
 
 BOOST_AUTO_TEST_CASE(invalidInputs)

@@ -6,13 +6,13 @@
 #include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SwarmDownload.hpp"
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <vector>
 
 #include <boost/cobalt/task.hpp>
 
@@ -33,7 +33,7 @@ namespace aria2_next::core
     {
         public:
             using Time = std::chrono::steady_clock::time_point;
-            explicit NativePeerStats(bt::Status& status);
+            explicit NativePeerStats(bt::Status& status, std::size_t max_peers = 4);
             void change(std::uint8_t index, const bt::native::SwarmPeer* peer, Time now);
             void sample(Time now);
 
@@ -44,7 +44,7 @@ namespace aria2_next::core
                     Time since_{};
                     std::uint64_t previous_{}, uploaded_{};
             };
-            std::array<Slot, 4> slots_{};
+            std::vector<Slot> slots_;
             bt::Status& status_;
             Time since_;
             std::int64_t uploaded_{};

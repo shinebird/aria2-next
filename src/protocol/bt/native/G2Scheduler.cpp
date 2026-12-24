@@ -6,10 +6,13 @@
 
 namespace aria2_next::bt::native
 {
-    G2Scheduler::G2Scheduler(std::uint32_t window) : window_(window)
+    G2Scheduler::G2Scheduler(std::uint32_t window, std::size_t max_peers)
+        : sources_(max_peers), window_(window)
     {
-        if (!window || window > 128)
+        if (!window || window > 512)
             throw std::invalid_argument("Invalid G2 window");
+        if (!max_peers || max_peers > G2Scheduler::max_peers)
+            throw std::invalid_argument("Invalid G2 peer limit");
     }
     void G2Scheduler::enable(std::size_t peer, bool ready)
     {
@@ -64,8 +67,22 @@ namespace aria2_next::bt::native
             return;
         }
         const auto share = window_ / active;
-        const auto cap = std::min(window_, share * 2);
         auto left = window_;
+        if (!share)
+        {
+            for (auto& s : sources_)
+            {
+                if (s.ready_ && left)
+                {
+                    s.target_ = 1;
+                    --left;
+                }
+                else
+                    s.target_ = 0;
+            }
+            return;
+        }
+        const auto cap = std::min(window_, share * 2);
         for (auto& s : sources_)
         {
             // Unmeasured peers start with eight blocks. Keep two probes for slow peers.

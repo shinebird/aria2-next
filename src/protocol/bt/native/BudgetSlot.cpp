@@ -34,8 +34,8 @@ namespace aria2_next::bt::native
         impl_->limits_ = limits;
         auto& share = impl_->share_;
         share.tasks_ = 1;
-        share.requests_ = std::min(128U, limits.requests_ / count);
-        share.peers_ = std::min({4U, limits.peers_ / count, share.requests_});
+        share.requests_ = std::min(512U, limits.requests_ / count);
+        share.peers_ = std::min({254U, limits.peers_ / count, share.requests_});
         share.piece_bytes_ = limits.piece_bytes_ / count;
     }
     SessionBudget::~SessionBudget() = default;

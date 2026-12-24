@@ -124,9 +124,13 @@ namespace aria2_next::bt::native
                          const SwarmOptions& options, Disk& disk)
                     : pool_(pool), file_(file), options_(options), disk_(disk), slot_(session),
                       task_rate_(options.task_rate_), pieces_(file, slot_.limits().piece_bytes_),
-                      scheduler_(slot_.limits().requests_),
+                      scheduler_(slot_.limits().requests_,
+                                 std::max<std::size_t>(
+                                     1, std::min(slot_.limits().peers_, options.max_peers_))),
                       mirrors_(options.web_seeds_, !options.web_paths_.empty(),
-                               options.tracker_tls_)
+                               options.tracker_tls_),
+                      peers_(std::max<std::size_t>(
+                          1, std::min(slot_.limits().peers_, options.max_peers_)))
                 {
                     if (mirrors_.available())
                     {
@@ -1498,14 +1502,15 @@ namespace aria2_next::bt::native
 
                 void startPeers()
                 {
-                    for (std::uint8_t i = 0; i < capacity(); ++i)
+                    for (std::size_t i = 0; i < capacity(); ++i)
                     {
                         if (incoming_.empty() && cursor_ == candidates_.size())
                             break;
                         auto& p = peers_[i];
                         if (p && !p->settled())
                             continue;
-                        p = std::make_unique<Peer>(i, file_.pieceCount());
+                        p = std::make_unique<Peer>(static_cast<std::uint8_t>(i),
+                                                   file_.pieceCount());
                         slot_.openPeer();
                         ++live_;
                         if (incoming_.empty())
@@ -1913,7 +1918,7 @@ namespace aria2_next::bt::native
                 bool first_lookup_{};
                 bool refreshing_{};
                 asio::steady_timer event_{co::this_thread::get_executor()};
-                std::array<std::unique_ptr<Peer>, G2Scheduler::max_peers> peers_;
+                std::vector<std::unique_ptr<Peer>> peers_;
                 std::vector<Candidate> candidates_, previous_batch_;
                 std::size_t cursor_{}, live_{};
                 Clock::time_point last_data_{};

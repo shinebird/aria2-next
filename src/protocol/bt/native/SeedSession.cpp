@@ -14,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
@@ -35,7 +36,7 @@ namespace aria2_next::bt::native
             SeedOptions options_;
             SeedSwarm swarm_;
             std::unique_ptr<PeerExchange> exchange_;
-            std::array<Slot, 4> slots_;
+            std::vector<Slot> slots_;
             asio::steady_timer update_{co::this_thread::get_executor()};
             std::unique_ptr<ContentTrackers> tracker_;
             std::optional<co::promise<void>> dht_;
@@ -51,7 +52,9 @@ namespace aria2_next::bt::native
                          .options_ = options_,
                          .fail_ = [this](std::exception_ptr e) { stop(e); },
                          .changed_ = [this] { publish(); },
-                         .waiters_ = {}}
+                         .waiters_ = {}},
+                  slots_(
+                      std::min<std::size_t>(std::max<std::uint32_t>(1, options_.max_peers_), 254))
             {
                 if (options_.peer_timeout_.count() <= 0 || options_.tracker_timeout_.count() <= 0 ||
                     !options_.max_peers_)
