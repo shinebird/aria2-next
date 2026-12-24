@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -27,6 +28,7 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/async_result.hpp>
 #include <boost/asio/buffer.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http/buffer_body.hpp>
 #include <boost/beast/http/empty_body.hpp>
@@ -40,10 +42,13 @@
 #include <boost/beast/http/write.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/race.hpp>
+#include <boost/cobalt/this_thread.hpp>
 #include <boost/system/error_code.hpp>
 #include <boost/system/system_error.hpp>
 #include <boost/url/parse.hpp>
 #include <boost/url/url.hpp>
+#include <boost/variant2/variant.hpp>
 
 #include <proxy/proxy.h>
 
@@ -243,12 +248,69 @@ namespace aria2_next::protocol::http
             return proxy;
         }
 
+        auto hasCredentials(const ParsedHttpUri& parsed, const HttpClientConfig& cfg) -> bool
+        {
+            if (!parsed.user_.empty() || !cfg.http_user_.empty())
+                return true;
+            return cfg.netrc_ && lookupNetrcCredentials(*cfg.netrc_, parsed.host_).has_value();
+        }
+
+        auto sleepTimeout(std::uint32_t seconds) -> boost::cobalt::promise<void>
+        {
+            boost::asio::steady_timer timer(boost::cobalt::this_thread::get_executor());
+            timer.expires_after(std::chrono::seconds(seconds));
+            static_cast<void>(
+                co_await boost::cobalt::as_tuple(timer.async_wait(boost::cobalt::use_op)));
+        }
+
+        struct StreamDeadline
+        {
+                net::AnyStream* stream_;
+                std::uint32_t timeout_sec_;
+                bool timed_out_ = false;
+                boost::asio::steady_timer timer_;
+                std::optional<boost::cobalt::promise<void>> alarm_;
+
+                StreamDeadline(net::AnyStream& stream, std::uint32_t timeout_sec)
+                    : stream_(&stream), timeout_sec_(timeout_sec),
+                      timer_(boost::cobalt::this_thread::get_executor())
+                {
+                    if (timeout_sec_ > 0U)
+                    {
+                        timer_.expires_after(std::chrono::seconds(timeout_sec_));
+                        alarm_.emplace(watch());
+                    }
+                }
+
+                auto watch() -> boost::cobalt::promise<void>
+                {
+                    const auto [ec] =
+                        co_await boost::cobalt::as_tuple(timer_.async_wait(boost::cobalt::use_op));
+                    if (!ec)
+                    {
+                        timed_out_ = true;
+                        stream_->close();
+                    }
+                }
+
+                auto finish() -> boost::cobalt::promise<void>
+                {
+                    if (alarm_)
+                    {
+                        timer_.cancel();
+                        co_await *alarm_;
+                        alarm_.reset();
+                    }
+                }
+        };
+
         auto
         buildRequest(boost::beast::http::verb method, const ParsedHttpUri& parsed,
                      const std::string& full_uri, const HttpClientConfig& cfg,
                      const CookieStore& cookie_store, const net::ProxyConfig& proxy,
                      std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>> range,
-                     std::string_view if_range, bool allow_gzip)
+                     std::string_view if_range, bool allow_gzip, bool send_auth = true,
+                     std::string_view if_modified_since = {})
             -> boost::beast::http::request<boost::beast::http::empty_body>
         {
             const bool direct_http_proxy =
@@ -261,6 +323,15 @@ namespace aria2_next::protocol::http
             req.set(boost::beast::http::field::accept, "*/*");
             req.set(boost::beast::http::field::connection, "close");
 
+            if (cfg.http_no_cache_)
+            {
+                req.set(boost::beast::http::field::cache_control, "no-cache");
+                req.set(boost::beast::http::field::pragma, "no-cache");
+            }
+            if (!if_modified_since.empty())
+            {
+                req.set(boost::beast::http::field::if_modified_since, if_modified_since);
+            }
             if (!cfg.referer_.empty())
             {
                 req.set(boost::beast::http::field::referer, cfg.referer_);
@@ -289,22 +360,25 @@ namespace aria2_next::protocol::http
             }
 
             // Authentication priority: URI userinfo > explicit --http-user > .netrc
-            if (!parsed.user_.empty())
+            if (send_auth)
             {
-                req.set(boost::beast::http::field::authorization,
-                        encodeBasicAuthHeader(parsed.user_, parsed.password_));
-            }
-            else if (!cfg.http_user_.empty())
-            {
-                req.set(boost::beast::http::field::authorization,
-                        encodeBasicAuthHeader(cfg.http_user_, cfg.http_passwd_));
-            }
-            else if (cfg.netrc_)
-            {
-                if (const auto creds = lookupNetrcCredentials(*cfg.netrc_, parsed.host_))
+                if (!parsed.user_.empty())
                 {
                     req.set(boost::beast::http::field::authorization,
-                            encodeBasicAuthHeader(creds->username_, creds->password_));
+                            encodeBasicAuthHeader(parsed.user_, parsed.password_));
+                }
+                else if (!cfg.http_user_.empty())
+                {
+                    req.set(boost::beast::http::field::authorization,
+                            encodeBasicAuthHeader(cfg.http_user_, cfg.http_passwd_));
+                }
+                else if (cfg.netrc_)
+                {
+                    if (const auto creds = lookupNetrcCredentials(*cfg.netrc_, parsed.host_))
+                    {
+                        req.set(boost::beast::http::field::authorization,
+                                encodeBasicAuthHeader(creds->username_, creds->password_));
+                    }
                 }
             }
 
@@ -322,9 +396,10 @@ namespace aria2_next::protocol::http
             return req;
         }
 
-        auto openTransportStream(net::DnsResolver& resolver, net::ClientTlsContext& tls_context,
-                                 const HttpClientConfig& cfg, const ParsedHttpUri& parsed,
-                                 const net::ProxyConfig& proxy)
+        auto openTransportStreamInner(net::DnsResolver& resolver,
+                                      net::ClientTlsContext& tls_context,
+                                      const HttpClientConfig& cfg, const ParsedHttpUri& parsed,
+                                      const net::ProxyConfig& proxy)
             -> boost::cobalt::promise<net::AnyStream>
         {
             auto tcp_sock =
@@ -341,6 +416,31 @@ namespace aria2_next::protocol::http
             hs_opts.split_client_hello_size_ = cfg.tls_split_size_;
             hs_opts.split_mode_ = cfg.tls_split_mode_;
             co_return co_await net::upgradeToTlsStream(std::move(tcp_sock), *ssl_ctx, hs_opts);
+        }
+
+        auto openTransportStream(net::DnsResolver& resolver, net::ClientTlsContext& tls_context,
+                                 const HttpClientConfig& cfg, const ParsedHttpUri& parsed,
+                                 const net::ProxyConfig& proxy)
+            -> boost::cobalt::promise<net::AnyStream>
+        {
+            if (cfg.connect_timeout_sec_ == 0U)
+            {
+                co_return co_await openTransportStreamInner(resolver, tls_context, cfg, parsed,
+                                                            proxy);
+            }
+            auto outcome = co_await boost::cobalt::race(
+                openTransportStreamInner(resolver, tls_context, cfg, parsed, proxy),
+                sleepTimeout(cfg.connect_timeout_sec_));
+            if (outcome.index() == 1U)
+            {
+                auto msg = [&]() NO_INLINE
+                {
+                    return std::format("HTTP connect timed out for '{}:{}'", parsed.host_,
+                                       parsed.port_);
+                }();
+                throw std::runtime_error(msg);
+            }
+            co_return std::move(boost::variant2::get<0>(outcome));
         }
     } // namespace
 
@@ -474,6 +574,7 @@ namespace aria2_next::protocol::http
             std::optional<std::uint64_t> content_length_;
             std::string etag_;
             std::string last_modified_;
+            std::uint32_t io_timeout_sec_ = 60U;
             bool gzip_encoded_ = false;
             std::unique_ptr<GzipDecoder> gzip_decoder_;
             std::vector<std::byte> decoded_buf_;
@@ -548,17 +649,26 @@ namespace aria2_next::protocol::http
             else
             {
                 PrivateBeastStreamBridge bridge{impl_->stream_};
+                StreamDeadline deadline{impl_->stream_, impl_->io_timeout_sec_};
+                std::exception_ptr err_ptr;
                 try
                 {
                     got = co_await bridge.async_read_some(buffer, boost::cobalt::use_op);
                 }
                 catch (const boost::system::system_error& err)
                 {
-                    if (err.code() == boost::asio::error::eof)
-                        throw boost::system::system_error(
-                            boost::beast::http::error::partial_message);
-                    throw;
+                    if (deadline.timed_out_)
+                        err_ptr =
+                            std::make_exception_ptr(std::runtime_error("HTTP read timed out"));
+                    else if (err.code() == boost::asio::error::eof)
+                        err_ptr = std::make_exception_ptr(boost::system::system_error(
+                            boost::beast::http::error::partial_message));
+                    else
+                        err_ptr = std::current_exception();
                 }
+                co_await deadline.finish();
+                if (err_ptr)
+                    std::rethrow_exception(err_ptr);
             }
             if (!got || got > n)
                 throw boost::system::system_error(boost::beast::http::error::partial_message);
@@ -676,10 +786,13 @@ namespace aria2_next::protocol::http
         return config_.ftp_get_proxy_.has_value() && !net::matchesNoProxy(host, config_.no_proxy_);
     }
 
-    auto HttpClient::asyncProbe(std::string uri) -> boost::cobalt::promise<HttpProbeResult>
+    auto HttpClient::asyncProbe(std::string uri, std::string_view if_modified_since)
+        -> boost::cobalt::promise<HttpProbeResult>
     {
         std::string current_uri = std::move(uri);
-        bool use_get_probe = false;
+        const std::string ims_copy(if_modified_since);
+        bool use_get_probe = !config_.use_head_;
+        bool send_auth = !config_.http_auth_challenge_;
 
         for (std::uint32_t hop = 0U; hop <= config_.max_redirects_; ++hop)
         {
@@ -697,16 +810,32 @@ namespace aria2_next::protocol::http
                     : std::nullopt;
 
             auto req = buildRequest(verb, parsed, current_uri, config_, *cookie_store_, proxy,
-                                    range, {}, false);
+                                    range, {}, false, send_auth, ims_copy);
 
             PrivateBeastStreamBridge bridge{stream};
-            co_await boost::beast::http::async_write(bridge, req, boost::cobalt::use_op);
-
             boost::beast::flat_buffer read_buf;
             boost::beast::http::response_parser<boost::beast::http::empty_body> parser;
             parser.skip(true);
-            co_await boost::beast::http::async_read_header(bridge, read_buf, parser,
-                                                           boost::cobalt::use_op);
+            {
+                StreamDeadline deadline{stream, config_.io_timeout_sec_};
+                std::exception_ptr err_ptr;
+                try
+                {
+                    co_await boost::beast::http::async_write(bridge, req, boost::cobalt::use_op);
+                    co_await boost::beast::http::async_read_header(bridge, read_buf, parser,
+                                                                   boost::cobalt::use_op);
+                }
+                catch (...)
+                {
+                    err_ptr =
+                        deadline.timed_out_
+                            ? std::make_exception_ptr(std::runtime_error("HTTP probe timed out"))
+                            : std::current_exception();
+                }
+                co_await deadline.finish();
+                if (err_ptr)
+                    std::rethrow_exception(err_ptr);
+            }
 
             const auto& msg = parser.get();
             for (const auto& field : msg)
@@ -727,6 +856,24 @@ namespace aria2_next::protocol::http
                     stream.close();
                     continue;
                 }
+            }
+
+            if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+            {
+                stream.close();
+                send_auth = true;
+                continue;
+            }
+
+            if (status == 304U)
+            {
+                HttpProbeResult out;
+                out.final_uri_ = current_uri;
+                out.status_code_ = 304U;
+                out.etag_ = std::string(msg[boost::beast::http::field::etag]);
+                out.last_modified_ = std::string(msg[boost::beast::http::field::last_modified]);
+                stream.close();
+                co_return out;
             }
 
             if (!use_get_probe && (status == 405U || status == 501U || status == 403U))
@@ -798,12 +945,14 @@ namespace aria2_next::protocol::http
     {
         std::string current_uri = std::move(uri);
         const bool want_range = (range_start > 0U || range_end_inclusive.has_value());
+        bool send_auth = !config_.http_auth_challenge_;
 
         for (std::uint32_t hop = 0U; hop <= config_.max_redirects_; ++hop)
         {
             const auto parsed = parseHttpUri(current_uri);
             const auto proxy = selectProxy(config_, parsed);
             auto impl = std::make_unique<HttpRangeStream::Impl>();
+            impl->io_timeout_sec_ = config_.io_timeout_sec_;
             impl->stream_ =
                 co_await openTransportStream(*resolver_, *tls_context_, config_, parsed, proxy);
 
@@ -811,17 +960,33 @@ namespace aria2_next::protocol::http
                 want_range ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                                  {range_start, range_end_inclusive})
                            : std::nullopt;
-            auto req = buildRequest(boost::beast::http::verb::get, parsed, current_uri, config_,
-                                    *cookie_store_, proxy, range_opt, if_range, !want_range);
+            auto req =
+                buildRequest(boost::beast::http::verb::get, parsed, current_uri, config_,
+                             *cookie_store_, proxy, range_opt, if_range, !want_range, send_auth);
 
             PrivateBeastStreamBridge bridge{impl->stream_};
-            co_await boost::beast::http::async_write(bridge, req, boost::cobalt::use_op);
-
             impl->parser_ = std::make_unique<
                 boost::beast::http::response_parser<boost::beast::http::buffer_body>>();
             impl->parser_->body_limit(boost::none);
-            co_await boost::beast::http::async_read_header(bridge, impl->read_buf_, *impl->parser_,
-                                                           boost::cobalt::use_op);
+            {
+                StreamDeadline deadline{impl->stream_, config_.io_timeout_sec_};
+                std::exception_ptr err_ptr;
+                try
+                {
+                    co_await boost::beast::http::async_write(bridge, req, boost::cobalt::use_op);
+                    co_await boost::beast::http::async_read_header(
+                        bridge, impl->read_buf_, *impl->parser_, boost::cobalt::use_op);
+                }
+                catch (...)
+                {
+                    err_ptr = deadline.timed_out_ ? std::make_exception_ptr(std::runtime_error(
+                                                        "HTTP header read timed out"))
+                                                  : std::current_exception();
+                }
+                co_await deadline.finish();
+                if (err_ptr)
+                    std::rethrow_exception(err_ptr);
+            }
 
             const auto& msg = impl->parser_->get();
             for (const auto& field : msg)
@@ -842,6 +1007,13 @@ namespace aria2_next::protocol::http
                     impl->stream_.close();
                     continue;
                 }
+            }
+
+            if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+            {
+                impl->stream_.close();
+                send_auth = true;
+                continue;
             }
 
             if (status != 200U && status != 206U)

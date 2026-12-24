@@ -5,7 +5,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace aria2_next::util
@@ -129,5 +131,26 @@ namespace aria2_next::util
             return std::nullopt;
         }
         return makeUtcTimePoint(static_cast<int>(*year), *month, *day, *hour, *minute, *second);
+    }
+
+    auto formatHttpDate(std::chrono::system_clock::time_point tp) -> std::string
+    {
+        static constexpr std::array<std::string_view, 7> weekdays{
+            "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat",
+        };
+        static constexpr std::array<std::string_view, 12> months{
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        };
+        const auto days = std::chrono::floor<std::chrono::days>(tp);
+        const std::chrono::year_month_day ymd{days};
+        const std::chrono::weekday wd{days};
+        const std::chrono::hh_mm_ss hms{
+            std::chrono::duration_cast<std::chrono::seconds>(tp - days)};
+        const auto mon_idx = static_cast<unsigned>(ymd.month()) - 1U;
+        return std::format("{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT", weekdays[wd.c_encoding()],
+                           static_cast<unsigned>(ymd.day()), months[mon_idx],
+                           static_cast<int>(ymd.year()), static_cast<unsigned>(hms.hours().count()),
+                           static_cast<unsigned>(hms.minutes().count()),
+                           static_cast<unsigned>(hms.seconds().count()));
     }
 } // namespace aria2_next::util

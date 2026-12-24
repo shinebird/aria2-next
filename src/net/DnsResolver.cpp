@@ -1,7 +1,9 @@
 #include "net/DnsResolver.hpp"
 #include "util/Compiler.hpp"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -57,6 +59,7 @@ namespace aria2_next::net
                 boost::cobalt::executor resume_exec_;
                 boost::cobalt::completion_handler<AresResolveResult> complete_;
                 std::uint16_t port_ = 0U;
+                std::atomic<bool> completed_{false};
 
                 AresResolveContext(boost::cobalt::executor resume_exec,
                                    boost::cobalt::completion_handler<AresResolveResult> complete,
@@ -69,55 +72,60 @@ namespace aria2_next::net
         auto aresAddrInfoCallback(void* arg, int status, int /*timeouts*/, ares_addrinfo* result)
             -> void
         {
-            std::unique_ptr<AresResolveContext> ctx(static_cast<AresResolveContext*>(arg));
+            std::unique_ptr<std::shared_ptr<AresResolveContext>> holder(
+                static_cast<std::shared_ptr<AresResolveContext>*>(arg));
+            auto ctx = std::move(*holder);
+
             AresResolveResult out;
             out.status_ = status;
 
-            if (status == ARES_SUCCESS && result != nullptr)
+            if (!ctx->completed_.exchange(true, std::memory_order_acq_rel))
             {
-                for (const ares_addrinfo_node* node = result->nodes; node != nullptr;
-                     node = node->ai_next)
+                if (status == ARES_SUCCESS && result != nullptr)
                 {
-                    if (node->ai_family == AF_INET &&
-                        node->ai_addrlen >= static_cast<ares_socklen_t>(sizeof(sockaddr_in)))
+                    for (const ares_addrinfo_node* node = result->nodes; node != nullptr;
+                         node = node->ai_next)
                     {
-                        const auto* sin = reinterpret_cast<const sockaddr_in*>(
-                            node->ai_addr); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-                        boost::asio::ip::address_v4::bytes_type bytes{};
-                        std::memcpy(bytes.data(), &sin->sin_addr, bytes.size());
-                        out.endpoints_.emplace_back(boost::asio::ip::make_address_v4(bytes),
-                                                    ctx->port_);
-                    }
-                    else if (node->ai_family == AF_INET6 &&
-                             node->ai_addrlen >= static_cast<ares_socklen_t>(sizeof(sockaddr_in6)))
-                    {
-                        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(
-                            node->ai_addr); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-                        boost::asio::ip::address_v6::bytes_type bytes{};
-                        std::memcpy(bytes.data(), &sin6->sin6_addr, bytes.size());
-                        out.endpoints_.emplace_back(
-                            boost::asio::ip::make_address_v6(bytes, sin6->sin6_scope_id),
-                            ctx->port_);
+                        if (node->ai_family == AF_INET &&
+                            node->ai_addrlen >= static_cast<ares_socklen_t>(sizeof(sockaddr_in)))
+                        {
+                            const auto* sin = reinterpret_cast<const sockaddr_in*>(
+                                node->ai_addr); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                            boost::asio::ip::address_v4::bytes_type bytes{};
+                            std::memcpy(bytes.data(), &sin->sin_addr, bytes.size());
+                            out.endpoints_.emplace_back(boost::asio::ip::make_address_v4(bytes),
+                                                        ctx->port_);
+                        }
+                        else if (node->ai_family == AF_INET6 &&
+                                 node->ai_addrlen >=
+                                     static_cast<ares_socklen_t>(sizeof(sockaddr_in6)))
+                        {
+                            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(
+                                node->ai_addr); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                            boost::asio::ip::address_v6::bytes_type bytes{};
+                            std::memcpy(bytes.data(), &sin6->sin6_addr, bytes.size());
+                            out.endpoints_.emplace_back(
+                                boost::asio::ip::make_address_v6(bytes, sin6->sin6_scope_id),
+                                ctx->port_);
+                        }
                     }
                 }
+
+                const auto exec = ctx->resume_exec_;
+                boost::asio::post(exec,
+                                  [ctx = std::move(ctx), out = std::move(out)]() mutable -> void
+                                  {
+                                      auto slot = ctx->complete_.get_cancellation_slot();
+                                      if (slot.is_connected())
+                                          slot.clear();
+                                      ctx->complete_(std::move(out));
+                                  });
             }
 
             if (result != nullptr)
             {
                 ares_freeaddrinfo(result);
             }
-
-            const auto exec = ctx->resume_exec_;
-            auto shared_ctx = std::shared_ptr<AresResolveContext>(std::move(ctx));
-            boost::asio::post(
-                exec,
-                [shared_ctx = std::move(shared_ctx), out = std::move(out)]() mutable -> void
-                {
-                    auto slot = shared_ctx->complete_.get_cancellation_slot();
-                    if (slot.is_connected())
-                        slot.clear();
-                    shared_ctx->complete_(std::move(out));
-                });
         }
 
         struct AresResolveOp final : boost::cobalt::op<AresResolveResult>
@@ -138,24 +146,42 @@ namespace aria2_next::net
                 auto initiate(boost::cobalt::completion_handler<AresResolveResult> complete)
                     -> void override
                 {
-                    auto ctx = std::make_unique<AresResolveContext>(resume_exec_,
+                    auto ctx = std::make_shared<AresResolveContext>(resume_exec_,
                                                                     std::move(complete), port_);
 
+                    // Cancel only this query logically so concurrent queries on the
+                    // shared c-ares channel are never aborted by ares_cancel().
                     auto slot = ctx->complete_.get_cancellation_slot();
                     if (slot.is_connected())
                         slot.assign(
-                            [channel = channel_](boost::asio::cancellation_type type)
+                            [weak = std::weak_ptr<AresResolveContext>(ctx)](
+                                boost::asio::cancellation_type type)
                             {
-                                if (type != boost::asio::cancellation_type::none)
-                                    ares_cancel(channel);
+                                if (type == boost::asio::cancellation_type::none)
+                                    return;
+                                auto active = weak.lock();
+                                if (!active ||
+                                    active->completed_.exchange(true, std::memory_order_acq_rel))
+                                    return;
+                                const auto exec = active->resume_exec_;
+                                boost::asio::post(
+                                    exec,
+                                    [active = std::move(active)]() mutable -> void
+                                    {
+                                        auto cslot = active->complete_.get_cancellation_slot();
+                                        if (cslot.is_connected())
+                                            cslot.clear();
+                                        active->complete_(AresResolveResult{ARES_ECANCELLED, {}});
+                                    });
                             });
 
                     ares_addrinfo_hints hints{};
                     hints.ai_family = disable_ipv6_ ? AF_INET : AF_UNSPEC;
                     hints.ai_socktype = SOCK_STREAM;
 
+                    auto* holder = new std::shared_ptr<AresResolveContext>(std::move(ctx));
                     ares_getaddrinfo(channel_, host_.c_str(), nullptr, &hints,
-                                     &aresAddrInfoCallback, ctx.release());
+                                     &aresAddrInfoCallback, holder);
                 }
         };
         struct SystemResolveOp final
@@ -231,7 +257,10 @@ namespace aria2_next::net
 
                 ares_options opts{};
                 opts.evsys = ARES_EVSYS_DEFAULT;
-                const int optmask = ARES_OPT_EVENT_THREAD;
+                opts.timeout =
+                    static_cast<int>(std::max<std::uint32_t>(1U, config_.dns_timeout_sec_) * 1000U);
+                opts.tries = 1;
+                const int optmask = ARES_OPT_EVENT_THREAD | ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES;
                 if (ares_init_options(&channel_, &opts, optmask) != ARES_SUCCESS)
                 {
                     channel_ = nullptr;
@@ -289,6 +318,12 @@ namespace aria2_next::net
                                               boost::cobalt::this_thread::get_executor()};
             if (res.status_ == ARES_ECANCELLED)
                 throw boost::system::system_error(boost::asio::error::operation_aborted);
+            if (res.status_ == ARES_ETIMEOUT)
+            {
+                auto msg = [&]() NO_INLINE
+                { return std::format("DNS resolution timed out for '{}'", clean_host); }();
+                throw std::runtime_error(msg);
+            }
             if (res.status_ == ARES_SUCCESS && !res.endpoints_.empty())
             {
                 co_return std::move(res.endpoints_);

@@ -153,6 +153,11 @@ namespace
             std::string gzipped_payload_;
             std::atomic<bool> stop_{false};
             std::atomic<std::uint32_t> range_requests_{0U};
+            std::atomic<bool> saw_no_cache_{false};
+            std::atomic<bool> saw_head_on_use_get_{false};
+            std::atomic<std::size_t> auth_unauth_count_{0U};
+            std::atomic<std::size_t> auth_ok_count_{0U};
+            std::atomic<std::size_t> flaky_count_{0U};
 
             EmbeddedHttpServer(std::string payload, std::string gzipped_payload)
                 : acceptor_(boost::cobalt::this_thread::get_executor(),
@@ -180,7 +185,92 @@ namespace
                     res.keep_alive(false);
 
                     const std::string_view target = req.target();
-                    if (target == "/redir")
+                    if (target == "/no-cache")
+                    {
+                        saw_no_cache_ =
+                            (req[boost::beast::http::field::cache_control] == "no-cache" &&
+                             req[boost::beast::http::field::pragma] == "no-cache");
+                        res.result(boost::beast::http::status::ok);
+                        res.set(boost::beast::http::field::content_length, "2");
+                        if (req.method() != boost::beast::http::verb::head)
+                            res.body() = "ok";
+                        res.prepare_payload();
+                    }
+                    else if (target == "/use-get")
+                    {
+                        if (req.method() == boost::beast::http::verb::head)
+                            saw_head_on_use_get_ = true;
+                        res.result(boost::beast::http::status::ok);
+                        res.set(boost::beast::http::field::content_length, "2");
+                        if (req.method() != boost::beast::http::verb::head)
+                            res.body() = "ok";
+                        res.prepare_payload();
+                    }
+                    else if (target == "/auth")
+                    {
+                        const auto auth = req[boost::beast::http::field::authorization];
+                        if (auth.empty())
+                        {
+                            auth_unauth_count_.fetch_add(1U, std::memory_order_relaxed);
+                            res.result(boost::beast::http::status::unauthorized);
+                            res.set(boost::beast::http::field::www_authenticate,
+                                    "Basic realm=\"test\"");
+                        }
+                        else
+                        {
+                            auth_ok_count_.fetch_add(1U, std::memory_order_relaxed);
+                            res.result(boost::beast::http::status::ok);
+                            res.set(boost::beast::http::field::content_length, "2");
+                            if (req.method() != boost::beast::http::verb::head)
+                                res.body() = "ok";
+                        }
+                        res.prepare_payload();
+                    }
+                    else if (target == "/cond")
+                    {
+                        if (!req[boost::beast::http::field::if_modified_since].empty())
+                        {
+                            res.result(boost::beast::http::status::not_modified);
+                        }
+                        else
+                        {
+                            res.result(boost::beast::http::status::ok);
+                            res.set(boost::beast::http::field::content_length, "2");
+                            if (req.method() != boost::beast::http::verb::head)
+                                res.body() = "ok";
+                        }
+                        res.prepare_payload();
+                    }
+                    else if (target == "/flaky404")
+                    {
+                        const auto n = flaky_count_.fetch_add(1U, std::memory_order_relaxed);
+                        if (n < 2U)
+                        {
+                            res.result(boost::beast::http::status::not_found);
+                        }
+                        else
+                        {
+                            res.result(boost::beast::http::status::ok);
+                            res.set(boost::beast::http::field::content_length, "2");
+                            if (req.method() != boost::beast::http::verb::head)
+                                res.body() = "ok";
+                        }
+                        res.prepare_payload();
+                    }
+                    else if (target == "/slow")
+                    {
+                        boost::asio::steady_timer wait_timer(
+                            boost::cobalt::this_thread::get_executor());
+                        wait_timer.expires_after(std::chrono::seconds(2));
+                        static_cast<void>(co_await boost::cobalt::as_tuple(
+                            wait_timer.async_wait(boost::cobalt::use_op)));
+                        res.result(boost::beast::http::status::ok);
+                        res.set(boost::beast::http::field::content_length, "2");
+                        if (req.method() != boost::beast::http::verb::head)
+                            res.body() = "ok";
+                        res.prepare_payload();
+                    }
+                    else if (target == "/redir")
                     {
                         res.result(boost::beast::http::status::found);
                         res.set(boost::beast::http::field::location, "/gzip-data");
@@ -557,4 +647,150 @@ BOOST_AUTO_TEST_CASE(httpHelpersUnitTest)
 BOOST_AUTO_TEST_CASE(httpMultiSegmentResumeAndGzipIntegrationTest)
 {
     boost::cobalt::run(runFullHttpIntegrationTest());
+}
+
+BOOST_AUTO_TEST_CASE(httpM71SemanticsTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        const std::string payload = makeTestPayload(1024U);
+        EmbeddedHttpServer server(payload, {});
+        const std::uint16_t port = server.port();
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), server.serveLoop(),
+                             [](std::exception_ptr) -> void {});
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "aria2_next_http_m71_test";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+        BlockingPool pool(2U);
+        ResumeDatabase db(pool);
+        co_await db.asyncOpen((tmp_dir / "resume.db").string());
+        RateLimiter limiter;
+        std::atomic<bool> stop_flag{false};
+        const std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+        // 1. --http-no-cache
+        {
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, "nc.txt");
+            opts.put(PrefId::http_no_cache, "true");
+            opts.put(PrefId::async_dns, "false");
+            HttpDownloadTask task({base + "/no-cache"}, opts, pool, db, limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_CHECK(res.exit_code_ == ExitCode::finished);
+            BOOST_CHECK(server.saw_no_cache_.load());
+        }
+
+        // 2. --use-head=false
+        {
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, "ug.txt");
+            opts.put(PrefId::use_head, "false");
+            opts.put(PrefId::async_dns, "false");
+            HttpDownloadTask task({base + "/use-get"}, opts, pool, db, limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_CHECK(res.exit_code_ == ExitCode::finished);
+            BOOST_CHECK(!server.saw_head_on_use_get_.load());
+        }
+
+        // 3. --http-auth-challenge
+        {
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, "auth.txt");
+            opts.put(PrefId::http_auth_challenge, "true");
+            opts.put(PrefId::http_user, "user");
+            opts.put(PrefId::http_passwd, "pass");
+            opts.put(PrefId::async_dns, "false");
+            HttpDownloadTask task({base + "/auth"}, opts, pool, db, limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_CHECK(res.exit_code_ == ExitCode::finished);
+            BOOST_CHECK_GE(server.auth_unauth_count_.load(), 1U);
+            BOOST_CHECK_GE(server.auth_ok_count_.load(), 1U);
+        }
+
+        // 4. --conditional-get (304 skips overwrite)
+        {
+            const auto cond_path = tmp_dir / "cond.txt";
+            {
+                std::ofstream out(cond_path, std::ios::binary | std::ios::trunc);
+                out << "keep";
+            }
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, "cond.txt");
+            opts.put(PrefId::conditional_get, "true");
+            opts.put(PrefId::async_dns, "false");
+            HttpDownloadTask task({base + "/cond"}, opts, pool, db, limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_CHECK(res.exit_code_ == ExitCode::finished);
+            BOOST_CHECK_EQUAL(res.downloaded_bytes_, 4U);
+            std::ifstream in(cond_path, std::ios::binary);
+            const std::string got((std::istreambuf_iterator<char>(in)), {});
+            BOOST_CHECK_EQUAL(got, "keep");
+        }
+
+        // 5. --dry-run (does not create output file)
+        {
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, "dry.txt");
+            opts.put(PrefId::dry_run, "true");
+            opts.put(PrefId::async_dns, "false");
+            HttpDownloadTask task({base + "/no-cache"}, opts, pool, db, limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_CHECK(res.exit_code_ == ExitCode::finished);
+            BOOST_CHECK_EQUAL(res.total_bytes_, 2U);
+            BOOST_CHECK(!std::filesystem::exists(tmp_dir / "dry.txt"));
+        }
+
+        // 6. --max-file-not-found (succeeds on 3rd attempt)
+        {
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, "flaky.txt");
+            opts.put(PrefId::max_file_not_found, "3");
+            opts.put(PrefId::retry_wait, "0");
+            opts.put(PrefId::async_dns, "false");
+            HttpDownloadTask task({base + "/flaky404"}, opts, pool, db, limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_CHECK(res.exit_code_ == ExitCode::finished);
+            BOOST_CHECK_GE(server.flaky_count_.load(), 3U);
+        }
+
+        // 7. --timeout=1 triggers on /slow
+        {
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, "slow.txt");
+            opts.put(PrefId::timeout, "1");
+            opts.put(PrefId::max_tries, "1");
+            opts.put(PrefId::async_dns, "false");
+            HttpDownloadTask task({base + "/slow"}, opts, pool, db, limiter, stop_flag);
+            bool threw = false;
+            try
+            {
+                const auto res = co_await task.asyncRun();
+                threw = (res.exit_code_ != ExitCode::finished);
+            }
+            catch (const std::exception&)
+            {
+                threw = true;
+            }
+            BOOST_CHECK(threw);
+        }
+
+        co_await db.asyncClose();
+        server.stop();
+        std::filesystem::remove_all(tmp_dir);
+    };
+    boost::cobalt::run(run());
 }

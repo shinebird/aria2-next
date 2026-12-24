@@ -38,6 +38,7 @@
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <memory>
 #include <memory_resource>
 #include <optional>
@@ -485,6 +486,8 @@ namespace aria2_next::core
         dns_cfg.async_dns_ = opts.getBool(PrefId::async_dns);
         dns_cfg.disable_ipv6_ = opts.getBool(PrefId::disable_ipv6);
         dns_cfg.async_dns_servers_ = std::string(opts.getView(PrefId::async_dns_server));
+        dns_cfg.dns_timeout_sec_ = static_cast<std::uint32_t>(
+            std::max<std::int64_t>(1, opts.getInt64(PrefId::dns_timeout)));
         net::DnsResolver dns_resolver(dns_cfg);
 
         net::TlsContextOptions tls_opts;
@@ -555,6 +558,13 @@ namespace aria2_next::core
             http_cfg.netrc_ = co_await util::asyncLoadNetrc(
                 *blocking_pool_, toFsPath(opts.getView(PrefId::netrc_path)));
         http_cfg.accept_gzip_ = opts.getBool(PrefId::http_accept_gzip);
+        http_cfg.http_no_cache_ = opts.getBool(PrefId::http_no_cache);
+        http_cfg.http_auth_challenge_ = opts.getBool(PrefId::http_auth_challenge);
+        http_cfg.use_head_ = opts.getBool(PrefId::use_head);
+        http_cfg.connect_timeout_sec_ = static_cast<std::uint32_t>(
+            std::max<std::int64_t>(0, opts.getInt64(PrefId::connect_timeout)));
+        http_cfg.io_timeout_sec_ =
+            static_cast<std::uint32_t>(std::max<std::int64_t>(0, opts.getInt64(PrefId::timeout)));
         http_cfg.check_certificate_ = tls_opts.check_certificate_;
         http_cfg.tls_split_size_ = tls_split_size;
         http_cfg.tls_split_mode_ = tls_split_mode;
@@ -615,6 +625,57 @@ namespace aria2_next::core
         const auto preferred = probe_selector.pick(0, true);
         std::rotate(uris_.begin(), uris_.begin() + static_cast<std::ptrdiff_t>(preferred),
                     uris_.end());
+        const bool conditional_get = opts.getBool(PrefId::conditional_get);
+        std::string if_modified_since;
+        std::uint64_t conditional_local_size = 0U;
+        if (conditional_get)
+        {
+            std::string initial_name;
+            if (const auto out_opt = opts.getView(PrefId::out); !out_opt.empty())
+                initial_name = std::string(out_opt);
+            else if (const auto parsed_url = boost::urls::parse_uri(uris_.front()); parsed_url)
+            {
+                const auto target = std::string_view(parsed_url->encoded_path());
+                const auto slash = target.rfind('/');
+                const auto base =
+                    slash == std::string_view::npos ? target : target.substr(slash + 1);
+                if (!base.empty())
+                    initial_name = std::string(base);
+            }
+            if (!initial_name.empty())
+            {
+                co_await blocking_pool_->asyncRun(
+                    [&]
+                    {
+                        std::filesystem::path dir_path = toFsPath(opts.getView(PrefId::dir));
+                        if (dir_path.empty())
+                            dir_path = std::filesystem::current_path();
+                        const auto candidate = toFsPath(initial_name);
+                        const auto path =
+                            candidate.is_absolute() ? candidate : (dir_path / candidate);
+                        std::error_code ec;
+                        if (std::filesystem::is_regular_file(path, ec) && !ec)
+                        {
+                            const auto sz = std::filesystem::file_size(path, ec);
+                            const auto ftime = std::filesystem::last_write_time(path, ec);
+                            if (!ec)
+                            {
+                                conditional_local_size = sz;
+                                const auto sys_tp = std::chrono::time_point_cast<
+                                    std::chrono::system_clock::duration>(
+                                    ftime - std::filesystem::file_time_type::clock::now() +
+                                    std::chrono::system_clock::now());
+                                if_modified_since = util::formatHttpDate(sys_tp);
+                            }
+                        }
+                    });
+            }
+        }
+        const auto max_file_not_found = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(0, opts.getInt64(PrefId::max_file_not_found)));
+        const auto not_found_wait =
+            std::chrono::seconds(std::max<std::int64_t>(0, opts.getInt64(PrefId::retry_wait)));
+        std::uint64_t not_found_count = 0U;
         std::size_t primary = 0;
         for (; primary < uris_.size(); ++primary)
         {
@@ -630,7 +691,13 @@ namespace aria2_next::core
 
                 if (route.use_http_)
                 {
-                    const auto hp = co_await http_client.asyncProbe(uri);
+                    const auto hp = co_await http_client.asyncProbe(uri, if_modified_since);
+                    if (conditional_get && hp.status_code_ == 304U)
+                    {
+                        result.exit_code_ = ExitCode::finished;
+                        result.total_bytes_ = result.downloaded_bytes_ = conditional_local_size;
+                        co_return result;
+                    }
                     if (hp.status_code_ == 404U)
                     {
                         probe_selector.probeFailed((preferred + primary) % uris_.size());
@@ -638,6 +705,23 @@ namespace aria2_next::core
                         result.error_message_ = "HTTP 404 Not Found";
                         if (primary + 1 < uris_.size())
                             continue;
+                        if (max_file_not_found > 0U && not_found_count < max_file_not_found)
+                        {
+                            ++not_found_count;
+                            if (not_found_wait.count() > 0)
+                            {
+                                boost::asio::steady_timer wait_timer(
+                                    boost::cobalt::this_thread::get_executor());
+                                wait_timer.expires_after(not_found_wait);
+                                static_cast<void>(co_await boost::cobalt::as_tuple(
+                                    wait_timer.async_wait(boost::cobalt::use_op)));
+                                if (stopping())
+                                    co_return interrupted();
+                            }
+                            primary = 0U;
+                            --primary;
+                            continue;
+                        }
                         co_return result;
                     }
                     if (hp.status_code_ >= 400U)
@@ -771,6 +855,12 @@ namespace aria2_next::core
                     result.exit_code_ = ExitCode::in_progress;
                 co_return result;
             }
+        }
+        if (opts.getBool(PrefId::dry_run))
+        {
+            result.exit_code_ = ExitCode::finished;
+            result.total_bytes_ = probe.total_length_.value_or(0U);
+            co_return result;
         }
         // 3. Check ResumeDatabase or read-only legacy .aria2 migration.
         const bool continue_opt = opts.getBool(PrefId::continue_download);

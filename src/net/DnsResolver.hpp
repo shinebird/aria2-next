@@ -16,6 +16,7 @@ namespace aria2_next::net
             bool async_dns_ = true;
             bool disable_ipv6_ = false;
             std::string async_dns_servers_;
+            std::uint32_t dns_timeout_sec_ = 30U;
     };
 
     class DnsResolver

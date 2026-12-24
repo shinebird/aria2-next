@@ -51,6 +51,9 @@ namespace aria2_next::protocol::http
             std::string http_passwd_;
             std::shared_ptr<const util::NetrcStore> netrc_;
             bool accept_gzip_ = false;
+            bool http_no_cache_ = false;
+            bool http_auth_challenge_ = false;
+            bool use_head_ = true;
             bool check_certificate_ = true;
             std::size_t tls_split_size_ = 0U;
             net::TlsSplitMode tls_split_mode_ = net::TlsSplitMode::record;
@@ -119,7 +122,7 @@ namespace aria2_next::protocol::http
             [[nodiscard]] auto isDirectHttp(std::string_view uri) const -> bool;
             [[nodiscard]] auto usesFtpGetProxy(std::string_view host) const -> bool;
 
-            [[nodiscard]] auto asyncProbe(std::string uri)
+            [[nodiscard]] auto asyncProbe(std::string uri, std::string_view if_modified_since = {})
                 -> boost::cobalt::promise<HttpProbeResult>;
 
             [[nodiscard]] auto asyncOpenRange(std::string uri, std::uint64_t range_start,
