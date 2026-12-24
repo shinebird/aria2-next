@@ -24,6 +24,14 @@ BLOCK = 16384
 
 class Recorder(Tracker):
     def do_GET(self):
+        try:
+            self.respond()
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            # The other identity may already have supplied the last proof.
+            if not self.path.startswith("/announce"):
+                raise
+
+    def respond(self):
         if self.path.startswith("/announce"):
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, encoding="latin1")
             self.server.history.append((int(q["port"][0]), q["info_hash"][0].encode("latin1"),

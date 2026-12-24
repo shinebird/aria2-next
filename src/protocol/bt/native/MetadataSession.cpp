@@ -32,15 +32,18 @@ namespace aria2_next::bt::native
     }
 
     MetadataSession::MetadataSession(SessionBudget& budget, core::BlockingPool& pool, InfoHash hash,
-                                     const SwarmOptions& options, V2Transfer* v2)
-        : budget_(budget), pool_(pool), options_(options), v2_(v2),
+                                     const SwarmOptions& options, V2Transfer& transfer)
+        : budget_(budget), pool_(pool), options_(options), transfer_(transfer),
           event_(co::this_thread::get_executor()), timer_(co::this_thread::get_executor())
     {
-        const bool hybrid = v2 && v2->metadata_.identity_.v1_;
-        searches_.reserve(hybrid ? 2 : 1);
+        const auto& v2 = transfer.metadata_;
+        const bool hybrid = v2 && v2->identity_.v1_;
+        // Discovery coroutines borrow Search objects. A single-hash magnet can
+        // authenticate a second identity without invalidating those references.
+        searches_.reserve(2);
         searches_.emplace_back(hash, hybrid ? V2Mode::offer_upgrade : V2Mode::direct, options);
         if (hybrid)
-            searches_.emplace_back(v2->metadata_.identity_.prefix(), V2Mode::direct, options);
+            searches_.emplace_back(v2->identity_.prefix(), V2Mode::direct, options);
     }
 
     void MetadataSession::cancel() noexcept
@@ -185,7 +188,16 @@ namespace aria2_next::bt::native
         }
     }
 
-    auto MetadataSession::discover(const MetadataFlow& flow) -> co::promise<std::string>
+    void MetadataSession::start(Search& search, NativeDht* dht, const DhtNodes& nodes)
+    {
+        if (dht)
+            search.dht_.emplace(queryDht(search, *dht, nodes));
+        if (search.trackers_)
+            search.tracking_.emplace(queryTrackers(search));
+    }
+
+    auto MetadataSession::discover(const MetadataFlow& flow, NativeDht* dht, const DhtNodes& nodes)
+        -> co::promise<std::string>
     {
         std::size_t next = 0;
         for (;;)
@@ -225,8 +237,10 @@ namespace aria2_next::bt::native
             const boost::scope::scope_exit reset([&] { active_ = nullptr; });
             try
             {
-                co_return co_await fetch.run(search.hash_, options_.peer_id_, std::move(peers),
-                                             options_.peer_timeout_, v2_, search.mode_);
+                auto raw = co_await fetch.run(search.hash_, options_.peer_id_, std::move(peers),
+                                              options_.peer_timeout_, &transfer_, search.mode_);
+                if (!raw.empty())
+                    co_return raw;
             }
             catch (const ProtocolError&)
             {
@@ -236,7 +250,40 @@ namespace aria2_next::bt::native
             {
                 failure_ = std::current_exception();
             }
-            search.cursor_ += count;
+            check();
+            const auto& plan = transfer_.metadata_;
+            // A failed v1 batch owns no persistent data. Release its budget
+            // before waiting for another discovery round.
+            if (!plan || !plan->ready())
+                transfer_.lease_.reset();
+            if (searches_.size() == 1 && plan && plan->pending() && plan->identity_.v1_)
+            {
+                // Keep the original tracker registration. Retry the supplying
+                // endpoint on v2 even if only the v1 tracker knows its address.
+                const bool fromV1 = transfer_.provider_.has_value();
+                const auto& id = plan->identity_;
+                auto& other = searches_.emplace_back(
+                    fromV1 ? id.prefix() : *id.v1_, fromV1 ? V2Mode::direct : V2Mode::offer_upgrade,
+                    options_);
+                if (fromV1)
+                {
+                    search.mode_ = V2Mode::offer_upgrade;
+                    other.candidates_.push_back(*transfer_.provider_);
+                }
+                else
+                    search.cursor_ += count;
+                auto& queue = search.candidates_;
+                queue.erase(queue.begin(), queue.begin() + search.cursor_);
+                search.cursor_ = 0;
+                if (queue.size() > max_candidates / 2)
+                    queue.resize(max_candidates / 2);
+                if (plan->private_ && search.dht_ && !search.dht_->ready())
+                    search.dht_->cancel();
+                start(other, plan->private_ ? nullptr : dht, nodes);
+                next = 1;
+            }
+            else
+                search.cursor_ += count;
             if (search.empty() && search.draining_)
                 search.retry_.cancel();
         }
@@ -262,13 +309,8 @@ namespace aria2_next::bt::native
         try
         {
             for (auto& search : searches_)
-            {
-                if (dht)
-                    search.dht_.emplace(queryDht(search, *dht, nodes));
-                if (search.trackers_)
-                    search.tracking_.emplace(queryTrackers(search));
-            }
-            raw = co_await discover(flow);
+                start(search, dht, nodes);
+            raw = co_await discover(flow, dht, nodes);
         }
         catch (...)
         {

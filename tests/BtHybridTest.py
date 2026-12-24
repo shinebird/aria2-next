@@ -50,8 +50,8 @@ def admission(root):
                 (meta, {"bt-backend": "native"}, "native"),
                 (pure, {}, "libtorrent"),
                 (pure, {"bt-backend": "native"}, "native"),
-                (missing, {"bt-backend": "native"}, "libtorrent"),
-                ({**missing, b"piece layers": {}}, {"bt-backend": "native"}, "libtorrent"),
+                (missing, {"bt-backend": "native"}, "native"),
+                ({**missing, b"piece layers": {}}, {"bt-backend": "native"}, "native"),
                 (hybrid(), {"bt-backend": "native"}, "libtorrent")):
             gid = add(call, t, pause="true", **opts)
             s = wait(lambda: status(call, gid, "paused"))

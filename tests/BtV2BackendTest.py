@@ -58,7 +58,7 @@ def admission(root):
     meta = pure([DATA], TRACKER)
     missing = {k: v for k, v in meta.items() if k != b"piece layers"}
     with engine(folder, NATIVE, "--seed-time=0") as (call, _):
-        for t, expected in ((pure([SMALL], TRACKER), "native"), (missing, "libtorrent"),
+        for t, expected in ((pure([SMALL], TRACKER), "native"), (missing, "native"),
                             ({**meta, b"url-list": b"http://127.0.0.1:1/a"}, "native"),
                             (pure([DATA]), "libtorrent")):
             gid = add(call, t, pause="true")

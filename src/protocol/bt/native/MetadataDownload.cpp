@@ -35,7 +35,7 @@ namespace aria2_next::bt::native
         constexpr auto overhead = prefix.size() + 1;
         constexpr std::uint32_t max_torrent = 10000000;
 
-        void verify(std::string_view torrent, const InfoHash& hash)
+        auto verify(std::string_view torrent, const InfoHash& hash) -> std::optional<V2Hash>
         {
             const auto info = torrent.substr(prefix.size(), torrent.size() - overhead);
             auto digest = checksum::DigestEngine::create("sha-1");
@@ -44,7 +44,7 @@ namespace aria2_next::bt::native
             digest->update(std::as_bytes(std::span(info)));
             if (!std::ranges::equal(digest->finalizeBytes(), hash))
                 throw ProtocolError("Metadata info-hash mismatch");
-            validateMetadataTorrent(torrent, hash);
+            return validateMetadataTorrent(torrent, hash);
         }
     } // namespace
 
@@ -335,7 +335,7 @@ namespace aria2_next::bt::native
         if (std::exchange(started_, true) || timeout.count() <= 0)
             throw std::invalid_argument("Invalid metadata download");
         std::optional<BudgetSlot> single;
-        auto* v2 = transfer ? &transfer->metadata_ : nullptr;
+        auto* v2 = transfer && transfer->metadata_ ? &*transfer->metadata_ : nullptr;
         auto& lease = transfer ? transfer->lease_ : single;
         const bool fresh = !lease;
         if (fresh)
@@ -384,8 +384,23 @@ namespace aria2_next::bt::native
                     {
                         if (v2)
                             torrent = v2->finish();
-                        else
-                            verify(torrent, hash);
+                        else if (const auto full = verify(torrent, hash))
+                        {
+                            if (!transfer)
+                                throw ProtocolError("Hybrid metadata requires a layer session");
+                            V2Metadata hybrid({*full, hash}, {});
+                            hybrid.prepare(torrent, bytes, false);
+                            if (hybrid.pending())
+                            {
+                                // Hand the verified plan back to discovery. This connection
+                                // negotiated plain v1 and cannot carry BEP 52 requests.
+                                transfer->metadata_.emplace(std::move(hybrid));
+                                transfer->provider_ = endpoint;
+                                torrent.clear();
+                            }
+                            else
+                                torrent = hybrid.finish();
+                        }
                     });
                 if (!cancelled_)
                     co_return torrent;

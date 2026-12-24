@@ -88,7 +88,8 @@ namespace aria2_next::bt::native
         return MetadataView{kind, *piece, total.value_or(0), block};
     }
 
-    void validateMetadataTorrent(std::string_view torrent, const InfoHash& expected)
+    auto validateMetadataTorrent(std::string_view torrent, const InfoHash& expected)
+        -> std::optional<V2Hash>
     {
         lt::error_code ec;
         const auto params = lt::load_torrent_buffer(
@@ -97,8 +98,13 @@ namespace aria2_next::bt::native
         if (ec || !params.ti)
             throw ProtocolError("Invalid metadata torrent");
         const auto hashes = params.ti->info_hashes();
-        if (!hashes.has_v1() || hashes.has_v2() ||
+        if (!hashes.has_v1() ||
             std::memcmp(hashes.v1.data(), expected.data(), expected.size()) != 0)
             throw ProtocolError("Expected v1 metadata");
+        if (!hashes.has_v2())
+            return std::nullopt;
+        V2Hash full;
+        std::memcpy(full.data(), hashes.v2.data(), full.size());
+        return full;
     }
 } // namespace aria2_next::bt::native

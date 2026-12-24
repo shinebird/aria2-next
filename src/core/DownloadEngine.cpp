@@ -881,7 +881,7 @@ namespace aria2_next::core
                     direct.push_back(std::move(uri));
             }
             if (!direct.empty())
-                enqueue({std::move(direct), opts});
+                enqueue({std::move(direct), opts, {}});
         }
         catch (const bt::Error& ex)
         {
@@ -991,12 +991,18 @@ namespace aria2_next::core
                         item.followed_by_.push_back(std::move(child));
                 }
             };
-            if (task->native_ && st.metadata_)
+            if (task->native_ && (st.metadata_ || task->pending_content_layers_))
             {
                 co_await runNativeMetadata(item, options, demand.native, pool, db, stop);
-                if (!cancelled() && item.result_.exit_code_ == ExitCode::finished)
+                if (cancelled() || item.result_.exit_code_ != ExitCode::finished)
+                    co_return;
+                if (st.metadata_)
+                {
                     co_await finishMetadata();
-                co_return;
+                    co_return;
+                }
+                // Content now owns a fully validated layout. Reserve paths and
+                // checkpoint it under the existing GID before opening any file.
             }
             std::vector<std::string> names;
             const bool resume = task->planned_;

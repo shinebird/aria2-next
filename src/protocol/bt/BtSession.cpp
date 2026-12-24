@@ -42,6 +42,7 @@ namespace aria2_next::bt
     {
             lt::add_torrent_params params;
             std::optional<lt::add_torrent_params> metadata;
+            std::string repair_key;
             bool peers_pending{}, files_pending{};
             bool saving{}, paused{}, final_save{}, checked{};
     };
@@ -571,11 +572,10 @@ namespace aria2_next::bt
                         auto cached = decode(content);
                         if (matches(link.info_hashes, cached.ti->info_hashes()))
                         {
-                            task->repair_layers_ =
-                                opts.getView(PrefId::bt_backend) == "native" &&
-                                link.info_hashes.has_v2() && link.peers.empty() &&
-                                link.info_hashes.has_v1() == cached.ti->info_hashes().has_v1() &&
-                                missingLayers(*cached.ti, content);
+                            task->repair_layers_ = opts.getView(PrefId::bt_backend) == "native" &&
+                                                   cached.ti->info_hashes().has_v2() &&
+                                                   link.peers.empty() &&
+                                                   missingLayers(*cached.ti, content);
                             if (opts.getBool(PrefId::bt_metadata_only) && !task->repair_layers_)
                             {
                                 task->cached_metadata_ = true;
@@ -597,10 +597,12 @@ namespace aria2_next::bt
             if (p.ti)
             {
                 mergeMagnetSources(p, link);
+                if (task->repair_layers_)
+                    task->source_->repair_key = hexHash(link.info_hashes);
                 if (task->repair_layers_ && opts.getBool(PrefId::bt_metadata_only))
                 {
                     st.private_ = p.ti->priv();
-                    p.info_hashes = link.info_hashes;
+                    p.info_hashes = p.ti->info_hashes();
                     p.ti.reset();
                 }
             }
@@ -614,6 +616,9 @@ namespace aria2_next::bt
             else
                 task->torrent_ = bytes;
             p = decode(task->torrent_);
+            task->pending_content_layers_ = opts.getView(PrefId::bt_backend) == "native" &&
+                                            p.ti->info_hashes().has_v2() &&
+                                            missingLayers(*p.ti, task->torrent_);
         }
         const auto hashes = p.ti ? p.ti->info_hashes() : p.info_hashes;
         st.hash_ = hexHash(hashes);
@@ -677,13 +682,13 @@ namespace aria2_next::bt
         p.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
         return task;
     }
-    void prepareMagnet(Task& task)
+    void prepareMetadata(Task& task)
     {
         const auto& link = task.source_->params;
         const auto hashes = link.ti ? link.ti->info_hashes() : link.info_hashes;
         if (!link.peers.empty() || (!hashes.has_v1() && !hashes.has_v2()))
-            throw native::ProtocolError("Expected a magnet identity without explicit peers");
-        task.hybrid_magnet_ = hashes.has_v1() && hashes.has_v2();
+            throw native::ProtocolError("Expected a metadata identity without explicit peers");
+        task.hybrid_metadata_ = hashes.has_v1() && hashes.has_v2();
         if (hashes.has_v2())
         {
             auto& full = task.native_v2_hash_;
@@ -700,6 +705,7 @@ namespace aria2_next::bt
         {
             // Keep the original cache bytes as input, never a partially downloaded layer.
             auto& st = task.status_;
+            st.hash_ = task.source_->repair_key;
             st.metadata_ = true;
             st.multi_ = false;
             st.files_.clear();
@@ -710,7 +716,7 @@ namespace aria2_next::bt
         }
     }
 
-    auto nativePayload(const Task& task) -> native::V1Payload
+    auto nativePayload(const Task& task, std::string_view torrent) -> native::V1Payload
     {
         if (!task.source_->params.peers.empty())
             throw native::ProtocolError("Explicit magnet peers require libtorrent");
@@ -719,7 +725,9 @@ namespace aria2_next::bt
         const auto& st = task.status_;
         if (st.total_ <= 0)
             throw native::ProtocolError("Expected non-empty selection");
-        auto payload = pieces(task.source_->params.ti, std::as_bytes(std::span(task.torrent_)));
+        if (torrent.empty())
+            torrent = task.torrent_;
+        auto payload = pieces(task.source_->params.ti, std::as_bytes(std::span(torrent)));
         const bool padded = st.files_.size() != static_cast<std::size_t>(info.num_files());
         const bool partial = !std::ranges::all_of(st.files_, &File::selected_);
         std::shared_ptr<native::FileSelection> selection;

@@ -110,6 +110,48 @@ namespace aria2_next::core
             }
             task->skipped_trackers_.clear();
         }
+        if (task->native_ && task->pending_content_layers_)
+        {
+            const bool legacy = std::ranges::any_of(r.proto_extensions_, [](const auto& ext)
+                                                    { return ext.proto_ns_ == "bt.resume"; });
+            if (!legacy && r.options_.contains("native-layers"))
+            {
+                requireMatch(!st.restored_ && !r.downloaded_bytes_);
+                opts.put(PrefId::gid, r.gid_);
+                task->db_id_ = r.task_id_;
+                return task;
+            }
+            // Reopening the original .torrent can bring back its incomplete layers.
+            // Reuse a completed native checkpoint only after validating its identity.
+            const bool native =
+                !legacy && std::ranges::any_of(r.proto_extensions_,
+                                               [](const auto& ext)
+                                               {
+                                                   return ext.proto_ns_ == "bt.cobalt" ||
+                                                          ext.proto_ns_ == "bt.cobalt.selection";
+                                               });
+            if (native)
+            {
+                for (const auto& ext : r.proto_extensions_)
+                    if (ext.proto_ns_ == "bt.torrent" && ext.ext_version_ == 1 &&
+                        !ext.payload_blob_.empty())
+                    {
+                        std::string full(reinterpret_cast<const char*>(ext.payload_blob_.data()),
+                                         ext.payload_blob_.size());
+                        task->native_file_ = std::make_shared<const bt::native::V1Payload>(
+                            bt::nativePayload(*task, full));
+                        task->torrent_ = std::move(full);
+                        task->pending_content_layers_ = false;
+                        break;
+                    }
+                requireMatch(task->native_file_ != nullptr);
+            }
+            else
+            {
+                task->native_ = false;
+                task->skipped_trackers_.clear();
+            }
+        }
         const bool mapped = task->native_ && task->native_file_->selection_;
         if (task->native_)
         {
@@ -242,6 +284,8 @@ namespace aria2_next::core
         r.uploaded_bytes_ = st.uploaded_;
         if (t.native_ && st.metadata_)
             r.options_["native-metadata"] = "1";
+        else if (t.native_ && t.pending_content_layers_)
+            r.options_["native-layers"] = "1";
         else if (t.native_ && t.native_file_->selection_)
         {
             // Selection progress is not a prefix or a claim of complete pieces.

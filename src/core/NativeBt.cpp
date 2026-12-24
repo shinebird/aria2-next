@@ -132,6 +132,12 @@ namespace aria2_next::core
     auto nativePolicy(const OptionStore& opts, const bt::Task& task) -> bool
     {
         const auto& st = task.status_;
+        if (task.pending_content_layers_ &&
+            (st.total_ <= 0 ||
+             st.piece_length_ > static_cast<int>(native::V1Payload::max_piece_size) ||
+             st.pieces_ > static_cast<int>(native::V1Payload::max_pieces) ||
+             task.torrent_.size() > 10000000 || (st.trackers_.empty() && !useNativeDht(st, opts))))
+            return false;
         const bool discovery =
             !st.trackers_.empty() || useNativeDht(st, opts) || useNativeLpd(st, opts);
         const bool v2Parent = task.repair_layers_ || (st.metadata_ && !st.hash_v2_.empty());
@@ -191,8 +197,8 @@ namespace aria2_next::core
             }
             if (!st.trackers_.empty())
                 skipped = native::TrackerSession::validate(st.trackers_);
-            if (st.metadata_ || task.repair_layers_)
-                bt::prepareMagnet(task);
+            if (st.metadata_ || task.repair_layers_ || task.pending_content_layers_)
+                bt::prepareMetadata(task);
             else
                 task.native_file_ =
                     std::make_shared<const native::V1Payload>(bt::nativePayload(task));
@@ -444,7 +450,8 @@ namespace aria2_next::core
     {
         auto& task = *item.request_.torrent_;
         auto cancelled = [&] { return item.pending_.has_value() || stop.load(); };
-        if (task.planned_ || task.status_.restored_)
+        const bool content = task.pending_content_layers_;
+        if (content || task.planned_ || task.status_.restored_)
             co_await db.asyncMarkActive(task.db_id_);
         else
         {
@@ -456,7 +463,8 @@ namespace aria2_next::core
             item.result_.exit_code_ = ExitCode::in_progress;
             co_return;
         }
-        A2_LOG_INFO("[{}] BT backend native (magnet metadata)", item.gid_);
+        A2_LOG_INFO("[{}] BT backend native ({})", item.gid_,
+                    content ? "piece layers" : "magnet metadata");
         net::ClientTlsContext tls(pool, trackerTlsOptions(opts));
         auto swarm = swarmOptions(task, opts, tls);
         swarm.shared_rate_ = &shared.shared_rate_;
@@ -471,25 +479,42 @@ namespace aria2_next::core
         auto* dht = useNativeDht(task.status_, opts) ? &shared.dht_ : nullptr;
         if (dht)
             dht->start(pool, opts);
-        std::optional<native::V2Transfer> v2;
+        native::V2Transfer transfer;
         if (!task.status_.hash_v2_.empty())
         {
             native::V2Identity identity{task.native_v2_hash_, {}};
-            if (task.hybrid_magnet_)
+            if (task.hybrid_metadata_)
                 identity.v1_ = task.native_hash_;
-            v2.emplace(std::nullopt, native::V2Metadata(identity, task.torrent_));
+            transfer.metadata_.emplace(identity, task.torrent_, content);
         }
-        native::MetadataSession session(shared.budget_, pool, task.native_hash_, swarm,
-                                        v2 ? &*v2 : nullptr);
+        native::MetadataSession session(shared.budget_, pool, task.native_hash_, swarm, transfer);
         std::exception_ptr failure;
         {
             task.wake_ = [&] { session.cancel(); };
             const boost::scope::scope_exit reset([&] { task.wake_ = {}; });
             try
             {
-                task.metadata_ = co_await session.run(
+                auto raw = co_await session.run(
                     std::chrono::seconds(opts.getInt64(PrefId::bt_stop_timeout)), dht,
                     task.dht_nodes_);
+                if (content)
+                {
+                    std::shared_ptr<const native::V1Payload> payload;
+                    co_await pool.asyncRun(
+                        [&]
+                        {
+                            payload = std::make_shared<const native::V1Payload>(
+                                bt::nativePayload(task, raw));
+                        });
+                    if (!cancelled())
+                    {
+                        task.torrent_ = std::move(raw);
+                        task.native_file_ = std::move(payload);
+                        task.pending_content_layers_ = false;
+                    }
+                }
+                else
+                    task.metadata_ = std::move(raw);
             }
             catch (...)
             {
@@ -497,12 +522,13 @@ namespace aria2_next::core
             }
         }
         if (item.pending_ != TaskAction::remove &&
-            (cancelled() || failure || opts.getBool(PrefId::force_save)))
+            (cancelled() || failure || (!content && opts.getBool(PrefId::force_save))))
             co_await saveBt(task, opts, Saved::paused, pool, db);
         if (cancelled())
             item.result_.exit_code_ = ExitCode::in_progress;
         else if (session.timedOut())
-            throw bt::Error(ExitCode::time_out, "Magnet metadata download stalled");
+            throw bt::Error(ExitCode::time_out, content ? "Torrent piece layer download stalled"
+                                                        : "Magnet metadata download stalled");
         else if (failure)
             std::rethrow_exception(failure);
     }

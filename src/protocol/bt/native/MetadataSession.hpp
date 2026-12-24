@@ -22,7 +22,7 @@ namespace aria2_next::bt::native
     {
         public:
             MetadataSession(SessionBudget&, core::BlockingPool&, InfoHash, const SwarmOptions&,
-                            V2Transfer* v2 = nullptr);
+                            V2Transfer& transfer);
             MetadataSession(const MetadataSession&) = delete;
             auto operator=(const MetadataSession&) -> MetadataSession& = delete;
             auto run(std::chrono::seconds stall, NativeDht* dht, const DhtNodes& nodes)
@@ -53,13 +53,15 @@ namespace aria2_next::bt::native
             void receive(Search&, TrackerReply reply, bool fresh, std::size_t budget);
             auto queryTrackers(Search&) -> boost::cobalt::promise<void>;
             auto queryDht(Search&, NativeDht&, const DhtNodes&) -> boost::cobalt::promise<void>;
-            auto discover(const MetadataFlow&) -> boost::cobalt::promise<std::string>;
+            void start(Search&, NativeDht*, const DhtNodes&);
+            auto discover(const MetadataFlow&, NativeDht*, const DhtNodes&)
+                -> boost::cobalt::promise<std::string>;
             auto watch() -> boost::cobalt::promise<void>;
             void check() const;
             SessionBudget& budget_;
             core::BlockingPool& pool_;
             const SwarmOptions& options_;
-            V2Transfer* v2_;
+            V2Transfer& transfer_;
             std::vector<Search> searches_;
             std::exception_ptr failure_;
             MetadataDownload* active_{};

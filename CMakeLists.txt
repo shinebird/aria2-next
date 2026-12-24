@@ -343,6 +343,10 @@ if(BUILD_TESTING)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHybridMetadataTest.py"
                      $<TARGET_FILE:aria2-next> local)
             set_tests_properties(aria2_next_bt_hybrid_metadata_tests PROPERTIES TIMEOUT 150)
+            add_test(NAME aria2_next_bt_v2_compatibility_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2CompatibilityTest.py"
+                     $<TARGET_FILE:aria2-next> local)
+            set_tests_properties(aria2_next_bt_v2_compatibility_tests PROPERTIES TIMEOUT 180)
             add_test(NAME aria2_next_bt_v2_metadata_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtV2MetadataTest.py"
                      $<TARGET_FILE:aria2-next> local)

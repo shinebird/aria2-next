@@ -14,12 +14,13 @@ namespace aria2_next::bt::native
     class V2Metadata
     {
         public:
-            V2Metadata(V2Identity identity, std::string_view cached)
-                : cached_(cached), identity_(identity)
+            V2Metadata(V2Identity identity, std::string_view cached, bool preserveOuter = false)
+                : cached_(cached), identity_(identity), preserve_outer_(preserveOuter)
             {
             }
             const std::string_view cached_;
-            const V2Identity identity_;
+            V2Identity identity_;
+            bool private_{};
 
             // Only publish the plan after validating the exact, original info bytes.
             void prepare(std::string_view torrent, std::size_t limit, bool cached);
@@ -39,6 +40,7 @@ namespace aria2_next::bt::native
                     std::uint32_t count_, height_;
                     std::size_t offset_;
             };
+            bool preserve_outer_;
             std::string torrent_;
             std::vector<Layer> missing_;
             std::size_t cursor_{};

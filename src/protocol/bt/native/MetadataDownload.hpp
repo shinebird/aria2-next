@@ -24,7 +24,9 @@ namespace aria2_next::bt::native
     struct V2Transfer
     {
             std::optional<BudgetSlot> lease_;
-            V2Metadata metadata_;
+            std::optional<V2Metadata> metadata_;
+            // The peer that authenticated a hybrid via a v1-only magnet.
+            std::optional<boost::asio::ip::tcp::endpoint> provider_;
     };
 
     // Borrowed across the batches of one online magnet, including failed peers.

@@ -40,5 +40,7 @@ namespace aria2_next::bt::native
     // The block borrows the frame. Unknown message types have no effect.
     auto decodeMetadata(std::span<const std::byte> body) -> std::optional<MetadataView>;
     auto metadataInteger(std::span<const char> encoded) -> std::uint32_t;
-    void validateMetadataTorrent(std::string_view torrent, const InfoHash& expected);
+    // Return the second identity only for a verified hybrid info dictionary.
+    auto validateMetadataTorrent(std::string_view torrent, const InfoHash& expected)
+        -> std::optional<V2Hash>;
 } // namespace aria2_next::bt::native

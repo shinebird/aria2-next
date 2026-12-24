@@ -11,6 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -61,7 +62,9 @@ namespace aria2_next::bt
     {
             std::shared_ptr<Source> source_;
             std::shared_ptr<const native::V1Payload> native_file_;
-            bool native_{}, has_web_seeds_{}, repair_layers_{}, hybrid_magnet_{};
+            bool native_{}, has_web_seeds_{}, repair_layers_{}, hybrid_metadata_{};
+            // Direct content keeps its GID and file layout while obtaining proofs.
+            bool pending_content_layers_{};
             std::array<std::byte, 32> native_v2_hash_{};
             std::array<std::byte, 20> native_hash_{};
             std::shared_ptr<const native::VerifiedPieces> verified_;
@@ -105,8 +108,8 @@ namespace aria2_next::bt
     auto load(const option::OptionStore& opts, std::string location, const std::string& bytes,
               const std::vector<std::string>& web_seeds = {}, bool restoreLayers = false)
         -> std::shared_ptr<Task>;
-    void prepareMagnet(Task& task);
-    auto nativePayload(const Task& task) -> native::V1Payload;
+    void prepareMetadata(Task& task);
+    auto nativePayload(const Task& task, std::string_view torrent = {}) -> native::V1Payload;
     auto encodeResume(const Resume&) -> std::vector<std::byte>;
     auto restoreResume(Task&, const std::vector<std::byte>&) -> bool;
     void exportMetadata(Task& task);
