@@ -4,6 +4,10 @@
 #include "rpc/Rpc.hpp"
 #include "util/StringUtil.hpp"
 
+#if defined(ARIA2_NEXT_ENABLE_BT)
+    #include "protocol/bt/upnp/Service.hpp"
+#endif
+
 #include <algorithm>
 #include <filesystem>
 #include <stdexcept>
@@ -28,6 +32,7 @@ namespace aria2_next::rpc
                                               "aria2.addMetalink",
 #if defined(ARIA2_NEXT_ENABLE_BT)
                                               "aria2.addTorrent",
+                                              "aria2.getUpnpStatus",
                                               "aria2.getPeers",
 #endif
                                               "aria2.tellStatus",
@@ -346,6 +351,27 @@ namespace aria2_next::rpc
         if (m == "getOption")
             co_return options(engine_.options(stringAt(p, 0)));
 #if defined(ARIA2_NEXT_ENABLE_BT)
+        if (m == "getUpnpStatus")
+        {
+            if (!p.empty())
+                throw std::invalid_argument("getUpnpStatus takes no arguments");
+            auto* service = engine_.upnp();
+            json::array mappings;
+            if (service)
+                for (const auto& entry : service->status())
+                    mappings.emplace_back(json::object{
+                        {      "protocol",       entry.udp_ ? "UDP" : "TCP"},
+                        {  "internalPort",      std::to_string(entry.port_)},
+                        {  "externalPort",      std::to_string(entry.port_)},
+                        {"leaseRemaining", std::to_string(entry.remaining_)},
+                        {         "state",                     entry.state_},
+                        {         "error",                     entry.error_}
+                    });
+            co_return json::object{
+                { "enabled",  service != nullptr},
+                {"mappings", std::move(mappings)}
+            };
+        }
         if (m == "addTorrent")
         {
             auto data = decodeTorrent(stringAt(p, 0));
@@ -429,7 +455,7 @@ namespace aria2_next::rpc
             }
             if (p.size() > 2 && p[2].as_int64() < 0)
                 throw std::invalid_argument("Negative position");
-            auto gid = engine_.enqueue({std::move(urls), std::move(opts)});
+            auto gid = engine_.enqueue({std::move(urls), std::move(opts), {}});
             if (p.size() > 2)
                 engine_.move(gid, p[2].as_int64(), "POS_SET");
             co_return json::value(gid);

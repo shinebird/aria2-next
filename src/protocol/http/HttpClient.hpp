@@ -22,6 +22,11 @@
 
 namespace aria2_next::protocol::http
 {
+    // One bounded SOAP request. Caller must distinguish UPnP faults (500) from success.
+    [[nodiscard]] auto postSoap(net::AnyStream& stream, std::string_view authority,
+                                std::string_view target, std::string_view action, std::string body)
+        -> boost::cobalt::promise<std::pair<unsigned, std::string>>;
+
     // One GET on an already connected stream. No redirects, cookies or credentials.
     // Keep the stream and both strings alive until completion. Non-200 returns nullopt.
     [[nodiscard]] auto getSmallBody(net::AnyStream& stream, std::string_view authority,

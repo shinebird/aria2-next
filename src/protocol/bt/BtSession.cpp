@@ -968,10 +968,15 @@ namespace aria2_next::bt
                 h.save_resume_data(lt::torrent_handle::save_info_dict |
                                    lt::torrent_handle::flush_disk_cache);
             }
+            std::function<void(bool, std::uint16_t, std::string)> listen;
             void handle(lt::alert* alert);
     };
     Session::Session(const OptionStore& opts) : impl_(std::make_unique<Impl>(opts)) {}
     Session::~Session() = default;
+    void Session::observeListen(std::function<void(bool, std::uint16_t, std::string)> callback)
+    {
+        impl_->listen = std::move(callback);
+    }
     void Session::notify(std::function<void()> wake) { impl_->session.set_alert_notify(wake); }
     void Session::start(const std::shared_ptr<Task>& task, const OptionStore& opts)
     {
@@ -1089,6 +1094,16 @@ namespace aria2_next::bt
     }
     void Session::Impl::handle(lt::alert* a)
     {
+        if (auto* bound = lt::alert_cast<lt::listen_succeeded_alert>(a))
+        {
+            // libtorrent shares its uTP socket with DHT.
+            const auto type = bound->socket_type;
+            if (listen && bound->address.is_v4() &&
+                (type == lt::socket_type_t::tcp || type == lt::socket_type_t::utp))
+                listen(type == lt::socket_type_t::utp, static_cast<std::uint16_t>(bound->port),
+                       bound->address.to_string());
+            return;
+        }
         if (auto* add = lt::alert_cast<lt::add_torrent_alert>(a))
         {
             auto node = pending.extract(add->params.userdata.get<Task>());

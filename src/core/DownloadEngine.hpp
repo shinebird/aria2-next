@@ -22,7 +22,11 @@
 namespace aria2_next::bt
 {
     class Session;
-}
+    namespace upnp
+    {
+        class Service;
+    }
+} // namespace aria2_next::bt
 namespace aria2_next::core
 {
     enum class DownloadState
@@ -91,6 +95,7 @@ namespace aria2_next::core
             std::size_t move(std::string_view gid, std::int64_t position, std::string_view how);
             void clearResults(std::string_view gid = {});
             boost::cobalt::promise<void> persist();
+            auto upnp() const noexcept -> const bt::upnp::Service*;
             void requestStop() noexcept;
 
         private:

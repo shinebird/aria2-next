@@ -344,6 +344,28 @@ namespace aria2_next::protocol::http
         }
     } // namespace
 
+    auto postSoap(net::AnyStream& stream, std::string_view authority, std::string_view target,
+                  std::string_view action, std::string body)
+        -> boost::cobalt::promise<std::pair<unsigned, std::string>>
+    {
+        namespace bh = boost::beast::http;
+        PrivateBeastStreamBridge bridge{stream};
+        bh::request<bh::string_body> request(bh::verb::post, target, 11);
+        request.set(bh::field::host, authority);
+        request.set(bh::field::content_type, "text/xml; charset=\"utf-8\"");
+        request.set("SOAPAction", action);
+        request.keep_alive(false);
+        request.body() = std::move(body);
+        request.prepare_payload();
+        co_await bh::async_write(bridge, request, boost::cobalt::use_op);
+        boost::beast::flat_buffer buffer;
+        bh::response_parser<bh::string_body> parser;
+        parser.header_limit(16384);
+        parser.body_limit(65536);
+        co_await bh::async_read(bridge, buffer, parser, boost::cobalt::use_op);
+        co_return std::pair{parser.get().result_int(), std::move(parser.get().body())};
+    }
+
     auto getSmallBody(net::AnyStream& stream, std::string_view authority, std::string_view target)
         -> boost::cobalt::promise<std::optional<std::string>>
     {

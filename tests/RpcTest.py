@@ -441,6 +441,15 @@ def exercise(root, port, origin, tls, redirect, exit_case):
     batch = post([request("system.listMethods"), request("aria2.getSessionInfo","token:test")])
     assert "aria2.addUri" in batch[0]["result"] and batch[1]["result"]["sessionId"]
     assert "aria2.changeUri" in batch[0]["result"]
+    bt = "BitTorrent" in call("getVersion")["enabledFeatures"]
+    assert ("aria2.getUpnpStatus" in batch[0]["result"]) == bt
+    assert ("bt-enable-upnp" in call("getGlobalOption")) == bt
+    if bt:
+        assert "error" in post(request("aria2.getUpnpStatus"))
+        assert call("getUpnpStatus") == {"enabled": False, "mappings": []}
+    else:
+        call("getUpnpStatus", error=True)
+    call("changeGlobalOption", {"bt-enable-upnp": "true"}, error=True)
     scheme = "https" if tls else "http"
     xml = xmlrpc.client.ServerProxy(f"{scheme}://127.0.0.1:{port}/rpc", context=tls)
     assert xml.aria2.getSessionInfo("token:test") == batch[1]["result"]

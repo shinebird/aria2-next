@@ -40,6 +40,7 @@ namespace aria2_next::bt::native
         public:
             using Accept = std::function<void(std::unique_ptr<PeerWire>, const Handshake&,
                                               const boost::asio::ip::tcp::endpoint&)>;
+            void observePort(std::function<void(std::uint16_t)> callback);
             SeedListener();
             ~SeedListener();
             auto port() const noexcept -> std::uint16_t;
@@ -62,6 +63,7 @@ namespace aria2_next::bt::native
 
         private:
             struct Impl;
+            std::function<void(std::uint16_t)> observer_;
             std::unique_ptr<Impl> impl_;
     };
 } // namespace aria2_next::bt::native

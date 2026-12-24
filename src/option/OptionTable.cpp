@@ -1551,6 +1551,20 @@ namespace aria2_next::option
              .flags_ = task_rw,
              .description_ = "Fire download-complete hook even when a torrent finishes solely "
                                 "via local hash check.", },
+#if defined(ARIA2_NEXT_ENABLE_BT)
+            {
+             .id_ = PrefId::bt_enable_upnp,
+             .name_ = "bt-enable-upnp",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "false",
+             .allowed_values_ = {},
+             .help_tags_ = tag::bittorrent,
+             .flags_ = 0U,
+             .value_hint_ = {},
+             .description_ = "Request temporary IPv4 UPnP mappings for BT TCP and DHT UDP "
+                                "listeners at startup.", },
+#endif
             {
              .id_ = PrefId::bt_enable_lpd,
              .name_ = "bt-enable-lpd",

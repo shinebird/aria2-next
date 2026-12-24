@@ -146,6 +146,10 @@ if(ARIA2_NEXT_ENABLE_BT)
     target_link_libraries(aria2next_tracker_reply PRIVATE LibtorrentRasterbar::torrent-rasterbar)
     target_sources(aria2next_core PRIVATE
         src/core/NativeBt.cpp
+        src/protocol/bt/upnp/Gateway.cpp
+        src/protocol/bt/upnp/Protocol.cpp
+        src/protocol/bt/upnp/Client.cpp
+        src/protocol/bt/upnp/Service.cpp
         src/protocol/bt/native/MultiFileDisk.cpp
         src/protocol/bt/native/BudgetSlot.cpp
         src/protocol/bt/native/MetadataDownload.cpp
@@ -177,7 +181,8 @@ if(ARIA2_NEXT_ENABLE_BT)
     )
     target_link_libraries(aria2next_core PRIVATE aria2next_tracker_reply
                           $<$<PLATFORM_ID:Windows>:iphlpapi>)
-    set_property(SOURCE src/app/Main.cpp src/option/OptionParser.cpp src/core/DownloadEngine.cpp
+    set_property(SOURCE src/app/Main.cpp src/option/OptionParser.cpp
+                 src/option/OptionTable.cpp src/core/DownloadEngine.cpp
                  src/core/StreamDownloadTask.cpp src/rpc/Dispatcher.cpp APPEND
                  PROPERTY COMPILE_DEFINITIONS ARIA2_NEXT_ENABLE_BT=1)
 endif()
@@ -440,6 +445,12 @@ if(BUILD_TESTING)
                      $<TARGET_FILE:aria2-next>
                      "$<IF:$<BOOL:${ARIA2_NEXT_REFERENCE_ARIA2}>,${ARIA2_NEXT_REFERENCE_ARIA2},local>")
             set_tests_properties(aria2_next_bt_web_seed_mixed_tests PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+            add_executable(aria2_next_bt_upnp_fixture src/app/Main.cpp tests/BtUpnpGateway.cpp)
+            target_link_libraries(aria2_next_bt_upnp_fixture PRIVATE aria2next_core)
+            add_test(NAME aria2_next_bt_upnp_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtUpnpTest.py"
+                     $<TARGET_FILE:aria2_next_bt_upnp_fixture> $<TARGET_FILE:aria2-next>)
+            set_tests_properties(aria2_next_bt_upnp_tests PROPERTIES TIMEOUT 120)
             add_test(NAME aria2_next_bt_hybrid_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHybridTest.py"
                      $<TARGET_FILE:aria2-next>

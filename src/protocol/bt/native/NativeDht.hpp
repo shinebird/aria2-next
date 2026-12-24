@@ -30,6 +30,7 @@ namespace aria2_next::bt::native
     class NativeDht
     {
         public:
+            void observePort(std::function<void(std::uint16_t)> callback);
             NativeDht();
             ~NativeDht();
             void start(core::BlockingPool&, const option::OptionStore&);
@@ -40,6 +41,7 @@ namespace aria2_next::bt::native
             friend class DhtAnnounce;
             struct Impl;
             std::unique_ptr<Impl> impl_;
+            std::function<void(std::uint16_t)> observer_;
             std::uint16_t reserved_{};
     };
 

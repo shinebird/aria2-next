@@ -123,6 +123,7 @@ namespace aria2_next::bt
         public:
             explicit Session(const option::OptionStore& opts);
             ~Session();
+            void observeListen(std::function<void(bool, std::uint16_t, std::string)> callback);
             void notify(std::function<void()> wake);
             void start(const std::shared_ptr<Task>& task, const option::OptionStore& opts);
             void stop(Task& task, bool finished = false);

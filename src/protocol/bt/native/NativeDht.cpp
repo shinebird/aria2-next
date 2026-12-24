@@ -89,6 +89,7 @@ namespace aria2_next::bt::native
 
     struct NativeDht::Impl
     {
+            std::function<void(std::uint16_t)> observer_;
             std::unique_ptr<DhtSession> session_;
             std::optional<co::promise<void>> startup_;
             asio::steady_timer ready_{co::this_thread::get_executor(), Clock::time_point::max()};
@@ -210,6 +211,8 @@ namespace aria2_next::bt::native
                                                          std::move(list));
                     port_ =
                         session_->routes(ipv4 ? Udp::v4() : Udp::v6())->local().endpoint_.port();
+                    if (ipv4 && !closing_ && observer_)
+                        observer_(port_);
                     boundDone_ = true;
                     bound_.cancel();
                     warning(session_->error());
@@ -245,6 +248,7 @@ namespace aria2_next::bt::native
         if (impl_)
             return;
         impl_ = std::make_unique<Impl>();
+        impl_->observer_ = observer_;
         impl_->startup_.emplace(impl_->open(pool, opts, reserved_));
     }
 
@@ -274,12 +278,19 @@ namespace aria2_next::bt::native
         }
     }
 
+    void NativeDht::observePort(std::function<void(std::uint16_t)> callback)
+    {
+        observer_ = std::move(callback);
+    }
+
     auto NativeDht::shutdown() -> co::promise<void>
     {
         if (!impl_ || impl_->closing_)
             co_return;
         auto& state = *impl_;
         state.closing_ = true;
+        if (observer_)
+            observer_(0);
         // A legacy session can take the only UDP port while a task waits for peers.
         for (auto* timer : state.timers_)
             timer->cancel();

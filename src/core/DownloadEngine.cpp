@@ -16,6 +16,7 @@
     #include "checksum/DigestEngine.hpp"
     #include "core/BtCheckpoint.hpp"
     #include "core/NativeBt.hpp"
+    #include "protocol/bt/upnp/Service.hpp"
 #endif
 
 #include <algorithm>
@@ -42,6 +43,9 @@
 #include <boost/cobalt/result.hpp>
 #include <boost/cobalt/spawn.hpp>
 #include <boost/cobalt/this_thread.hpp>
+#if defined(ARIA2_NEXT_ENABLE_BT)
+    #include <boost/scope/scope_exit.hpp>
+#endif
 
 namespace aria2_next::core
 {
@@ -224,6 +228,7 @@ namespace aria2_next::core
 #if defined(ARIA2_NEXT_ENABLE_BT)
                     std::size_t native_count{}, legacy_active{};
                     std::int64_t legacy_down{};
+                    std::unique_ptr<bt::upnp::Service> mappings;
                     NativeResources native{};
 #endif
                     double direct_rate{}, bt_rate{};
@@ -358,6 +363,26 @@ namespace aria2_next::core
                                    std::atomic<bool>& stop)
         : impl_(std::make_unique<Impl>(options, pool, db, limiter, stop))
     {
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        if (options.getBool(PrefId::bt_enable_upnp))
+        {
+            auto& d = impl_->demand;
+            d.mappings = std::make_unique<bt::upnp::Service>(
+                pool, std::string(options.getView(PrefId::interface_addr)));
+            d.native.listener_.observePort([service = d.mappings.get()](std::uint16_t port)
+                                           { service->bound(bt::upnp::Source::nativeTcp, port); });
+            d.native.dht_.observePort([service = d.mappings.get()](std::uint16_t port)
+                                      { service->bound(bt::upnp::Source::nativeUdp, port); });
+        }
+#endif
+    }
+    auto DownloadEngine::upnp() const noexcept -> const bt::upnp::Service*
+    {
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        return impl_->demand.mappings.get();
+#else
+        return nullptr;
+#endif
     }
     DownloadEngine::~DownloadEngine() = default;
     void DownloadEngine::requestStop() noexcept
@@ -804,6 +829,9 @@ namespace aria2_next::core
         if (bt_session_ && item.request_.torrent_ && !item.request_.torrent_->native_ &&
             item.state_ == State::active)
             bt_session_->query(*item.request_.torrent_, peers);
+#else
+        (void)gid;
+        (void)peers;
 #endif
     }
     auto DownloadEngine::addMetalink(std::string document, option::OptionStore opts,
@@ -1065,6 +1093,15 @@ namespace aria2_next::core
             {
                 bt_session_ = std::move(startup);
                 auto exec = boost::cobalt::this_thread::get_executor();
+                if (demand.mappings)
+                    bt_session_->observeListen(
+                        [service = demand.mappings.get()](bool udp, std::uint16_t port,
+                                                          std::string local)
+                        {
+                            service->bound(udp ? bt::upnp::Source::legacyUdp
+                                               : bt::upnp::Source::legacyTcp,
+                                           port, std::move(local));
+                        });
                 bt_session_->notify(
                     [weak = std::weak_ptr(bt_session_), exec]
                     {
@@ -1124,6 +1161,17 @@ namespace aria2_next::core
                     wake.cancel();
                 }
             };
+            auto* mappings = st.metadata_ ? nullptr : demand.mappings.get();
+            const bool tcp = !task->native_ || listening;
+            const bool udp = !st.private_ && options.getBool(PrefId::enable_dht);
+            if (mappings)
+                mappings->interest(task->native_, tcp, udp, true);
+            boost::scope::scope_exit releaseMappings(
+                [&]
+                {
+                    if (mappings)
+                        mappings->interest(task->native_, tcp, udp, false);
+                });
             if (task->native_)
             {
                 const NativeEvents events{completed, detach, listening};
@@ -1589,6 +1637,8 @@ namespace aria2_next::core
             failure = std::current_exception();
         }
 #if defined(ARIA2_NEXT_ENABLE_BT)
+        if (demand.mappings)
+            co_await demand.mappings->shutdown();
         co_await demand.native.lpd_.shutdown();
         co_await demand.native.dht_.shutdown();
         if (bt_session_ || startup)

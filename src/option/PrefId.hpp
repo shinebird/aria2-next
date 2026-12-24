@@ -258,6 +258,7 @@ namespace aria2_next::option
         io_threads,
         blocking_threads,
         bt_backend,
+        bt_enable_upnp,
         count
     };
 } // namespace aria2_next::option

@@ -86,6 +86,7 @@ namespace aria2_next::bt::native
                             wire_->cancel();
                     }
             };
+            std::function<void(std::uint16_t)> observer_;
             tcp::acceptor v4_{co::this_thread::get_executor()},
                 v6_{co::this_thread::get_executor()};
             std::optional<co::promise<void>> accept4_, accept6_;
@@ -128,6 +129,8 @@ namespace aria2_next::bt::native
 
             void shutdown() noexcept
             {
+                if (!closing_ && observer_)
+                    observer_(0);
                 closing_ = true;
                 boost::system::error_code ignored;
                 v4_.close(ignored);
@@ -214,6 +217,11 @@ namespace aria2_next::bt::native
 
     SeedListener::SeedListener() = default;
     SeedListener::~SeedListener() = default;
+    void SeedListener::observePort(std::function<void(std::uint16_t)> callback)
+    {
+        observer_ = std::move(callback);
+    }
+
     auto SeedListener::port() const noexcept -> std::uint16_t { return impl_ ? impl_->port_ : 0; }
 
     auto SeedListener::open(const SeedOptions& options, bool required) -> std::uint16_t
@@ -222,6 +230,9 @@ namespace aria2_next::bt::native
         {
             auto state = std::make_unique<Impl>();
             state->bind(options);
+            state->observer_ = observer_;
+            if (observer_)
+                observer_(state->port_);
             state->accept4_.emplace(state->accept(state->v4_));
             if (options.ipv6_)
                 state->accept6_.emplace(state->accept(state->v6_));
