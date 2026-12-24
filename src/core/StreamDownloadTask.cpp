@@ -1170,6 +1170,16 @@ namespace aria2_next::core
 
             persisted_task_id = co_await resume_db_->asyncUpsertTask(buildResumeRecord(
                 storage::PersistedTaskState::active, completed_ranges, total_len));
+            if (imported_legacy_ctrl.has_value() && opts.getBool(PrefId::remove_control_file))
+            {
+                co_await blocking_pool_->asyncRun(
+                    [&]() -> void
+                    {
+                        std::error_code ec;
+                        std::filesystem::remove(*imported_legacy_ctrl, ec);
+                    });
+                imported_legacy_ctrl.reset();
+            }
 
             if (stopping())
                 co_return interrupted();
@@ -1460,15 +1470,6 @@ namespace aria2_next::core
         if (persisted_task_id > 0LL)
         {
             co_await resume_db_->asyncDeleteTask(persisted_task_id);
-        }
-        if (imported_legacy_ctrl.has_value() && opts.getBool(PrefId::remove_control_file))
-        {
-            co_await blocking_pool_->asyncRun(
-                [&]() -> void
-                {
-                    std::error_code ec;
-                    std::filesystem::remove(*imported_legacy_ctrl, ec);
-                });
         }
         if (const auto save_cookies = opts.getView(PrefId::save_cookies);
             !save_cookies.empty() && &cookie_store == &local_cookies)

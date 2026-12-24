@@ -691,8 +691,8 @@ namespace aria2_next::option
              .default_value_ = "false",
              .help_tags_ = tag::advanced,
              .flags_ = task_rw,
-             .description_ = "Discard existing resume record and legacy .aria2 control file "
-                                "before starting.", },
+             .description_ = "Import legacy .aria2 progress into resume.db and remove the "
+                                ".aria2 file before resuming.", },
             {
              .id_ = PrefId::save_session,
              .name_ = "save-session",

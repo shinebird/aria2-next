@@ -163,6 +163,9 @@ namespace
             std::atomic<std::size_t> header_ua_count_{0U};
             std::atomic<bool> header_ua_matched_{false};
             std::atomic<std::size_t> header_multi_count_{0U};
+            std::filesystem::path watch_ctrl_path_;
+            std::atomic<bool> ctrl_existed_on_range_{true};
+            std::atomic<std::uint64_t> min_range_start_{UINT64_MAX};
 
             EmbeddedHttpServer(std::string payload, std::string gzipped_payload)
                 : acceptor_(boost::cobalt::this_thread::get_executor(),
@@ -351,7 +354,8 @@ namespace
                             res.prepare_payload();
                         }
                     }
-                    else if (target == "/payload.bin" || target == "/chunked.bin")
+                    else if (target == "/payload.bin" || target == "/chunked.bin" ||
+                             target == "/fail-range.bin")
                     {
                         res.set(boost::beast::http::field::accept_ranges, "bytes");
                         res.set(boost::beast::http::field::etag, "\"v1-test\"");
@@ -372,19 +376,38 @@ namespace
                             const auto dash = spec.find('-');
                             const std::uint64_t start =
                                 std::stoull(std::string(spec.substr(0U, dash)));
-                            const std::uint64_t end =
-                                (dash + 1U < spec.size())
-                                    ? std::stoull(std::string(spec.substr(dash + 1U)))
-                                    : (payload_.size() - 1U);
-                            const std::size_t len = static_cast<std::size_t>(end - start + 1U);
-                            res.result(boost::beast::http::status::partial_content);
-                            res.set(boost::beast::http::field::content_range,
-                                    "bytes " + std::to_string(start) + "-" + std::to_string(end) +
-                                        "/" + std::to_string(payload_.size()));
-                            res.body() = payload_.substr(static_cast<std::size_t>(start), len);
-                            res.prepare_payload();
-                            if (target == "/chunked.bin")
-                                res.chunked(true);
+                            std::uint64_t cur = min_range_start_.load(std::memory_order_relaxed);
+                            while (start < cur && !min_range_start_.compare_exchange_weak(
+                                                      cur, start, std::memory_order_relaxed))
+                            {
+                            }
+                            if (!watch_ctrl_path_.empty())
+                            {
+                                ctrl_existed_on_range_.store(
+                                    std::filesystem::exists(watch_ctrl_path_));
+                            }
+                            if (target == "/fail-range.bin")
+                            {
+                                res.result(boost::beast::http::status::internal_server_error);
+                                res.prepare_payload();
+                            }
+                            else
+                            {
+                                const std::uint64_t end =
+                                    (dash + 1U < spec.size())
+                                        ? std::stoull(std::string(spec.substr(dash + 1U)))
+                                        : (payload_.size() - 1U);
+                                const std::size_t len = static_cast<std::size_t>(end - start + 1U);
+                                res.result(boost::beast::http::status::partial_content);
+                                res.set(boost::beast::http::field::content_range,
+                                        "bytes " + std::to_string(start) + "-" +
+                                            std::to_string(end) + "/" +
+                                            std::to_string(payload_.size()));
+                                res.body() = payload_.substr(static_cast<std::size_t>(start), len);
+                                res.prepare_payload();
+                                if (target == "/chunked.bin")
+                                    res.chunked(true);
+                            }
                         }
                         else
                         {
@@ -965,7 +988,8 @@ BOOST_AUTO_TEST_CASE(httpM72SemanticsTest)
             BOOST_CHECK(timed_out);
         }
 
-        // 4. --remove-control-file=true deletes imported legacy .aria2 after completion
+        // 4. --remove-control-file=true imports legacy .aria2 into resume.db and deletes it
+        //    BEFORE sending resume Range requests.
         {
             const auto legacy_file = tmp_dir / "rm_ctrl.bin";
             const auto legacy_ctrl = tmp_dir / "rm_ctrl.bin.aria2";
@@ -977,12 +1001,35 @@ BOOST_AUTO_TEST_CASE(httpM72SemanticsTest)
             }
             writeLegacyAria2V1(legacy_ctrl, 32U * 1024U, payload.size(), {0xF0U});
 
+            // 4a. --dry-run=true must NOT delete .aria2.
+            {
+                OptionStore dry_opts;
+                applyDefaultValues(dry_opts);
+                dry_opts.put(PrefId::dir, tmp_dir.string());
+                dry_opts.put(PrefId::out, "rm_ctrl.bin");
+                dry_opts.put(PrefId::continue_download, "true");
+                dry_opts.put(PrefId::remove_control_file, "true");
+                dry_opts.put(PrefId::dry_run, "true");
+                dry_opts.put(PrefId::use_head, "true");
+                dry_opts.put(PrefId::async_dns, "false");
+                HttpDownloadTask dry_task({base + "/payload.bin"}, dry_opts, pool, db, limiter,
+                                          stop_flag);
+                const auto dry_res = co_await dry_task.asyncRun();
+                BOOST_REQUIRE(dry_res.exit_code_ == ExitCode::finished);
+                BOOST_CHECK(std::filesystem::exists(legacy_ctrl));
+            }
+
+            server.watch_ctrl_path_ = legacy_ctrl;
+            server.ctrl_existed_on_range_.store(true);
+            server.min_range_start_.store(UINT64_MAX);
+
             OptionStore opts;
             applyDefaultValues(opts);
             opts.put(PrefId::dir, tmp_dir.string());
             opts.put(PrefId::out, "rm_ctrl.bin");
             opts.put(PrefId::continue_download, "true");
             opts.put(PrefId::remove_control_file, "true");
+            opts.put(PrefId::use_head, "true");
             opts.put(PrefId::split, "2");
             opts.put(PrefId::max_connection_per_server, "2");
             opts.put(PrefId::min_split_size, "32768");
@@ -993,8 +1040,45 @@ BOOST_AUTO_TEST_CASE(httpM72SemanticsTest)
             HttpDownloadTask task({base + "/payload.bin"}, opts, pool, db, limiter, stop_flag);
             const auto res = co_await task.asyncRun();
             BOOST_REQUIRE(res.exit_code_ == ExitCode::finished);
+            BOOST_CHECK_EQUAL(server.min_range_start_.load(), 128U * 1024U);
+            BOOST_CHECK(!server.ctrl_existed_on_range_.load());
             BOOST_CHECK(std::filesystem::exists(legacy_file));
             BOOST_CHECK(!std::filesystem::exists(legacy_ctrl));
+            server.watch_ctrl_path_.clear();
+        }
+
+        // 4b. On failure after takeover, .aria2 is already removed and resume.db keeps progress.
+        {
+            const auto fail_file = tmp_dir / "rm_ctrl_fail.bin";
+            const auto fail_ctrl = tmp_dir / "rm_ctrl_fail.bin.aria2";
+            {
+                std::ofstream out(fail_file, std::ios::binary | std::ios::trunc);
+                out.write(payload.data(), static_cast<std::streamsize>(128U * 1024U));
+                std::string zeros(128U * 1024U, '\0');
+                out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+            }
+            writeLegacyAria2V1(fail_ctrl, 32U * 1024U, payload.size(), {0xF0U});
+
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, "rm_ctrl_fail.bin");
+            opts.put(PrefId::continue_download, "true");
+            opts.put(PrefId::remove_control_file, "true");
+            opts.put(PrefId::use_head, "true");
+            opts.put(PrefId::split, "1");
+            opts.put(PrefId::max_tries, "1");
+            opts.put(PrefId::min_split_size, "32768");
+            opts.put(PrefId::async_dns, "false");
+
+            HttpDownloadTask task({base + "/fail-range.bin"}, opts, pool, db, limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_CHECK(res.exit_code_ != ExitCode::finished);
+            BOOST_CHECK(!std::filesystem::exists(fail_ctrl));
+            const auto saved =
+                co_await db.asyncFindByPrimaryPath(fail_file.lexically_normal().string());
+            BOOST_REQUIRE(saved.has_value());
+            BOOST_CHECK_EQUAL(saved->downloaded_bytes_, 128U * 1024U);
         }
 
         co_await db.asyncClose();
