@@ -132,8 +132,11 @@ if(ARIA2_NEXT_ENABLE_BT)
     target_link_libraries(aria2next_tracker_reply PRIVATE Boost::headers OpenSSL::Crypto)
 
     # Keep libtorrent's Asio and OpenSSL definitions out of the download engine.
-    add_library(aria2next_bt STATIC src/protocol/bt/TorrentMetadata.cpp)
+    add_library(aria2next_bt STATIC
+                src/protocol/bt/TorrentMetadata.cpp
+                src/protocol/bt/BtSessionCommon.cpp)
     target_include_directories(aria2next_bt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(aria2next_bt PRIVATE Boost::headers aria2next_tracker_reply)
     if(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)
         if(POLICY CMP0167)
             cmake_policy(SET CMP0167 NEW)
@@ -144,9 +147,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         target_compile_definitions(aria2next_core PRIVATE ARIA2_NEXT_ENABLE_BT_LIBTORRENT=1)
     else()
         target_sources(aria2next_bt PRIVATE src/protocol/bt/BtSessionNative.cpp)
-        target_link_libraries(aria2next_bt PRIVATE Boost::headers)
     endif()
-    target_link_libraries(aria2next_bt PRIVATE aria2next_tracker_reply)
     # Static WebTorrent builds embed Boost.JSON. Resolve them before Boost::json.
     target_link_libraries(aria2next_core PRIVATE aria2next_bt)
     target_sources(aria2next_core PRIVATE

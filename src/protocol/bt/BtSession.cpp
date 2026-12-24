@@ -1,4 +1,5 @@
 #include "protocol/bt/BtSession.hpp"
+#include "protocol/bt/BtSessionCommon.hpp"
 #include "protocol/bt/native/MagnetUri.hpp"
 #include "protocol/bt/native/TorrentInfo.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
@@ -7,7 +8,6 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -104,25 +104,6 @@ namespace aria2_next::bt
             file.info_size_ = static_cast<std::uint32_t>(raw.size());
             return file;
         }
-        auto directory(const OptionStore& opts) -> fs::path
-        {
-            auto dir = opts.getView(PrefId::dir);
-            return fs::absolute(fs::u8path(dir.empty() ? "." : dir)).lexically_normal();
-        }
-        auto readTorrent(const fs::path& path) -> std::string
-        {
-            std::error_code ec;
-            const auto length = fs::file_size(path, ec);
-            if (ec)
-                throw Error(ExitCode::file_open_error, ec.message());
-            if (length > 10000000)
-                throw Error(ExitCode::bittorrent_parse_error, "Torrent exceeds metadata limit");
-            std::string bytes(static_cast<std::size_t>(length), '\0');
-            std::ifstream input(path, std::ios::binary);
-            if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size())))
-                throw Error(ExitCode::file_io_error, "Cannot read torrent");
-            return bytes;
-        }
         auto decode(const std::string& bytes) -> lt::add_torrent_params
         {
             lt::error_code ec;
@@ -139,23 +120,12 @@ namespace aria2_next::bt
         // complete v2 torrent. Check the on-disk dictionary, not synthesized hashes.
         auto missingLayers(const lt::torrent_info& info, std::string_view torrent) -> bool
         {
-            lt::error_code ec;
-            const auto top = lt::bdecode(
-                lt::span<const char>(torrent.data(), static_cast<std::ptrdiff_t>(torrent.size())),
-                ec);
-            if (ec || top.type() != lt::bdecode_node::dict_t)
-                return true;
-            std::unordered_set<std::string_view> roots;
-            if (const auto layers = top.dict_find_dict("piece layers"))
-                for (const auto& [key, value] : layers.dict_items())
-                    if (value.type() == lt::bdecode_node::string_t)
-                        roots.insert(key);
+            std::vector<std::string_view> required;
             const auto& layout = info.layout();
             for (auto slot : layout.file_range())
-                if (!layout.pad_file_at(slot) && layout.file_size(slot) > info.piece_length() &&
-                    !roots.contains(std::string_view(layout.root(slot).data(), 32)))
-                    return true;
-            return false;
+                if (!layout.pad_file_at(slot) && layout.file_size(slot) > info.piece_length())
+                    required.emplace_back(layout.root(slot).data(), 32);
+            return !detail::hasAllPieceLayers(torrent, required);
         }
 
         auto hexHash(const lt::info_hash_t& hashes) -> std::string
@@ -195,21 +165,6 @@ namespace aria2_next::bt
                     content.url_seeds.push_back(std::move(url));
             content.peers = std::move(link.peers);
         }
-        auto split(std::string_view value) -> std::vector<std::string>
-        {
-            std::vector<std::string> result;
-            while (!value.empty())
-            {
-                auto end = value.find_first_of(",\n");
-                auto part = util::trim(value.substr(0, end));
-                if (!part.empty())
-                    result.emplace_back(part);
-                if (end == value.npos)
-                    break;
-                value.remove_prefix(end + 1);
-            }
-            return result;
-        }
         void selectFiles(Status& status, const lt::torrent_info& info, const OptionStore& opts)
         {
             status.name_ = info.name();
@@ -217,7 +172,7 @@ namespace aria2_next::bt
             status.pieces_ = info.num_pieces();
             status.private_ = info.priv();
             auto& layout = info.layout();
-            std::size_t remaining = 64UZ * 1024 * 1024;
+            std::size_t remaining = detail::max_path_bytes;
             for (auto idx : layout.file_range())
             {
                 if (layout.file_flags(idx) & lt::file_storage::flag_symlink)
@@ -233,41 +188,7 @@ namespace aria2_next::bt
                 status.files_.push_back(
                     {static_cast<int>(idx), std::move(name), layout.file_size(idx)});
             }
-            const auto count = static_cast<int>(status.files_.size());
-            if (!count)
-                throw Error(ExitCode::bittorrent_parse_error, "No content files");
-            const auto filter = opts.getView(PrefId::select_file);
-            auto ranges = util::parseIntSegments(filter, {1, count});
-            if (!filter.empty() && (!ranges || ranges->empty()))
-                throw Error(ExitCode::option_error, "Invalid file selection");
-            if (filter.empty())
-                for (auto& file : status.files_)
-                    file.selected_ = true;
-            else
-                for (auto [first, last] : *ranges)
-                {
-                    if (first < 1 || first > last || last > count)
-                        throw Error(ExitCode::option_error, "Invalid file selection");
-                    for (int i = first; i <= last; ++i)
-                        status.files_[i - 1].selected_ = true;
-                }
-            std::istringstream names{std::string(opts.getView(PrefId::index_out))};
-            for (std::string line; std::getline(names, line);)
-            {
-                auto eq = line.find('=');
-                auto idx = util::parseInt64(line.substr(0, eq)).value_or(0);
-                if (idx < 1 || idx > count || eq == line.npos)
-                    throw Error(ExitCode::option_error, "Invalid --index-out");
-                status.files_[idx - 1].path_ = line.substr(eq + 1);
-            }
-            for (auto& file : status.files_)
-                if (file.selected_)
-                    status.total_ += file.length_;
-        }
-        auto webComponent(std::string_view part) -> bool
-        {
-            return !part.empty() && part != "." && part != ".." && !part.contains('/') &&
-                   !part.contains('\\') && !part.contains(char{});
+            detail::applyFileSelectionAndOptions(status, opts);
         }
 
         // The v2 tree has no alignment entries. Walk it in file order and compare
@@ -276,7 +197,7 @@ namespace aria2_next::bt
         {
             const auto& st = task.status_;
             const auto& layout = task.source_->params.ti->layout();
-            if (!webComponent(st.name_) || !tree || tree.type() != lt::bdecode_node::dict_t)
+            if (!detail::webComponent(st.name_) || !tree || tree.type() != lt::bdecode_node::dict_t)
                 return {};
 
             std::vector<std::string> paths;
@@ -288,7 +209,7 @@ namespace aria2_next::bt
                 const auto prefix = path.size();
                 for (const auto& [part, child] : dir.dict_items())
                 {
-                    if (!webComponent(part) || part <= previous ||
+                    if (!detail::webComponent(part) || part <= previous ||
                         child.type() != lt::bdecode_node::dict_t)
                         return false;
                     previous = part;
@@ -325,7 +246,7 @@ namespace aria2_next::bt
             const auto& info = *task.source_->params.ti;
             const auto& layout = info.layout();
             if (files.type() != lt::bdecode_node::list_t || files.list_size() != info.num_files() ||
-                !webComponent(st.name_))
+                !detail::webComponent(st.name_))
                 return {};
 
             std::vector<std::string> paths;
@@ -353,7 +274,7 @@ namespace aria2_next::bt
                 for (const auto part : parts.list_items())
                 {
                     if (part.type() != lt::bdecode_node::string_t ||
-                        !webComponent(part.string_value()))
+                        !detail::webComponent(part.string_value()))
                         return {};
                     path += '/';
                     path += part.string_value();
@@ -449,39 +370,9 @@ namespace aria2_next::bt
             return urls;
         }
 
-        void checkNetwork(const OptionStore& opts, bool loading = false)
-        {
-            for (auto key :
-                 {PrefId::all_proxy, PrefId::http_proxy, PrefId::https_proxy,
-                  PrefId::bt_udp_socks_proxy, PrefId::multiple_interface, PrefId::bt_lpd_interface,
-                  PrefId::dht_listen_addr, PrefId::dht_listen_addr6})
-            {
-                if (opts.isBlank(key))
-                    continue;
-                if (loading && opts.getView(PrefId::bt_backend) == "native" &&
-                    (key == PrefId::all_proxy || key == PrefId::http_proxy ||
-                     key == PrefId::https_proxy || key == PrefId::bt_udp_socks_proxy ||
-                     key == PrefId::multiple_interface || key == PrefId::bt_lpd_interface))
-                    continue; // Check the selected backend again after fallback and restore.
-                if (loading && key == PrefId::dht_listen_addr6 &&
-                    opts.getView(PrefId::bt_backend) == "native" &&
-                    opts.getBool(PrefId::enable_dht6))
-                {
-                    lt::error_code ec;
-                    auto addr = lt::make_address(std::string(opts.getView(key)), ec);
-                    if (!ec && addr.is_v6() && !addr.is_multicast() && !addr.to_v6().is_v4_mapped())
-                        continue;
-                    throw Error(ExitCode::option_error, "Invalid IPv6 DHT listen address");
-                }
-                throw Error(ExitCode::option_error,
-                            "Unsupported BitTorrent proxy or interface restriction");
-            }
-            if (opts.getBool(PrefId::disable_ipv6) && opts.getBool(PrefId::enable_dht6))
-                throw Error(ExitCode::option_error, "IPv6 DHT conflicts with --disable-ipv6");
-        }
         auto settings(const OptionStore& opts) -> Settings
         {
-            checkNetwork(opts);
+            detail::checkNetwork(opts);
             Settings s;
             auto range = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
             if (!range || range->size() != 1)
@@ -545,7 +436,7 @@ namespace aria2_next::bt
               const std::vector<std::string>& web_seeds, bool restoreLayers)
         -> std::shared_ptr<Task>
     {
-        checkNetwork(opts, true);
+        detail::checkNetwork(opts, true);
         auto task = std::make_shared<Task>();
         task->source_ = std::make_shared<Source>();
         auto& p = task->source_->params;
@@ -573,12 +464,12 @@ namespace aria2_next::bt
             }
             else if (opts.getBool(PrefId::bt_load_saved_metadata))
             {
-                auto saved = directory(opts) / (hexHash(link.info_hashes) + ".torrent");
+                auto saved = detail::directory(opts) / (hexHash(link.info_hashes) + ".torrent");
                 if (fs::is_regular_file(saved) && !fs::is_symlink(saved))
                 {
                     try
                     {
-                        auto content = readTorrent(saved);
+                        auto content = detail::readTorrent(saved);
                         auto cached = decode(content);
                         if (matches(link.info_hashes, cached.ti->info_hashes()))
                         {
@@ -621,7 +512,7 @@ namespace aria2_next::bt
         else
         {
             if (bytes.empty() && !task->location_.empty() && !task->location_.contains("://"))
-                task->torrent_ = readTorrent(fs::u8path(task->location_));
+                task->torrent_ = detail::readTorrent(fs::u8path(task->location_));
             else
                 task->torrent_ = bytes;
             p = decode(task->torrent_);
@@ -638,45 +529,14 @@ namespace aria2_next::bt
             selectFiles(st, *p.ti, opts);
         else
             st.name_ = p.name;
-        auto excluded = split(opts.getView(PrefId::bt_exclude_tracker));
-        // Keep tier indices aligned with the filtered URLs for native BT and RPC.
-        const auto appended = split(opts.getView(PrefId::bt_tracker));
-        auto& tiers = task->tracker_tiers_;
-        tiers.reserve(p.trackers.size() + appended.size());
-        const bool exclude_all = std::ranges::find(excluded, "*") != excluded.end();
-        for (std::size_t i = 0; i < p.trackers.size(); ++i)
-        {
-            auto& url = p.trackers[i];
-            if (exclude_all || std::ranges::find(excluded, url) != excluded.end())
-                continue;
-            if (tiers.size() != i)
-                p.trackers[tiers.size()] = std::move(url);
-            tiers.push_back(i < p.tracker_tiers.size() ? p.tracker_tiers[i] : 0);
-        }
-        p.trackers.resize(tiers.size());
-        const int extra_tier = tiers.empty() ? 0 : tiers.back() + 1;
-        for (const auto& url : appended)
-        {
-            // A metadata parent may already have exported an option-supplied tracker.
-            if (magnet && std::ranges::contains(p.trackers, url))
-                continue;
-            p.trackers.push_back(url);
-            tiers.push_back(extra_tier);
-        }
+        detail::applyTrackerFilters(*task, p.trackers, p.tracker_tiers, magnet, opts);
         p.tracker_tiers.clear();
-        st.trackers_ = p.trackers;
-        if (!st.metadata_ && !st.private_ && opts.getView(PrefId::bt_backend) == "native" &&
-            (opts.getBool(PrefId::enable_dht) || opts.getBool(PrefId::enable_dht6)))
-        {
-            for (const auto& [host, port] : p.dht_nodes)
-            {
-                if (task->dht_nodes_.size() == 16)
-                    break;
-                if (port > 0 && port <= 65535 && !host.empty() && host.size() <= 253 &&
-                    host.find(char{}) == std::string::npos)
-                    task->dht_nodes_.emplace_back(host, static_cast<std::uint16_t>(port));
-            }
-        }
+        std::vector<std::pair<std::string, std::uint16_t>> dht_nodes;
+        dht_nodes.reserve(std::min<std::size_t>(p.dht_nodes.size(), 16));
+        for (const auto& [host, port] : p.dht_nodes)
+            if (port > 0 && port <= 65535)
+                dht_nodes.emplace_back(host, static_cast<std::uint16_t>(port));
+        detail::copyDhtNodes(*task, dht_nodes, st.metadata_, st.private_, opts);
         task->web_seeds_ = web_seeds;
         p.url_seeds.insert(p.url_seeds.end(), web_seeds.begin(), web_seeds.end());
         task->has_web_seeds_ =
@@ -813,34 +673,6 @@ namespace aria2_next::bt
             throw native::ProtocolError("Inconsistent torrent selection");
         return payload;
     }
-    auto native::parseSingleFileV1(std::span<const std::byte> torrent) -> V1Payload
-    {
-        constexpr std::size_t max_bytes = 10'000'000;
-        if (torrent.empty() || torrent.size() > max_bytes)
-            throw ProtocolError("Invalid torrent size");
-        const std::string_view view(reinterpret_cast<const char*>(torrent.data()), torrent.size());
-        const auto parsed = parseTorrent(view, max_bytes, V1Payload::max_pieces);
-        if (!parsed)
-            throw ProtocolError(parsed.error().message_);
-        const auto& info = parsed->info_;
-        // A multi-file torrent may contain just one directory entry.
-        if (!info.hash_v1_ || info.multi_ || info.files_.size() != 1 || info.files_.front().pad_ ||
-            info.files_.front().length_ != info.total_length_ || info.total_length_ <= 0 ||
-            info.piece_length_ <= 0 || info.piece_count_ <= 0 ||
-            static_cast<std::size_t>(info.piece_count_) > V1Payload::max_pieces ||
-            static_cast<std::uint64_t>(info.piece_length_) > V1Payload::max_piece_size)
-            throw ProtocolError("Expected a single-file layout");
-        V1Payload payload;
-        payload.info_hash_ = *info.hash_v1_;
-        payload.length_ = static_cast<std::uint64_t>(info.total_length_);
-        payload.piece_size_ = static_cast<std::uint32_t>(info.piece_length_);
-        payload.piece_hashes_.resize(static_cast<std::size_t>(info.piece_count_));
-        for (int i = 0; i < info.piece_count_; ++i)
-            std::memcpy(payload.piece_hashes_[i].data(),
-                        info.v1_pieces_.data() + static_cast<std::size_t>(i) * InfoHash{}.size(),
-                        InfoHash{}.size());
-        return payload;
-    }
     auto encodeResume(const Resume& data) -> std::vector<std::byte>
     {
         auto buf = lt::write_resume_data_buf(data.params);
@@ -885,29 +717,7 @@ namespace aria2_next::bt
     {
         if (t.native_)
         {
-            // The verified minimal torrent contains the original info bytes. Insert
-            // only the outer announce list, in configuration order, not runtime order.
-            auto& raw = t.metadata_;
-            if (!raw.starts_with("d4:info") || raw.size() > 10000000)
-                throw Error(ExitCode::bittorrent_parse_error, "Missing magnet metadata");
-            if (t.status_.trackers_.empty())
-                return;
-            std::string list = "13:announce-listl";
-            const auto& tiers = t.tracker_tiers_;
-            const auto& urls = t.status_.trackers_;
-            const auto room = 10000000 - raw.size();
-            for (std::size_t i = 0; i < urls.size(); ++i)
-            {
-                if (i == 0 || tiers[i] != tiers[i - 1])
-                    list += i == 0 ? "l" : "el";
-                list += std::to_string(urls[i].size());
-                list += ':';
-                if (list.size() + 2 > room || urls[i].size() > room - list.size() - 2)
-                    throw Error(ExitCode::bittorrent_parse_error, "Torrent exceeds metadata limit");
-                list += urls[i];
-            }
-            list += "ee";
-            raw.insert(1, list);
+            detail::exportNativeMetadata(t);
             return;
         }
         auto& metadata = t.source_->metadata;
@@ -916,29 +726,9 @@ namespace aria2_next::bt
         auto bytes =
             lt::write_torrent_file_buf(*metadata, lt::write_flags::allow_missing_piece_layer);
         metadata.reset();
-        if (bytes.size() > 10000000)
+        if (bytes.size() > detail::max_torrent_bytes)
             throw Error(ExitCode::bittorrent_parse_error, "Torrent exceeds metadata limit");
         t.metadata_.assign(bytes.begin(), bytes.end());
-    }
-    auto saveMetadata(const OptionStore& opts, const std::string& name, const std::string& bytes)
-        -> std::string
-    {
-        auto path = directory(opts) / (name + ".torrent");
-        fs::create_directories(path.parent_path());
-        if (fs::exists(path) || fs::is_symlink(path))
-        {
-            if (fs::is_symlink(path) || readTorrent(path) != bytes)
-                throw Error(ExitCode::file_already_exists, "Metadata path already occupied");
-        }
-        else
-        {
-            std::ofstream out(path, std::ios::binary | std::ios::noreplace);
-            if (!out.write(bytes.data(), static_cast<std::streamsize>(bytes.size())) ||
-                !out.flush())
-                throw Error(ExitCode::file_io_error, "Cannot save torrent metadata");
-        }
-        auto value = path.generic_u8string();
-        return {value.begin(), value.end()};
     }
 
     struct Session::Impl
@@ -1013,7 +803,7 @@ namespace aria2_next::bt
         t.finished_ = false;
         t.error_.clear();
         t.result_ = ExitCode::finished;
-        auto path = directory(opts);
+        auto path = detail::directory(opts);
         if (t.status_.metadata_)
         {
             p.flags |= lt::torrent_flags::default_dont_download | lt::torrent_flags::upload_mode;
