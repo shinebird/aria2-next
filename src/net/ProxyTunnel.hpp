@@ -3,10 +3,14 @@
 #include "net/AnyStream.hpp"
 #include "net/DnsResolver.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
+#include <boost/asio/ip/udp.hpp>
 #include <boost/cobalt/promise.hpp>
 
 namespace aria2_next::net
@@ -35,6 +39,9 @@ namespace aria2_next::net
 
     [[nodiscard]] auto matchesNoProxy(std::string_view host, std::string_view no_proxy_csv) -> bool;
 
+    [[nodiscard]] auto formatBasicProxyAuth(std::string_view username, std::string_view password)
+        -> std::string;
+
     [[nodiscard]] auto connectTcpDirect(DnsResolver& resolver, std::string_view host,
                                         std::uint16_t port)
         -> boost::cobalt::promise<CobaltTcpSocket>;
@@ -42,4 +49,22 @@ namespace aria2_next::net
     [[nodiscard]] auto connectThroughProxy(DnsResolver& resolver, const ProxyConfig& proxy,
                                            std::string_view target_host, std::uint16_t target_port)
         -> boost::cobalt::promise<CobaltTcpSocket>;
+
+    [[nodiscard]] auto connectThroughProxyOnSocket(
+        CobaltTcpSocket& socket, DnsResolver& resolver, const ProxyConfig& proxy,
+        std::string_view target_host, std::uint16_t target_port,
+        const boost::asio::ip::address* bind_local = nullptr) -> boost::cobalt::promise<void>;
+
+    [[nodiscard]] auto openSocks5UdpAssociate(CobaltTcpSocket& control, DnsResolver& resolver,
+                                              const ProxyConfig& proxy,
+                                              const boost::asio::ip::address* bind_local = nullptr)
+        -> boost::cobalt::promise<boost::asio::ip::udp::endpoint>;
+
+    [[nodiscard]] auto encodeSocks5UdpDatagram(std::string_view target_host,
+                                               std::uint16_t target_port,
+                                               std::span<const unsigned char> payload)
+        -> std::vector<unsigned char>;
+
+    [[nodiscard]] auto decodeSocks5UdpDatagram(std::span<const unsigned char> datagram)
+        -> std::span<const unsigned char>;
 } // namespace aria2_next::net

@@ -412,6 +412,9 @@ namespace aria2_next::bt::native
                     if (file_.pureV2())
                         mode = V2Mode::direct;
                     auto& fresh = reply.peers_;
+                    if (options_.tracker_tls_.network_ &&
+                        options_.tracker_tls_.network_->disable_ipv6_)
+                        std::erase_if(fresh, [](const auto& ep) { return ep.address().is_v6(); });
                     if (fresh.empty())
                         return;
                     if (exchange_)
@@ -1399,7 +1402,9 @@ namespace aria2_next::bt::native
                         const bool outbound = !peer.wire_;
                         if (outbound)
                         {
-                            co_await peer.socket_.async_connect(endpoint, co::use_op);
+                            co_await connectBtPeer(peer.socket_, endpoint,
+                                                   options_.tracker_tls_.network_.get(),
+                                                   connect_seq_++);
                             if (!peer.alive_)
                                 co_return;
                             peer.socket_.set_option(asio::ip::tcp::no_delay(true));
@@ -1920,7 +1925,7 @@ namespace aria2_next::bt::native
                 asio::steady_timer event_{co::this_thread::get_executor()};
                 std::vector<std::unique_ptr<Peer>> peers_;
                 std::vector<Candidate> candidates_, previous_batch_;
-                std::size_t cursor_{}, live_{};
+                std::size_t cursor_{}, live_{}, connect_seq_{};
                 Clock::time_point last_data_{};
                 SwarmResult result_;
                 bool cancelled_{}, committed_{}, waiting_{};

@@ -72,8 +72,10 @@ namespace aria2_next::bt::native
             target_ = std::move(next);
         }
         auto* stream = co_await connection_.connect();
-        co_return co_await protocol::http::getExactRange(*stream, connection_.authority(), target_,
-                                                         size, first, out);
+        const auto request_target = connection_.requestTarget(target_);
+        co_return co_await protocol::http::getExactRange(*stream, connection_.authority(),
+                                                         request_target, size, first, out,
+                                                         connection_.proxyAuth());
     }
 
     auto WebSeed::read(std::string_view originalPath, std::uint64_t fileSize, std::uint64_t first,

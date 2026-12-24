@@ -366,13 +366,16 @@ namespace aria2_next::protocol::http
         co_return std::pair{parser.get().result_int(), std::move(parser.get().body())};
     }
 
-    auto getSmallBody(net::AnyStream& stream, std::string_view authority, std::string_view target)
+    auto getSmallBody(net::AnyStream& stream, std::string_view authority, std::string_view target,
+                      std::string_view proxy_auth)
         -> boost::cobalt::promise<std::optional<std::string>>
     {
         namespace bh = boost::beast::http;
         PrivateBeastStreamBridge bridge{stream};
         bh::request<bh::empty_body> request(bh::verb::get, target, 11);
         request.set(bh::field::host, authority);
+        if (!proxy_auth.empty())
+            request.set(bh::field::proxy_authorization, proxy_auth);
         request.keep_alive(false);
         co_await bh::async_write(bridge, request, boost::cobalt::use_op);
         boost::beast::flat_buffer buffer;
@@ -386,8 +389,8 @@ namespace aria2_next::protocol::http
     }
 
     auto getExactRange(net::AnyStream& stream, std::string_view authority, std::string_view target,
-                       std::uint64_t size, std::uint64_t first, std::span<std::byte> out)
-        -> boost::cobalt::promise<bool>
+                       std::uint64_t size, std::uint64_t first, std::span<std::byte> out,
+                       std::string_view proxy_auth) -> boost::cobalt::promise<bool>
     {
         namespace bh = boost::beast::http;
         if (out.empty() || first >= size || out.size() > size - first)
@@ -396,6 +399,8 @@ namespace aria2_next::protocol::http
         { return std::format("{}-{}", first, first + out.size() - 1); }();
         bh::request<bh::empty_body> request(bh::verb::get, target, 11);
         request.set(bh::field::host, authority);
+        if (!proxy_auth.empty())
+            request.set(bh::field::proxy_authorization, proxy_auth);
         request.set(bh::field::accept_encoding, "identity");
         request.set(bh::field::range, "bytes=" + bounds);
         PrivateBeastStreamBridge bridge{stream};

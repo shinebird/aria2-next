@@ -231,6 +231,83 @@ def stalled(root, action, mode):
             print("stalled TLS handshake", mode, action, flush=True)
 
 
+def https_proxy_split(root, pair):
+    from BtBackendTest import _relay
+    folder = root / "https-proxy-split"
+    seen_records, connect_targets = [], []
+    stop = threading.Event()
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen()
+    srv.settimeout(.05)
+
+    def handle(conn):
+        with conn:
+            conn.settimeout(8)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+            head, rest = buf.split(b"\r\n\r\n", 1)
+            line = head.split(b"\r\n", 1)[0].decode()
+            method, target, _ = line.split(" ", 2)
+            assert method == "CONNECT", line
+            host, port_s = target.rsplit(":", 1)
+            connect_targets.append((host, int(port_s)))
+            with socket.create_connection((host, int(port_s)), timeout=5) as upstream:
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                first = rest
+                while len(first) < 5:
+                    chunk = conn.recv(64)
+                    if not chunk:
+                        return
+                    first += chunk
+                assert first[0] == 0x16, first[:5]
+                seen_records.append(int.from_bytes(first[3:5], "big"))
+                upstream.sendall(first)
+                _relay(conn, upstream)
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        with source(folder, "empty") as job, secure(job, pair, "localhost") as server:
+            seed = MeteredSeed(job, "127.0.0.1", "plain")
+            job.seeds.append(seed)
+            pport = srv.getsockname()[1]
+            with engine(folder, "--bt-backend=native", "--seed-time=1",
+                        f"--ca-certificate={pair[0]}",
+                        f"--https-proxy=http://127.0.0.1:{pport}",
+                        "--tls-split-client-hello=64",
+                        "--tls-split-mode=record") as (call, _):
+                gid = add(job, call, server.url)
+                wait(lambda: seed.requests and len(job.events) >= 1, 8)
+                seed.commands.put("finish")
+                wait(lambda: resume.seeding(call, gid), 8)
+                call("pause", gid)
+                wait(lambda: status(call, gid, "paused"), 4)
+                assert connect_targets and seen_records, (connect_targets, seen_records)
+                assert all(r == 64 for r in seen_records), seen_records
+                check_requests(server, "localhost")
+                verify(folder / "source.bin", job.data)
+                print("HTTPS proxy + TLS ClientHello split (64B) download and seed passed", seen_records, flush=True)
+    finally:
+        stop.set()
+        srv.close()
+        thread.join(2)
+
+
 if __name__ == "__main__":
     if not shutil.which("openssl"):
         print("OpenSSL CLI unavailable for temporary certificates")
@@ -239,6 +316,7 @@ if __name__ == "__main__":
         root = Path(tmp)
         pair = certificate(root, "loopback", "DNS:localhost,IP:127.0.0.1,IP:::1")
         handoff(root, pair)
+        https_proxy_split(root, pair)
         transfer(root, pair, "ipv6", "::1")
         for case in ("ipv4", "untrusted", "tls-floor", "unchecked", "http-first"):
             transfer(root, pair, case)

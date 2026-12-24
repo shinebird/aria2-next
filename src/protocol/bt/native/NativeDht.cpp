@@ -190,7 +190,8 @@ namespace aria2_next::bt::native
                 try
                 {
                     const bool ipv4 = opts.getBool(PrefId::enable_dht),
-                               ipv6 = opts.getBool(PrefId::enable_dht6);
+                               ipv6 = !opts.getBool(PrefId::disable_ipv6) &&
+                                      opts.getBool(PrefId::enable_dht6);
                     dns_ = {opts.getBool(PrefId::async_dns), !ipv6,
                             std::string(opts.getView(PrefId::async_dns_server))};
                     std::vector<DhtBinding> bindings;

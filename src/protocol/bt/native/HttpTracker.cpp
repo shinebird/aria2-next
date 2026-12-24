@@ -31,7 +31,9 @@ namespace aria2_next::bt::native
     auto HttpTracker::request(std::string_view target, bool discover) -> co::promise<TrackerReply>
     {
         auto* stream = co_await connection_.connect();
-        auto body = co_await protocol::http::getSmallBody(*stream, connection_.authority(), target);
+        const auto request_target = connection_.requestTarget(target);
+        auto body = co_await protocol::http::getSmallBody(*stream, connection_.authority(),
+                                                          request_target, connection_.proxyAuth());
         if (!body)
             throw ProtocolError("Tracker HTTP error");
         std::vector<TrackerHost> hosts;
@@ -41,14 +43,19 @@ namespace aria2_next::bt::native
 
         // Peer names share the deadline and cancellation with the announce.
         TrackerPeers peers;
+        const bool skip_v6 = tls_disable_ipv6_;
         for (const auto& host : hosts)
         {
             const auto [error, results] =
                 co_await co::as_tuple(connection_.resolve(host.name_, "0"));
             if (!error)
                 for (const auto& endpoint : results)
+                {
+                    if (skip_v6 && endpoint.endpoint().address().is_v6())
+                        continue;
                     for (const auto port : host.ports_)
                         peers.add(endpoint.endpoint().address(), port);
+                }
         }
         reply = peers.finish(reply.interval_.count());
         if (reply.peers_.empty())
@@ -71,6 +78,9 @@ namespace aria2_next::bt::native
             target_ += '?';
         target_ += "info_hash=" + escape(hash) + "&peer_id=" + escape(id) +
                    "&port=" + std::to_string(port) + "&compact=1&numwant=64";
+        if (tls.network_ && !tls.network_->external_ip_.empty())
+            target_ += "&ip=" + tls.network_->external_ip_;
+        tls_disable_ipv6_ = tls.network_ && tls.network_->disable_ipv6_;
     }
     void HttpTracker::cancel() noexcept { connection_.cancel(); }
 

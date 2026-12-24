@@ -1,6 +1,8 @@
 #include "protocol/bt/native/BtHttpConnection.hpp"
 
 #include "net/AnyStream.hpp"
+#include "net/DnsResolver.hpp"
+#include "net/ProxyTunnel.hpp"
 #include "net/TlsContextFactory.hpp"
 #include "net/TlsStream.hpp"
 #include "protocol/bt/native/PeerProtocol.hpp"
@@ -8,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -46,7 +49,48 @@ namespace aria2_next::bt::native
                      (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) ||
                      (b[0] == 100 && b[1] >= 64 && b[1] <= 127));
         }
+
+        auto makeDnsConfig(const BtNetworkOptions* net) -> net::DnsConfig
+        {
+            if (!net)
+                return {};
+            return {net->async_dns_, net->disable_ipv6_, net->async_dns_server_};
+        }
     } // namespace
+
+    auto connectBtPeer(net::CobaltTcpSocket& socket, const asio::ip::tcp::endpoint& endpoint,
+                       const BtNetworkOptions* net, std::size_t bind_index) -> co::promise<void>
+    {
+        const bool v6 = endpoint.address().is_v6();
+        if (net && net->disable_ipv6_ && v6)
+            throw ProtocolError("IPv6 disabled");
+        const auto target_ip = endpoint.address().to_string();
+        if (net && net->peer_proxy_.kind_ != net::ProxyKind::none &&
+            !net::matchesNoProxy(target_ip, net->no_proxy_))
+        {
+            net::ProxyConfig proxy = net->peer_proxy_;
+            if (proxy.kind_ == net::ProxyKind::http)
+                proxy.use_connect_tunnel_ = true;
+            net::DnsResolver resolver(makeDnsConfig(net));
+            const auto* local = net->bindAddress(false, bind_index);
+            if (!local)
+                local = net->bindAddress(true, bind_index);
+            co_await net::connectThroughProxyOnSocket(socket, resolver, proxy, target_ip,
+                                                      endpoint.port(), local);
+            co_return;
+        }
+        if (net)
+        {
+            if (const auto* local = net->bindAddress(v6, bind_index))
+            {
+                boost::system::error_code ec;
+                socket.close(ec);
+                socket.open(v6 ? asio::ip::tcp::v6() : asio::ip::tcp::v4());
+                socket.bind({*local, 0});
+            }
+        }
+        co_await socket.async_connect(endpoint, co::use_op);
+    }
 
     struct BtHttpConnection::State
     {
@@ -84,7 +128,7 @@ namespace aria2_next::bt::native
     };
 
     BtHttpConnection::BtHttpConnection(std::string_view url, Role role, BtHttpTls tls)
-        : tls_(tls), role_(role)
+        : tls_(std::move(tls)), role_(role)
     {
         const auto parsed = boost::urls::parse_uri(url);
         https_ = parsed && parsed->scheme_id() == boost::urls::scheme::https;
@@ -95,17 +139,40 @@ namespace aria2_next::bt::native
         host_ = parsed->host_address();
         if (host_.empty() || host_.contains(char{}))
             throw ProtocolError("Invalid BT HTTP host");
-        service_ =
-            parsed->has_port() ? std::to_string(parsed->port_number()) : (https_ ? "443" : "80");
+        port_ = parsed->has_port() ? parsed->port_number() : (https_ ? 443U : 80U);
+        service_ = std::to_string(port_);
         authority_ = std::string(parsed->encoded_authority());
         path_ = std::string(parsed->encoded_path());
         if (path_.empty())
             path_ = "/";
         if (parsed->has_query())
             query_ = "?" + std::string(parsed->encoded_query());
+        if (const auto* net = tls_.network_.get();
+            net && !net::matchesNoProxy(host_, net->no_proxy_))
+        {
+            proxy_ = https_ ? net->https_proxy_ : net->http_proxy_;
+            if (proxy_.kind_ == net::ProxyKind::http)
+            {
+                if (https_)
+                    proxy_.use_connect_tunnel_ = true;
+                else
+                {
+                    forward_proxy_ = true;
+                    if (!proxy_.username_.empty() || !proxy_.password_.empty())
+                        proxy_auth_ = net::formatBasicProxyAuth(proxy_.username_, proxy_.password_);
+                }
+            }
+        }
     }
 
     BtHttpConnection::~BtHttpConnection() = default;
+
+    auto BtHttpConnection::requestTarget(std::string_view target) const -> std::string
+    {
+        if (!forward_proxy_)
+            return std::string(target);
+        return "http://" + authority_ + std::string(target);
+    }
 
     void BtHttpConnection::begin(std::chrono::milliseconds timeout)
     {
@@ -140,16 +207,76 @@ namespace aria2_next::bt::native
             context = co_await tls_.context_->asyncGet();
             s.check();
         }
-        const auto endpoints = co_await resolve(host_, service_);
-        co_await asio::async_connect(
-            s.socket_, endpoints,
-            [&](const boost::system::error_code&, const asio::ip::tcp::endpoint& ep)
+        const auto* net = tls_.network_.get();
+        if (proxy_.kind_ != net::ProxyKind::none)
+        {
+            net::DnsResolver resolver(makeDnsConfig(net));
+            const auto* local = net ? net->bindAddress(false, 0) : nullptr;
+            if (!local && net)
+                local = net->bindAddress(true, 0);
+            co_await net::connectThroughProxyOnSocket(s.socket_, resolver, proxy_, host_, port_,
+                                                      local);
+            s.check();
+        }
+        else
+        {
+            const auto resolved = co_await resolve(host_, service_);
+            std::vector<asio::ip::tcp::endpoint> filtered;
+            filtered.reserve(resolved.size());
+            for (const auto& entry : resolved)
             {
-                return !s.stopped_ &&
-                       (role_ != Role::web_seed || allowedWebSeed(ep.address(), !query_.empty()));
-            },
-            co::use_op);
-        s.check();
+                const auto ep = entry.endpoint();
+                if (net && net->disable_ipv6_ && ep.address().is_v6())
+                    continue;
+                if (net && !net->bind_v4_.empty() && !ep.address().is_v6())
+                    filtered.push_back(ep);
+                else if (net && !net->bind_v6_.empty() && ep.address().is_v6())
+                    filtered.push_back(ep);
+                else if (!net || (net->bind_v4_.empty() && net->bind_v6_.empty()))
+                    filtered.push_back(ep);
+            }
+            if (filtered.empty())
+                throw ProtocolError(net && net->disable_ipv6_ ? "IPv6 disabled"
+                                                              : "No compatible address");
+            bool connected = false;
+            std::exception_ptr failure;
+            for (const auto& ep : filtered)
+            {
+                s.check();
+                if (role_ == Role::web_seed && !allowedWebSeed(ep.address(), !query_.empty()))
+                    continue;
+                try
+                {
+                    if (net)
+                    {
+                        if (const auto* local = net->bindAddress(ep.address().is_v6(), 0))
+                        {
+                            boost::system::error_code ec;
+                            s.socket_.close(ec);
+                            s.socket_.open(ep.address().is_v6() ? asio::ip::tcp::v6()
+                                                                : asio::ip::tcp::v4());
+                            s.socket_.bind({*local, 0});
+                        }
+                    }
+                    co_await s.socket_.async_connect(ep, co::use_op);
+                    connected = true;
+                    break;
+                }
+                catch (...)
+                {
+                    failure = std::current_exception();
+                    boost::system::error_code ignored;
+                    s.socket_.close(ignored);
+                }
+            }
+            if (!connected)
+            {
+                if (failure)
+                    std::rethrow_exception(failure);
+                throw ProtocolError("No allowed BT HTTP address");
+            }
+            s.check();
+        }
         if (context)
         {
             net::TlsHandshakeOptions hs;

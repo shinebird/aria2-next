@@ -1,5 +1,8 @@
 #include "protocol/bt/native/UdpTracker.hpp"
 
+#include "net/DnsResolver.hpp"
+#include "net/ProxyTunnel.hpp"
+#include "protocol/bt/native/BtHttpConnection.hpp"
 #include "protocol/bt/native/TrackerSession.hpp"
 #include "util/StringUtil.hpp"
 
@@ -8,11 +11,13 @@
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <random>
 #include <span>
 
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/cancel_at.hpp>
+#include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/udp.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
@@ -75,6 +80,7 @@ namespace aria2_next::bt::native
     {
             Udp::resolver resolver_{co::this_thread::get_executor()};
             Udp::socket socket_{co::this_thread::get_executor()};
+            net::CobaltTcpSocket control_{co::this_thread::get_executor()};
             asio::steady_timer timer_{co::this_thread::get_executor()};
             asio::steady_timer retry_{co::this_thread::get_executor()};
             std::random_device random_;
@@ -82,13 +88,16 @@ namespace aria2_next::bt::native
             const PeerId id_;
             const std::uint16_t port_;
             const std::uint32_t key_{random_()};
-            std::string host_, service_;
+            std::shared_ptr<const BtNetworkOptions> network_;
+            std::string host_, service_, proxy_target_host_;
+            std::uint16_t proxy_target_port_{};
             Clock::time_point expires_{};
             std::uint64_t connection_{};
-            bool ipv6_{}, active_{}, stopped_{};
+            bool ipv6_{}, via_proxy_{}, active_{}, stopped_{};
 
-            Impl(const InfoHash& hash, const PeerId& id, std::uint16_t port)
-                : hash_(hash), id_(id), port_(port)
+            Impl(const InfoHash& hash, const PeerId& id, std::uint16_t port,
+                 std::shared_ptr<const BtNetworkOptions> network)
+                : hash_(hash), id_(id), port_(port), network_(std::move(network))
             {
                 if (!port)
                     throw ProtocolError("Expected an announce port");
@@ -97,8 +106,10 @@ namespace aria2_next::bt::native
             void disconnect() noexcept
             {
                 expires_ = {};
+                via_proxy_ = false;
                 boost::system::error_code ignored;
                 socket_.close(ignored);
+                control_.close(ignored);
             }
 
             void stop() noexcept
@@ -110,6 +121,8 @@ namespace aria2_next::bt::native
                 boost::system::error_code ignored;
                 if (socket_.is_open())
                     socket_.cancel(ignored);
+                if (control_.is_open())
+                    control_.close(ignored);
                 timer_.cancel();
             }
 
@@ -138,7 +151,17 @@ namespace aria2_next::bt::native
                 be::store_big_u64(out.data() + 64, stats.left_);
                 be::store_big_u64(out.data() + 72, stats.uploaded_);
                 be::store_big_u32(out.data() + 80, eventCode(event));
-                // The four-byte IP field stays zero for both address families.
+                // BEP 15 IP field is 4 bytes (IPv4 only). Leave zero for IPv6 or unset.
+                if (network_ && !network_->external_ip_.empty())
+                {
+                    boost::system::error_code ec;
+                    const auto addr = asio::ip::make_address_v4(network_->external_ip_, ec);
+                    if (!ec)
+                    {
+                        const auto b = addr.to_bytes();
+                        std::memcpy(out.data() + 84, b.data(), b.size());
+                    }
+                }
                 be::store_big_u32(out.data() + 88, key_);
                 be::store_big_u32(out.data() + 92, 64);
                 be::store_big_u16(out.data() + 96, port_);
@@ -150,9 +173,17 @@ namespace aria2_next::bt::native
             auto exchange(std::span<const unsigned char> request, std::span<unsigned char> reply,
                           Clock::time_point until) -> co::promise<std::size_t>
             {
-                const auto sent = co_await socket_.async_send(
-                    asio::buffer(request.data(), request.size()), co::use_op);
-                if (sent != request.size())
+                std::vector<unsigned char> wrapped;
+                std::span<const unsigned char> wire = request;
+                if (via_proxy_)
+                {
+                    wrapped = net::encodeSocks5UdpDatagram(proxy_target_host_, proxy_target_port_,
+                                                           request);
+                    wire = wrapped;
+                }
+                const auto sent =
+                    co_await socket_.async_send(asio::buffer(wire.data(), wire.size()), co::use_op);
+                if (sent != wire.size())
                     throw ProtocolError("Short UDP tracker send");
                 const auto action = be::load_big_u32(request.data() + 8);
                 const auto transaction = be::load_big_u32(request.data() + 12);
@@ -160,22 +191,32 @@ namespace aria2_next::bt::native
                 // from a previous exchange must not reset the retransmission clock.
                 while (!stopped_ && Clock::now() < until)
                 {
-                    const auto [ec, size] = co_await co::as_tuple(
+                    const auto [ec, raw_size] = co_await co::as_tuple(
                         socket_.async_receive(asio::buffer(reply.data(), reply.size()),
                                               asio::cancel_at(retry_, until, co::use_op)));
                     if (ec == asio::error::operation_aborted)
                         break;
                     if (ec)
                         throw boost::system::system_error(ec);
-                    if (size < 8 || be::load_big_u32(reply.data() + 4) != transaction)
+                    std::span<const unsigned char> payload(reply.data(), raw_size);
+                    if (via_proxy_)
+                    {
+                        payload = net::decodeSocks5UdpDatagram(payload);
+                        if (payload.empty())
+                            continue;
+                    }
+                    const auto size = payload.size();
+                    if (size < 8 || be::load_big_u32(payload.data() + 4) != transaction)
                         continue;
-                    const auto received = be::load_big_u32(reply.data());
+                    const auto received = be::load_big_u32(payload.data());
                     if (received == 3)
                         throw ProtocolError("UDP tracker error");
                     if (received != action)
                         continue;
                     if (size < (action == 0 ? 16U : 20U))
                         throw ProtocolError("Short UDP tracker reply");
+                    if (via_proxy_)
+                        std::memmove(reply.data(), payload.data(), size);
                     co_return size;
                 }
                 co_return 0;
@@ -235,6 +276,51 @@ namespace aria2_next::bt::native
                 disconnect();
                 host_ = target.host_;
                 service_ = target.service_;
+                if (network_ && network_->udp_socks_proxy_.kind_ != net::ProxyKind::none &&
+                    !net::matchesNoProxy(host_, network_->no_proxy_))
+                {
+                    const auto& proxy = network_->udp_socks_proxy_;
+                    net::DnsConfig dns_cfg{network_->async_dns_, network_->disable_ipv6_,
+                                           network_->async_dns_server_};
+                    net::DnsResolver dns(dns_cfg);
+                    const auto* local = network_->bindAddress(false, 0);
+                    if (!local)
+                        local = network_->bindAddress(true, 0);
+                    const auto relay =
+                        co_await net::openSocks5UdpAssociate(control_, dns, proxy, local);
+                    check(end);
+                    proxy_target_port_ = static_cast<std::uint16_t>(std::stoul(service_));
+                    if (proxy.kind_ == net::ProxyKind::socks5h)
+                    {
+                        proxy_target_host_ = host_;
+                        ipv6_ = proxy_target_host_.contains(':');
+                    }
+                    else
+                    {
+                        const auto resolved =
+                            co_await resolver_.async_resolve(host_, service_, co::use_op);
+                        check(end);
+                        bool found = false;
+                        for (const auto& entry : resolved)
+                        {
+                            const auto addr = entry.endpoint().address();
+                            if (network_->disable_ipv6_ && addr.is_v6())
+                                continue;
+                            proxy_target_host_ = addr.to_string();
+                            ipv6_ = addr.is_v6();
+                            found = true;
+                            break;
+                        }
+                        if (!found)
+                            throw ProtocolError("No UDP tracker address");
+                    }
+                    socket_.open(relay.protocol());
+                    if (const auto* udp_local = network_->bindAddress(relay.address().is_v6(), 0))
+                        socket_.bind({*udp_local, 0});
+                    co_await socket_.async_connect(relay, co::use_op);
+                    via_proxy_ = true;
+                    co_return co_await announce(out, reply, end);
+                }
                 const auto endpoints =
                     co_await resolver_.async_resolve(host_, service_, co::use_op);
                 auto remaining = endpoints.size();
@@ -242,11 +328,25 @@ namespace aria2_next::bt::native
                 for (const auto& address : endpoints)
                 {
                     check(end);
+                    const auto endpoint = address.endpoint();
+                    if (network_ && network_->disable_ipv6_ && endpoint.address().is_v6())
+                    {
+                        --remaining;
+                        continue;
+                    }
                     const auto now = Clock::now();
                     const auto bound = now + (end - now) / static_cast<std::int64_t>(remaining--);
-                    const auto endpoint = address.endpoint();
                     try
                     {
+                        if (network_)
+                        {
+                            if (const auto* local =
+                                    network_->bindAddress(endpoint.address().is_v6(), 0))
+                            {
+                                socket_.open(endpoint.protocol());
+                                socket_.bind({*local, 0});
+                            }
+                        }
                         co_await socket_.async_connect(endpoint, co::use_op);
                         ipv6_ = endpoint.address().is_v6();
                         co_return co_await announce(out, reply, bound);
@@ -263,8 +363,9 @@ namespace aria2_next::bt::native
             }
     };
 
-    UdpTracker::UdpTracker(const InfoHash& hash, const PeerId& id, std::uint16_t port)
-        : impl_(std::make_unique<Impl>(hash, id, port))
+    UdpTracker::UdpTracker(const InfoHash& hash, const PeerId& id, std::uint16_t port,
+                           std::shared_ptr<const BtNetworkOptions> network)
+        : impl_(std::make_unique<Impl>(hash, id, port, std::move(network)))
     {
     }
 

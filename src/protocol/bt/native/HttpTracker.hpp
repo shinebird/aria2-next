@@ -35,5 +35,6 @@ namespace aria2_next::bt::native
                 -> boost::cobalt::promise<TrackerReply>;
             BtHttpConnection connection_;
             std::string target_;
+            bool tls_disable_ipv6_{};
     };
 } // namespace aria2_next::bt::native

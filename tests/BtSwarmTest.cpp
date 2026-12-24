@@ -2,6 +2,7 @@
 
 #include "core/BlockingPool.hpp"
 #include "core/NativeBt.hpp"
+#include "net/ProxyTunnel.hpp"
 #include "option/OptionStore.hpp"
 #include "protocol/bt/BtSession.hpp"
 #include "protocol/bt/native/BudgetSlot.hpp"
@@ -1149,6 +1150,29 @@ BOOST_AUTO_TEST_CASE(budgetDefaultHighPeers)
     };
     co::run(check());
     BOOST_CHECK(budget.used() == BudgetUsage{});
+}
+
+BOOST_AUTO_TEST_CASE(socks5UdpFraming)
+{
+    using aria2_next::net::decodeSocks5UdpDatagram;
+    using aria2_next::net::encodeSocks5UdpDatagram;
+    const std::array<unsigned char, 4> payload{0xde, 0xad, 0xbe, 0xef};
+
+    for (std::string_view host : {"127.0.0.1", "2001:db8::1", "tracker.example"})
+    {
+        const auto wire = encodeSocks5UdpDatagram(host, 6881, payload);
+        const auto decoded = decodeSocks5UdpDatagram(wire);
+        BOOST_CHECK_EQUAL_COLLECTIONS(decoded.begin(), decoded.end(), payload.begin(),
+                                      payload.end());
+    }
+    auto bad = encodeSocks5UdpDatagram("127.0.0.1", 6881, payload);
+    bad[2] = 1; // FRAG != 0
+    BOOST_CHECK(decodeSocks5UdpDatagram(bad).empty());
+    bad[2] = 0;
+    bad[0] = 1; // RSV != 0
+    BOOST_CHECK(decodeSocks5UdpDatagram(bad).empty());
+    const std::array<unsigned char, 3> short_buf{0, 0, 0};
+    BOOST_CHECK(decodeSocks5UdpDatagram(short_buf).empty());
 }
 
 BOOST_AUTO_TEST_CASE(invalidInputs)

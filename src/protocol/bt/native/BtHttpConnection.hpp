@@ -1,30 +1,62 @@
 #pragma once
 
+#include "net/AnyStream.hpp"
 #include "net/HandshakeSplit.hpp"
+#include "net/ProxyTunnel.hpp"
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
+#include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/cobalt/promise.hpp>
 
 namespace aria2_next::net
 {
-    class AnyStream;
     class ClientTlsContext;
 } // namespace aria2_next::net
 
 namespace aria2_next::bt::native
 {
+    struct BtNetworkOptions
+    {
+            bool disable_ipv6_{};
+            bool async_dns_{};
+            std::string async_dns_server_;
+            std::string external_ip_;
+            std::vector<boost::asio::ip::address> bind_v4_;
+            std::vector<boost::asio::ip::address> bind_v6_;
+            net::ProxyConfig http_proxy_;
+            net::ProxyConfig https_proxy_;
+            net::ProxyConfig peer_proxy_;
+            net::ProxyConfig udp_socks_proxy_;
+            std::string no_proxy_;
+
+            [[nodiscard]] auto bindAddress(bool v6, std::size_t index) const
+                -> const boost::asio::ip::address*
+            {
+                const auto& list = v6 ? bind_v6_ : bind_v4_;
+                return list.empty() ? nullptr : &list[index % list.size()];
+            }
+    };
+
+    [[nodiscard]] auto connectBtPeer(net::CobaltTcpSocket& socket,
+                                     const boost::asio::ip::tcp::endpoint& endpoint,
+                                     const BtNetworkOptions* net, std::size_t bind_index)
+        -> boost::cobalt::promise<void>;
+
     struct BtHttpTls
     {
             net::ClientTlsContext* context_{};
             bool verify_{true};
             std::size_t split_size_{};
             net::TlsSplitMode split_mode_{net::TlsSplitMode::record};
+            std::shared_ptr<const BtNetworkOptions> network_{};
     };
 
     // Parse at admission without an executor. All operations after begin()
@@ -47,6 +79,11 @@ namespace aria2_next::bt::native
             [[nodiscard]] auto path() const noexcept -> std::string_view { return path_; }
             // Includes the delimiter, even for an empty query.
             [[nodiscard]] auto query() const noexcept -> std::string_view { return query_; }
+            [[nodiscard]] auto requestTarget(std::string_view target) const -> std::string;
+            [[nodiscard]] auto proxyAuth() const noexcept -> std::string_view
+            {
+                return proxy_auth_;
+            }
 
             // One deadline covers connect, request, body and any tracker peer DNS.
             // Always await finish before reusing or destroying the connection.
@@ -59,10 +96,12 @@ namespace aria2_next::bt::native
 
         private:
             struct State;
-            std::string host_, service_, authority_, path_, query_;
+            std::string host_, service_, authority_, path_, query_, proxy_auth_;
+            net::ProxyConfig proxy_;
             BtHttpTls tls_;
             Role role_;
-            bool https_{};
+            bool https_{}, forward_proxy_{};
+            std::uint16_t port_{};
             std::unique_ptr<State> state_;
     };
 } // namespace aria2_next::bt::native

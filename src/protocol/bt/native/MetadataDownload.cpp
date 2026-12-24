@@ -2,6 +2,7 @@
 
 #include "checksum/DigestEngine.hpp"
 #include "core/BlockingPool.hpp"
+#include "protocol/bt/native/BtHttpConnection.hpp"
 #include "protocol/bt/native/BudgetSlot.hpp"
 #include "protocol/bt/native/MetadataProtocol.hpp"
 #include "protocol/bt/native/PeerWire.hpp"
@@ -54,6 +55,8 @@ namespace aria2_next::bt::native
             std::uint32_t limit_;
             std::chrono::milliseconds timeout_;
             const MetadataFlow* flow_;
+            const BtNetworkOptions* network_;
+            std::size_t bind_index_{};
             net::CobaltTcpSocket socket_{co::this_thread::get_executor()};
             std::optional<PeerWire> wire_{};
             asio::steady_timer timer_{co::this_thread::get_executor()};
@@ -221,7 +224,7 @@ namespace aria2_next::bt::native
                          V2Metadata* v2, V2Mode mode, core::BlockingPool& pool)
                 -> co::promise<std::string>
             {
-                co_await socket_.async_connect(endpoint, co::use_op);
+                co_await connectBtPeer(socket_, endpoint, network_, bind_index_);
                 auto& wire = wire_.emplace(net::wrapTcpSocket(std::move(socket_)));
                 if (!v2)
                 {
@@ -314,8 +317,9 @@ namespace aria2_next::bt::native
     };
 
     MetadataDownload::MetadataDownload(SessionBudget& budget, core::BlockingPool& pool,
-                                       const MetadataFlow* flow)
-        : budget_(budget), pool_(pool), flow_(flow)
+                                       const MetadataFlow* flow,
+                                       std::shared_ptr<const BtNetworkOptions> network)
+        : budget_(budget), pool_(pool), flow_(flow), network_(std::move(network))
     {
     }
 
@@ -360,10 +364,13 @@ namespace aria2_next::bt::native
         std::array<Endpoint, 4> tried;
         std::size_t attempts = 0;
         std::exception_ptr last;
+        std::size_t connect_seq = 0;
         for (const auto& endpoint : peers)
         {
             if (cancelled_ || attempts == tried.size())
                 break;
+            if (network_ && network_->disable_ipv6_ && endpoint.address().is_v6())
+                continue;
             if (std::ranges::contains(std::span(tried).first(attempts), endpoint))
                 continue;
             tried[attempts++] = endpoint;
@@ -371,8 +378,9 @@ namespace aria2_next::bt::native
             {
                 std::string torrent;
                 {
-                    Attempt peer{slot, static_cast<std::uint32_t>(bytes - overhead), timeout,
-                                 flow_};
+                    Attempt peer{slot,           static_cast<std::uint32_t>(bytes - overhead),
+                                 timeout,        flow_,
+                                 network_.get(), connect_seq++};
                     active_ = &peer;
                     const boost::scope::scope_exit clear([&] { active_ = nullptr; });
                     torrent = co_await peer.fetch(endpoint, hash, local, v2, mode, pool_);

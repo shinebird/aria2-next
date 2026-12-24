@@ -15,6 +15,7 @@
 namespace aria2_next::bt::native
 {
     struct AnnounceStats;
+    struct BtNetworkOptions;
 
     // One connected UDP socket per tracker session, shared by all tiers.
     class UdpTracker
@@ -26,7 +27,8 @@ namespace aria2_next::bt::native
                     std::vector<unsigned char> options_;
             };
             [[nodiscard]] static auto parse(std::string_view url) -> Target;
-            UdpTracker(const InfoHash& hash, const PeerId& id, std::uint16_t port);
+            UdpTracker(const InfoHash& hash, const PeerId& id, std::uint16_t port,
+                       std::shared_ptr<const BtNetworkOptions> network = {});
             ~UdpTracker();
             auto announce(const Target& target, std::string_view event, AnnounceStats stats,
                           std::chrono::milliseconds timeout)

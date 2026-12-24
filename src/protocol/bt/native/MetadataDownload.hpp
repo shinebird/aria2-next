@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -37,13 +38,16 @@ namespace aria2_next::bt::native
             std::function<void(std::size_t)> received_;
     };
 
+    struct BtNetworkOptions;
+
     // Single use, owned by the budget's executor. Keep this operation, the pool and
     // the budget alive until run settles. A v2 parent retains its verified layers across batches.
     class MetadataDownload
     {
         public:
             MetadataDownload(SessionBudget& budget, core::BlockingPool& pool,
-                             const MetadataFlow* flow = nullptr);
+                             const MetadataFlow* flow = nullptr,
+                             std::shared_ptr<const BtNetworkOptions> network = {});
             MetadataDownload(const MetadataDownload&) = delete;
             auto operator=(const MetadataDownload&) -> MetadataDownload& = delete;
             auto run(InfoHash hash, PeerId local, std::vector<boost::asio::ip::tcp::endpoint> peers,
@@ -57,6 +61,7 @@ namespace aria2_next::bt::native
             SessionBudget& budget_;
             core::BlockingPool& pool_;
             const MetadataFlow* flow_;
+            std::shared_ptr<const BtNetworkOptions> network_;
             BudgetSlot* slot_{};
             Attempt* active_{};
             bool started_{}, cancelled_{};

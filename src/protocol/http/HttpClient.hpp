@@ -30,7 +30,7 @@ namespace aria2_next::protocol::http
     // One GET on an already connected stream. No redirects, cookies or credentials.
     // Keep the stream and both strings alive until completion. Non-200 returns nullopt.
     [[nodiscard]] auto getSmallBody(net::AnyStream& stream, std::string_view authority,
-                                    std::string_view target)
+                                    std::string_view target, std::string_view proxy_auth = {})
         -> boost::cobalt::promise<std::optional<std::string>>;
 
     // A single identity GET. On success all of out is filled and the result
@@ -38,7 +38,8 @@ namespace aria2_next::protocol::http
     // the connection and the unverified bytes on any error.
     [[nodiscard]] auto getExactRange(net::AnyStream& stream, std::string_view authority,
                                      std::string_view target, std::uint64_t size,
-                                     std::uint64_t first, std::span<std::byte> out)
+                                     std::uint64_t first, std::span<std::byte> out,
+                                     std::string_view proxy_auth = {})
         -> boost::cobalt::promise<bool>;
 
     struct HttpClientConfig

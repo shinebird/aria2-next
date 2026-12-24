@@ -265,7 +265,7 @@ class IdleSeed(MeteredSeed):
 def refill(root, case):
     folder = root / ("refill-" + case)
     limit = 4 if case == "default" else 2
-    options = [] if limit == 4 else ["--bt-max-peers=2"]
+    options = ["--bt-max-peers=4"] if limit == 4 else ["--bt-max-peers=2"]
     with source(folder, "empty") as job, tracker(job) as unused, socket.socket() as refused:
         def seed(role):
             peer = IdleSeed(job, "127.0.0.1", role)
@@ -481,7 +481,7 @@ def rotate_peer(root, mode):
     # A full swarm can already have another candidate, or learn one later.
     folder = root / ("rotate-" + mode)
     limit = {"queue": 4, "refresh": 2, "udp": 1}[mode]
-    options = [] if limit == 4 else [f"--bt-max-peers={limit}"]
+    options = [f"--bt-max-peers={limit}"]
     with source(folder, "empty") as job, tracker(job, "expiry", "::1") as udp, tracker(job) as unused:
         first = IdleSeed(job, "127.0.0.1", "odd" if mode == "refresh" else "first")
         first.commands.put("finish")

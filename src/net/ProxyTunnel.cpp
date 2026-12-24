@@ -155,9 +155,8 @@ namespace aria2_next::net
             }
         }
 
-        auto handshakeSocks5(CobaltTcpSocket& socket, DnsResolver& resolver,
-                             const ProxyConfig& proxy, std::string_view target_host,
-                             std::uint16_t target_port) -> boost::cobalt::promise<void>
+        auto performSocks5Auth(CobaltTcpSocket& socket, const ProxyConfig& proxy)
+            -> boost::cobalt::promise<void>
         {
             const bool has_auth = !proxy.username_.empty() || !proxy.password_.empty();
             std::vector<std::uint8_t> greeting;
@@ -224,6 +223,13 @@ namespace aria2_next::net
             {
                 throw std::runtime_error("SOCKS5 proxy selected unsupported auth method");
             }
+        }
+
+        auto handshakeSocks5(CobaltTcpSocket& socket, DnsResolver& resolver,
+                             const ProxyConfig& proxy, std::string_view target_host,
+                             std::uint16_t target_port) -> boost::cobalt::promise<void>
+        {
+            co_await performSocks5Auth(socket, proxy);
 
             // Build CONNECT request (CMD = 0x01).
             std::vector<std::uint8_t> connect_req;
@@ -505,6 +511,11 @@ namespace aria2_next::net
         return false;
     }
 
+    auto formatBasicProxyAuth(std::string_view username, std::string_view password) -> std::string
+    {
+        return "Basic " + encodeBase64(std::format("{}:{}", username, password));
+    }
+
     auto connectTcpDirect(DnsResolver& resolver, std::string_view host, std::uint16_t port)
         -> boost::cobalt::promise<CobaltTcpSocket>
     {
@@ -514,27 +525,231 @@ namespace aria2_next::net
         co_return socket;
     }
 
-    auto connectThroughProxy(DnsResolver& resolver, const ProxyConfig& proxy,
-                             std::string_view target_host, std::uint16_t target_port)
-        -> boost::cobalt::promise<CobaltTcpSocket>
+    auto connectThroughProxyOnSocket(CobaltTcpSocket& socket, DnsResolver& resolver,
+                                     const ProxyConfig& proxy, std::string_view target_host,
+                                     std::uint16_t target_port,
+                                     const boost::asio::ip::address* bind_local)
+        -> boost::cobalt::promise<void>
     {
-        if (proxy.kind_ == ProxyKind::none)
+        const bool direct = proxy.kind_ == ProxyKind::none;
+        const auto endpoints = co_await resolver.asyncResolve(direct ? target_host : proxy.host_,
+                                                              direct ? target_port : proxy.port_);
+        if (bind_local && !bind_local->is_unspecified())
         {
-            co_return co_await connectTcpDirect(resolver, target_host, target_port);
+            const auto target_family =
+                bind_local->is_v6() ? boost::asio::ip::tcp::v6() : boost::asio::ip::tcp::v4();
+            std::vector<boost::asio::ip::tcp::endpoint> filtered;
+            filtered.reserve(endpoints.size());
+            for (const auto& ep : endpoints)
+                if (ep.address().is_v6() == bind_local->is_v6())
+                    filtered.push_back(ep);
+            if (filtered.empty())
+                throw std::runtime_error("No resolved address matches local bind family");
+            boost::system::error_code ec;
+            socket.close(ec);
+            socket.open(target_family);
+            socket.bind({*bind_local, 0});
+            co_await boost::asio::async_connect(socket, filtered, boost::cobalt::use_op);
         }
-
-        auto socket = co_await connectTcpDirect(resolver, proxy.host_, proxy.port_);
-
+        else
+        {
+            co_await boost::asio::async_connect(socket, endpoints, boost::cobalt::use_op);
+        }
+        if (direct)
+            co_return;
         if (proxy.kind_ == ProxyKind::http)
         {
             if (proxy.use_connect_tunnel_)
             {
                 co_await handshakeHttpConnect(socket, proxy, target_host, target_port);
             }
-            co_return socket;
+            co_return;
+        }
+        co_await handshakeSocks5(socket, resolver, proxy, target_host, target_port);
+    }
+
+    auto connectThroughProxy(DnsResolver& resolver, const ProxyConfig& proxy,
+                             std::string_view target_host, std::uint16_t target_port)
+        -> boost::cobalt::promise<CobaltTcpSocket>
+    {
+        CobaltTcpSocket socket(boost::cobalt::this_thread::get_executor());
+        co_await connectThroughProxyOnSocket(socket, resolver, proxy, target_host, target_port);
+        co_return socket;
+    }
+
+    auto openSocks5UdpAssociate(CobaltTcpSocket& control, DnsResolver& resolver,
+                                const ProxyConfig& proxy,
+                                const boost::asio::ip::address* bind_local)
+        -> boost::cobalt::promise<boost::asio::ip::udp::endpoint>
+    {
+        if (proxy.kind_ != ProxyKind::socks5 && proxy.kind_ != ProxyKind::socks5h)
+            throw std::invalid_argument("UDP associate requires a SOCKS5 proxy");
+        ProxyConfig raw = proxy;
+        raw.use_connect_tunnel_ = false;
+        const auto endpoints = co_await resolver.asyncResolve(proxy.host_, proxy.port_);
+        if (bind_local && !bind_local->is_unspecified())
+        {
+            std::vector<boost::asio::ip::tcp::endpoint> filtered;
+            for (const auto& ep : endpoints)
+                if (ep.address().is_v6() == bind_local->is_v6())
+                    filtered.push_back(ep);
+            if (filtered.empty())
+                throw std::runtime_error("No SOCKS5 proxy address matches local bind family");
+            boost::system::error_code ec;
+            control.close(ec);
+            control.open(bind_local->is_v6() ? boost::asio::ip::tcp::v6()
+                                             : boost::asio::ip::tcp::v4());
+            control.bind({*bind_local, 0});
+            co_await boost::asio::async_connect(control, filtered, boost::cobalt::use_op);
+        }
+        else
+        {
+            co_await boost::asio::async_connect(control, endpoints, boost::cobalt::use_op);
         }
 
-        co_await handshakeSocks5(socket, resolver, proxy, target_host, target_port);
-        co_return socket;
+        co_await performSocks5Auth(control, raw);
+
+        // CMD = 0x03 (UDP ASSOCIATE) with 0.0.0.0:0 (or [::]:0 for IPv6 proxy).
+        const auto proxy_addr = control.remote_endpoint().address();
+        std::vector<std::uint8_t> req;
+        req.push_back(0x05U);
+        req.push_back(0x03U);
+        req.push_back(0x00U);
+        if (proxy_addr.is_v6())
+        {
+            req.push_back(0x04U);
+            req.insert(req.end(), 16U, 0x00U);
+        }
+        else
+        {
+            req.push_back(0x01U);
+            req.insert(req.end(), 4U, 0x00U);
+        }
+        req.push_back(0x00U);
+        req.push_back(0x00U);
+
+        co_await boost::asio::async_write(control, boost::asio::buffer(req), boost::cobalt::use_op);
+
+        std::array<std::uint8_t, 4> hdr{};
+        co_await boost::asio::async_read(control, boost::asio::buffer(hdr), boost::cobalt::use_op);
+        if (hdr[0] != 0x05U)
+            throw std::runtime_error("Invalid SOCKS5 UDP associate reply version");
+        if (hdr[1] != 0x00U)
+        {
+            auto msg = [&]() NO_INLINE
+            {
+                return std::format("SOCKS5 UDP associate failed with reply code 0x{:02X}", hdr[1]);
+            }();
+            throw std::runtime_error(msg);
+        }
+
+        boost::asio::ip::address relay_addr;
+        if (hdr[3] == 0x01U)
+        {
+            std::array<unsigned char, 4> b{};
+            co_await boost::asio::async_read(control, boost::asio::buffer(b),
+                                             boost::cobalt::use_op);
+            relay_addr = boost::asio::ip::address_v4(b);
+        }
+        else if (hdr[3] == 0x04U)
+        {
+            std::array<unsigned char, 16> b{};
+            co_await boost::asio::async_read(control, boost::asio::buffer(b),
+                                             boost::cobalt::use_op);
+            relay_addr = boost::asio::ip::address_v6(b);
+        }
+        else if (hdr[3] == 0x03U)
+        {
+            std::uint8_t len = 0U;
+            co_await boost::asio::async_read(control, boost::asio::buffer(&len, 1U),
+                                             boost::cobalt::use_op);
+            std::string host(len, '\0');
+            co_await boost::asio::async_read(control, boost::asio::buffer(host),
+                                             boost::cobalt::use_op);
+            const auto resolved = co_await resolver.asyncResolve(host, 0U);
+            relay_addr = resolved.front().address();
+        }
+        else
+            throw std::runtime_error("SOCKS5 UDP associate returned unknown address type");
+
+        std::array<std::uint8_t, 2> port_bytes{};
+        co_await boost::asio::async_read(control, boost::asio::buffer(port_bytes),
+                                         boost::cobalt::use_op);
+        const auto relay_port = static_cast<std::uint16_t>((std::uint16_t(port_bytes[0]) << 8U) |
+                                                           std::uint16_t(port_bytes[1]));
+        if (!relay_port)
+            throw std::runtime_error("SOCKS5 UDP associate returned port 0");
+        if (relay_addr.is_unspecified())
+            relay_addr = proxy_addr;
+        co_return boost::asio::ip::udp::endpoint{relay_addr, relay_port};
+    }
+
+    auto encodeSocks5UdpDatagram(std::string_view target_host, std::uint16_t target_port,
+                                 std::span<const unsigned char> payload)
+        -> std::vector<unsigned char>
+    {
+        std::vector<unsigned char> out;
+        out.reserve(payload.size() + target_host.size() + 10U);
+        out.push_back(0x00U); // RSV
+        out.push_back(0x00U); // RSV
+        out.push_back(0x00U); // FRAG
+        boost::system::error_code ec;
+        const auto ip = boost::asio::ip::make_address(target_host, ec);
+        if (!ec)
+        {
+            if (ip.is_v4())
+            {
+                out.push_back(0x01U);
+                const auto b = ip.to_v4().to_bytes();
+                out.insert(out.end(), b.begin(), b.end());
+            }
+            else
+            {
+                out.push_back(0x04U);
+                const auto b = ip.to_v6().to_bytes();
+                out.insert(out.end(), b.begin(), b.end());
+            }
+        }
+        else
+        {
+            if (target_host.empty() || target_host.size() > 255U)
+                throw std::invalid_argument("Invalid SOCKS5 UDP domain length");
+            out.push_back(0x03U);
+            out.push_back(static_cast<unsigned char>(target_host.size()));
+            for (const char ch : target_host)
+                out.push_back(static_cast<unsigned char>(ch));
+        }
+        out.push_back(static_cast<unsigned char>((target_port >> 8U) & 0xFFU));
+        out.push_back(static_cast<unsigned char>(target_port & 0xFFU));
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    }
+
+    auto decodeSocks5UdpDatagram(std::span<const unsigned char> datagram)
+        -> std::span<const unsigned char>
+    {
+        if (datagram.size() < 4U || datagram[0] != 0x00U || datagram[1] != 0x00U ||
+            datagram[2] != 0x00U)
+            return {};
+        std::size_t offset = 4U;
+        switch (datagram[3])
+        {
+        case 0x01U:
+            offset += 4U + 2U;
+            break;
+        case 0x04U:
+            offset += 16U + 2U;
+            break;
+        case 0x03U:
+            if (datagram.size() < 5U)
+                return {};
+            offset += 1U + datagram[4] + 2U;
+            break;
+        default:
+            return {};
+        }
+        if (offset > datagram.size())
+            return {};
+        return datagram.subspan(offset);
     }
 } // namespace aria2_next::net

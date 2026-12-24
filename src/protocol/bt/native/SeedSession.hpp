@@ -59,6 +59,7 @@ namespace aria2_next::bt::native
             core::TokenBucket* task_upload_{};
             std::chrono::milliseconds peer_timeout_{30000}, tracker_timeout_{5000};
             std::chrono::seconds tracker_interval_{};
+            TrackerTls tracker_tls_{};
     };
 
     // One torrent, one executor. The caller keeps the source alive until run drains.

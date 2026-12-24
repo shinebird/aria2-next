@@ -66,7 +66,7 @@ namespace aria2_next::bt::native
                     throw ProtocolError("Missing HTTPS tracker context");
             }
             else if (!udp_)
-                udp_ = std::make_unique<UdpTracker>(hash, id, port);
+                udp_ = std::make_unique<UdpTracker>(hash, id, port, tls.network_);
             entries_.push_back({std::move(tracker), tier});
         }
         // Metadata and appended options are already in tier order. Shuffle each

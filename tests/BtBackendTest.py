@@ -1459,6 +1459,267 @@ def m662_peer_concurrency(root):
     print("m662 peer concurrency (8 active, 6 capped) passed", flush=True)
 
 
+def _relay(a, b):
+    def pump(src, dst):
+        try:
+            while chunk := src.recv(65536):
+                dst.sendall(chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+    t = threading.Thread(target=pump, args=(a, b), daemon=True)
+    t.start()
+    pump(b, a)
+    t.join(2)
+
+
+@contextmanager
+def http_forward_proxy():
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Proxy-Authorization")))
+            from urllib.parse import urlsplit
+            parts = urlsplit(self.path)
+            host, port = parts.hostname, parts.port or 80
+            target = parts.path + (f"?{parts.query}" if parts.query else "")
+            with socket.create_connection((host, port), timeout=5) as upstream:
+                upstream.sendall(f"GET {target} HTTP/1.1\r\nHost: {parts.netloc}\r\nConnection: close\r\n\r\n".encode())
+                raw = b""
+                while chunk := upstream.recv(65536):
+                    raw += chunk
+            self.connection.sendall(raw)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
+        thread.start()
+        try:
+            yield server.server_port, seen
+        finally:
+            server.shutdown()
+            thread.join(2)
+
+
+@contextmanager
+def socks5_proxy(expected_user, expected_pass):
+    tcp_targets, udp_packets = [], []
+    stop = threading.Event()
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen()
+    srv.settimeout(.05)
+
+    def recv_exact(sock, n):
+        buf = b""
+        while len(buf) < n:
+            part = sock.recv(n - len(buf))
+            if not part:
+                raise EOFError
+            buf += part
+        return buf
+
+    def handle(conn):
+        with conn:
+            conn.settimeout(5)
+            ver, nmethods = recv_exact(conn, 2)
+            assert ver == 5
+            methods = recv_exact(conn, nmethods)
+            assert 2 in methods
+            conn.sendall(b"\x05\x02")
+            aver, ulen = recv_exact(conn, 2)
+            user = recv_exact(conn, ulen).decode()
+            plen = recv_exact(conn, 1)[0]
+            passwd = recv_exact(conn, plen).decode()
+            ok = aver == 1 and user == expected_user and passwd == expected_pass
+            conn.sendall(b"\x01" + (b"\x00" if ok else b"\x01"))
+            if not ok:
+                return
+            ver, cmd, _, atyp = recv_exact(conn, 4)
+            assert ver == 5
+            if atyp == 1:
+                host = socket.inet_ntop(socket.AF_INET, recv_exact(conn, 4))
+            elif atyp == 4:
+                host = socket.inet_ntop(socket.AF_INET6, recv_exact(conn, 16))
+            else:
+                host = recv_exact(conn, recv_exact(conn, 1)[0]).decode()
+            port = int.from_bytes(recv_exact(conn, 2), "big")
+            if cmd == 1:
+                tcp_targets.append((host, port))
+                with socket.create_connection((host, port), timeout=5) as upstream:
+                    conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                    _relay(conn, upstream)
+            elif cmd == 3:
+                relay = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                relay.bind(("127.0.0.1", 0))
+                relay.settimeout(.1)
+                rport = relay.getsockname()[1]
+                conn.sendall(b"\x05\x00\x00\x01" + socket.inet_aton("127.0.0.1") + rport.to_bytes(2, "big"))
+                client_ep = None
+                with relay:
+                    while not stop.is_set():
+                        try:
+                            data, src = relay.recvfrom(65536)
+                        except TimeoutError:
+                            continue
+                        if client_ep is None:
+                            client_ep = src
+                        if src == client_ep:
+                            assert data[:3] == b"\x00\x00\x00"
+                            at = data[3]
+                            off = 4
+                            if at == 1:
+                                dst_host = socket.inet_ntop(socket.AF_INET, data[off:off + 4])
+                                off += 4
+                            elif at == 4:
+                                dst_host = socket.inet_ntop(socket.AF_INET6, data[off:off + 16])
+                                off += 16
+                            else:
+                                ln = data[off]
+                                dst_host = data[off + 1:off + 1 + ln].decode()
+                                off += 1 + ln
+                            dst_port = int.from_bytes(data[off:off + 2], "big")
+                            payload = data[off + 2:]
+                            udp_packets.append((dst_host, dst_port, payload))
+                            relay.sendto(payload, (dst_host, dst_port))
+                        else:
+                            hdr = b"\x00\x00\x00\x01" + socket.inet_aton(src[0]) + src[1].to_bytes(2, "big")
+                            relay.sendto(hdr + data, client_ep)
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield srv.getsockname()[1], tcp_targets, udp_packets
+    finally:
+        stop.set()
+        srv.close()
+        thread.join(2)
+
+
+def m663_network_and_proxy(root):
+    import struct
+    # 1. disable-ipv6 + bt-external-ip + interface + multiple-interface.
+    d1 = root / "m663-v4only"
+    with source(d1, "empty", False) as job:
+        v4 = Seed(job, "127.0.0.1", "plain")
+        v6 = Seed(job, "::1", "plain")
+        job.seeds.extend([v4, v6])
+        seen_ips = []
+        orig_announce = job.announce
+        def capture(values, server):
+            seen_ips.append(values.get("ip", [None])[0])
+            return orig_announce(values, server)
+        job.announce = capture
+        with engine(d1, *NATIVE, "--disable-ipv6=true", "--bt-external-ip=203.0.113.7",
+                    "--interface=127.0.0.1") as (call, _):
+            gid = job.add(call)
+            done = wait(lambda: status(call, gid, "complete"), 15)
+            assert done["btBackend"] == "native", done
+            assert seen_ips and all(ip == "203.0.113.7" for ip in seen_ips), seen_ips
+            assert v4.connections >= 1 and v6.connections == 0, (v4.connections, v6.connections)
+            verify(d1 / "source.bin", job.data)
+
+    d1b = root / "m663-multi-if"
+    with source(d1b) as job, engine(d1b, *NATIVE, "--multiple-interface=127.0.0.1,127.0.0.1") as (call, _):
+        gid = job.add(call)
+        done = wait(lambda: status(call, gid, "complete"), 15)
+        assert done["btBackend"] == "native", done
+        verify(d1b / "source.bin", job.data)
+
+    # 2. http-proxy with Basic auth.
+    d2 = root / "m663-http-proxy"
+    with source(d2) as job, http_forward_proxy() as (pport, seen):
+        with engine(d2, *NATIVE, "--no-proxy=", f"--http-proxy=http://127.0.0.1:{pport}",
+                    "--http-proxy-user=alice", "--http-proxy-passwd=secret") as (call, _):
+            gid = job.add(call)
+            done = wait(lambda: status(call, gid, "complete"), 15)
+            assert done["btBackend"] == "native", done
+            expected_auth = "Basic " + base64.b64encode(b"alice:secret").decode()
+            assert seen and all(p.startswith("http://") and a == expected_auth for p, a in seen), seen
+            verify(d2 / "source.bin", job.data)
+
+    # 3. all-proxy (SOCKS5 TCP for both HTTP tracker and peer connections).
+    d3 = root / "m663-socks5-tcp"
+    with source(d3) as job, socks5_proxy("bob", "pw") as (sport, tcp_targets, _):
+        with engine(d3, *NATIVE, "--no-proxy=", f"--all-proxy=socks5://bob:pw@127.0.0.1:{sport}") as (call, _):
+            gid = job.add(call)
+            done = wait(lambda: status(call, gid, "complete"), 15)
+            assert done["btBackend"] == "native", done
+            peer_port = job.seeds[0].port
+            assert any(p == peer_port for _, p in tcp_targets), tcp_targets
+            assert len(tcp_targets) >= 2, tcp_targets
+            verify(d3 / "source.bin", job.data)
+
+    # 4. bt-udp-socks-proxy (SOCKS5 UDP ASSOCIATE + BEP 15 external IP).
+    d4 = root / "m663-socks5-udp"
+    d4.mkdir()
+    udp_srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_srv.bind(("127.0.0.1", 0))
+    udp_srv.settimeout(.1)
+    uport = udp_srv.getsockname()[1]
+    stop_udp = threading.Event()
+    udp_url = f"udp://127.0.0.1:{uport}/announce"
+    with tracker(False) as (server, _):
+        job = Download(d4, 0, "plain", f"http://127.0.0.1:{server.server_port}", False)
+        server.jobs.append(job)
+        announce_list(job, [[udp_url]])
+        def udp_tracker_loop():
+            conn_id = 0x1122334455667788
+            while not stop_udp.is_set():
+                try:
+                    data, addr = udp_srv.recvfrom(65536)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                if len(data) < 16:
+                    continue
+                action, tx = struct.unpack("!II", data[8:16])
+                if action == 0:
+                    udp_srv.sendto(struct.pack("!IIQ", 0, tx, conn_id), addr)
+                elif action == 1:
+                    if len(data) >= 56:
+                        job.peer_id = data[36:56]
+                    peers = b"".join(s.address for s in job.seeds if s.family == socket.AF_INET)
+                    udp_srv.sendto(struct.pack("!IIIII", 1, tx, 120, 0, len(job.seeds)) + peers, addr)
+        ut = threading.Thread(target=udp_tracker_loop, daemon=True)
+        ut.start()
+        try:
+            with socks5_proxy("carol", "pw3") as (sport, _, udp_packets):
+                with engine(d4, *NATIVE, "--no-proxy=", f"--bt-udp-socks-proxy=socks5://carol:pw3@127.0.0.1:{sport}",
+                            "--bt-external-ip=203.0.113.7") as (call, _):
+                    gid = job.add(call)
+                    done = wait(lambda: status(call, gid, "complete"), 15)
+                    assert done["btBackend"] == "native", done
+                    announces = [pkt for h, p, pkt in udp_packets if p == uport and len(pkt) >= 98 and struct.unpack("!I", pkt[8:12])[0] == 1]
+                    assert announces, udp_packets
+                    assert announces[0][84:88] == socket.inet_aton("203.0.113.7"), announces[0][84:88]
+                    verify(d4 / "source.bin", job.data)
+        finally:
+            stop_udp.set()
+            udp_srv.close()
+            ut.join(2)
+            job.close()
+    print("m663 disable-ipv6, external-ip, interface, http-proxy, socks5 TCP and UDP passed", flush=True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         cases = [cli, multi_resume, sparse, holes, multi_layout, multi_collision,
@@ -1467,7 +1728,7 @@ if __name__ == "__main__":
                  failed_transfer, dht_policy, fallback, tiers, tracker_recovery, tracker_cancel,
                  recovery, restart, ownership,
                  cancel, unlimit, limits, local_check, same_process, queued_resume, direct,
-                 m661_options, m662_peer_concurrency]
+                 m661_options, m662_peer_concurrency, m663_network_and_proxy]
         if sys.argv[2] != "local":
             cases.extend([multi_reference, mixed])
         for case in cases:

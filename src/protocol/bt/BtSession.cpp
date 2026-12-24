@@ -455,8 +455,10 @@ namespace aria2_next::bt
             {
                 if (opts.isBlank(key))
                     continue;
-                if (loading && key == PrefId::bt_lpd_interface &&
-                    opts.getView(PrefId::bt_backend) == "native")
+                if (loading && opts.getView(PrefId::bt_backend) == "native" &&
+                    (key == PrefId::all_proxy || key == PrefId::http_proxy ||
+                     key == PrefId::https_proxy || key == PrefId::bt_udp_socks_proxy ||
+                     key == PrefId::multiple_interface || key == PrefId::bt_lpd_interface))
                     continue; // Check the selected backend again after fallback and restore.
                 if (loading && key == PrefId::dht_listen_addr6 &&
                     opts.getView(PrefId::bt_backend) == "native" &&

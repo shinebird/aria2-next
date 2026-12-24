@@ -1,5 +1,6 @@
 #include "core/NativeBt.hpp"
 #include "core/BtCheckpoint.hpp"
+#include "net/ProxyTunnel.hpp"
 #include "net/TlsContextFactory.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
 #include "protocol/bt/native/MetadataSession.hpp"
@@ -37,6 +38,121 @@ namespace aria2_next::core
     using option::PrefId;
     using Clock = std::chrono::steady_clock;
     using Saved = storage::PersistedTaskState;
+
+    namespace
+    {
+        auto parseNetworkOptions(const OptionStore& opts)
+            -> std::optional<std::shared_ptr<const native::BtNetworkOptions>>
+        {
+            const bool disable_ipv6 = opts.getBool(PrefId::disable_ipv6);
+            const auto external_ip = opts.getView(PrefId::bt_external_ip);
+            const auto iface = opts.getView(PrefId::interface_addr);
+            const auto multi_iface = opts.getView(PrefId::multiple_interface);
+            const auto all_proxy = opts.getView(PrefId::all_proxy);
+            const auto http_proxy = opts.getView(PrefId::http_proxy);
+            const auto https_proxy = opts.getView(PrefId::https_proxy);
+            const auto udp_proxy = opts.getView(PrefId::bt_udp_socks_proxy);
+            const auto no_proxy = opts.getView(PrefId::no_proxy);
+            if (!disable_ipv6 && external_ip.empty() && iface.empty() && multi_iface.empty() &&
+                all_proxy.empty() && http_proxy.empty() && https_proxy.empty() && udp_proxy.empty())
+                return std::shared_ptr<const native::BtNetworkOptions>{};
+
+            auto net = std::make_shared<native::BtNetworkOptions>();
+            net->disable_ipv6_ = disable_ipv6;
+            net->async_dns_ = opts.getBool(PrefId::async_dns);
+            net->async_dns_server_ = std::string(opts.getView(PrefId::async_dns_server));
+            net->no_proxy_ = std::string(no_proxy);
+
+            if (!external_ip.empty())
+            {
+                boost::system::error_code ec;
+                const auto parsed = boost::asio::ip::make_address(util::trim(external_ip), ec);
+                if (ec || (disable_ipv6 && parsed.is_v6()))
+                    return std::nullopt;
+                net->external_ip_ = parsed.to_string();
+            }
+
+            auto addBind = [&](std::string_view entry) -> bool
+            {
+                const auto trimmed = util::trim(entry);
+                if (trimmed.empty())
+                    return true;
+                boost::system::error_code ec;
+                const auto addr = boost::asio::ip::make_address(trimmed, ec);
+                if (ec)
+                    return false;
+                if (addr.is_v6())
+                {
+                    if (!disable_ipv6)
+                        net->bind_v6_.push_back(addr);
+                }
+                else
+                    net->bind_v4_.push_back(addr);
+                return true;
+            };
+            if (!multi_iface.empty())
+            {
+                std::size_t pos = 0;
+                while (pos <= multi_iface.size())
+                {
+                    const auto comma = multi_iface.find(',', pos);
+                    const auto part = multi_iface.substr(pos, comma == std::string_view::npos
+                                                                  ? multi_iface.size() - pos
+                                                                  : comma - pos);
+                    if (!addBind(part))
+                        return std::nullopt;
+                    if (comma == std::string_view::npos)
+                        break;
+                    pos = comma + 1;
+                }
+            }
+            else if (!iface.empty() && !addBind(iface))
+                return std::nullopt;
+
+            if ((!iface.empty() || !multi_iface.empty()) && net->bind_v4_.empty() &&
+                net->bind_v6_.empty())
+                return std::nullopt;
+
+            try
+            {
+                auto resolveProxy = [&](PrefId url_pref, PrefId user_pref,
+                                        PrefId pass_pref) -> net::ProxyConfig
+                {
+                    if (const auto url = opts.getView(url_pref); !url.empty())
+                        return net::parseProxyUrl(url, opts.getView(user_pref),
+                                                  opts.getView(pass_pref));
+                    if (!all_proxy.empty())
+                        return net::parseProxyUrl(all_proxy, opts.getView(PrefId::all_proxy_user),
+                                                  opts.getView(PrefId::all_proxy_passwd));
+                    return {};
+                };
+                net->http_proxy_ = resolveProxy(PrefId::http_proxy, PrefId::http_proxy_user,
+                                                PrefId::http_proxy_passwd);
+                net->https_proxy_ = resolveProxy(PrefId::https_proxy, PrefId::https_proxy_user,
+                                                 PrefId::https_proxy_passwd);
+                if (!all_proxy.empty())
+                {
+                    net->peer_proxy_ =
+                        net::parseProxyUrl(all_proxy, opts.getView(PrefId::all_proxy_user),
+                                           opts.getView(PrefId::all_proxy_passwd));
+                }
+                if (!udp_proxy.empty())
+                {
+                    net->udp_socks_proxy_ =
+                        net::parseProxyUrl(udp_proxy, opts.getView(PrefId::bt_udp_socks_proxy_user),
+                                           opts.getView(PrefId::bt_udp_socks_proxy_passwd));
+                    if (net->udp_socks_proxy_.kind_ != net::ProxyKind::socks5 &&
+                        net->udp_socks_proxy_.kind_ != net::ProxyKind::socks5h)
+                        return std::nullopt;
+                }
+            }
+            catch (const std::exception&)
+            {
+                return std::nullopt;
+            }
+            return net;
+        }
+    } // namespace
 
     SeedPolicy::SeedPolicy(const OptionStore& opts)
         : limit_(opts.isBlank(PrefId::seed_time) ? -1.0 : opts.getDouble(PrefId::seed_time) * 60),
@@ -85,7 +201,14 @@ namespace aria2_next::core
         config.last_port_ = config.port_ranges_.front().second;
         config.address_ = boost::asio::ip::address_v4::any();
         config.address6_ = boost::asio::ip::address_v6::any();
-        config.ipv6_ = true;
+        config.ipv6_ = !opts.getBool(PrefId::disable_ipv6);
+        if (const auto net = parseNetworkOptions(opts); net && *net)
+        {
+            if (!(*net)->bind_v4_.empty())
+                config.address_ = (*net)->bind_v4_.front().to_v4();
+            if (!(*net)->bind_v6_.empty())
+                config.address6_ = (*net)->bind_v6_.front().to_v6();
+        }
         config.peer_timeout_ =
             std::chrono::seconds(std::min<std::int64_t>(10, opts.getInt64(PrefId::bt_timeout)));
         try
@@ -126,7 +249,8 @@ namespace aria2_next::core
     static auto useNativeDht(const bt::Status& st, const OptionStore& opts) -> bool
     {
         return !st.private_ &&
-               (opts.getBool(PrefId::enable_dht) || opts.getBool(PrefId::enable_dht6));
+               (opts.getBool(PrefId::enable_dht) ||
+                (!opts.getBool(PrefId::disable_ipv6) && opts.getBool(PrefId::enable_dht6)));
     }
 
     static auto useNativeLpd(const bt::Status& st, const OptionStore& opts) -> bool
@@ -157,15 +281,12 @@ namespace aria2_next::core
             opts.getView(PrefId::bt_min_crypto_level) != "plain" ||
             opts.getView(PrefId::peer_id_prefix).size() > 20)
             return false;
-        for (auto key : {PrefId::disable_ipv6, PrefId::bt_force_encryption,
-                         PrefId::bt_require_crypto, PrefId::bt_seed_unverified})
+        for (auto key :
+             {PrefId::bt_force_encryption, PrefId::bt_require_crypto, PrefId::bt_seed_unverified})
             if (opts.getBool(key))
                 return false;
-        for (auto key : {PrefId::interface_addr, PrefId::multiple_interface, PrefId::bt_external_ip,
-                         PrefId::all_proxy, PrefId::http_proxy, PrefId::https_proxy,
-                         PrefId::bt_udp_socks_proxy})
-            if (!opts.isBlank(key))
-                return false;
+        if (!parseNetworkOptions(opts))
+            return false;
         auto ports = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
         return ports && !ports->empty();
     }
@@ -309,7 +430,8 @@ namespace aria2_next::core
                                       0, opts.getInt64(PrefId::tls_split_client_hello))),
                                   util::iequalsAscii(opts.getView(PrefId::tls_split_mode), "tcp")
                                       ? net::TlsSplitMode::tcp
-                                      : net::TlsSplitMode::record};
+                                      : net::TlsSplitMode::record,
+                                  *parseNetworkOptions(opts)};
             if (!task.native_web_seeds_.empty())
             {
                 swarm.web_seeds_ = task.native_web_seeds_;
@@ -633,6 +755,7 @@ namespace aria2_next::core
         native::SeedSource source(root, st.files_, *task.native_file_, pool);
         native::SeedOptions seed;
         seed.tracker_interval_ = swarm.tracker_interval_;
+        seed.tracker_tls_ = swarm.tracker_tls_;
         TokenBucket upload_rate(opts.getInt64(PrefId::max_upload_limit));
         seed.task_upload_ = &upload_rate;
         seed.status_ = &st;
