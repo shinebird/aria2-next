@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -34,10 +35,17 @@ namespace aria2_next::net
             [[nodiscard]] auto asyncGet() -> boost::cobalt::promise<boost::asio::ssl::context*>;
 
         private:
+            struct State
+            {
+                    TlsContextOptions options_;
+                    std::once_flag once_;
+                    std::optional<boost::asio::ssl::context> context_;
+
+                    explicit State(TlsContextOptions options) : options_(std::move(options)) {}
+            };
+
             core::BlockingPool* pool_;
-            TlsContextOptions options_;
-            std::once_flag once_;
-            std::optional<boost::asio::ssl::context> context_;
+            std::shared_ptr<State> state_;
             bool ready_ = false;
     };
 } // namespace aria2_next::net

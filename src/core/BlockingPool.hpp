@@ -5,6 +5,7 @@
 
 #include <boost/asio/any_completion_handler.hpp>
 #include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/task.hpp>
 
 namespace aria2_next::core
 {
@@ -29,9 +30,9 @@ namespace aria2_next::core
 
             [[nodiscard]] auto createSerialQueue() -> SerialQueuePtr;
 
-            auto asyncRun(BlockingTask task) -> boost::cobalt::promise<void>;
-            auto asyncRunSerial(SerialQueue& queue, BlockingTask task)
-                -> boost::cobalt::promise<void>;
+            auto asyncRun(BlockingTask task) -> boost::cobalt::task<void>;
+            auto asyncRunSerial(SerialQueue& queue, BlockingTask task) -> boost::cobalt::task<void>;
+            auto asyncRunEager(BlockingTask task) -> boost::cobalt::promise<void>;
 
             auto stop() noexcept -> void;
 

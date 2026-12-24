@@ -13,9 +13,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -31,6 +33,7 @@
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/ssl/stream_base.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http/empty_body.hpp>
@@ -40,6 +43,7 @@
 #include <boost/cobalt/join.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/race.hpp>
 #include <boost/cobalt/run.hpp>
 #include <boost/cobalt/spawn.hpp>
 #include <boost/cobalt/task.hpp>
@@ -629,6 +633,115 @@ BOOST_AUTO_TEST_CASE(httpsTlsPolicyKeyPoolIsolationTest)
         state->stop_.store(true, std::memory_order_relaxed);
         boost::system::error_code ignore;
         state->acceptor_.close(ignore);
+    };
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(blockingPoolLazyCancellationAndTlsRaceTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        aria2_next::core::BlockingPool pool(2U);
+
+        // 1. Pre-cancelled slot: lazy task<void> must never dispatch the blocking lambda.
+        std::atomic<bool> ran_when_cancelled{false};
+        {
+            boost::asio::steady_timer ready_timer(boost::cobalt::this_thread::get_executor());
+            auto child_fn = [&]() -> boost::cobalt::promise<void>
+            {
+                bool caught = false;
+                try
+                {
+                    ready_timer.expires_after(std::chrono::seconds(10));
+                    co_await ready_timer.async_wait(boost::cobalt::use_op);
+                }
+                catch (...)
+                {
+                    caught = true;
+                }
+                if (caught)
+                {
+                    // Cancellation state is still active here; lazy asyncRun must not start.
+                    co_await pool.asyncRun([&] { ran_when_cancelled.store(true); });
+                }
+            };
+            auto child = child_fn();
+            boost::asio::steady_timer tick(boost::cobalt::this_thread::get_executor());
+            tick.expires_after(std::chrono::milliseconds(10));
+            co_await tick.async_wait(boost::cobalt::use_op);
+            child.cancel();
+            try
+            {
+                co_await std::move(child);
+            }
+            catch (...)
+            {
+            }
+        }
+        pool.stop();
+        BOOST_CHECK(!ran_when_cancelled.load());
+
+        // 2. Cancel mid-flight: PoolDispatchOp keeps the awaiting frame alive until worker
+        // finishes.
+        aria2_next::core::BlockingPool pool2(2U);
+        std::mutex mu;
+        std::condition_variable cv;
+        bool worker_started = false;
+        bool allow_exit = false;
+        bool worker_finished = false;
+        {
+            auto inflight_fn = [&]() -> boost::cobalt::promise<void>
+            {
+                co_await pool2.asyncRun(
+                    [&]
+                    {
+                        std::unique_lock lock(mu);
+                        worker_started = true;
+                        cv.notify_all();
+                        cv.wait(lock, [&] { return allow_exit; });
+                        worker_finished = true;
+                    });
+            };
+            auto inflight = inflight_fn();
+            boost::asio::steady_timer poll_timer(boost::cobalt::this_thread::get_executor());
+            for (int i = 0; i < 200; ++i)
+            {
+                {
+                    std::lock_guard lock(mu);
+                    if (worker_started)
+                    {
+                        break;
+                    }
+                }
+                poll_timer.expires_after(std::chrono::milliseconds(5));
+                co_await poll_timer.async_wait(boost::cobalt::use_op);
+            }
+            BOOST_REQUIRE(worker_started);
+            inflight.cancel();
+            {
+                std::lock_guard lock(mu);
+                allow_exit = true;
+                cv.notify_all();
+            }
+            co_await std::move(inflight);
+            BOOST_CHECK(worker_finished);
+        }
+
+        // 3. ClientTlsContext::asyncGet() inside boost::cobalt::race with immediate timer
+        //    must never trigger a use-after-free when ClientTlsContext is destroyed immediately.
+        {
+            auto tls =
+                std::make_unique<aria2_next::net::ClientTlsContext>(pool2, TlsContextOptions{});
+            auto short_sleep = []() -> boost::cobalt::promise<void>
+            {
+                boost::asio::steady_timer t(boost::cobalt::this_thread::get_executor());
+                t.expires_after(std::chrono::milliseconds(1));
+                co_await t.async_wait(boost::cobalt::use_op);
+            };
+            static_cast<void>(co_await boost::cobalt::race(tls->asyncGet(), short_sleep()));
+            tls.reset();
+        }
+        pool2.stop();
     };
     boost::cobalt::run(run());
 }

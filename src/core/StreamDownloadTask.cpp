@@ -1411,10 +1411,29 @@ namespace aria2_next::core
             ticket.release();
             workers_done.store(true, std::memory_order_relaxed);
             autosave_timer.cancel();
-            co_await autosave_task;
+            std::exception_ptr autosave_error;
+            try
+            {
+                co_await autosave_task;
+            }
+            catch (...)
+            {
+                autosave_error = std::current_exception();
+            }
 
             co_await disk_cache.flush();
             co_await disk_adaptor->flushAndClose();
+            if (autosave_error)
+            {
+                try
+                {
+                    std::rethrow_exception(autosave_error);
+                }
+                catch (const std::exception& ex)
+                {
+                    A2_LOG_WARN("Periodic resume checkpoint failed: {}", ex.what());
+                }
+            }
 
             result.downloaded_bytes_ = scheduler.completedBytes();
 

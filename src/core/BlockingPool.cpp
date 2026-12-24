@@ -12,6 +12,7 @@
 #include <boost/asio/thread_pool.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/task.hpp>
 #include <boost/cobalt/this_thread.hpp>
 
 namespace aria2_next::core
@@ -114,7 +115,7 @@ namespace aria2_next::core
         return SerialQueuePtr(new SerialQueue(impl_->pool_.get_executor()));
     }
 
-    auto BlockingPool::asyncRun(BlockingTask task) -> boost::cobalt::promise<void>
+    auto BlockingPool::asyncRun(BlockingTask task) -> boost::cobalt::task<void>
     {
         const auto resume_exec = boost::cobalt::this_thread::get_executor();
         co_await PoolDispatchOp{boost::asio::any_io_executor(impl_->pool_.get_executor()),
@@ -122,10 +123,17 @@ namespace aria2_next::core
     }
 
     auto BlockingPool::asyncRunSerial(SerialQueue& queue, BlockingTask task)
-        -> boost::cobalt::promise<void>
+        -> boost::cobalt::task<void>
     {
         const auto resume_exec = boost::cobalt::this_thread::get_executor();
         co_await PoolDispatchOp{queue.executor(), resume_exec, std::move(task)};
+    }
+
+    auto BlockingPool::asyncRunEager(BlockingTask task) -> boost::cobalt::promise<void>
+    {
+        const auto resume_exec = boost::cobalt::this_thread::get_executor();
+        co_await PoolDispatchOp{boost::asio::any_io_executor(impl_->pool_.get_executor()),
+                                resume_exec, std::move(task)};
     }
 
     auto BlockingPool::stop() noexcept -> void

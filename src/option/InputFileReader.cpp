@@ -222,7 +222,7 @@ namespace aria2_next::option
         -> boost::cobalt::promise<std::optional<DownloadRequest>>
     {
         std::optional<DownloadRequest> req;
-        auto read = pool.asyncRun(
+        auto read = pool.asyncRunEager(
             [&]
             {
 #ifdef _WIN32

@@ -218,7 +218,7 @@ namespace aria2_next::checksum
         auto count = co_await readChunk(index);
         while (count)
         {
-            auto job = pool.asyncRun(
+            auto job = pool.asyncRunEager(
                 [&, index, count] { engine->update(std::span(buffers.at(index)).first(count)); });
             index = 1 - index;
             std::exception_ptr failure;

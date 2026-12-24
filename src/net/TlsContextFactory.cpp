@@ -124,7 +124,7 @@ namespace aria2_next::net
     } // namespace
 
     ClientTlsContext::ClientTlsContext(core::BlockingPool& pool, TlsContextOptions options)
-        : pool_(&pool), options_(std::move(options))
+        : pool_(&pool), state_(std::make_shared<State>(std::move(options)))
     {
     }
 
@@ -134,15 +134,17 @@ namespace aria2_next::net
         // reach different blocking workers before the first completion returns.
         if (!ready_)
         {
+            auto state = state_;
             co_await pool_->asyncRun(
-                [this]
+                [state = std::move(state)]
                 {
-                    std::call_once(once_,
-                                   [this] { context_.emplace(createClientTlsContext(options_)); });
+                    std::call_once(
+                        state->once_, [&state]
+                        { state->context_.emplace(createClientTlsContext(state->options_)); });
                 });
             ready_ = true;
         }
-        co_return &context_.value();
+        co_return &state_->context_.value();
     }
 
     auto createClientTlsContext(const TlsContextOptions& options) -> boost::asio::ssl::context
