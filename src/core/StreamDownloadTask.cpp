@@ -263,6 +263,16 @@ namespace aria2_next::core
                     failed_ = false;
                     started_ = std::chrono::steady_clock::now();
                     const auto& uri = uris_.at(*selected_);
+                    if (runtime_)
+                    {
+                        auto srv = std::make_shared<ActiveServer>();
+                        srv->uri_ = uris_.front();
+                        srv->current_uri_ = uri;
+                        srv->started_ = started_;
+                        std::lock_guard lock(runtime_->metadata_mutex_);
+                        runtime_->servers_.push_back(srv);
+                        active_server_ = std::move(srv);
+                    }
                     try
                     {
                         const auto [proto, use_http] = selectUriRoute(uri, *http_client_);
@@ -360,6 +370,8 @@ namespace aria2_next::core
                         {
                             auto n = co_await hs->asyncReadChunk(out);
                             bytes_ += n;
+                            if (active_server_ && n)
+                                active_server_->bytes_.fetch_add(n, std::memory_order_relaxed);
                             if (runtime_)
                                 runtime_->received_ += n;
                             co_return n;
@@ -368,6 +380,8 @@ namespace aria2_next::core
                         {
                             auto n = co_await fs->asyncReadChunk(out);
                             bytes_ += n;
+                            if (active_server_ && n)
+                                active_server_->bytes_.fetch_add(n, std::memory_order_relaxed);
                             if (runtime_)
                                 runtime_->received_ += n;
                             co_return n;
@@ -377,6 +391,8 @@ namespace aria2_next::core
                         {
                             auto n = co_await ss->asyncReadChunk(out);
                             bytes_ += n;
+                            if (active_server_ && n)
+                                active_server_->bytes_.fetch_add(n, std::memory_order_relaxed);
                             if (runtime_)
                                 runtime_->received_ += n;
                             co_return n;
@@ -393,6 +409,15 @@ namespace aria2_next::core
 
                 auto close() noexcept -> void
                 {
+                    if (active_server_)
+                    {
+                        if (runtime_)
+                        {
+                            std::lock_guard lock(runtime_->metadata_mutex_);
+                            std::erase(runtime_->servers_, active_server_);
+                        }
+                        active_server_.reset();
+                    }
                     if (selected_)
                     {
                         selector_->release(*selected_, bytes_,
@@ -434,6 +459,7 @@ namespace aria2_next::core
                 std::optional<protocol::http::HttpRangeStream>* preopened_stream_;
                 std::set<std::size_t> verified_;
                 std::optional<std::size_t> selected_;
+                std::shared_ptr<ActiveServer> active_server_;
                 std::chrono::steady_clock::time_point started_;
                 std::uint64_t bytes_ = 0;
                 bool failed_ = false;

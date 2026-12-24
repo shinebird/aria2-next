@@ -443,6 +443,25 @@ namespace aria2_next::core
         return {item.request_.uris_, !item.request_.torrent_ && (item.state_ == State::waiting ||
                                                                  item.state_ == State::paused)};
     }
+    auto DownloadEngine::servers(std::string_view gid) const -> std::vector<ServerInfo>
+    {
+        const auto& item = impl_->find(gid);
+        std::vector<ServerInfo> out;
+        if (item.request_.torrent_ || item.state_ != State::active)
+            return out;
+        const auto now = Clock::now();
+        std::lock_guard lock(item.runtime_.metadata_mutex_);
+        out.reserve(item.runtime_.servers_.size());
+        for (const auto& srv : item.runtime_.servers_)
+        {
+            const double elapsed =
+                std::max(0.001, std::chrono::duration<double>(now - srv->started_).count());
+            const auto speed = static_cast<std::uint64_t>(
+                static_cast<double>(srv->bytes_.load(std::memory_order_relaxed)) / elapsed);
+            out.push_back({srv->uri_, srv->current_uri_, speed});
+        }
+        return out;
+    }
     auto DownloadEngine::changeUris(std::string_view gid, std::span<const std::string_view> drop,
                                     std::vector<std::string> add, std::int64_t position)
         -> std::pair<std::size_t, std::size_t>

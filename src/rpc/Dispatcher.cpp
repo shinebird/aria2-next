@@ -41,6 +41,7 @@ namespace aria2_next::rpc
                                               "aria2.tellStopped",
                                               "aria2.getFiles",
                                               "aria2.getUris",
+                                              "aria2.getServers",
                                               "aria2.getGlobalStat",
                                               "aria2.getOption",
                                               "aria2.getGlobalOption",
@@ -518,6 +519,24 @@ namespace aria2_next::rpc
         }
         if (m == "getUris")
             co_return uris(engine_.sources(stringAt(p, 0)));
+        if (m == "getServers")
+        {
+            auto active = engine_.servers(stringAt(p, 0));
+            if (active.empty())
+                co_return json::array{};
+            json::array servers_json;
+            for (const auto& srv : active)
+            {
+                servers_json.emplace_back(json::object{
+                    {          "uri",                            srv.uri_},
+                    {   "currentUri",                    srv.current_uri_},
+                    {"downloadSpeed", std::to_string(srv.download_speed_)}
+                });
+            }
+            co_return json::array{
+                json::object{{"index", "1"}, {"servers", std::move(servers_json)}}
+            };
+        }
         if (m == "pause" || m == "forcePause" || m == "unpause" || m == "remove" ||
             m == "forceRemove")
             co_return json::value(engine_.control(

@@ -108,6 +108,7 @@ namespace aria2_next::bt::native
                 std::uint64_t complement_{};
                 asio::steady_timer wake_{co::this_thread::get_executor()};
                 Clock::time_point progress_ = Clock::now();
+                Clock::time_point last_sent_ = Clock::now();
                 std::uint32_t pending_{}, rejected_{}, choked_rejections_{};
                 Endpoint endpoint_;
                 SwarmPeer state_;
@@ -650,9 +651,27 @@ namespace aria2_next::bt::native
 
                 auto refresh() -> co::promise<void>
                 {
+                    std::uint64_t prev_received = result_.received_;
+                    auto prev_sample = Clock::now();
                     while (refreshing_ && !cancelled_ && !stale_ &&
                            result_.written_ != file_.targetLength())
                     {
+                        const auto sample_now = Clock::now();
+                        bool below_speed_limit = false;
+                        if (options_.request_peer_speed_limit_ > 0U && live_ < capacity())
+                        {
+                            const double elapsed =
+                                std::chrono::duration<double>(sample_now - prev_sample).count();
+                            if (elapsed >= 1.0)
+                            {
+                                const auto speed = static_cast<std::uint64_t>(
+                                    static_cast<double>(result_.received_ - prev_received) /
+                                    elapsed);
+                                below_speed_limit = speed < options_.request_peer_speed_limit_;
+                                prev_received = result_.received_;
+                                prev_sample = sample_now;
+                            }
+                        }
                         auto next = Clock::time_point::max();
                         for (auto& route : tracker_->routes())
                         {
@@ -662,9 +681,10 @@ namespace aria2_next::bt::native
                             auto& session = route.session_;
                             if (session.next() <= now)
                                 route.pending_.emplace(query(route, Mode::refresh));
-                            else if (probeAt() <= now && session.nextUntried() <= now)
+                            else if ((probeAt() <= now || below_speed_limit) &&
+                                     session.nextUntried() <= now)
                             {
-                                if (needsSource())
+                                if (below_speed_limit || needsSource())
                                     route.pending_.emplace(query(route, Mode::resume));
                                 else
                                     probe_after_ = Clock::time_point::max();
@@ -672,6 +692,10 @@ namespace aria2_next::bt::native
                             if (!route.busy())
                                 next = std::min({next, session.next(),
                                                  std::max(probeAt(), session.nextUntried())});
+                        }
+                        if (options_.request_peer_speed_limit_ > 0U && live_ < capacity())
+                        {
+                            next = std::min(next, prev_sample + std::chrono::seconds(1));
                         }
                         refresh_timer_.expires_at(next);
                         const auto [ec] =
@@ -1166,6 +1190,7 @@ namespace aria2_next::bt::native
                             }
                         }
                         co_await wire.writeControl(MessageId::interested);
+                        peer.last_sent_ = Clock::now();
                         while (peer.alive_)
                         {
                             if (peer.upload_)
@@ -1177,6 +1202,7 @@ namespace aria2_next::bt::native
                                     if (options_.peer_changed_)
                                         options_.peer_changed_(peer.slot_, &peer.state_);
                                     co_await wire.writeControl(*id);
+                                    peer.last_sent_ = Clock::now();
                                     continue;
                                 }
                                 if (peer.preparing_ && peer.preparing_->ready())
@@ -1186,6 +1212,7 @@ namespace aria2_next::bt::native
                                     if (upload.ready())
                                     {
                                         peer.state_.uploaded_ += co_await upload.write(wire);
+                                        peer.last_sent_ = Clock::now();
                                         if (finishing_ || settling_)
                                             event_.cancel();
                                     }
@@ -1202,6 +1229,7 @@ namespace aria2_next::bt::native
                                 if (!packet.empty())
                                 {
                                     co_await wire.writePex(packet);
+                                    peer.last_sent_ = Clock::now();
                                     continue;
                                 }
                             }
@@ -1209,6 +1237,7 @@ namespace aria2_next::bt::native
                             {
                                 peer.sending_have_ = true;
                                 co_await wire.writeHave(*index);
+                                peer.last_sent_ = Clock::now();
                                 peer.sending_have_ = false;
                                 if (finishing_ || settling_)
                                     event_.cancel();
@@ -1219,16 +1248,30 @@ namespace aria2_next::bt::native
                                 if (auto block = nextRequest(peer))
                                 {
                                     co_await wire.writeRequest(*block);
+                                    peer.last_sent_ = Clock::now();
                                     continue;
                                 }
                             }
                             if ((peer.preparing_ && peer.preparing_->ready()) ||
                                 (peer.upload_ && peer.upload_->controlPending()))
                                 continue;
+                            const auto ka_interval = options_.keep_alive_interval_;
+                            const auto ka_due = ka_interval.count() > 0
+                                                    ? peer.last_sent_ + ka_interval
+                                                    : Clock::time_point::max();
+                            if (Clock::now() >= ka_due)
+                            {
+                                co_await wire.writeKeepAlive();
+                                peer.last_sent_ = Clock::now();
+                                continue;
+                            }
                             if (!peer.pacing_)
-                                peer.wake_.expires_at(exchange_ && !settling_ && !finishing_
-                                                          ? exchange_->next(peer.slot_)
-                                                          : Clock::time_point::max());
+                            {
+                                const auto pex_due = exchange_ && !settling_ && !finishing_
+                                                         ? exchange_->next(peer.slot_)
+                                                         : Clock::time_point::max();
+                                peer.wake_.expires_at(std::min(pex_due, ka_due));
+                            }
                             peer.waiting_ = true;
                             // The last writer may have been busy sending a HAVE when
                             // the collector first observed a gap in the window.
@@ -1460,9 +1503,9 @@ namespace aria2_next::bt::native
                         if (wire.extensionsNegotiated())
                         {
                             const auto size = uploads_ ? file_.info_size_ : 0U;
-                            co_await wire.startExtensions(size ? 1 : 0, size,
-                                                          exchange_ ? PeerExchange::local_id : 0,
-                                                          exchange_ ? exchange_->port() : 0);
+                            co_await wire.startExtensions(
+                                size ? 1 : 0, size, exchange_ ? PeerExchange::local_id : 0,
+                                exchange_ ? exchange_->port() : 0, options_.peer_agent_);
                         }
                         if (!peer.alive_)
                             co_return;

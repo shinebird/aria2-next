@@ -83,6 +83,9 @@ namespace aria2_next::bt::native
             std::chrono::milliseconds tracker_timeout_{5000}, peer_timeout_{10000},
                 retry_delay_{250};
             std::chrono::seconds tracker_interval_{};
+            std::chrono::seconds keep_alive_interval_{120};
+            std::uint64_t request_peer_speed_limit_{50U * 1024U};
+            std::string peer_agent_;
             std::uint32_t max_discoveries_{3}, max_peers_{4};
             bool check_only_{}, skip_verify_{};
             std::vector<std::uint32_t> priority_pieces_{};

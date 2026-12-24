@@ -473,6 +473,11 @@ namespace aria2_next::core
                                               opts.getInt64(PrefId::bt_tracker_connect_timeout)));
             swarm.tracker_interval_ = std::chrono::seconds(
                 std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_tracker_interval)));
+            swarm.keep_alive_interval_ = std::chrono::seconds(
+                std::max<std::int64_t>(1, opts.getInt64(PrefId::bt_keep_alive_interval)));
+            swarm.request_peer_speed_limit_ = static_cast<std::uint64_t>(
+                std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_request_peer_speed_limit)));
+            swarm.peer_agent_ = std::string(opts.getView(PrefId::peer_agent));
             swarm.peer_timeout_ = std::chrono::seconds(std::min(
                 opts.getInt64(PrefId::bt_timeout), opts.getInt64(PrefId::bt_request_timeout)));
             const auto peers = opts.getInt64(PrefId::bt_max_peers);
@@ -771,6 +776,8 @@ namespace aria2_next::core
         native::SeedSource source(root, st.files_, *task.native_file_, pool);
         native::SeedOptions seed;
         seed.tracker_interval_ = swarm.tracker_interval_;
+        seed.keep_alive_interval_ = swarm.keep_alive_interval_;
+        seed.peer_agent_ = swarm.peer_agent_;
         seed.tracker_tls_ = swarm.tracker_tls_;
         seed.crypto_ = swarm.crypto_;
         TokenBucket upload_rate(opts.getInt64(PrefId::max_upload_limit));
@@ -958,6 +965,40 @@ namespace aria2_next::core
         result.output_path_ = rt.output_path_;
         if (!failure && !timed_out && !cancelled() && !check_only)
         {
+            if (continuing && st.multi_ && opts.getBool(PrefId::bt_remove_unselected_file))
+            {
+                std::vector<fs::path> to_remove;
+                for (const auto& f : st.files_)
+                {
+                    if (!f.selected_ && !f.path_.empty())
+                    {
+                        to_remove.push_back(root / fs::u8path(f.path_));
+                    }
+                }
+                if (!to_remove.empty())
+                {
+                    co_await pool.asyncRun(
+                        [&]() -> void
+                        {
+                            std::error_code ec;
+                            const auto base = fs::weakly_canonical(fs::absolute(root), ec);
+                            if (ec)
+                                return;
+                            for (const auto& target : to_remove)
+                            {
+                                ec.clear();
+                                const auto resolved =
+                                    fs::weakly_canonical(fs::absolute(target), ec);
+                                if (ec)
+                                    continue;
+                                const auto rel = resolved.lexically_relative(base);
+                                if (rel.empty() || rel.is_absolute() || *rel.begin() == "..")
+                                    continue;
+                                fs::remove(resolved, ec);
+                            }
+                        });
+                }
+            }
             // A selection made entirely of discarded boundaries cannot serve any real data.
             if (continuing && task.verified_->hasUploadableData() && !policy.reached(task))
             {

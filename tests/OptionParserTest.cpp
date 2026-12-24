@@ -79,7 +79,7 @@ namespace
         };
         std::ostringstream out;
         const auto outcome = runCli(args, out);
-        BOOST_REQUIRE(outcome.exit_code_ == ExitCode::finished);
+        BOOST_REQUIRE_MESSAGE(outcome.exit_code_ == ExitCode::finished, outcome.error_message_);
         BOOST_CHECK_EQUAL(outcome.options_.getInt64(PrefId::disk_cache), 0);
         BOOST_CHECK_EQUAL(outcome.options_.getView(PrefId::min_split_size),
                           defaults.getView(PrefId::min_split_size));
@@ -297,4 +297,40 @@ BOOST_AUTO_TEST_CASE(parameterizedUriExpanderTest)
 
     BOOST_CHECK_THROW(static_cast<void>(expandParameterizedUris({"http://example.com/[0-9]"}, 5U)),
                       std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(legacyCompatibilityOptionsAcceptedTest)
+{
+    std::vector<std::string> args{
+        "aria2-next",
+        "--no-conf",
+        "--daemon=false",
+        "--rlimit-nofile=1024",
+        "--event-poll=iocp",
+        "--enable-mmap=false",
+        "--max-mmap-limit=10M",
+        "--dscp=0",
+        "--startup-idle-time=10",
+        "--enable-http-pipelining=false",
+        "--max-http-pipelining=2",
+        "--no-want-digest-header=true",
+        "--piece-length=1M",
+        "--allow-piece-length-change=true",
+        "--always-resume=true",
+        "--max-resume-failure-tries=0",
+        "--realtime-chunk-checksum=true",
+        "--enable-async-dns6=false",
+        "--bt-keep-alive-interval=60",
+        "--bt-remove-unselected-file=true",
+        "--bt-request-peer-speed-limit=100K",
+        "--peer-agent=aria2-next-test/1.0",
+        "https://example.com/file.bin",
+    };
+    std::ostringstream out;
+    const auto outcome = runCli(args, out);
+    BOOST_REQUIRE_MESSAGE(outcome.exit_code_ == ExitCode::finished, outcome.error_message_);
+    BOOST_CHECK_EQUAL(outcome.options_.getInt64(PrefId::bt_keep_alive_interval), 60);
+    BOOST_CHECK(outcome.options_.getBool(PrefId::bt_remove_unselected_file));
+    BOOST_CHECK_EQUAL(outcome.options_.getInt64(PrefId::bt_request_peer_speed_limit), 100LL * 1024);
+    BOOST_CHECK_EQUAL(outcome.options_.getView(PrefId::peer_agent), "aria2-next-test/1.0");
 }

@@ -47,6 +47,12 @@ namespace aria2_next::core
             std::span<const std::string> uris_;
             bool waiting_;
     };
+    struct ServerInfo
+    {
+            std::string uri_;
+            std::string current_uri_;
+            std::uint64_t download_speed_ = 0U;
+    };
     struct DownloadSnapshot
     {
             std::string gid_;
@@ -88,6 +94,7 @@ namespace aria2_next::core
             auto rpcDefaults() -> std::shared_ptr<const option::OptionStore>;
             // Borrowed for synchronous serialization on the engine executor.
             DownloadSources sources(std::string_view gid) const;
+            auto servers(std::string_view gid) const -> std::vector<ServerInfo>;
             auto changeUris(std::string_view gid, std::span<const std::string_view> drop,
                             std::vector<std::string> add, std::int64_t position)
                 -> std::pair<std::size_t, std::size_t>;

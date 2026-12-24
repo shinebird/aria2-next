@@ -123,6 +123,7 @@ namespace aria2_next::bt::native
             Handshake hello_;
             std::uint64_t sent_{};
             Clock::time_point since_{Clock::now()};
+            Clock::time_point last_sent_{Clock::now()};
             boost::asio::steady_timer wake_, timeout_;
             Clock::time_point deadline_;
             UploadQueue upload_;

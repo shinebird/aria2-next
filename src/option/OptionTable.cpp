@@ -1078,8 +1078,10 @@ namespace aria2_next::option
              .default_value_ = "10",
              .min_int_ = 1,
              .max_int_ = max_short_timeout_sec,
-             .flags_ = perm::hidden,
-             },
+             .help_tags_ = tag::advanced,
+             .flags_ = perm::initial,
+             .description_ = "Idle seconds before shutdown when no tasks remain (kept for "
+                                "compatibility).", },
             {
              .id_ = PrefId::stream_piece_selector,
              .name_ = "stream-piece-selector",
@@ -1240,7 +1242,9 @@ namespace aria2_next::option
              .default_value_ = "2",
              .min_int_ = 1,
              .max_int_ = max_pipelining,
-             .flags_ = perm::hidden,
+             .help_tags_ = tag::http,
+             .flags_ = perm::initial | perm::change_global,
+             .description_ = "Maximum pipelined HTTP/1.1 requests (kept for compatibility).",
              },
             {
              .id_ = PrefId::private_key,
@@ -1624,7 +1628,9 @@ namespace aria2_next::option
              .default_value_ = "120",
              .min_int_ = 1,
              .max_int_ = max_bt_timeout_sec,
-             .flags_ = perm::hidden,
+             .help_tags_ = tag::bittorrent,
+             .flags_ = task_rw,
+             .description_ = "Interval in seconds between BitTorrent keep-alive frames.",
              },
             {
              .id_ = PrefId::bt_hash_check_seed,

@@ -441,6 +441,12 @@ def exercise(root, port, origin, tls, redirect, exit_case):
     batch = post([request("system.listMethods"), request("aria2.getSessionInfo","token:test")])
     assert "aria2.addUri" in batch[0]["result"] and batch[1]["result"]["sessionId"]
     assert "aria2.changeUri" in batch[0]["result"]
+    assert "aria2.getServers" in batch[0]["result"]
+    call("getServers", "0000000000000001", error=True)
+    paused_srv = call("addUri", [origin + "/unused"], {"pause": "true"})
+    assert call("getServers", paused_srv) == []
+    assert call("remove", paused_srv) == paused_srv
+    assert call("removeDownloadResult", paused_srv) == "OK"
     bt = "BitTorrent" in call("getVersion")["enabledFeatures"]
     assert ("aria2.getUpnpStatus" in batch[0]["result"]) == bt
     assert ("bt-enable-upnp" in call("getGlobalOption")) == bt

@@ -342,6 +342,10 @@ namespace
         BOOST_CHECK_THROW(co_await wire.startExtensions(1, 0, 1), ProtocolError);
         co_await wire.startExtensions(1, 0, 2, 6881);
         co_await expectBytes(seed, extended(0, "d1:md11:ut_metadatai1e6:ut_pexi2ee1:pi6881ee"));
+        co_await wire.startExtensions(1, 0, 2, 6881, "aria2-next/0.1.0");
+        co_await expectBytes(
+            seed,
+            extended(0, "d1:md11:ut_metadatai1e6:ut_pexi2ee1:pi6881e1:v16:aria2-next/0.1.0e"));
         BOOST_CHECK_THROW(co_await wire.writePex("de"), ProtocolError);
         auto pex = extended(0, "d1:md6:ut_pexi17ee1:pi6882ee");
         pex.append_range(extended(2, "local"));

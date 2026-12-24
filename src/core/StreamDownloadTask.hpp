@@ -43,6 +43,13 @@ namespace aria2_next::core
             std::map<std::filesystem::path, std::string> paths_;
             std::map<std::string, std::string> hashes_;
     };
+    struct ActiveServer
+    {
+            std::string uri_;
+            std::string current_uri_;
+            std::chrono::steady_clock::time_point started_{};
+            std::atomic<std::uint64_t> bytes_{0U};
+    };
     struct DownloadRuntime
     {
             std::shared_ptr<bool> stopping_ =
@@ -53,6 +60,7 @@ namespace aria2_next::core
             protocol::http::CookieStore* cookies_ = nullptr;
             std::shared_ptr<protocol::http::HttpConnectionPool> http_pool_;
             mutable std::mutex metadata_mutex_;
+            std::vector<std::shared_ptr<ActiveServer>> servers_;
             std::atomic<std::uint64_t> received_ = 0;
             std::atomic<std::uint64_t> bytes_{0};
             std::atomic<bool> eta_tail_split_{true};

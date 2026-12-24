@@ -252,8 +252,8 @@ namespace aria2_next::bt::native
     }
 
     auto PeerWire::startExtensions(std::uint8_t metadata_id, std::uint32_t metadata_size,
-                                   std::uint8_t pex_id, std::uint16_t listen_port)
-        -> boost::cobalt::promise<void>
+                                   std::uint8_t pex_id, std::uint16_t listen_port,
+                                   std::string_view peer_agent) -> boost::cobalt::promise<void>
     {
         if (!extensionsNegotiated())
             throw ProtocolError("Extensions not negotiated");
@@ -290,6 +290,14 @@ namespace aria2_next::bt::native
             packet += "1:pi";
             packet += std::to_string(listen_port);
             packet += 'e';
+        }
+        if (!peer_agent.empty())
+        {
+            const auto v = peer_agent.substr(0, 256);
+            packet += "1:v";
+            packet += std::to_string(v.size());
+            packet += ':';
+            packet += v;
         }
         packet += 'e';
         const auto header = encodeExtensionHeader(0, packet.size() - 6);

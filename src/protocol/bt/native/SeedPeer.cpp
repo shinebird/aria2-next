@@ -482,6 +482,7 @@ namespace aria2_next::bt::native
                 stats_.am_choking_ = *id == MessageId::choke;
                 swarm_.changed_();
                 co_await wire_->writeControl(*id);
+                last_sent_ = Clock::now();
                 continue;
             }
             auto* exchange = swarm_.exchange_;
@@ -491,12 +492,24 @@ namespace aria2_next::bt::native
                 if (!packet.empty())
                 {
                     co_await wire_->writePex(packet);
+                    last_sent_ = Clock::now();
                     continue;
                 }
             }
             if (!upload_.pending())
             {
-                wake_.expires_at(exchange ? exchange->next(slot_) : Clock::time_point::max());
+                const auto now = Clock::now();
+                const auto ka_interval = swarm_.options_.keep_alive_interval_;
+                const auto ka_due =
+                    ka_interval.count() > 0 ? last_sent_ + ka_interval : Clock::time_point::max();
+                if (now >= ka_due)
+                {
+                    co_await wire_->writeKeepAlive();
+                    last_sent_ = Clock::now();
+                    continue;
+                }
+                const auto pex_due = exchange ? exchange->next(slot_) : Clock::time_point::max();
+                wake_.expires_at(std::min(pex_due, ka_due));
                 co_await co::as_tuple(wake_.async_wait(co::use_op));
                 continue;
             }
@@ -515,6 +528,7 @@ namespace aria2_next::bt::native
                 continue;
             const bool payload = upload_.hasPayload();
             const auto sent = co_await upload_.write(*wire_);
+            last_sent_ = Clock::now();
             sent_ += sent;
             if (sent && swarm_.options_.goal_reached_ && swarm_.options_.goal_reached_())
                 swarm_.fail_(nullptr);
@@ -539,9 +553,9 @@ namespace aria2_next::bt::native
             {
                 const auto size = swarm_.source_.payload().info_size_;
                 const auto* exchange = swarm_.exchange_;
-                co_await wire_->startExtensions(size ? 1 : 0, size,
-                                                exchange ? PeerExchange::local_id : 0,
-                                                exchange ? exchange->port() : 0);
+                co_await wire_->startExtensions(
+                    size ? 1 : 0, size, exchange ? PeerExchange::local_id : 0,
+                    exchange ? exchange->port() : 0, swarm_.options_.peer_agent_);
             }
             co_await wire_->writeBitfield(swarm_.verified_->bitmap());
             reader.emplace(read());

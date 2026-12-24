@@ -61,8 +61,8 @@ namespace aria2_next::bt::native
 
             // Call after checking the remote identity, before starting the regular writer.
             auto startExtensions(std::uint8_t metadata_id = 0, std::uint32_t metadata_size = 0,
-                                 std::uint8_t pex_id = 0, std::uint16_t listen_port = 0)
-                -> boost::cobalt::promise<void>;
+                                 std::uint8_t pex_id = 0, std::uint16_t listen_port = 0,
+                                 std::string_view peer_agent = {}) -> boost::cobalt::promise<void>;
             [[nodiscard]] auto remoteMetadataId() const noexcept -> std::uint8_t
             {
                 return extensions_.remote_metadata_;
