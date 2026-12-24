@@ -7,12 +7,16 @@
 #include "net/ProxyTunnel.hpp"
 #include "net/TlsContextFactory.hpp"
 #include "net/TlsStream.hpp"
+#include "protocol/http/CookieStore.hpp"
+#include "protocol/http/HttpClient.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -28,10 +32,16 @@
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/ssl/stream_base.hpp>
 #include <boost/asio/write.hpp>
+#include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/http/empty_body.hpp>
+#include <boost/beast/http/read.hpp>
+#include <boost/beast/http/string_body.hpp>
+#include <boost/beast/http/write.hpp>
 #include <boost/cobalt/join.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/run.hpp>
+#include <boost/cobalt/spawn.hpp>
 #include <boost/cobalt/task.hpp>
 #include <boost/cobalt/this_thread.hpp>
 #include <boost/test/unit_test.hpp>
@@ -432,3 +442,193 @@ BOOST_AUTO_TEST_CASE(tlsSplitRecordAndTcpLoopbackTest)
 BOOST_AUTO_TEST_CASE(socks5hLoopbackHandshakeTest) { boost::cobalt::run(runSocks5HandshakeTest()); }
 
 BOOST_AUTO_TEST_CASE(rateLimiterThreeTierTest) { boost::cobalt::run(runRateLimiterTest()); }
+
+BOOST_AUTO_TEST_CASE(httpsTlsPolicyKeyPoolIsolationTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        struct ServerState
+        {
+                boost::asio::ssl::context server_ctx_;
+                boost::asio::ip::tcp::acceptor acceptor_;
+                std::atomic<bool> stop_{false};
+                std::atomic<std::size_t> accepts_{0U};
+                std::atomic<std::size_t> requests_{0U};
+
+                explicit ServerState(boost::asio::ssl::context ctx)
+                    : server_ctx_(std::move(ctx)),
+                      acceptor_(boost::cobalt::this_thread::get_executor(),
+                                boost::asio::ip::tcp::endpoint(
+                                    boost::asio::ip::make_address_v4("127.0.0.1"), 0U))
+                {
+                }
+        };
+        auto state = std::make_shared<ServerState>(createSelfSignedServerContext());
+        const auto port = state->acceptor_.local_endpoint().port();
+
+        auto handle_conn = [](std::shared_ptr<ServerState> s,
+                              CobaltTcpSocket peer) -> boost::cobalt::task<void>
+        {
+            boost::asio::ssl::stream<CobaltTcpSocket> tls(std::move(peer), s->server_ctx_);
+            auto [hs_ec] = co_await boost::cobalt::as_tuple(
+                tls.async_handshake(boost::asio::ssl::stream_base::server, boost::cobalt::use_op));
+            if (hs_ec)
+            {
+                co_return;
+            }
+            boost::beast::flat_buffer buffer;
+            while (!s->stop_.load(std::memory_order_relaxed))
+            {
+                boost::beast::http::request<boost::beast::http::empty_body> req;
+                auto [rd_ec, bytes] = co_await boost::cobalt::as_tuple(
+                    boost::beast::http::async_read(tls, buffer, req, boost::cobalt::use_op));
+                (void)bytes;
+                if (rd_ec)
+                {
+                    break;
+                }
+                s->requests_.fetch_add(1U, std::memory_order_relaxed);
+                boost::beast::http::response<boost::beast::http::string_body> res(
+                    boost::beast::http::status::ok, req.version());
+                res.keep_alive(req.keep_alive());
+                res.set(boost::beast::http::field::content_type, "application/octet-stream");
+                res.body() = "pong";
+                res.prepare_payload();
+                auto [wr_ec, written] = co_await boost::cobalt::as_tuple(
+                    boost::beast::http::async_write(tls, res, boost::cobalt::use_op));
+                (void)written;
+                if (wr_ec || !res.keep_alive())
+                {
+                    break;
+                }
+            }
+            boost::system::error_code ignore;
+            tls.next_layer().close(ignore);
+        };
+
+        auto accept_loop =
+            [handle_conn](std::shared_ptr<ServerState> s) -> boost::cobalt::task<void>
+        {
+            while (!s->stop_.load(std::memory_order_relaxed))
+            {
+                CobaltTcpSocket peer(boost::cobalt::this_thread::get_executor());
+                auto [ec] = co_await boost::cobalt::as_tuple(
+                    s->acceptor_.async_accept(peer, boost::cobalt::use_op));
+                if (ec)
+                {
+                    break;
+                }
+                s->accepts_.fetch_add(1U, std::memory_order_relaxed);
+                boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(),
+                                     handle_conn(s, std::move(peer)),
+                                     [](std::exception_ptr) -> void {});
+            }
+        };
+
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), accept_loop(state),
+                             [](std::exception_ptr) -> void {});
+
+        aria2_next::core::BlockingPool pool(2U);
+        DnsResolver resolver;
+        aria2_next::protocol::http::CookieStore cookies;
+        auto shared_pool = aria2_next::protocol::http::createHttpConnectionPool();
+        const std::string base = "https://127.0.0.1:" + std::to_string(port);
+        std::vector<std::byte> buf(64U);
+
+        TlsContextOptions insecure_opts;
+        insecure_opts.check_certificate_ = false;
+        aria2_next::net::ClientTlsContext insecure_tls(pool, std::move(insecure_opts));
+
+        TlsContextOptions verify_opts;
+        verify_opts.check_certificate_ = true;
+        aria2_next::net::ClientTlsContext verify_tls(pool, std::move(verify_opts));
+
+        // 1. Identical tls_policy_key_ reuses the pooled HTTPS connection.
+        {
+            aria2_next::protocol::http::HttpClientConfig cfg1;
+            cfg1.keep_alive_ = true;
+            cfg1.check_certificate_ = false;
+            cfg1.tls_policy_key_ = "0||||";
+            cfg1.no_proxy_ = "127.0.0.1";
+            aria2_next::protocol::http::HttpClient client1(resolver, insecure_tls, cookies, cfg1,
+                                                           shared_pool);
+            auto s1 = co_await client1.asyncOpenRange(base + "/a", 0U, std::nullopt);
+            while (co_await s1.asyncReadChunk(buf) > 0U)
+            {
+            }
+            s1.close();
+        }
+        {
+            aria2_next::protocol::http::HttpClientConfig cfg2;
+            cfg2.keep_alive_ = true;
+            cfg2.check_certificate_ = false;
+            cfg2.tls_policy_key_ = "0||||";
+            cfg2.no_proxy_ = "127.0.0.1";
+            aria2_next::protocol::http::HttpClient client2(resolver, insecure_tls, cookies, cfg2,
+                                                           shared_pool);
+            auto s2 = co_await client2.asyncOpenRange(base + "/b", 0U, std::nullopt);
+            while (co_await s2.asyncReadChunk(buf) > 0U)
+            {
+            }
+            s2.close();
+            BOOST_CHECK_GE(client2.reusedConnectionCount(), 1U);
+        }
+        BOOST_CHECK_EQUAL(state->accepts_.load(), 1U);
+        BOOST_CHECK_EQUAL(state->requests_.load(), 2U);
+
+        // 2. A verifying client ("1||||") must not reuse the non-verifying socket ("0||||")
+        //    and must fail certificate verification on a fresh handshake.
+        {
+            aria2_next::protocol::http::HttpClientConfig cfg3;
+            cfg3.keep_alive_ = true;
+            cfg3.check_certificate_ = true;
+            cfg3.tls_policy_key_ = "1||||";
+            cfg3.no_proxy_ = "127.0.0.1";
+            aria2_next::protocol::http::HttpClient client3(resolver, verify_tls, cookies, cfg3,
+                                                           shared_pool);
+            bool threw = false;
+            try
+            {
+                auto s3 = co_await client3.asyncOpenRange(base + "/c", 0U, std::nullopt);
+                s3.close();
+            }
+            catch (const std::exception&)
+            {
+                threw = true;
+            }
+            BOOST_CHECK(threw);
+            // reusedConnectionCount() reports the shared pool's cumulative counter (1 from
+            // client2).
+            BOOST_CHECK_EQUAL(client3.reusedConnectionCount(), 1U);
+        }
+        BOOST_CHECK_EQUAL(state->accepts_.load(), 2U);
+        BOOST_CHECK_EQUAL(state->requests_.load(), 2U);
+
+        // 3. A distinct non-verifying tls_policy_key_ ("0|tls1.3|||") must not reuse "0||||".
+        {
+            aria2_next::protocol::http::HttpClientConfig cfg4;
+            cfg4.keep_alive_ = true;
+            cfg4.check_certificate_ = false;
+            cfg4.tls_policy_key_ = "0|tls1.3|||";
+            cfg4.no_proxy_ = "127.0.0.1";
+            aria2_next::protocol::http::HttpClient client4(resolver, insecure_tls, cookies, cfg4,
+                                                           shared_pool);
+            auto s4 = co_await client4.asyncOpenRange(base + "/d", 0U, std::nullopt);
+            while (co_await s4.asyncReadChunk(buf) > 0U)
+            {
+            }
+            s4.close();
+            // Still 1: client4 must not reuse client1/client2's connection with a different policy
+            // key.
+            BOOST_CHECK_EQUAL(client4.reusedConnectionCount(), 1U);
+        }
+        BOOST_CHECK_EQUAL(state->accepts_.load(), 3U);
+        BOOST_CHECK_EQUAL(state->requests_.load(), 3U);
+
+        aria2_next::protocol::http::clearHttpConnectionPool(*shared_pool);
+        state->stop_.store(true, std::memory_order_relaxed);
+        boost::system::error_code ignore;
+        state->acceptor_.close(ignore);
+    };
+    boost::cobalt::run(run());
+}
