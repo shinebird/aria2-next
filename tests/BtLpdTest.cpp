@@ -133,6 +133,45 @@ BOOST_AUTO_TEST_CASE(schedule)
     }
 }
 
+BOOST_AUTO_TEST_CASE(hybridSchedule)
+{
+    LpdSchedule plan;
+    const LpdSchedule::Clock::time_point start{};
+    plan.add(a, start, b);
+    BOOST_CHECK((plan.take(start) == std::vector<InfoHash>{a, b}));
+    BOOST_CHECK(plan.next() == start + 5min);
+    BOOST_CHECK(plan.take(start + 299s).empty());
+    BOOST_CHECK((plan.take(start + 5min) == std::vector<InfoHash>{a, b}));
+    plan.remove(a);
+    BOOST_CHECK(plan.next() == LpdSchedule::Clock::time_point::max());
+
+    // One field left in a full packet cannot take just half of a hybrid task.
+    LpdSchedule mixed;
+    for (unsigned i = 0; i < 23; ++i)
+        mixed.add(id(i), start);
+    mixed.add(id(23), start, id(200));
+    for (unsigned i = 24; i < 120; ++i)
+        mixed.add(id(i), start);
+    BOOST_CHECK_EQUAL(mixed.take(start).size(), 23u);
+    BOOST_CHECK(mixed.take(start + 59s).empty());
+    const auto next = mixed.take(start + 1min);
+    BOOST_REQUIRE_EQUAL(next.size(), 24u);
+    BOOST_CHECK(next[0] == id(23) && next[1] == id(200));
+
+    LpdSchedule full;
+    for (unsigned i = 0; i < 120; i += 2)
+        full.add(id(i), start, id(i + 1));
+    for (unsigned i = 0; i < 5; ++i)
+    {
+        const auto batch = full.take(start + i * 1min);
+        BOOST_REQUIRE_EQUAL(batch.size(), 24u);
+        for (unsigned j = 0; j < 24; ++j)
+            BOOST_CHECK(batch[j] == id(i * 24 + j));
+        BOOST_CHECK(encodeLpd({65535, batch, std::string(16, 'a')}, true).size() <= max_lpd_bytes);
+    }
+    BOOST_CHECK(full.next() == start + 5min);
+}
+
 namespace
 {
     auto exercise(std::uint16_t groupPort, unsigned index) -> co::task<void>
@@ -148,15 +187,23 @@ namespace
                 {v6, index}
         },
             groupPort);
-        session.attach(a,
-                       [&](Peer peer)
+        session.attach(a, {},
+                       [&](const InfoHash& hash, Peer peer)
                        {
+                           BOOST_CHECK(hash == a);
                            peers.push_back(peer);
                            wake.cancel();
                        });
-        session.attach(b,
-                       [&](Peer)
+        // A conflict on the second key must neither displace A nor leak B.
+        BOOST_CHECK_THROW(session.attach(b, a), std::logic_error);
+        BOOST_CHECK_THROW(session.attach(b, b), std::logic_error);
+        session.attach(b, id(0xcc));
+        BOOST_CHECK_THROW(session.attach(id(0xcc)), std::logic_error);
+        session.detach(id(0xcc));
+        session.attach(b, id(0xcc),
+                       [&](const InfoHash& hash, Peer)
                        {
+                           BOOST_CHECK(hash == b);
                            ++other;
                            session.detach(b);
                            wake.cancel();
@@ -173,7 +220,7 @@ namespace
         BOOST_REQUIRE_EQUAL(peers.size(), 1u);
         BOOST_CHECK(peers.front() == Peer(v4, 48801));
         // A receive-only hash sorting before A must not take the first announce slot.
-        session.attach(InfoHash{}, {}, false);
+        session.attach(InfoHash{}, id(0xcc), {}, false);
         session.setPort(4242);
         wake.expires_after(8s);
         while (peers.size() < 3)

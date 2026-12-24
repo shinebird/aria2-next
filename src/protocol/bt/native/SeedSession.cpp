@@ -235,7 +235,7 @@ namespace aria2_next::bt::native
                         if (auto* lpd = options_.lpd_)
                         {
                             lpd->setPort(listener.port());
-                            lpd->attach(file.info_hash_);
+                            lpd->attach(file.info_hash_, swarm_.alias_);
                             advertising_ = true;
                         }
                         if (options_.dht_)

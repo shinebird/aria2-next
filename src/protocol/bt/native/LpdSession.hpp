@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <boost/asio/ip/tcp.hpp>
@@ -21,13 +22,19 @@ namespace aria2_next::bt::native
     {
         public:
             using Clock = std::chrono::steady_clock;
-            void add(const InfoHash& hash, Clock::time_point now);
+            void add(const InfoHash& hash, Clock::time_point now,
+                     std::optional<InfoHash> alias = {});
             void remove(const InfoHash& hash);
             [[nodiscard]] auto next() const -> Clock::time_point;
             auto take(Clock::time_point now) -> std::vector<InfoHash>;
 
         private:
-            std::map<InfoHash, Clock::time_point> due_;
+            struct Entry
+            {
+                    Clock::time_point due_;
+                    std::optional<InfoHash> alias_;
+            };
+            std::map<InfoHash, Entry> due_;
             Clock::time_point allowed_{Clock::time_point::min()};
     };
 
@@ -42,7 +49,7 @@ namespace aria2_next::bt::native
     class LpdSession
     {
         public:
-            using Receive = std::function<void(boost::asio::ip::tcp::endpoint)>;
+            using Receive = std::function<void(const InfoHash&, boost::asio::ip::tcp::endpoint)>;
             explicit LpdSession(std::initializer_list<LpdInterface> interfaces,
                                 std::uint16_t groupPort = lpd_port);
             ~LpdSession();
@@ -52,7 +59,9 @@ namespace aria2_next::bt::native
             [[nodiscard]] auto port() const noexcept -> std::uint16_t;
             void setPort(std::uint16_t port);
             // Receive-only routes must stay silent even when a sibling can accept connections.
-            void attach(const InfoHash& hash, Receive receive = {}, bool advertise = true);
+            // Hybrid identities share one announcement but accept peers independently.
+            void attach(const InfoHash& hash, std::optional<InfoHash> alias = {},
+                        Receive receive = {}, bool advertise = true);
             void detach(const InfoHash& hash);
             [[nodiscard]] auto error() const -> std::exception_ptr;
             void stop() noexcept;

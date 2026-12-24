@@ -394,7 +394,11 @@ if(BUILD_TESTING)
             add_test(NAME aria2_next_bt_lpd_backend_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtLpdBackendTest.py"
                      $<TARGET_FILE:aria2-next> local)
-            set_tests_properties(aria2_next_bt_lpd_backend_tests PROPERTIES TIMEOUT 100)
+            add_test(NAME aria2_next_bt_hybrid_lpd_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtHybridLpdTest.py"
+                     $<TARGET_FILE:aria2-next> local)
+            set_tests_properties(aria2_next_bt_lpd_backend_tests aria2_next_bt_hybrid_lpd_tests
+                                 PROPERTIES TIMEOUT 100 RESOURCE_LOCK bt_lpd_6771)
             add_test(NAME aria2_next_bt_dht_backend_tests COMMAND Python3::Interpreter -B
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/BtDhtBackendTest.py"
                      $<TARGET_FILE:aria2-next> local)

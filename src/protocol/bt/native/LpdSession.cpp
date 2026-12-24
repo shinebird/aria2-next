@@ -95,6 +95,7 @@ namespace aria2_next::bt::native
         struct Route
         {
                 LpdSession::Receive receive_;
+                std::optional<InfoHash> partner_;
                 std::deque<std::pair<Peer, Clock::time_point>> recent_;
 
                 auto accept(const Peer& peer, Clock::time_point now) -> bool
@@ -110,11 +111,14 @@ namespace aria2_next::bt::native
                     return true;
                 }
         };
+
+        constexpr auto deadline = [](const auto& item) { return item.second.due_; };
     } // namespace
 
-    void LpdSchedule::add(const InfoHash& hash, Clock::time_point now)
+    void LpdSchedule::add(const InfoHash& hash, Clock::time_point now,
+                          std::optional<InfoHash> alias)
     {
-        due_.try_emplace(hash, now);
+        due_.try_emplace(hash, now, alias);
     }
 
     void LpdSchedule::remove(const InfoHash& hash) { due_.erase(hash); }
@@ -123,23 +127,26 @@ namespace aria2_next::bt::native
     {
         if (due_.empty())
             return Clock::time_point::max();
-        const auto first = std::ranges::min_element(due_, {}, &decltype(due_)::value_type::second);
-        return std::max(allowed_, first->second);
+        const auto first = std::ranges::min_element(due_, {}, deadline);
+        return std::max(allowed_, first->second.due_);
     }
 
     auto LpdSchedule::take(Clock::time_point now) -> std::vector<InfoHash>
     {
         std::vector<InfoHash> result;
-        // Prefer single-hash packets for older clients. A five-minute cycle has
-        // five send slots, each fitting up to 24 hashes even with an IPv6 Host.
-        const auto batch = std::min<std::size_t>(24, (due_.size() + 4) / 5);
-        while (result.size() < batch && now >= allowed_)
+        // Rotate tasks over five send slots. Even with an IPv6 Host, 24 hashes fit.
+        // Leave a pair together for the next slot if only one field remains.
+        const auto batch = (due_.size() + 4) / 5;
+        for (std::size_t i = 0; i < batch && now >= allowed_; ++i)
         {
-            auto it = std::ranges::min_element(due_, {}, &decltype(due_)::value_type::second);
-            if (it->second > now)
+            auto it = std::ranges::min_element(due_, {}, deadline);
+            auto& entry = it->second;
+            if (entry.due_ > now || result.size() + (entry.alias_ ? 2 : 1) > 24)
                 break;
             result.push_back(it->first);
-            it->second = now + 5min;
+            if (entry.alias_)
+                result.push_back(*entry.alias_);
+            entry.due_ = now + 5min;
         }
         if (!result.empty())
             allowed_ = now + 1min;
@@ -188,7 +195,7 @@ namespace aria2_next::bt::native
                         continue;
                     // Callbacks may unregister themselves or stop the entire session.
                     auto receive = it->second.receive_;
-                    receive(peer);
+                    receive(hash, peer);
                 }
             }
 
@@ -300,19 +307,32 @@ namespace aria2_next::bt::native
                 c->wake_.cancel();
     }
 
-    void LpdSession::attach(const InfoHash& hash, Receive receive, bool advertise)
+    void LpdSession::attach(const InfoHash& hash, std::optional<InfoHash> alias, Receive receive,
+                            bool advertise)
     {
-        if (impl_->closing_ || !impl_->routes_.try_emplace(hash, std::move(receive)).second)
-            throw std::logic_error("Closed LPD session or duplicate hash");
-        if (!advertise)
-            return;
+        if (impl_->closing_)
+            throw std::logic_error("Closed LPD session");
+        auto& routes = impl_->routes_;
+        const auto [primary, inserted] = routes.try_emplace(hash, std::move(receive));
+        if (!inserted)
+            throw std::logic_error("Duplicate LPD hash");
         try
         {
+            if (alias)
+            {
+                if (!routes.try_emplace(*alias, primary->second.receive_, hash).second)
+                    throw std::logic_error("Duplicate LPD alias");
+                // Only link the routes after acquiring both keys. A conflicting
+                // alias belongs to another task and must survive rollback.
+                primary->second.partner_ = alias;
+            }
+            if (!advertise)
+                return;
             const auto now = Clock::now();
             for (auto& c : impl_->channels_)
                 if (c)
                 {
-                    c->schedule_.add(hash, now);
+                    c->schedule_.add(hash, now, alias);
                     c->wake_.cancel();
                 }
         }
@@ -325,12 +345,20 @@ namespace aria2_next::bt::native
 
     void LpdSession::detach(const InfoHash& hash)
     {
-        if (!impl_->routes_.erase(hash))
+        auto& routes = impl_->routes_;
+        const auto it = routes.find(hash);
+        if (it == routes.end())
             return;
+        const auto partner = it->second.partner_;
+        routes.erase(it);
+        if (partner)
+            routes.erase(*partner);
         for (auto& c : impl_->channels_)
             if (c)
             {
                 c->schedule_.remove(hash);
+                if (partner)
+                    c->schedule_.remove(*partner);
                 c->wake_.cancel();
             }
     }

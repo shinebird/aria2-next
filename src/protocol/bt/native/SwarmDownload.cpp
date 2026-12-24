@@ -531,12 +531,15 @@ namespace aria2_next::bt::native
                     if (attached_)
                         session->setPort(upload->listener_.port());
                     session->attach(
-                        file_.info_hash_,
-                        [this](Endpoint ep)
+                        file_.info_hash_, uploads_->alias_,
+                        [this](const InfoHash& hash, Endpoint ep)
                         {
                             TrackerReply reply;
                             reply.peers_.push_back(ep);
-                            discovered(std::move(reply));
+                            const auto mode = uploads_->alias_ && hash == *uploads_->alias_
+                                                  ? V2Mode::direct
+                                                  : V2Mode::offer_upgrade;
+                            discovered(std::move(reply), mode);
                         },
                         attached_);
                     lpd_ = session;
