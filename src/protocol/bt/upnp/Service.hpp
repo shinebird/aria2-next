@@ -26,6 +26,8 @@ namespace aria2_next::bt::upnp
             std::uint16_t port_{};
             unsigned remaining_{};
             std::string state_, error_;
+            std::uint16_t external_port_{};
+            std::string method_;
     };
     // Executor-confined. Binding lifetime and active content lifetime are independent.
     class Service

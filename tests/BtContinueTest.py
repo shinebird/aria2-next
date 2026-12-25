@@ -396,8 +396,9 @@ def pair():
     for _ in range(40):
         high = free_port()
         try:
-            with socket.socket() as sock:
-                sock.bind(("", high - 1))
+            with socket.socket() as wild, socket.socket() as loop:
+                wild.bind(("", high - 1))
+                loop.bind(("127.0.0.1", high - 1))
             return high - 1, high
         except OSError:
             pass

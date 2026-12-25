@@ -392,12 +392,14 @@ namespace aria2_next::rpc
             if (service)
                 for (const auto& entry : service->status())
                     mappings.emplace_back(json::object{
-                        {      "protocol",       entry.udp_ ? "UDP" : "TCP"},
-                        {  "internalPort",      std::to_string(entry.port_)},
-                        {  "externalPort",      std::to_string(entry.port_)},
-                        {"leaseRemaining", std::to_string(entry.remaining_)},
-                        {         "state",                     entry.state_},
-                        {         "error",                     entry.error_}
+                        {      "protocol",entry.udp_ ? "UDP" : "TCP"                                          },
+                        {  "internalPort",                             std::to_string(entry.port_)},
+                        {  "externalPort",
+                         std::to_string(entry.external_port_ ? entry.external_port_ : entry.port_)},
+                        {"leaseRemaining",                        std::to_string(entry.remaining_)},
+                        {        "method",                                           entry.method_},
+                        {         "state",                                            entry.state_},
+                        {         "error",                                            entry.error_}
                     });
             co_return json::object{
                 { "enabled",  service != nullptr},

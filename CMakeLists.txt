@@ -171,6 +171,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/core/NativeBt.cpp
         src/protocol/bt/upnp/Gateway.cpp
         src/protocol/bt/upnp/Protocol.cpp
+        src/protocol/bt/upnp/PortMap.cpp
         src/protocol/bt/upnp/Client.cpp
         src/protocol/bt/upnp/Service.cpp
         src/protocol/bt/native/MultiFileDisk.cpp
@@ -397,6 +398,8 @@ if(BUILD_TESTING)
         set_tests_properties(aria2_next_bt_swarm_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_seed_tests tests/BtSeedTest.cpp)
         set_tests_properties(aria2_next_bt_seed_tests PROPERTIES TIMEOUT 30)
+        aria2_next_add_test(aria2_next_port_map_tests tests/PortMapTest.cpp)
+        set_tests_properties(aria2_next_port_map_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_seed_pressure_tests tests/SeedPressureTest.cpp)
         set_tests_properties(aria2_next_seed_pressure_tests PROPERTIES TIMEOUT 30)
         if(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)

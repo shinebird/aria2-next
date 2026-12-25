@@ -3,6 +3,7 @@
 #include "core/BlockingPool.hpp"
 #include "core/StreamDownloadTask.hpp"
 #include "protocol/bt/upnp/Client.hpp"
+#include "protocol/bt/upnp/PortMap.hpp"
 
 #include <algorithm>
 #include <array>
@@ -33,6 +34,10 @@ namespace aria2_next::bt::upnp
                 Clock::time_point due_{}, expires_{};
                 bool attempted_{};
                 std::string state_{"pending"}, error_;
+                std::uint16_t external_port_{};
+                std::string method_;
+                PcpNonce nonce_{};
+                bool has_nonce_{false};
 
                 void fail(std::string reason)
                 {
@@ -61,6 +66,9 @@ namespace aria2_next::bt::upnp
             std::array<Binding, 4> sources_{};
             std::unique_ptr<Client> client_;
             std::optional<Control> control_;
+            std::unique_ptr<PortMapClient> portmap_;
+            PortMapProtocol portmap_proto_{PortMapProtocol::none};
+            bool using_portmap_{};
             std::map<Key, Lease> leases_;
             boost::asio::steady_timer wake_{co::this_thread::get_executor()};
             std::optional<co::promise<void>> worker_;
@@ -117,7 +125,24 @@ namespace aria2_next::bt::upnp
             {
                 // A lost Add reply can still have created a lease. Never delete solely on the
                 // strength of a previous observation, even during process shutdown.
-                if (!entry.attempted_ || !client_ || !control_ || expired_)
+                if (!entry.attempted_ || !client_ || expired_)
+                    co_return;
+                if (using_portmap_)
+                {
+                    if (!portmap_ || portmap_proto_ == PortMapProtocol::none)
+                        co_return;
+                    try
+                    {
+                        static_cast<void>(co_await portmap_->map(portmap_proto_, key.udp_,
+                                                                 key.port_, 0U, entry.nonce_));
+                    }
+                    catch (...)
+                    {
+                        // Best-effort release; the gateway lease will expire on its own.
+                    }
+                    co_return;
+                }
+                if (!control_)
                     co_return;
                 try
                 {
@@ -134,6 +159,41 @@ namespace aria2_next::bt::upnp
             auto maintain(Key key, Lease& entry) -> co::promise<void>
             {
                 entry.state_ = "checking";
+                if (using_portmap_)
+                {
+                    if (!entry.has_nonce_)
+                    {
+                        entry.nonce_ = generatePcpNonce();
+                        entry.has_nonce_ = true;
+                    }
+                    const auto res = co_await portmap_->map(portmap_proto_, key.udp_, key.port_,
+                                                            3600U, entry.nonce_);
+                    if (expired_ || !desired().contains(key))
+                        co_return;
+                    if (res.result_code_ != 0)
+                    {
+                        entry.fail((res.protocol_ == PortMapProtocol::pcp ? "PCP error "
+                                                                          : "NAT-PMP error ") +
+                                   std::to_string(res.result_code_));
+                        co_return;
+                    }
+                    if (!res.lifetime_)
+                    {
+                        entry.fail("Zero lease returned");
+                        co_return;
+                    }
+                    portmap_proto_ = res.protocol_;
+                    entry.attempted_ = true;
+                    entry.external_port_ = res.external_port_ ? res.external_port_ : key.port_;
+                    entry.method_ = res.protocol_ == PortMapProtocol::pcp ? "pcp" : "natpmp";
+                    const auto duration = client_->route_.second_ * std::min(res.lifetime_, 3600U);
+                    const auto now = Clock::now();
+                    entry.expires_ = now + duration;
+                    entry.due_ = now + duration / 2;
+                    entry.error_.clear();
+                    entry.state_ = "mapped";
+                    co_return;
+                }
                 auto current = co_await client_->request(*control_, lookup, key, owner_);
                 if (expired_ || !desired().contains(key))
                     co_return;
@@ -188,6 +248,8 @@ namespace aria2_next::bt::upnp
                 const auto now = Clock::now();
                 entry.expires_ = now + duration;
                 entry.due_ = now + duration / 2;
+                entry.external_port_ = key.port_;
+                entry.method_ = "upnp";
                 entry.error_.clear();
                 entry.state_ = "mapped";
             }
@@ -204,17 +266,39 @@ namespace aria2_next::bt::upnp
                         // Keep the previous endpoint for best-effort release after a lost
                         // response. Never carry ownership across interfaces or gateways.
                         if (!client_ || route->local_ != client_->route_.local_ ||
-                            route->gateway_ != client_->route_.gateway_)
+                            route->gateway_ != client_->route_.gateway_ ||
+                            route->portmap_port_ != client_->route_.portmap_port_)
                         {
                             control_.reset();
+                            portmap_.reset();
+                            portmap_proto_ = PortMapProtocol::none;
+                            using_portmap_ = false;
                             client_ = std::make_unique<Client>(*route);
                             for (auto& [_, entry] : leases_)
                                 entry = {};
                         }
                         if (!desired().empty())
                         {
-                            control_ = co_await client_->discover();
-                            stale_ = false;
+                            try
+                            {
+                                control_ = co_await client_->discover();
+                                using_portmap_ = false;
+                                portmap_.reset();
+                                portmap_proto_ = PortMapProtocol::none;
+                                stale_ = false;
+                            }
+                            catch (...)
+                            {
+                                if (expired_ || closing_ || desired().empty() ||
+                                    !client_->route_.portmap_port_)
+                                    throw;
+                                control_.reset();
+                                if (!portmap_)
+                                    portmap_ = std::make_unique<PortMapClient>(client_->route_);
+                                portmap_proto_ = PortMapProtocol::none;
+                                using_portmap_ = true;
+                                stale_ = false;
+                            }
                         }
                     }
                 }
@@ -259,6 +343,9 @@ namespace aria2_next::bt::upnp
                     {
                         client_.reset();
                         control_.reset();
+                        portmap_.reset();
+                        portmap_proto_ = PortMapProtocol::none;
+                        using_portmap_ = false;
                     }
                     else
                     {
@@ -267,7 +354,7 @@ namespace aria2_next::bt::upnp
                         next = it->second.due_;
                         if (Clock::now() >= next)
                         {
-                            if (stale_ || !control_)
+                            if (stale_ || (!control_ && !using_portmap_))
                             {
                                 it->second.state_ = "discovering";
                                 co_await discover();
@@ -301,6 +388,8 @@ namespace aria2_next::bt::upnp
                     expired_ = true;
                     if (client_)
                         client_->cancel();
+                    if (portmap_)
+                        portmap_->cancel();
                     wake_.cancel();
                 }
             }
@@ -349,7 +438,9 @@ namespace aria2_next::bt::upnp
             if (impl_->client_ && entry.expires_ > now)
                 remaining =
                     static_cast<unsigned>((entry.expires_ - now) / impl_->client_->route_.second_);
-            result.push_back({key.udp_, key.port_, remaining, entry.state_, entry.error_});
+            result.push_back({key.udp_, key.port_, remaining, entry.state_, entry.error_,
+                              entry.external_port_ ? entry.external_port_ : key.port_,
+                              entry.method_});
         }
         return result;
     }
@@ -364,6 +455,8 @@ namespace aria2_next::bt::upnp
         auto limit = s.limit(alarm);
         if (s.discovering_ && s.client_)
             s.client_->cancel();
+        if (s.portmap_)
+            s.portmap_->cancel();
         s.wake_.cancel();
         static_cast<void>(co_await co::as_tuple(*s.worker_));
         s.worker_.reset();
