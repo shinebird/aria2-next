@@ -532,6 +532,18 @@ def exercise(root, port, origin, tls, redirect, exit_case):
     assert "aria2.changeUri" in batch[0]["result"]
     assert "aria2.getServers" in batch[0]["result"]
     assert "aria2next.relocate" in batch[0]["result"]
+    assert "aria2next.getSeedPressure" in batch[0]["result"]
+    sp_res = post(request("aria2next.getSeedPressure", "token:test"))
+    sp = sp_res.get("result")
+    assert isinstance(sp, dict), sp_res
+    assert isinstance(sp.get("enabled"), bool) and isinstance(sp.get("sampled"), bool), sp
+    assert sp.get("level") in ("normal", "soft", "critical"), sp
+    for key in ("timeWaitCount", "nonpagedUsedBytes", "nonpagedLimitBytes",
+                "availPhysBytes", "totalPhysBytes"):
+        assert isinstance(sp.get(key), str), (key, sp)
+    if "bt-seed-max-time-wait" in call("getGlobalOption"):
+        assert call("changeGlobalOption", {"bt-seed-max-time-wait": "9000"}) == "OK"
+        assert call("getGlobalOption")["bt-seed-max-time-wait"] == "9000"
     conn_disabled = (
         http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=5)
         if tls

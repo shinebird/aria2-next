@@ -62,7 +62,8 @@ namespace aria2_next::rpc
                                               "aria2.saveSession",
                                               "aria2.shutdown",
                                               "aria2.forceShutdown",
-                                              "aria2next.relocate"};
+                                              "aria2next.relocate",
+                                              "aria2next.getSeedPressure"};
         json::value error(json::value id, int code, std::string_view why)
         {
             return json::object{
@@ -328,6 +329,21 @@ namespace aria2_next::rpc
                 CRYPTO_memcmp(secret.data(), tok.data() + 6, secret.size()))
                 throw std::invalid_argument("Unauthorized");
             p.erase(p.begin());
+        }
+        if (method == "aria2next.getSeedPressure")
+        {
+            const auto sp = engine_.seedPressureStatus();
+            co_return json::object{
+                {           "enabled",                              sp.enabled_},
+                {           "sampled",                              sp.sampled_},
+                {             "level",                                sp.level_},
+                {            "reason",                               sp.reason_},
+                {     "timeWaitCount",      std::to_string(sp.time_wait_count_)},
+                { "nonpagedUsedBytes",  std::to_string(sp.nonpaged_used_bytes_)},
+                {"nonpagedLimitBytes", std::to_string(sp.nonpaged_limit_bytes_)},
+                {    "availPhysBytes",     std::to_string(sp.avail_phys_bytes_)},
+                {    "totalPhysBytes",     std::to_string(sp.total_phys_bytes_)},
+            };
         }
         if (method == "aria2next.relocate")
         {

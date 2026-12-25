@@ -49,3 +49,15 @@ export interface VersionInfo {
   product?: string
   enabledFeatures: string[]
 }
+
+export interface SeedPressureStatus {
+  enabled: boolean
+  sampled: boolean
+  level: 'normal' | 'soft' | 'critical'
+  reason: string
+  timeWaitCount: string
+  nonpagedUsedBytes: string
+  nonpagedLimitBytes: string
+  availPhysBytes: string
+  totalPhysBytes: string
+}

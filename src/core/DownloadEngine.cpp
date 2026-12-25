@@ -234,6 +234,7 @@ namespace aria2_next::core
                     std::int64_t legacy_down{};
                     std::unique_ptr<bt::upnp::Service> mappings;
                     NativeResources native{};
+                    pal::SocketPressureSnapshot last_pressure_snap_{};
 #endif
                     double direct_rate{}, bt_rate{};
                     unsigned samples{};
@@ -284,6 +285,47 @@ namespace aria2_next::core
                 budget.setRate(native, blocked);
                 if (session)
                     session->setLimits(d.legacy_down, legacy);
+            }
+
+            void updateSeedPressure(Clock::time_point now, bool has_seeding)
+            {
+                auto& listener = demand.native.listener_;
+                auto& monitor = listener.uploads_.pressure_;
+                if (!opts.getBool(PrefId::bt_seed_buffer_guard))
+                {
+                    demand.last_pressure_snap_ = {};
+                    if (monitor.reset())
+                        A2_LOG_INFO("BT seed buffer guard disabled; pressure cleared");
+                    return;
+                }
+                if (!has_seeding && !listener.port())
+                    return;
+
+                bt::native::SeedPressureThresholds thresholds;
+                thresholds.max_time_wait_ = static_cast<std::uint64_t>(
+                    std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_seed_max_time_wait)));
+                thresholds.max_nonpaged_mib_ = static_cast<std::uint64_t>(
+                    std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_seed_max_nonpaged_mib)));
+                thresholds.max_tcp_fail_rate_ = static_cast<std::uint64_t>(
+                    std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_seed_max_tcp_fail_rate)));
+                thresholds.min_avail_mem_mib_ = static_cast<std::uint64_t>(
+                    std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_seed_min_avail_mem_mib)));
+
+                const auto snap = pal::querySocketPressureSnapshot();
+                demand.last_pressure_snap_ = snap;
+                if (monitor.update(snap, thresholds, now))
+                {
+                    const auto level = monitor.state(now);
+                    const char* name = level == bt::native::SeedPressure::critical ? "critical"
+                                       : level == bt::native::SeedPressure::soft   ? "soft"
+                                                                                   : "normal";
+                    A2_LOG_NOTICE(
+                        "BT seed buffer guard -> {} (reason={}, time_wait={}, nonpaged_mib={}, "
+                        "avail_mib={})",
+                        name, monitor.reason(now), snap.time_wait_count_,
+                        snap.nonpaged_used_bytes_ / (1024U * 1024U),
+                        snap.avail_phys_bytes_ / (1024U * 1024U));
+                }
             }
 
             void allocateRates(bt::Session* session, bool sample = false)
@@ -387,6 +429,28 @@ namespace aria2_next::core
 #else
         return nullptr;
 #endif
+    }
+    auto DownloadEngine::seedPressureStatus() const noexcept -> SeedPressureStatus
+    {
+        SeedPressureStatus status;
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        status.enabled_ = impl_->opts.getBool(PrefId::bt_seed_buffer_guard);
+        const auto& monitor = impl_->demand.native.listener_.uploads_.pressure_;
+        const auto now = Clock::now();
+        const auto level = monitor.state(now);
+        status.level_ = level == bt::native::SeedPressure::critical ? "critical"
+                        : level == bt::native::SeedPressure::soft   ? "soft"
+                                                                    : "normal";
+        status.reason_ = monitor.reason(now);
+        const auto& snap = impl_->demand.last_pressure_snap_;
+        status.sampled_ = snap.supported_;
+        status.time_wait_count_ = snap.time_wait_count_;
+        status.nonpaged_used_bytes_ = snap.nonpaged_used_bytes_;
+        status.nonpaged_limit_bytes_ = snap.nonpaged_limit_bytes_;
+        status.avail_phys_bytes_ = snap.avail_phys_bytes_;
+        status.total_phys_bytes_ = snap.total_phys_bytes_;
+#endif
+        return status;
     }
     DownloadEngine::~DownloadEngine() = default;
     void DownloadEngine::requestStop() noexcept
@@ -1906,6 +1970,19 @@ namespace aria2_next::core
                         bt_session_->update();
 #endif
                     std::uint64_t bytes = retired_bytes;
+#if defined(ARIA2_NEXT_ENABLE_BT)
+                    bool has_seeding = false;
+                    for (const auto& item : items)
+                    {
+                        if (item.state_ == State::active && item.request_.torrent_ &&
+                            item.request_.torrent_->status_.seeding_)
+                        {
+                            has_seeding = true;
+                            break;
+                        }
+                    }
+                    impl_->updateSeedPressure(now, has_seeding);
+#endif
                     for (auto& item : items)
                     {
                         const auto received =

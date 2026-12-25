@@ -1,6 +1,7 @@
 #include "protocol/bt/native/SeedListener.hpp"
 #include "net/ProxyTunnel.hpp"
 #include "net/UtpContext.hpp"
+#include "pal/Platform.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 
 #include <algorithm>
@@ -22,6 +23,182 @@ namespace aria2_next::bt::native
     namespace asio = boost::asio;
     namespace co = boost::cobalt;
     using asio::ip::tcp;
+
+    auto SeedPressureMonitor::state(Clock::time_point now) const noexcept -> SeedPressure
+    {
+        if (now < nobufs_until_)
+            return SeedPressure::critical;
+        return state_;
+    }
+
+    auto SeedPressureMonitor::reason(Clock::time_point now) const noexcept -> std::string_view
+    {
+        if (now < nobufs_until_)
+            return "ENOBUFS";
+        return reason_;
+    }
+
+    auto SeedPressureMonitor::notifyNoBufs(Clock::time_point now,
+                                           std::chrono::seconds cooldown) noexcept -> bool
+    {
+        const auto prev = state(now);
+        const auto until = now + cooldown;
+        if (until > nobufs_until_)
+            nobufs_until_ = until;
+        return state(now) != prev;
+    }
+
+    auto SeedPressureMonitor::reset() noexcept -> bool
+    {
+        const bool changed = state_ != SeedPressure::normal || nobufs_until_ != Clock::time_point{};
+        state_ = SeedPressure::normal;
+        reason_ = "none";
+        nobufs_until_ = {};
+        has_prev_fails_ = false;
+        prev_attempt_fails_ = 0U;
+        fail_samples_.clear();
+        return changed;
+    }
+
+    auto SeedPressureMonitor::update(const pal::SocketPressureSnapshot& snapshot,
+                                     const SeedPressureThresholds& thresholds,
+                                     Clock::time_point now) noexcept -> bool
+    {
+        const auto prev_effective = state(now);
+        if (!snapshot.supported_)
+            return false;
+
+        bool need_crit = false;
+        bool need_soft = false;
+        bool can_recover_soft = true;
+        bool can_recover_normal = true;
+        std::string_view top_reason = "none";
+        auto escalate =
+            [&](bool crit, bool soft, bool rec_soft, bool rec_norm, std::string_view label)
+        {
+            if (crit)
+            {
+                if (!need_crit)
+                    top_reason = label;
+                need_crit = true;
+            }
+            else if (soft)
+            {
+                if (!need_crit && !need_soft)
+                    top_reason = label;
+                need_soft = true;
+            }
+            if (!rec_soft)
+                can_recover_soft = false;
+            if (!rec_norm)
+                can_recover_normal = false;
+        };
+
+        if (thresholds.max_time_wait_ > 0U)
+        {
+            const auto limit = thresholds.max_time_wait_;
+            const auto soft = limit * 4U / 5U;
+            const auto rec = limit * 3U / 5U;
+            const auto tw = snapshot.time_wait_count_;
+            escalate(tw >= limit, tw >= soft, tw <= soft, tw <= rec, "TIME_WAIT");
+        }
+
+        const std::uint64_t nonpaged_limit = thresholds.max_nonpaged_mib_ > 0U
+                                                 ? thresholds.max_nonpaged_mib_ * 1024U * 1024U
+                                                 : snapshot.nonpaged_limit_bytes_;
+        if (nonpaged_limit > 0U && snapshot.nonpaged_used_bytes_ > 0U)
+        {
+            const auto used = snapshot.nonpaged_used_bytes_;
+            const auto crit = nonpaged_limit * 90U / 100U;
+            const auto soft = nonpaged_limit * 82U / 100U;
+            const auto rec = nonpaged_limit * 75U / 100U;
+            escalate(used >= crit, used >= soft, used <= soft, used <= rec, "NonPagedPool");
+        }
+
+        if (snapshot.tcp_mem_high_bytes_ > 0U)
+        {
+            const auto used = snapshot.tcp_mem_used_bytes_;
+            const auto high = snapshot.tcp_mem_high_bytes_;
+            const auto crit = high * 90U / 100U;
+            const auto soft = high * 75U / 100U;
+            const auto rec = high * 65U / 100U;
+            escalate(used >= crit, used >= soft, used <= soft, used <= rec, "TcpMem");
+        }
+
+        constexpr auto kFailWindow = std::chrono::seconds{10};
+        while (!fail_samples_.empty() && now - fail_samples_.front().at_ > kFailWindow)
+            fail_samples_.pop_front();
+        if (!has_prev_fails_)
+        {
+            has_prev_fails_ = true;
+            prev_attempt_fails_ = snapshot.tcp_attempt_fails_;
+        }
+        else
+        {
+            const auto delta = snapshot.tcp_attempt_fails_ >= prev_attempt_fails_
+                                   ? (snapshot.tcp_attempt_fails_ - prev_attempt_fails_)
+                                   : 0U;
+            prev_attempt_fails_ = snapshot.tcp_attempt_fails_;
+            if (delta > 0U)
+            {
+                if (fail_samples_.size() >= 32U)
+                    fail_samples_.pop_front();
+                fail_samples_.push_back(FailSample{.at_ = now, .delta_ = delta});
+            }
+        }
+        if (thresholds.max_tcp_fail_rate_ > 0U)
+        {
+            std::uint64_t fail_sum = 0U;
+            for (const auto& sample : fail_samples_)
+                fail_sum += sample.delta_;
+            const auto limit = thresholds.max_tcp_fail_rate_;
+            const auto soft = std::max<std::uint64_t>(1U, limit / 2U);
+            const auto rec = limit / 4U;
+            escalate(fail_sum >= limit, fail_sum >= soft, fail_sum <= soft, fail_sum <= rec,
+                     "TcpFailDelta");
+        }
+
+        if (thresholds.min_avail_mem_mib_ > 0U && snapshot.avail_phys_bytes_ > 0U)
+        {
+            const auto floor = thresholds.min_avail_mem_mib_ * 1024U * 1024U;
+            const auto soft = floor * 125U / 100U;
+            const auto rec = floor * 150U / 100U;
+            const auto avail = snapshot.avail_phys_bytes_;
+            escalate(avail <= floor, avail <= soft, avail >= soft, avail >= rec, "AvailMem");
+        }
+
+        if (need_crit)
+        {
+            state_ = SeedPressure::critical;
+            reason_ = top_reason;
+        }
+        else if (need_soft)
+        {
+            if (state_ != SeedPressure::critical || can_recover_soft)
+            {
+                state_ = SeedPressure::soft;
+                reason_ = top_reason;
+            }
+        }
+        else if (state_ == SeedPressure::critical)
+        {
+            if (can_recover_normal)
+            {
+                state_ = SeedPressure::normal;
+                reason_ = "none";
+            }
+            else if (can_recover_soft)
+            {
+                state_ = SeedPressure::soft;
+            }
+        }
+        else if (state_ == SeedPressure::soft && can_recover_normal)
+        {
+            state_ = SeedPressure::normal;
+            reason_ = "none";
+        }
+        return state(now) != prev_effective;
+    }
 
     void UploadBudget::setRate(std::uint64_t rate, bool blocked)
     {
@@ -97,6 +274,7 @@ namespace aria2_next::bt::native
                     }
             };
             std::function<void(std::uint16_t)> observer_;
+            UploadBudget* uploads_{};
             tcp::acceptor v4_{co::this_thread::get_executor()},
                 v6_{co::this_thread::get_executor()};
             std::unique_ptr<net::UtpContext> utp_;
@@ -238,9 +416,10 @@ namespace aria2_next::bt::native
 
             auto accept(tcp::acceptor& listener) -> co::promise<void>
             {
-                try
+                while (!closing_)
                 {
-                    while (!closing_)
+                    bool nobufs_backoff = false;
+                    try
                     {
                         net::CobaltTcpSocket socket(co::this_thread::get_executor());
                         tcp::endpoint remote;
@@ -248,10 +427,31 @@ namespace aria2_next::bt::native
                         net::applySocketRecvBufferSize(socket, recv_buffer_size_);
                         co_await dispatchAccepted(net::wrapTcpSocket(std::move(socket)), remote);
                     }
-                }
-                catch (...)
-                {
-                    fail(std::current_exception());
+                    catch (const boost::system::system_error& ex)
+                    {
+                        if (ex.code() == asio::error::no_buffer_space && !closing_)
+                        {
+                            if (uploads_)
+                                uploads_->notifyNoBufs(std::chrono::steady_clock::now());
+                            nobufs_backoff = true;
+                        }
+                        else
+                        {
+                            fail(std::current_exception());
+                            break;
+                        }
+                    }
+                    catch (...)
+                    {
+                        fail(std::current_exception());
+                        break;
+                    }
+                    if (nobufs_backoff)
+                    {
+                        asio::steady_timer backoff(co::this_thread::get_executor());
+                        backoff.expires_after(std::chrono::milliseconds(250));
+                        static_cast<void>(co_await co::as_tuple(backoff.async_wait(co::use_op)));
+                    }
                 }
             }
 
@@ -368,6 +568,7 @@ namespace aria2_next::bt::native
         if (!impl_)
         {
             auto state = std::make_unique<Impl>();
+            state->uploads_ = &uploads_;
             state->bind(options);
             state->observer_ = observer_;
             if (observer_)

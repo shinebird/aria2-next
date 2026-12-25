@@ -75,6 +75,20 @@ namespace aria2_next::bt::native
 
             void sample(Clock::time_point now)
             {
+                if (swarm_.budget_ && swarm_.budget_->seedPressure(now) == SeedPressure::critical)
+                {
+                    int dropped = 0;
+                    for (auto& slot : slots_)
+                    {
+                        if (dropped >= 2)
+                            break;
+                        if (slot.peer_ && slot.peer_->active() && slot.peer_->idleForUpload())
+                        {
+                            slot.peer_->stop();
+                            ++dropped;
+                        }
+                    }
+                }
                 if (!options_.status_ || now <= since_)
                     return;
                 for (auto& slot : slots_)
@@ -140,7 +154,8 @@ namespace aria2_next::bt::native
                                            : file.info_hash_;
                 validateHandshake(hello, expected, options_.peer_id_);
                 auto* slot = freeSlot();
-                if (!slot || !swarm_.budget_->acquire(file.piece_size_))
+                if (!slot || swarm_.budget_->seedPressure() != SeedPressure::normal ||
+                    !swarm_.budget_->acquire(file.piece_size_))
                     return;
                 try
                 {
@@ -234,8 +249,13 @@ namespace aria2_next::bt::native
                             [this](std::unique_ptr<PeerWire> wire, const Handshake& hello,
                                    const asio::ip::tcp::endpoint& remote)
                             { accept(std::move(wire), hello, remote); },
-                            [this] { return freeSlot() != nullptr; }, swarm_.fail_, {},
-                            options_.crypto_);
+                            [this]
+                            {
+                                return !stopping_ &&
+                                       swarm_.budget_->seedPressure() == SeedPressure::normal &&
+                                       freeSlot() != nullptr;
+                            },
+                            swarm_.fail_, {}, options_.crypto_);
                         attached = true;
                         if (auto* lpd = options_.lpd_)
                         {

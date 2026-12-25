@@ -1344,6 +1344,10 @@ namespace aria2_next::bt::native
                         if (uploads_ && !peer.upload_ && !settling_ && !finishing_)
                         {
                             auto& budget = *uploads_->budget_;
+                            // Under socket buffer pressure, keep downloading normally and
+                            // only defer opening new opportunistic upload slots.
+                            if (budget.seedPressure() != SeedPressure::normal)
+                                return;
                             if (!budget.acquire(file_.piece_size_))
                             {
                                 if (message.id_ == MessageId::hash_request ||

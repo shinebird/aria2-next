@@ -349,3 +349,25 @@ body,
 .toast.error {
   background: var(--danger);
 }
+
+.pressure-pill {
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--success);
+  white-space: nowrap;
+  cursor: default;
+}
+
+.pressure-pill.soft {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.pressure-pill.critical {
+  border-color: var(--danger);
+  color: var(--danger);
+  font-weight: 600;
+}

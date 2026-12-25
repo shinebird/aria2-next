@@ -262,6 +262,11 @@ namespace aria2_next::option
         blocking_threads,
         bt_backend,
         bt_enable_upnp,
+        bt_seed_buffer_guard,
+        bt_seed_max_time_wait,
+        bt_seed_max_nonpaged_mib,
+        bt_seed_max_tcp_fail_rate,
+        bt_seed_min_avail_mem_mib,
         count
     };
 } // namespace aria2_next::option

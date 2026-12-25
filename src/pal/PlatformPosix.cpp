@@ -6,9 +6,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -16,6 +18,7 @@
 
 #include <signal.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 namespace aria2_next::pal
 {
@@ -168,5 +171,103 @@ namespace aria2_next::pal
             return true;
         }
         return errno == EPERM;
+    }
+
+    auto querySocketPressureSnapshot() noexcept -> SocketPressureSnapshot
+    {
+        SocketPressureSnapshot snap;
+#if defined(__linux__)
+        try
+        {
+            const long raw_page = ::sysconf(_SC_PAGESIZE);
+            const std::uint64_t page_size =
+                raw_page > 0 ? static_cast<std::uint64_t>(raw_page) : 4096U;
+            snap.supported_ = true;
+
+            if (std::ifstream sockstat("/proc/net/sockstat"); sockstat.is_open())
+            {
+                std::string line;
+                while (std::getline(sockstat, line))
+                {
+                    if (line.starts_with("TCP:"))
+                    {
+                        std::istringstream iss(line);
+                        std::string token;
+                        std::uint64_t value = 0;
+                        while (iss >> token)
+                        {
+                            if (token == "tw" && (iss >> value))
+                            {
+                                snap.time_wait_count_ += value;
+                            }
+                            else if (token == "mem" && (iss >> value))
+                            {
+                                snap.tcp_mem_used_bytes_ = value * page_size;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (std::ifstream tcp_mem("/proc/sys/net/ipv4/tcp_mem"); tcp_mem.is_open())
+            {
+                std::uint64_t low = 0;
+                std::uint64_t pressure = 0;
+                std::uint64_t high = 0;
+                if (tcp_mem >> low >> pressure >> high)
+                {
+                    snap.tcp_mem_high_bytes_ = high * page_size;
+                }
+            }
+
+            if (std::ifstream meminfo("/proc/meminfo"); meminfo.is_open())
+            {
+                std::string key;
+                std::uint64_t kb = 0;
+                std::string unit;
+                while (meminfo >> key >> kb >> unit)
+                {
+                    if (key == "MemTotal:")
+                    {
+                        snap.total_phys_bytes_ = kb * 1024U;
+                    }
+                    else if (key == "MemAvailable:")
+                    {
+                        snap.avail_phys_bytes_ = kb * 1024U;
+                    }
+                }
+            }
+
+            if (std::ifstream snmp("/proc/net/snmp"); snmp.is_open())
+            {
+                std::string header;
+                std::string values;
+                while (std::getline(snmp, header) && std::getline(snmp, values))
+                {
+                    if (header.starts_with("Tcp:") && values.starts_with("Tcp:"))
+                    {
+                        std::istringstream hss(header);
+                        std::istringstream vss(values);
+                        std::string htok;
+                        std::string vtok;
+                        while (hss >> htok && vss >> vtok)
+                        {
+                            if (htok == "AttemptFails")
+                            {
+                                snap.tcp_attempt_fails_ = std::strtoull(vtok.c_str(), nullptr, 10);
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        catch (...)
+        {
+        }
+#endif
+        return snap;
     }
 } // namespace aria2_next::pal

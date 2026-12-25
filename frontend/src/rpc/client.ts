@@ -1,4 +1,4 @@
-import type { GlobalStat, TaskStatus, UriEntry, VersionInfo } from '../types'
+import type { GlobalStat, SeedPressureStatus, TaskStatus, UriEntry, VersionInfo } from '../types'
 
 interface PendingCall {
   resolve: (value: unknown) => void
@@ -234,6 +234,10 @@ export class RpcClient {
 
   relocate(gid: string, options: { dir?: string; out?: string }): Promise<string> {
     return this.call('aria2next.relocate', [gid, options])
+  }
+
+  getSeedPressure(): Promise<SeedPressureStatus> {
+    return this.call('aria2next.getSeedPressure')
   }
 }
 

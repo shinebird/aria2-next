@@ -1603,6 +1603,64 @@ namespace aria2_next::option
              .value_hint_ = {},
              .description_ = "Request temporary IPv4 UPnP mappings for BT TCP and DHT UDP "
                                 "listeners at startup.", },
+            {
+             .id_ = PrefId::bt_seed_buffer_guard,
+             .name_ = "bt-seed-buffer-guard",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "true",
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = perm::initial | perm::change_global,
+             .description_ = "Pause new seeding connections and shed idle seed peers when "
+                                "system socket buffers are under pressure.", },
+            {
+             .id_ = PrefId::bt_seed_max_time_wait,
+             .name_ = "bt-seed-max-time-wait",
+             .validator_ = ValidatorKind::integer,
+             .default_value_ = "12000",
+             .min_int_ = 0,
+             .max_int_ = max_i32,
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = perm::initial | perm::change_global,
+             .value_hint_ = "COUNT",
+             .description_ =
+                    "Critical TCP TIME_WAIT count for seeding buffer guard (0 disables).", },
+            {
+             .id_ = PrefId::bt_seed_max_nonpaged_mib,
+             .name_ = "bt-seed-max-nonpaged-mib",
+             .validator_ = ValidatorKind::integer,
+             .default_value_ = "0",
+             .min_int_ = 0,
+             .max_int_ = max_i32,
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = perm::initial | perm::change_global,
+             .value_hint_ = "MIB",
+             .description_ = "Non-paged pool ceiling in MiB for seeding buffer guard "
+                                "(0 uses Windows registry NonPagedPoolSize if configured).", },
+            {
+             .id_ = PrefId::bt_seed_max_tcp_fail_rate,
+             .name_ = "bt-seed-max-tcp-fail-rate",
+             .validator_ = ValidatorKind::integer,
+             .default_value_ = "64",
+             .min_int_ = 0,
+             .max_int_ = max_i32,
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = perm::initial | perm::change_global,
+             .value_hint_ = "COUNT",
+             .description_ = "Critical TCP connection failure delta per 10s window "
+                                "for seeding buffer guard (0 disables).", },
+            {
+             .id_ = PrefId::bt_seed_min_avail_mem_mib,
+             .name_ = "bt-seed-min-avail-mem-mib",
+             .validator_ = ValidatorKind::integer,
+             .default_value_ = "0",
+             .min_int_ = 0,
+             .max_int_ = max_i32,
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = perm::initial | perm::change_global,
+             .value_hint_ = "MIB",
+             .description_ = "Minimum available physical memory in MiB before seeding buffer "
+                                "guard triggers (0 disables).", },
 #endif
             {
              .id_ = PrefId::bt_enable_lpd,

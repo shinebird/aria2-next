@@ -4,6 +4,7 @@
 #include "protocol/bt/native/PeerCrypto.hpp"
 #include "protocol/bt/native/PeerWire.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -11,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -21,9 +23,62 @@ namespace aria2_next::net
     class UtpContext;
 }
 
+namespace aria2_next::pal
+{
+    struct SocketPressureSnapshot;
+}
+
 namespace aria2_next::bt::native
 {
     struct SeedOptions;
+
+    enum class SeedPressure : std::uint8_t
+    {
+        normal,
+        soft,
+        critical,
+    };
+
+    struct SeedPressureThresholds
+    {
+            std::uint64_t max_time_wait_{12000};
+            std::uint64_t max_nonpaged_mib_{0};
+            std::uint64_t max_tcp_fail_rate_{64};
+            std::uint64_t min_avail_mem_mib_{0};
+    };
+
+    class SeedPressureMonitor
+    {
+        public:
+            using Clock = std::chrono::steady_clock;
+
+            [[nodiscard]] auto state(Clock::time_point now = Clock::now()) const noexcept
+                -> SeedPressure;
+            [[nodiscard]] auto reason(Clock::time_point now = Clock::now()) const noexcept
+                -> std::string_view;
+            auto update(const pal::SocketPressureSnapshot& snapshot,
+                        const SeedPressureThresholds& thresholds, Clock::time_point now) noexcept
+                -> bool;
+            auto notifyNoBufs(Clock::time_point now,
+                              std::chrono::seconds cooldown = std::chrono::seconds{30}) noexcept
+                -> bool;
+            auto reset() noexcept -> bool;
+
+        private:
+            struct FailSample
+            {
+                    Clock::time_point at_;
+                    std::uint64_t delta_{};
+            };
+
+            SeedPressure state_{SeedPressure::normal};
+            std::string_view reason_{"none"};
+            Clock::time_point nobufs_until_{};
+            bool has_prev_fails_{false};
+            std::uint64_t prev_attempt_fails_{};
+            std::deque<FailSample> fail_samples_;
+    };
+
     struct UploadBudget
     {
             core::TokenBucket rate_;
@@ -32,12 +87,24 @@ namespace aria2_next::bt::native
             // piece sizes separately from the buffers actually reserved for uploads.
             std::size_t connections_{}, capacity_{}, bytes_{};
             bool blocked_{};
+            SeedPressureMonitor pressure_;
 
             void setRate(std::uint64_t rate, bool blocked = false);
             auto acquire(std::size_t size) -> bool;
             void release(std::size_t size) noexcept;
             auto reservePiece(std::size_t size) -> bool;
             void releasePiece(std::size_t size) noexcept;
+            [[nodiscard]] auto seedPressure(std::chrono::steady_clock::time_point now =
+                                                std::chrono::steady_clock::now()) const noexcept
+                -> SeedPressure
+            {
+                return pressure_.state(now);
+            }
+            void notifyNoBufs(std::chrono::steady_clock::time_point now,
+                              std::chrono::seconds cooldown = std::chrono::seconds{30}) noexcept
+            {
+                static_cast<void>(pressure_.notifyNoBufs(now, cooldown));
+            }
     };
 
     // All sockets, routes and upload reservations belong to the engine executor.

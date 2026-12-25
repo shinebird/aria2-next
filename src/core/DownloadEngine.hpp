@@ -67,6 +67,18 @@ namespace aria2_next::core
             std::shared_ptr<const bt::Task> torrent_;
             std::string error_;
     };
+    struct SeedPressureStatus
+    {
+            bool enabled_{false};
+            bool sampled_{false};
+            std::string_view level_{"normal"};
+            std::string_view reason_{"none"};
+            std::uint64_t time_wait_count_{};
+            std::uint64_t nonpaged_used_bytes_{};
+            std::uint64_t nonpaged_limit_bytes_{};
+            std::uint64_t avail_phys_bytes_{};
+            std::uint64_t total_phys_bytes_{};
+    };
     class DownloadEngine
     {
         public:
@@ -108,6 +120,7 @@ namespace aria2_next::core
             void clearResults(std::string_view gid = {});
             boost::cobalt::promise<void> persist();
             auto upnp() const noexcept -> const bt::upnp::Service*;
+            auto seedPressureStatus() const noexcept -> SeedPressureStatus;
             void requestStop() noexcept;
 
         private:

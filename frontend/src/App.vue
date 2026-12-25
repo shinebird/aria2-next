@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import TaskModal, { type ModalMode } from './components/TaskModal.vue'
 import { rpc } from './rpc/client'
-import type { GlobalStat, TaskStatus, VersionInfo } from './types'
+import type { GlobalStat, SeedPressureStatus, TaskStatus, VersionInfo } from './types'
 import { formatBytes, formatEta, formatSpeed, progressPercent, taskDisplayName } from './utils/format'
 import {
   hasDesktopShell,
@@ -34,6 +34,13 @@ const settingsDir = ref('')
 const settingsMaxConcurrent = ref('')
 const settingsDownLimit = ref('')
 const settingsEtaSplit = ref('true')
+const settingsSeedGuard = ref('true')
+const settingsMaxTimeWait = ref('12000')
+const settingsMaxNonpaged = ref('0')
+const settingsMaxTcpFail = ref('64')
+const settingsMinAvailMem = ref('0')
+const seedPressure = ref<SeedPressureStatus | null>(null)
+const hasSeedGuardOpts = ref(false)
 
 const modalMode = ref<ModalMode | null>(null)
 const modalGid = ref('')
@@ -59,6 +66,30 @@ const visibleTasks = computed(() => {
   return []
 })
 
+const seedPressureLabel = computed(() => {
+  const sp = seedPressure.value
+  if (!sp || !sp.enabled) return ''
+  if (sp.level === 'critical') return `缓冲 紧张 (${sp.reason})`
+  if (sp.level === 'soft') return `缓冲 预警 (${sp.reason})`
+  return sp.sampled ? '缓冲 正常' : '缓冲 待机'
+})
+
+const seedPressureTooltip = computed(() => {
+  const sp = seedPressure.value
+  if (!sp) return ''
+  if (!sp.sampled) return '尚无活跃做种/监听任务，暂未采样'
+  const lines = [`状态: ${sp.level} (${sp.reason})`, `TIME_WAIT: ${sp.timeWaitCount}`]
+  if (Number(sp.nonpagedUsedBytes) > 0) {
+    const used = formatBytes(sp.nonpagedUsedBytes)
+    const lim = Number(sp.nonpagedLimitBytes) > 0 ? ` / ${formatBytes(sp.nonpagedLimitBytes)}` : ''
+    lines.push(`非分页池: ${used}${lim}`)
+  }
+  if (Number(sp.availPhysBytes) > 0) {
+    lines.push(`可用内存: ${formatBytes(sp.availPhysBytes)} / ${formatBytes(sp.totalPhysBytes)}`)
+  }
+  return lines.join('\n')
+})
+
 function showToast(msg: string, error = false): void {
   toast.value = { msg, error }
   if (toastTimer !== null) window.clearTimeout(toastTimer)
@@ -69,13 +100,15 @@ function showToast(msg: string, error = false): void {
 
 async function refresh(): Promise<void> {
   try {
-    const [gs, act, wait, stop] = await Promise.all([
+    const [gs, act, wait, stop, sp] = await Promise.all([
       rpc.getGlobalStat(),
       rpc.tellActive(),
       rpc.tellWaiting(0, 200),
-      rpc.tellStopped(0, 200)
+      rpc.tellStopped(0, 200),
+      rpc.getSeedPressure().catch(() => null)
     ])
     stat.value = gs
+    seedPressure.value = sp
     if (desktop) {
       for (const t of stop) {
         if (t.status === 'complete' && prevActiveGids.has(t.gid)) {
@@ -109,6 +142,14 @@ async function loadSettings(): Promise<void> {
     settingsMaxConcurrent.value = opts['max-concurrent-downloads'] ?? ''
     settingsDownLimit.value = opts['max-overall-download-limit'] ?? ''
     settingsEtaSplit.value = opts['enable-eta-tail-split'] ?? 'true'
+    hasSeedGuardOpts.value = 'bt-seed-buffer-guard' in opts
+    if (hasSeedGuardOpts.value) {
+      settingsSeedGuard.value = opts['bt-seed-buffer-guard'] ?? 'true'
+      settingsMaxTimeWait.value = opts['bt-seed-max-time-wait'] ?? '12000'
+      settingsMaxNonpaged.value = opts['bt-seed-max-nonpaged-mib'] ?? '0'
+      settingsMaxTcpFail.value = opts['bt-seed-max-tcp-fail-rate'] ?? '64'
+      settingsMinAvailMem.value = opts['bt-seed-min-avail-mem-mib'] ?? '0'
+    }
   } catch (err) {
     showToast(String(err), true)
   }
@@ -121,12 +162,20 @@ function selectTab(next: Tab): void {
 
 async function saveGlobalSettings(): Promise<void> {
   try {
-    await rpc.changeGlobalOption({
+    const payload: Record<string, string> = {
       dir: settingsDir.value,
       'max-concurrent-downloads': settingsMaxConcurrent.value,
       'max-overall-download-limit': settingsDownLimit.value,
       'enable-eta-tail-split': settingsEtaSplit.value
-    })
+    }
+    if (hasSeedGuardOpts.value) {
+      payload['bt-seed-buffer-guard'] = settingsSeedGuard.value
+      payload['bt-seed-max-time-wait'] = settingsMaxTimeWait.value
+      payload['bt-seed-max-nonpaged-mib'] = settingsMaxNonpaged.value
+      payload['bt-seed-max-tcp-fail-rate'] = settingsMaxTcpFail.value
+      payload['bt-seed-min-avail-mem-mib'] = settingsMinAvailMem.value
+    }
+    await rpc.changeGlobalOption(payload)
     showToast('全局设置已保存')
   } catch (err) {
     showToast(err instanceof Error ? err.message : String(err), true)
@@ -296,6 +345,14 @@ onBeforeUnmount(() => {
           保存会话
         </button>
         <div class="toolbar-spacer" />
+        <span
+          v-if="seedPressure && seedPressure.enabled"
+          class="pressure-pill"
+          :class="seedPressure.level"
+          :title="seedPressureTooltip"
+        >
+          {{ seedPressureLabel }}
+        </span>
         <button class="btn" @click="modalMode = 'rpc'">
           {{ connected ? 'RPC 已连接' : 'RPC 未连接' }}
         </button>
@@ -320,6 +377,29 @@ onBeforeUnmount(() => {
             <label>ETA 动态尾段切分（enable-eta-tail-split：true / false）</label>
             <input v-model="settingsEtaSplit" />
           </div>
+          <template v-if="hasSeedGuardOpts">
+            <h4 style="margin: 16px 0 10px">做种缓冲保护</h4>
+            <div class="field">
+              <label>启用做种缓冲保护（bt-seed-buffer-guard：true / false）</label>
+              <input v-model="settingsSeedGuard" />
+            </div>
+            <div class="field">
+              <label>TIME_WAIT 临界阈值（bt-seed-max-time-wait，0 关闭）</label>
+              <input v-model="settingsMaxTimeWait" />
+            </div>
+            <div class="field">
+              <label>非分页池上限 MiB（bt-seed-max-nonpaged-mib，0 自动读取注册表）</label>
+              <input v-model="settingsMaxNonpaged" />
+            </div>
+            <div class="field">
+              <label>10 秒建连失败增量阈值（bt-seed-max-tcp-fail-rate，0 关闭）</label>
+              <input v-model="settingsMaxTcpFail" />
+            </div>
+            <div class="field">
+              <label>最低可用物理内存 MiB（bt-seed-min-avail-mem-mib，0 关闭）</label>
+              <input v-model="settingsMinAvailMem" />
+            </div>
+          </template>
           <button class="btn btn-primary" @click="saveGlobalSettings">保存设置</button>
         </div>
 

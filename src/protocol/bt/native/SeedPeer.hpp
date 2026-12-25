@@ -107,6 +107,10 @@ namespace aria2_next::bt::native
             Peer stats_{};
             void sample(std::chrono::steady_clock::time_point now);
             auto active() const noexcept -> bool { return !stopped_; }
+            auto idleForUpload() const noexcept -> bool
+            {
+                return !upload_.pending() && !upload_.pacing();
+            }
             auto run() -> boost::cobalt::promise<void>;
             void stop() noexcept;
             void notifyPex() { wake_.cancel(); }

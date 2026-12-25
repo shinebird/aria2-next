@@ -12,8 +12,13 @@
 #include <system_error>
 #include <vector>
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include <windows.h>
 
+#include <iphlpapi.h>
+#include <psapi.h>
 #include <shellapi.h>
 
 namespace aria2_next::pal
@@ -77,6 +82,76 @@ namespace aria2_next::pal
             const auto u8_str = fs_path.u8string();
             return {reinterpret_cast<const char*>(u8_str.data()),
                     u8_str.size()}; // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+        }
+        auto cachedNonPagedPoolLimitBytes() noexcept -> std::uint64_t
+        {
+            static const std::uint64_t limit = []() noexcept -> std::uint64_t
+            {
+                DWORD value = 0;
+                DWORD size = sizeof(value);
+                if (RegGetValueW(HKEY_LOCAL_MACHINE,
+                                 L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory "
+                                 L"Management",
+                                 L"NonPagedPoolSize", RRF_RT_REG_DWORD, nullptr, &value,
+                                 &size) == ERROR_SUCCESS &&
+                    size == sizeof(value))
+                {
+                    return static_cast<std::uint64_t>(value);
+                }
+                return 0U;
+            }();
+            return limit;
+        }
+
+        auto countTcpTimeWait(ULONG family) noexcept -> std::uint64_t
+        {
+            thread_local std::vector<std::byte> buffer;
+            ULONG size = static_cast<ULONG>(buffer.size());
+            DWORD rc = GetExtendedTcpTable(buffer.empty() ? nullptr : buffer.data(), &size, FALSE,
+                                           family, TCP_TABLE_BASIC_ALL, 0);
+            if (rc == ERROR_INSUFFICIENT_BUFFER)
+            {
+                // Keep a modest headroom to avoid repeated reallocations under churn.
+                try
+                {
+                    buffer.resize(static_cast<std::size_t>(size) + 4096U);
+                }
+                catch (...)
+                {
+                    return 0U;
+                }
+                size = static_cast<ULONG>(buffer.size());
+                rc = GetExtendedTcpTable(buffer.data(), &size, FALSE, family, TCP_TABLE_BASIC_ALL,
+                                         0);
+            }
+            if (rc != NO_ERROR)
+            {
+                return 0U;
+            }
+            std::uint64_t count = 0U;
+            if (family == AF_INET)
+            {
+                const auto* table = reinterpret_cast<const MIB_TCPTABLE*>(buffer.data());
+                for (DWORD i = 0; i < table->dwNumEntries; ++i)
+                {
+                    if (table->table[i].dwState == MIB_TCP_STATE_TIME_WAIT)
+                    {
+                        ++count;
+                    }
+                }
+            }
+            else if (family == AF_INET6)
+            {
+                const auto* table = reinterpret_cast<const MIB_TCP6TABLE*>(buffer.data());
+                for (DWORD i = 0; i < table->dwNumEntries; ++i)
+                {
+                    if (table->table[i].State == MIB_TCP_STATE_TIME_WAIT)
+                    {
+                        ++count;
+                    }
+                }
+            }
+            return count;
         }
     } // namespace
 
@@ -281,5 +356,42 @@ namespace aria2_next::pal
         const BOOL ok = GetExitCodeProcess(proc, &exit_code);
         CloseHandle(proc);
         return ok != 0 && exit_code == STILL_ACTIVE;
+    }
+
+    auto querySocketPressureSnapshot() noexcept -> SocketPressureSnapshot
+    {
+        SocketPressureSnapshot snap;
+        snap.supported_ = true;
+        snap.nonpaged_limit_bytes_ = cachedNonPagedPoolLimitBytes();
+
+        PERFORMANCE_INFORMATION perf{};
+        perf.cb = sizeof(perf);
+        if (K32GetPerformanceInfo(&perf, sizeof(perf)) != 0)
+        {
+            snap.nonpaged_used_bytes_ = static_cast<std::uint64_t>(perf.KernelNonpaged) *
+                                        static_cast<std::uint64_t>(perf.PageSize);
+        }
+
+        MEMORYSTATUSEX mem{};
+        mem.dwLength = sizeof(mem);
+        if (GlobalMemoryStatusEx(&mem) != 0)
+        {
+            snap.avail_phys_bytes_ = static_cast<std::uint64_t>(mem.ullAvailPhys);
+            snap.total_phys_bytes_ = static_cast<std::uint64_t>(mem.ullTotalPhys);
+        }
+
+        snap.time_wait_count_ = countTcpTimeWait(AF_INET) + countTcpTimeWait(AF_INET6);
+
+        MIB_TCPSTATS stats{};
+        if (GetTcpStatisticsEx(&stats, AF_INET) == NO_ERROR)
+        {
+            snap.tcp_attempt_fails_ += static_cast<std::uint64_t>(stats.dwAttemptFails);
+        }
+        stats = {};
+        if (GetTcpStatisticsEx(&stats, AF_INET6) == NO_ERROR)
+        {
+            snap.tcp_attempt_fails_ += static_cast<std::uint64_t>(stats.dwAttemptFails);
+        }
+        return snap;
     }
 } // namespace aria2_next::pal

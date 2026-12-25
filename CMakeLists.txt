@@ -397,6 +397,8 @@ if(BUILD_TESTING)
         set_tests_properties(aria2_next_bt_swarm_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_bt_seed_tests tests/BtSeedTest.cpp)
         set_tests_properties(aria2_next_bt_seed_tests PROPERTIES TIMEOUT 30)
+        aria2_next_add_test(aria2_next_seed_pressure_tests tests/SeedPressureTest.cpp)
+        set_tests_properties(aria2_next_seed_pressure_tests PROPERTIES TIMEOUT 30)
         if(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)
             # Exercise the allocator boundary with the same build flags as the BT target.
             aria2_next_add_test(aria2_next_bt_disk_buffer_tests tests/BtDiskBufferTest.cpp
