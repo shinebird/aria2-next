@@ -94,6 +94,7 @@ namespace aria2_next::bt::native
             std::uint32_t max_discoveries_{3}, max_peers_{4};
             bool check_only_{}, skip_verify_{};
             bool enable_peer_priority_{true}, enable_smart_ban_{true};
+            bool enable_holepunch_{false}, anonymous_mode_{false};
             std::vector<std::uint32_t> priority_pieces_{};
             // A non-null source requests a read-only recheck before any writes.
             // Publish only a finished scan, then credit each successful piece write.

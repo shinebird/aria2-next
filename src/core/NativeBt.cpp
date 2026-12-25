@@ -1,6 +1,7 @@
 #include "core/NativeBt.hpp"
 #include "core/BtCheckpoint.hpp"
 #include "net/ProxyTunnel.hpp"
+#include "net/SamClient.hpp"
 #include "net/TlsContextFactory.hpp"
 #include "net/UtpContext.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
@@ -47,6 +48,7 @@ namespace aria2_next::core
             -> std::optional<std::shared_ptr<const native::BtNetworkOptions>>
         {
             const bool disable_ipv6 = opts.getBool(PrefId::disable_ipv6);
+            const bool anonymous_mode = opts.getBool(PrefId::bt_anonymous_mode);
             const auto external_ip = opts.getView(PrefId::bt_external_ip);
             const auto iface = opts.getView(PrefId::interface_addr);
             const auto multi_iface = opts.getView(PrefId::multiple_interface);
@@ -54,20 +56,35 @@ namespace aria2_next::core
             const auto http_proxy = opts.getView(PrefId::http_proxy);
             const auto https_proxy = opts.getView(PrefId::https_proxy);
             const auto udp_proxy = opts.getView(PrefId::bt_udp_socks_proxy);
+            const auto i2p_sam = opts.getView(PrefId::i2p_sam_proxy);
             const auto no_proxy = opts.getView(PrefId::no_proxy);
             const auto socket_recv_buffer_size = static_cast<std::size_t>(
                 std::max<std::int64_t>(0, opts.getInt64(PrefId::socket_recv_buffer_size)));
-            if (!disable_ipv6 && external_ip.empty() && iface.empty() && multi_iface.empty() &&
-                all_proxy.empty() && http_proxy.empty() && https_proxy.empty() &&
-                udp_proxy.empty() && socket_recv_buffer_size == 0U)
+            if (!disable_ipv6 && !anonymous_mode && external_ip.empty() && iface.empty() &&
+                multi_iface.empty() && all_proxy.empty() && http_proxy.empty() &&
+                https_proxy.empty() && udp_proxy.empty() && i2p_sam.empty() &&
+                socket_recv_buffer_size == 0U)
                 return std::shared_ptr<const native::BtNetworkOptions>{};
 
             auto net = std::make_shared<native::BtNetworkOptions>();
             net->disable_ipv6_ = disable_ipv6;
+            net->anonymous_mode_ = anonymous_mode;
             net->async_dns_ = opts.getBool(PrefId::async_dns);
             net->async_dns_server_ = std::string(opts.getView(PrefId::async_dns_server));
             net->no_proxy_ = std::string(no_proxy);
             net->socket_recv_buffer_size_ = socket_recv_buffer_size;
+            if (!i2p_sam.empty())
+            {
+                try
+                {
+                    static_cast<void>(net::parseSamEndpoint(i2p_sam));
+                }
+                catch (const std::exception&)
+                {
+                    return std::nullopt;
+                }
+                net->i2p_sam_proxy_ = std::string(i2p_sam);
+            }
 
             if (!external_ip.empty())
             {
@@ -254,6 +271,8 @@ namespace aria2_next::core
 
     static auto useNativeDht(const bt::Status& st, const OptionStore& opts) -> bool
     {
+        if (opts.getBool(PrefId::bt_anonymous_mode))
+            return false;
         return !st.private_ &&
                (opts.getBool(PrefId::enable_dht) ||
                 (!opts.getBool(PrefId::disable_ipv6) && opts.getBool(PrefId::enable_dht6)));
@@ -261,6 +280,8 @@ namespace aria2_next::core
 
     static auto useNativeLpd(const bt::Status& st, const OptionStore& opts) -> bool
     {
+        if (opts.getBool(PrefId::bt_anonymous_mode))
+            return false;
         return !st.metadata_ && !st.private_ && opts.getBool(PrefId::bt_enable_lpd);
     }
 
@@ -444,6 +465,13 @@ namespace aria2_next::core
             };
             swarm.enable_peer_priority_ = opts.getBool(PrefId::bt_enable_peer_priority);
             swarm.enable_smart_ban_ = opts.getBool(PrefId::bt_enable_smart_ban);
+            swarm.anonymous_mode_ = opts.getBool(PrefId::bt_anonymous_mode);
+            const bool peer_proxied =
+                swarm.tracker_tls_.network_ &&
+                swarm.tracker_tls_.network_->peer_proxy_.kind_ != net::ProxyKind::none;
+            swarm.enable_holepunch_ = opts.getBool(PrefId::bt_enable_holepunch) &&
+                                      !task.status_.private_ && !swarm.anonymous_mode_ &&
+                                      !peer_proxied;
             if (!task.native_web_seeds_.empty())
             {
                 swarm.web_seeds_ = task.native_web_seeds_;
@@ -475,7 +503,8 @@ namespace aria2_next::core
             std::ranges::copy(std::as_bytes(std::span(id)).first(swarm.peer_id_.size()),
                               swarm.peer_id_.begin());
             auto ports = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
-            swarm.announce_port_ = static_cast<std::uint16_t>(ports->front().first);
+            swarm.announce_port_ =
+                swarm.anonymous_mode_ ? 0U : static_cast<std::uint16_t>(ports->front().first);
             swarm.tracker_timeout_ =
                 std::chrono::seconds(std::min(opts.getInt64(PrefId::bt_tracker_timeout),
                                               opts.getInt64(PrefId::bt_tracker_connect_timeout)));
@@ -485,7 +514,9 @@ namespace aria2_next::core
                 std::max<std::int64_t>(1, opts.getInt64(PrefId::bt_keep_alive_interval)));
             swarm.request_peer_speed_limit_ = static_cast<std::uint64_t>(
                 std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_request_peer_speed_limit)));
-            swarm.peer_agent_ = std::string(opts.getView(PrefId::peer_agent));
+            swarm.peer_agent_ = swarm.anonymous_mode_
+                                    ? std::string{}
+                                    : std::string(opts.getView(PrefId::peer_agent));
             swarm.peer_timeout_ = std::chrono::seconds(std::min(
                 opts.getInt64(PrefId::bt_timeout), opts.getInt64(PrefId::bt_request_timeout)));
             const auto peers = opts.getInt64(PrefId::bt_max_peers);
@@ -700,30 +731,35 @@ namespace aria2_next::core
         auto swarm = swarmOptions(task, opts, tls);
         swarm.shared_rate_ = &shared.shared_rate_;
         std::optional<net::UtpContext> local_utp;
-        if (auto* shared_utp = shared.listener_.utpContext())
+        if (!swarm.anonymous_mode_)
         {
-            swarm.utp_ = shared_utp;
-        }
-        else if (swarm.tracker_tls_.network_ &&
-                 swarm.tracker_tls_.network_->peer_proxy_.kind_ == net::ProxyKind::none)
-        {
-            net::UtpOptions utp_opts;
-            utp_opts.enable_ipv6_ = !swarm.tracker_tls_.network_->disable_ipv6_;
-            if (!swarm.tracker_tls_.network_->bind_v4_.empty())
-                utp_opts.bind_address_v4_ = swarm.tracker_tls_.network_->bind_v4_.front().to_v4();
-            if (!swarm.tracker_tls_.network_->bind_v6_.empty())
-                utp_opts.bind_address_v6_ = swarm.tracker_tls_.network_->bind_v6_.front().to_v6();
-            utp_opts.recv_buffer_size_ = swarm.tracker_tls_.network_->socket_recv_buffer_size_;
-            utp_opts.max_retransmissions_ = 4U;
-            try
+            if (auto* shared_utp = shared.listener_.utpContext())
             {
-                local_utp.emplace(std::move(utp_opts));
-                local_utp->open();
-                swarm.utp_ = &*local_utp;
+                swarm.utp_ = shared_utp;
             }
-            catch (const boost::system::system_error&)
+            else if (swarm.tracker_tls_.network_ &&
+                     swarm.tracker_tls_.network_->peer_proxy_.kind_ == net::ProxyKind::none)
             {
-                local_utp.reset();
+                net::UtpOptions utp_opts;
+                utp_opts.enable_ipv6_ = !swarm.tracker_tls_.network_->disable_ipv6_;
+                if (!swarm.tracker_tls_.network_->bind_v4_.empty())
+                    utp_opts.bind_address_v4_ =
+                        swarm.tracker_tls_.network_->bind_v4_.front().to_v4();
+                if (!swarm.tracker_tls_.network_->bind_v6_.empty())
+                    utp_opts.bind_address_v6_ =
+                        swarm.tracker_tls_.network_->bind_v6_.front().to_v6();
+                utp_opts.recv_buffer_size_ = swarm.tracker_tls_.network_->socket_recv_buffer_size_;
+                utp_opts.max_retransmissions_ = 4U;
+                try
+                {
+                    local_utp.emplace(std::move(utp_opts));
+                    local_utp->open();
+                    swarm.utp_ = &*local_utp;
+                }
+                catch (const boost::system::system_error&)
+                {
+                    local_utp.reset();
+                }
             }
         }
         const auto baseline = item.runtime_.received_.load();
@@ -865,8 +901,8 @@ namespace aria2_next::core
             swarm.existing_ = &source;
         if (events.listening_ && shared.listener_.port())
         {
-            swarm.announce_port_ = shared.listener_.port();
-            swarm.utp_ = shared.listener_.utpContext();
+            swarm.announce_port_ = swarm.anonymous_mode_ ? 0U : shared.listener_.port();
+            swarm.utp_ = swarm.anonymous_mode_ ? nullptr : shared.listener_.utpContext();
         }
         if (continuing)
         {

@@ -270,6 +270,9 @@ namespace aria2_next::option
         bt_super_seeding,
         bt_enable_peer_priority,
         bt_enable_smart_ban,
+        bt_enable_holepunch,
+        bt_anonymous_mode,
+        i2p_sam_proxy,
         count
     };
 } // namespace aria2_next::option

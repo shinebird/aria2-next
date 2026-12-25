@@ -1691,6 +1691,35 @@ namespace aria2_next::option
              .flags_ = task_rw,
              .description_ = "Enable block-level Smart Ban on hash failure in the "
                                 "native BitTorrent backend.", },
+            {
+             .id_ = PrefId::bt_enable_holepunch,
+             .name_ = "bt-enable-holepunch",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "true",
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = task_rw,
+             .description_ = "Enable BEP 55 ut_holepunch NAT traversal on public torrents "
+                                "with the native BitTorrent backend.", },
+            {
+             .id_ = PrefId::bt_anonymous_mode,
+             .name_ = "bt-anonymous-mode",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "false",
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = perm::initial,
+             .description_ = "Enable strict anonymous mode (suppress peer_agent/listen_port, "
+                                "disable UPnP/LPD/DHT/holepunch/direct uTP, require proxy).", },
+            {
+             .id_ = PrefId::i2p_sam_proxy,
+             .name_ = "i2p-sam-proxy",
+             .validator_ = ValidatorKind::string_any,
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = perm::initial,
+             .value_hint_ = "HOST[:PORT]",
+             .description_ = "I2P SAMv3 bridge endpoint (default port 7656) for .i2p tracker "
+                                "connections.", },
 #endif
             {
              .id_ = PrefId::bt_enable_lpd,

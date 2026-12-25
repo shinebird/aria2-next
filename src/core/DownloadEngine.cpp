@@ -413,7 +413,7 @@ namespace aria2_next::core
         : impl_(std::make_unique<Impl>(options, pool, db, limiter, stop))
     {
 #if defined(ARIA2_NEXT_ENABLE_BT)
-        if (options.getBool(PrefId::bt_enable_upnp))
+        if (options.getBool(PrefId::bt_enable_upnp) && !options.getBool(PrefId::bt_anonymous_mode))
         {
             auto& d = impl_->demand;
             d.mappings = std::make_unique<bt::upnp::Service>(

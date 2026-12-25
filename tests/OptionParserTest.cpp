@@ -335,6 +335,26 @@ BOOST_AUTO_TEST_CASE(legacyCompatibilityOptionsAcceptedTest)
     BOOST_CHECK_EQUAL(outcome.options_.getView(PrefId::peer_agent), "aria2-next-test/1.0");
 }
 
+#if defined(ARIA2_NEXT_ENABLE_BT)
+BOOST_AUTO_TEST_CASE(holePunchAnonymousAndI2pOptionsParse)
+{
+    std::vector<std::string> args{
+        "aria2-next",
+        "--no-conf",
+        "--bt-enable-holepunch=false",
+        "--bt-anonymous-mode=true",
+        "--i2p-sam-proxy=127.0.0.1:7656",
+        "https://example.com/file.bin",
+    };
+    std::ostringstream out;
+    const auto outcome = runCli(args, out);
+    BOOST_REQUIRE_MESSAGE(outcome.exit_code_ == ExitCode::finished, outcome.error_message_);
+    BOOST_CHECK(!outcome.options_.getBool(PrefId::bt_enable_holepunch));
+    BOOST_CHECK(outcome.options_.getBool(PrefId::bt_anonymous_mode));
+    BOOST_CHECK_EQUAL(outcome.options_.getView(PrefId::i2p_sam_proxy), "127.0.0.1:7656");
+}
+#endif
+
 BOOST_AUTO_TEST_CASE(mergeConfigFileUpdatesPreservesFormattingAndRejectsInjection)
 {
     using aria2_next::option::mergeConfigFileUpdates;

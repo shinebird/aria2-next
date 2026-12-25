@@ -4,6 +4,7 @@
 #include "protocol/bt/native/BudgetSlot.hpp"
 #include "protocol/bt/native/ContentTrackers.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
+#include "protocol/bt/native/HolePunch.hpp"
 #include "protocol/bt/native/LpdSession.hpp"
 #include "protocol/bt/native/NativeDht.hpp"
 #include "protocol/bt/native/PeerExchange.hpp"
@@ -100,6 +101,7 @@ namespace aria2_next::bt::native
                 net::CobaltTcpSocket socket_{co::this_thread::get_executor()};
                 net::UtpConnectCancel utp_cancel_;
                 std::unique_ptr<PeerWire> wire_;
+                std::deque<std::string> holepunch_out_;
                 std::optional<UploadQueue> upload_;
                 UploadBudget* budget_{};
                 std::size_t reserved_{};
@@ -174,13 +176,16 @@ namespace aria2_next::bt::native
                             }
                         }
                     }
-                    if (!web_only_ && options.upload_ && options.upload_->options_.pex_)
+                    if (!web_only_ && options.upload_ && options.upload_->options_.pex_ &&
+                        !options.anonymous_mode_)
                     {
                         const auto port = options.upload_->listening_
                                               ? options.upload_->listener_.port()
                                               : std::uint16_t{};
                         exchange_ = std::make_unique<PeerExchange>(port);
                     }
+                    if (!web_only_ && options.enable_holepunch_ && !options.anonymous_mode_)
+                        holepunch_ = std::make_unique<HolePunchState>();
                     if (!disk || !options.max_peers_ || !options.max_discoveries_ ||
                         options.max_discoveries_ > 16 || options.peer_timeout_.count() <= 0 ||
                         options.tracker_timeout_.count() <= 0 || options.retry_delay_.count() < 0 ||
@@ -1271,6 +1276,15 @@ namespace aria2_next::bt::native
                             }
                             if (!peer.alive_)
                                 break;
+                            if (!peer.holepunch_out_.empty() && peer.wire_ &&
+                                peer.wire_->remoteHolePunchId())
+                            {
+                                auto packet = std::move(peer.holepunch_out_.front());
+                                peer.holepunch_out_.pop_front();
+                                co_await wire.writeHolePunch(packet);
+                                peer.last_sent_ = Clock::now();
+                                continue;
+                            }
                             if (exchange_ && !settling_ && !finishing_ &&
                                 exchange_->next(peer.slot_) != Clock::time_point::max())
                             {
@@ -1346,6 +1360,12 @@ namespace aria2_next::bt::native
                     switch (*message.id_)
                     {
                     case MessageId::extended:
+                        if (holepunch_ && peer.wire_->isHolePunch(message.extension()))
+                        {
+                            if (!settling_ && !finishing_)
+                                handleHolePunch(peer, message.extension().body_);
+                            return;
+                        }
                         if (exchange_ && peer.wire_->isPex(message.extension()))
                         {
                             if (!settling_ && !finishing_)
@@ -1507,11 +1527,11 @@ namespace aria2_next::bt::native
                     -> co::promise<void>
                 {
                     const boost::scope::scope_exit leave([&] { wakeRefill(peer); });
+                    const bool outbound = !peer.wire_;
                     try
                     {
                         peer.endpoint_ = endpoint;
                         Endpoint local;
-                        const bool outbound = !peer.wire_;
                         if (outbound)
                         {
                             const bool want_local = exchange_ && exchange_->port();
@@ -1559,9 +1579,17 @@ namespace aria2_next::bt::native
                         if (wire.extensionsNegotiated())
                         {
                             const auto size = uploads_ ? file_.info_size_ : 0U;
-                            co_await wire.startExtensions(
-                                size ? 1 : 0, size, exchange_ ? PeerExchange::local_id : 0,
-                                exchange_ ? exchange_->port() : 0, options_.peer_agent_);
+                            const auto pex_port = (exchange_ && !options_.anonymous_mode_)
+                                                      ? exchange_->port()
+                                                      : std::uint16_t{};
+                            const auto agent = options_.anonymous_mode_
+                                                   ? std::string_view{}
+                                                   : std::string_view(options_.peer_agent_);
+                            const auto hp_id =
+                                holepunch_ ? HolePunchState::local_id : std::uint8_t{};
+                            co_await wire.startExtensions(size ? 1 : 0, size,
+                                                          exchange_ ? PeerExchange::local_id : 0,
+                                                          pex_port, agent, hp_id);
                         }
                         if (!peer.alive_)
                             co_return;
@@ -1619,6 +1647,15 @@ namespace aria2_next::bt::native
                             else if (!peer.pending_ && !slot_.pending())
                                 updateProbe();
                         }
+                    }
+                    catch (const boost::system::system_error& ex)
+                    {
+                        const bool should_punch = outbound && !peer.handshaken_ &&
+                                                  ex.code() != asio::error::operation_aborted &&
+                                                  holepunch_ && !settling_ && !finishing_;
+                        drop(peer, true);
+                        if (should_punch)
+                            maybeRequestHolePunch(endpoint);
                     }
                     catch (...)
                     {
@@ -2065,6 +2102,115 @@ namespace aria2_next::bt::native
                 }
 
                 std::unique_ptr<PeerExchange> exchange_;
+                std::unique_ptr<HolePunchState> holepunch_;
+
+                void queueHolePunch(Peer& target, std::string packet)
+                {
+                    if (!target.alive_ || !target.handshaken_ || !target.wire_ ||
+                        !target.wire_->remoteHolePunchId() ||
+                        target.holepunch_out_.size() >= HolePunchState::max_outbound_queue)
+                        return;
+                    target.holepunch_out_.push_back(std::move(packet));
+                    target.notify();
+                }
+
+                void maybeRequestHolePunch(const Endpoint& target)
+                {
+                    if (!holepunch_)
+                        return;
+                    const auto now = Clock::now();
+                    if (!holepunch_->canRequestRendezvous(target, now))
+                        return;
+                    for (auto& relay : peers_)
+                    {
+                        if (!relay || !relay->alive_ || !relay->handshaken_ || !relay->wire_ ||
+                            !relay->wire_->remoteHolePunchId())
+                            continue;
+                        holepunch_->recordRendezvous(target, now);
+                        queueHolePunch(*relay,
+                                       encodeHolePunch({HolePunchMsgType::rendezvous, target, 0U}));
+                        return;
+                    }
+                }
+
+                void handleHolePunch(Peer& sender, std::span<const std::byte> body)
+                {
+                    const auto msg = decodeHolePunch(body);
+                    const auto now = Clock::now();
+                    switch (msg.type_)
+                    {
+                    case HolePunchMsgType::rendezvous:
+                    {
+                        if (!holepunch_->allowRelay(sender.slot_, now))
+                            return;
+                        Peer* target = nullptr;
+                        for (auto& p : peers_)
+                        {
+                            if (p && p->alive_ && p->handshaken_ && p->endpoint_ == msg.endpoint_)
+                            {
+                                target = p.get();
+                                break;
+                            }
+                        }
+                        const bool supports =
+                            target && target->wire_ && target->wire_->remoteHolePunchId() != 0U;
+                        const auto decision = HolePunchState::decideRelay(
+                            sender.endpoint_, msg.endpoint_, target != nullptr, supports);
+                        if (decision.relay_)
+                        {
+                            queueHolePunch(*target, encodeHolePunch({HolePunchMsgType::connect,
+                                                                     sender.endpoint_, 0U}));
+                            queueHolePunch(sender, encodeHolePunch({HolePunchMsgType::connect,
+                                                                    msg.endpoint_, 0U}));
+                        }
+                        else
+                        {
+                            queueHolePunch(
+                                sender,
+                                encodeHolePunch({HolePunchMsgType::error, msg.endpoint_,
+                                                 static_cast<std::uint32_t>(decision.error_)}));
+                        }
+                        return;
+                    }
+                    case HolePunchMsgType::connect:
+                    {
+                        holepunch_->clearTarget(msg.endpoint_);
+                        for (auto& p : peers_)
+                            if (p && p->alive_ && p->endpoint_ == msg.endpoint_)
+                                return;
+                        auto it =
+                            std::ranges::find(candidates_, msg.endpoint_, &Candidate::endpoint_);
+                        if (it != candidates_.end())
+                        {
+                            const auto idx = static_cast<std::size_t>(it - candidates_.begin());
+                            if (idx < cursor_)
+                            {
+                                candidates_[idx] = candidates_[--cursor_];
+                                candidates_[cursor_] = {.endpoint_ = msg.endpoint_,
+                                                        .mode_ = V2Mode::direct};
+                            }
+                            else if (idx > cursor_)
+                            {
+                                std::swap(candidates_[cursor_], candidates_[idx]);
+                            }
+                        }
+                        else if (candidates_.size() < PeerExchange::capacity)
+                        {
+                            candidates_.insert(
+                                candidates_.begin() + static_cast<std::ptrdiff_t>(cursor_),
+                                {.endpoint_ = msg.endpoint_, .mode_ = V2Mode::direct});
+                        }
+                        if (canStartPeer())
+                            interruptProbe();
+                        updateProbe();
+                        event_.cancel();
+                        return;
+                    }
+                    case HolePunchMsgType::error:
+                        holepunch_->clearTarget(msg.endpoint_);
+                        return;
+                    }
+                }
                 auto priorityLocalIp(bool want_v6) const noexcept -> boost::asio::ip::address
                 {
                     if (const auto* net = options_.tracker_tls_.network_.get())

@@ -33,6 +33,7 @@ namespace aria2_next::bt::native
     {
             bool disable_ipv6_{};
             bool async_dns_{};
+            bool anonymous_mode_{};
             std::string async_dns_server_;
             std::string external_ip_;
             std::vector<boost::asio::ip::address> bind_v4_;
@@ -41,6 +42,7 @@ namespace aria2_next::bt::native
             net::ProxyConfig https_proxy_;
             net::ProxyConfig peer_proxy_;
             net::ProxyConfig udp_socks_proxy_;
+            std::string i2p_sam_proxy_;
             std::string no_proxy_;
             std::size_t socket_recv_buffer_size_{};
 

@@ -253,12 +253,14 @@ namespace aria2_next::bt::native
 
     auto PeerWire::startExtensions(std::uint8_t metadata_id, std::uint32_t metadata_size,
                                    std::uint8_t pex_id, std::uint16_t listen_port,
-                                   std::string_view peer_agent) -> boost::cobalt::promise<void>
+                                   std::string_view peer_agent, std::uint8_t holepunch_id)
+        -> boost::cobalt::promise<void>
     {
         if (!extensionsNegotiated())
             throw ProtocolError("Extensions not negotiated");
 
-        if (pex_id && pex_id == metadata_id)
+        if ((pex_id && pex_id == metadata_id) || (holepunch_id && holepunch_id == metadata_id) ||
+            (holepunch_id && holepunch_id == pex_id))
             throw ProtocolError("Conflicting local extension IDs");
         if (metadata_size && !metadata_id)
             throw ProtocolError("Metadata size without extension ID");
@@ -266,6 +268,12 @@ namespace aria2_next::bt::native
         std::string packet(6, '\0');
         packet += "d1:md";
         // An omitted mapping preserves the previous ID. Withdraw it explicitly.
+        if (holepunch_id || extensions_.local_holepunch_)
+        {
+            packet += "12:ut_holepunchi";
+            packet += std::to_string(holepunch_id);
+            packet += 'e';
+        }
         if (metadata_id || extensions_.local_metadata_)
         {
             packet += "11:ut_metadatai";
@@ -305,10 +313,15 @@ namespace aria2_next::bt::native
         co_await writeFrame(std::as_bytes(std::span(packet)));
         extensions_.local_metadata_ = metadata_id;
         extensions_.local_pex_ = pex_id;
+        extensions_.local_holepunch_ = holepunch_id;
         if (!pex_id)
         {
             extensions_.remote_pex_ = 0;
             extensions_.listen_port_ = 0;
+        }
+        if (!holepunch_id)
+        {
+            extensions_.remote_holepunch_ = 0;
         }
     }
 
@@ -317,6 +330,15 @@ namespace aria2_next::bt::native
         if (!extensionsNegotiated() || !extensions_.local_pex_ || !extensions_.remote_pex_)
             throw ProtocolError("Peer exchange not enabled");
         const auto header = encodeExtensionHeader(extensions_.remote_pex_, body.size());
+        co_await writeFrame(header, std::as_bytes(std::span(body)));
+    }
+
+    auto PeerWire::writeHolePunch(std::string_view body) -> boost::cobalt::promise<void>
+    {
+        if (!extensionsNegotiated() || !extensions_.local_holepunch_ ||
+            !extensions_.remote_holepunch_)
+            throw ProtocolError("Holepunch extension not enabled");
+        const auto header = encodeExtensionHeader(extensions_.remote_holepunch_, body.size());
         co_await writeFrame(header, std::as_bytes(std::span(body)));
     }
 

@@ -11,7 +11,8 @@ namespace aria2_next::bt::native
     auto PeerExtensions::receive(ExtensionView message) -> bool
     {
         if (message.id_ != 0)
-            return message.id_ == local_metadata_ || message.id_ == local_pex_;
+            return message.id_ == local_metadata_ || message.id_ == local_pex_ ||
+                   message.id_ == local_holepunch_;
 
         const auto body = message.body_;
         const std::string_view view(reinterpret_cast<const char*>(body.data()), body.size());
@@ -22,7 +23,7 @@ namespace aria2_next::bt::native
         const auto root = doc->root();
 
         // BEP 10 updates are additive. A missing key leaves its old ID intact.
-        std::optional<std::uint8_t> next, pex;
+        std::optional<std::uint8_t> next, pex, holepunch;
         std::optional<std::uint16_t> port;
         std::optional<std::uint32_t> size;
         bool mapped = false;
@@ -51,22 +52,32 @@ namespace aria2_next::bt::native
             for (std::size_t j = 0; j < mapping.dictSize(); ++j)
             {
                 const auto [name, value] = mapping.dictAt(j);
-                if (name != "ut_metadata" && !(local_pex_ && name == "ut_pex"))
+                std::optional<std::uint8_t>* field = nullptr;
+                if (name == "ut_metadata")
+                    field = &next;
+                else if (local_pex_ && name == "ut_pex")
+                    field = &pex;
+                else if (local_holepunch_ && name == "ut_holepunch")
+                    field = &holepunch;
+                else
                     continue;
-                auto& field = name == "ut_metadata" ? next : pex;
-                if (field)
+                if (*field)
                     throw ProtocolError("Duplicate extension ID");
                 const auto id = metadataInteger(value.raw());
                 if (id > 255)
                     throw ProtocolError("Invalid extension ID");
-                field = static_cast<std::uint8_t>(id);
+                *field = static_cast<std::uint8_t>(id);
             }
         }
-        // Validate both replacements before committing either (an ID swap is legal).
+        // Validate all replacements before committing any (an ID swap is legal).
+        const auto new_meta = next.value_or(remote_metadata_);
         const auto new_pex = pex.value_or(remote_pex_);
-        if (new_pex && new_pex == next.value_or(remote_metadata_))
+        const auto new_hp = holepunch.value_or(remote_holepunch_);
+        if ((new_pex && new_pex == new_meta) || (new_hp && new_hp == new_meta) ||
+            (new_hp && new_hp == new_pex))
             throw ProtocolError("Conflicting extension IDs");
         remote_pex_ = new_pex;
+        remote_holepunch_ = new_hp;
         if (port)
             listen_port_ = *port;
         if (size)

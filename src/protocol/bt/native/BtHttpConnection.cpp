@@ -3,6 +3,7 @@
 #include "net/AnyStream.hpp"
 #include "net/DnsResolver.hpp"
 #include "net/ProxyTunnel.hpp"
+#include "net/SamClient.hpp"
 #include "net/TlsContextFactory.hpp"
 #include "net/TlsStream.hpp"
 #include "net/UtpContext.hpp"
@@ -67,8 +68,12 @@ namespace aria2_next::bt::native
             throw ProtocolError("IPv6 disabled");
         const auto target_ip = endpoint.address().to_string();
         const std::size_t recv_buf_bytes = net ? net->socket_recv_buffer_size_ : 0U;
-        if (net && net->peer_proxy_.kind_ != net::ProxyKind::none &&
-            !net::matchesNoProxy(target_ip, net->no_proxy_))
+        const bool anonymous = net && net->anonymous_mode_;
+        const bool use_proxy = net && net->peer_proxy_.kind_ != net::ProxyKind::none &&
+                               (anonymous || !net::matchesNoProxy(target_ip, net->no_proxy_));
+        if (anonymous && !use_proxy)
+            throw ProtocolError("Anonymous mode requires a configured proxy for BitTorrent peers");
+        if (use_proxy)
         {
             net::ProxyConfig proxy = net->peer_proxy_;
             if (proxy.kind_ == net::ProxyKind::http)
@@ -125,9 +130,11 @@ namespace aria2_next::bt::native
         if (net && net->disable_ipv6_ && v6)
             throw ProtocolError("IPv6 disabled");
         const auto target_ip = endpoint.address().to_string();
+        const bool anonymous = net && net->anonymous_mode_;
         const bool proxied = net && net->peer_proxy_.kind_ != net::ProxyKind::none &&
-                             !net::matchesNoProxy(target_ip, net->no_proxy_);
-        const bool utp_family_ready = utp != nullptr && (!v6 || utp->localPortV6() != 0U);
+                             (anonymous || !net::matchesNoProxy(target_ip, net->no_proxy_));
+        const bool utp_family_ready =
+            !anonymous && utp != nullptr && (!v6 || utp->localPortV6() != 0U);
         if (utp_family_ready && !proxied)
         {
             try
@@ -173,6 +180,7 @@ namespace aria2_next::bt::native
             asio::steady_timer timer_{co::this_thread::get_executor()};
             std::optional<co::promise<void>> alarm_;
             std::optional<co::promise<net::AnyStream>> handshake_;
+            std::unique_ptr<net::SamClient> sam_;
             net::AnyStream stream_;
             bool stopped_{};
 
@@ -188,6 +196,8 @@ namespace aria2_next::bt::native
                 resolver_.cancel();
                 boost::system::error_code ignored;
                 socket_.close(ignored);
+                if (sam_)
+                    sam_->close();
                 if (handshake_)
                     handshake_->cancel();
                 stream_.close();
@@ -226,7 +236,7 @@ namespace aria2_next::bt::native
         if (parsed->has_query())
             query_ = "?" + std::string(parsed->encoded_query());
         if (const auto* net = tls_.network_.get();
-            net && !net::matchesNoProxy(host_, net->no_proxy_))
+            net && (net->anonymous_mode_ || !net::matchesNoProxy(host_, net->no_proxy_)))
         {
             proxy_ = https_ ? net->https_proxy_ : net->http_proxy_;
             if (proxy_.kind_ == net::ProxyKind::http)
@@ -286,6 +296,21 @@ namespace aria2_next::bt::native
             s.check();
         }
         const auto* net = tls_.network_.get();
+        if (net::isI2pHost(host_) && net && !net->i2p_sam_proxy_.empty())
+        {
+            if (https_)
+                throw ProtocolError(
+                    "HTTPS over I2P SAMv3 is not supported; use HTTP tracker inside I2P");
+            s.sam_ = std::make_unique<net::SamClient>(net::parseSamEndpoint(net->i2p_sam_proxy_));
+            s.stream_ = co_await s.sam_->asyncConnectStream(host_);
+            s.check();
+            co_return &s.stream_;
+        }
+        if (net::isI2pHost(host_) && proxy_.kind_ == net::ProxyKind::none)
+            throw ProtocolError("I2P tracker requires --i2p-sam-proxy or SOCKS5h proxy");
+        if (net && net->anonymous_mode_ && proxy_.kind_ == net::ProxyKind::none)
+            throw ProtocolError(
+                "Anonymous mode requires a configured proxy for HTTP/HTTPS trackers");
         if (proxy_.kind_ != net::ProxyKind::none)
         {
             net::DnsResolver resolver(makeDnsConfig(net));
