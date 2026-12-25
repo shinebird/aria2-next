@@ -18,6 +18,9 @@ include(GNUInstallDirs)
 
 option(ARIA2_NEXT_ENABLE_BT "Enable BitTorrent metadata, transfers and seeding" ON)
 option(ARIA2_NEXT_ENABLE_BT_LIBTORRENT "Enable legacy libtorrent backend fallback" ON)
+option(ARIA2_NEXT_RELEASE_BUILD "Build release configuration without developer-only options" OFF)
+option(ARIA2_NEXT_ENABLE_WEBUI "Embed built Vue WebUI from data/ui" ON)
+option(ARIA2_NEXT_ENABLE_WEBUI_DIR "Enable developer-only --webui-dir option" ON)
 
 find_package(
     Boost 1.93 CONFIG REQUIRED
@@ -232,6 +235,38 @@ target_link_libraries(
 
 add_executable(aria2-next src/app/Main.cpp)
 target_link_libraries(aria2-next PRIVATE aria2next_core)
+
+if(ARIA2_NEXT_ENABLE_WEBUI)
+    set(_aria2_webui_data_dir "${CMAKE_CURRENT_SOURCE_DIR}/data/ui")
+    if(EXISTS "${_aria2_webui_data_dir}/index.html")
+        add_executable(aria2_next_gen_embed tools/gen-embed/GenEmbed.cpp)
+        target_link_libraries(aria2_next_gen_embed PRIVATE OpenSSL::Crypto)
+
+        set(_aria2_embed_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+        set(_aria2_embed_cpp "${_aria2_embed_dir}/EmbedData.cpp")
+        set(_aria2_embed_hpp "${_aria2_embed_dir}/EmbedData.hpp")
+        file(GLOB_RECURSE _aria2_webui_assets CONFIGURE_DEPENDS "${_aria2_webui_data_dir}/*")
+
+        add_custom_command(
+            OUTPUT "${_aria2_embed_cpp}" "${_aria2_embed_hpp}"
+            COMMAND aria2_next_gen_embed
+                    --base-path "${_aria2_webui_data_dir}"
+                    --url-prefix "/ui"
+                    --output "${_aria2_embed_cpp}"
+            DEPENDS aria2_next_gen_embed ${_aria2_webui_assets}
+            COMMENT "Embedding WebUI assets from data/ui"
+            VERBATIM
+        )
+        target_sources(aria2next_core PRIVATE "${_aria2_embed_cpp}")
+        target_include_directories(aria2next_core PRIVATE "${_aria2_embed_dir}")
+        target_compile_definitions(aria2next_core PUBLIC ARIA2_NEXT_ENABLE_WEBUI=1)
+        if(ARIA2_NEXT_ENABLE_WEBUI_DIR AND NOT ARIA2_NEXT_RELEASE_BUILD)
+            target_compile_definitions(aria2next_core PUBLIC ARIA2_NEXT_ENABLE_WEBUI_DIR=1)
+        endif()
+    else()
+        message(WARNING "ARIA2_NEXT_ENABLE_WEBUI is ON but data/ui/index.html is missing; WebUI disabled.")
+    endif()
+endif()
 
 set(ARIA2_NEXT_EXTRA_RUNTIME_DLLS "")
 if(WIN32 AND DEFINED OPENSSL_INCLUDE_DIR AND NOT OPENSSL_USE_STATIC_LIBS)

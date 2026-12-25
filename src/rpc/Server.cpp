@@ -2,9 +2,15 @@
 #include "util/Log.hpp"
 #include "util/StringUtil.hpp"
 
+#if defined(ARIA2_NEXT_ENABLE_WEBUI)
+    #include "EmbedData.hpp"
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 
@@ -52,6 +58,156 @@ namespace aria2_next::rpc
             out.resize(static_cast<size_t>(len));
             return out;
         }
+
+#if defined(ARIA2_NEXT_ENABLE_WEBUI)
+        constexpr std::string_view webui_csp =
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; connect-src 'self' ws: wss:";
+
+        auto mimeTypeForPath(std::string_view path) -> std::string_view
+        {
+            const std::filesystem::path p(
+                std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size()));
+            const auto ext = util::toLowerAscii(p.extension().string());
+            if (ext == ".html" || ext == ".htm")
+                return "text/html; charset=utf-8";
+            if (ext == ".js" || ext == ".mjs")
+                return "application/javascript; charset=utf-8";
+            if (ext == ".css")
+                return "text/css; charset=utf-8";
+            if (ext == ".json")
+                return "application/json; charset=utf-8";
+            if (ext == ".svg")
+                return "image/svg+xml";
+            if (ext == ".png")
+                return "image/png";
+            if (ext == ".jpg" || ext == ".jpeg")
+                return "image/jpeg";
+            if (ext == ".ico")
+                return "image/x-icon";
+            if (ext == ".woff2")
+                return "font/woff2";
+            if (ext == ".wasm")
+                return "application/wasm";
+            return "application/octet-stream";
+        }
+
+        auto setWebUiSecurityHeaders(http::response<http::string_body>& res) -> void
+        {
+            res.set(http::field::content_security_policy, webui_csp);
+            res.set("X-Content-Type-Options", "nosniff");
+        }
+
+        auto serveWebUiAsset(const http::request<http::string_body>& req,
+                             http::response<http::string_body>& res, std::string_view path,
+                             std::string_view dev_dir) -> void
+        {
+            std::string_view clean_path = path;
+            if (clean_path.find("..") != std::string_view::npos ||
+                clean_path.find('\\') != std::string_view::npos ||
+                clean_path.find('\0') != std::string_view::npos)
+            {
+                res.result(http::status::not_found);
+                res.prepare_payload();
+                return;
+            }
+            if (clean_path == "/ui/")
+                clean_path = "/ui/index.html";
+
+            const auto is_head = req.method() == http::verb::head;
+            setWebUiSecurityHeaders(res);
+
+    #if defined(ARIA2_NEXT_ENABLE_WEBUI_DIR)
+            if (!dev_dir.empty())
+            {
+                namespace fs = std::filesystem;
+                std::error_code ec;
+                const fs::path root = fs::weakly_canonical(
+                    fs::path(std::u8string_view(reinterpret_cast<const char8_t*>(dev_dir.data()),
+                                                dev_dir.size())),
+                    ec);
+                if (!ec && fs::is_directory(root, ec))
+                {
+                    std::string_view rel =
+                        clean_path.starts_with("/ui/") ? clean_path.substr(4) : clean_path;
+                    fs::path target = fs::weakly_canonical(
+                        root / fs::path(std::u8string_view(
+                                   reinterpret_cast<const char8_t*>(rel.data()), rel.size())),
+                        ec);
+                    if (ec || !fs::is_regular_file(target, ec))
+                    {
+                        if (!fs::path(std::u8string_view(
+                                          reinterpret_cast<const char8_t*>(rel.data()), rel.size()))
+                                 .has_extension())
+                        {
+                            target = fs::weakly_canonical(root / "index.html", ec);
+                        }
+                    }
+                    const auto root_str = root.generic_u8string();
+                    const auto target_str = target.generic_u8string();
+                    const bool inside =
+                        target_str.starts_with(root_str) && (target_str.size() == root_str.size() ||
+                                                             target_str[root_str.size()] == u8'/');
+                    if (!ec && inside && fs::is_regular_file(target, ec))
+                    {
+                        std::ifstream in(target, std::ios::binary);
+                        if (in.is_open())
+                        {
+                            std::string content((std::istreambuf_iterator<char>(in)),
+                                                std::istreambuf_iterator<char>());
+                            const auto target_utf8 =
+                                std::string(reinterpret_cast<const char*>(target_str.data()),
+                                            target_str.size());
+                            res.set(http::field::content_type, mimeTypeForPath(target_utf8));
+                            res.content_length(content.size());
+                            if (!is_head)
+                                res.body() = std::move(content);
+                            return;
+                        }
+                    }
+                }
+                res.result(http::status::not_found);
+                res.prepare_payload();
+                return;
+            }
+    #else
+            (void)dev_dir;
+    #endif
+
+            auto entry = webui::findEmbeddedAsset(clean_path);
+            if (!entry.has_value())
+            {
+                const std::filesystem::path rel(std::u8string_view(
+                    reinterpret_cast<const char8_t*>(clean_path.data()), clean_path.size()));
+                if (!rel.has_extension())
+                {
+                    entry = webui::findEmbeddedAsset("/ui/index.html");
+                }
+            }
+            if (!entry.has_value())
+            {
+                res.result(http::status::not_found);
+                res.prepare_payload();
+                return;
+            }
+            res.set(http::field::etag, entry->etag_);
+            res.set(http::field::cache_control,
+                    entry->path_ == "/ui/index.html" ? "no-cache" : "public, max-age=31536000");
+            if (req[http::field::if_none_match] == entry->etag_)
+            {
+                res.result(http::status::not_modified);
+                res.prepare_payload();
+                return;
+            }
+            res.set(http::field::content_type, entry->mime_type_);
+            res.content_length(entry->data_.size());
+            if (!is_head && !entry->data_.empty())
+            {
+                res.body().assign(reinterpret_cast<const char*>(entry->data_.data()),
+                                  entry->data_.size());
+            }
+        }
+#endif
     } // namespace
     struct Server::State : std::enable_shared_from_this<State>
     {
@@ -232,6 +388,32 @@ namespace aria2_next::rpc
                 auto path = req.target().substr(0, req.target().find('?'));
 
                 res.keep_alive(req.keep_alive());
+
+#if defined(ARIA2_NEXT_ENABLE_WEBUI)
+                if (opts.getBool(PrefId::enable_webui) &&
+                    (path == "/" || path == "/ui" || path.starts_with("/ui/")))
+                {
+                    if (path == "/" || path == "/ui")
+                    {
+                        res.result(http::status::found);
+                        res.set(http::field::location, "/ui/");
+                        res.prepare_payload();
+                        co_return;
+                    }
+                    if (req.method() != http::verb::get && req.method() != http::verb::head)
+                    {
+                        res.result(http::status::method_not_allowed);
+                        res.prepare_payload();
+                        co_return;
+                    }
+    #if defined(ARIA2_NEXT_ENABLE_WEBUI_DIR)
+                    serveWebUiAsset(req, res, path, opts.getView(PrefId::webui_dir));
+    #else
+                    serveWebUiAsset(req, res, path, {});
+    #endif
+                    co_return;
+                }
+#endif
 
                 if (opts.getBool(PrefId::rpc_allow_origin_all))
                 {

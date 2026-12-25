@@ -316,6 +316,40 @@ def relocate_and_uri_sync(call, post, request, origin, root):
     assert call("shutdown") == "OK"
 
 
+def webui_check(call, port, root):
+    def http_get(path, method="GET", headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, path, headers=headers or {})
+            resp = conn.getresponse()
+            body = resp.read()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+        finally:
+            conn.close()
+
+    status, headers, _ = http_get("/")
+    assert status == 302 and headers.get("location") == "/ui/", (status, headers)
+
+    status, headers, body = http_get("/ui/")
+    assert status == 200, status
+    assert "text/html" in headers.get("content-type", ""), headers
+    assert "content-security-policy" in headers, headers
+    etag = headers.get("etag")
+    assert etag, headers
+    assert b"<div id=\"app\">" in body, body[:200]
+
+    status_304, _, body_304 = http_get("/ui/", headers={"If-None-Match": etag})
+    assert status_304 == 304 and not body_304, (status_304, body_304)
+
+    status_head, head_headers, head_body = http_get("/ui/", method="HEAD")
+    assert status_head == 200 and not head_body and int(head_headers.get("content-length", "0")) > 0
+
+    status_trav, _, _ = http_get("/ui/../secret")
+    assert status_trav == 404, status_trav
+
+    assert call("shutdown") == "OK"
+
+
 def gid_prefixes(call, origin):
     prefix = "0abcdef12345678"
     first, second = prefix + "a", prefix + "b"
@@ -476,6 +510,8 @@ def exercise(root, port, origin, tls, redirect, exit_case):
             return False
 
     until(ready)
+    if exit_case == "webui":
+        return webui_check(call, port, root)
     if exit_case == "relocate":
         return relocate_and_uri_sync(call, post, request, origin, root)
     if exit_case == "sources" or exit_case == "restore-sources":
@@ -496,6 +532,18 @@ def exercise(root, port, origin, tls, redirect, exit_case):
     assert "aria2.changeUri" in batch[0]["result"]
     assert "aria2.getServers" in batch[0]["result"]
     assert "aria2next.relocate" in batch[0]["result"]
+    conn_disabled = (
+        http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=5)
+        if tls
+        else http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    )
+    try:
+        conn_disabled.request("GET", "/ui/")
+        resp_disabled = conn_disabled.getresponse()
+        resp_disabled.read()
+        assert resp_disabled.status == 404, resp_disabled.status
+    finally:
+        conn_disabled.close()
     call("getServers", "0000000000000001", error=True)
     paused_srv = call("addUri", [origin + "/unused"], {"pause": "true"})
     assert call("getServers", paused_srv) == []
@@ -659,6 +707,9 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         reloc_dir.mkdir()
         run(reloc_dir, origin, extra=["-j1", "--disk-cache=0", "--auto-save-interval=1"],
             exit_case="relocate")
+        webui_dir = Path(tmp) / "webui"
+        webui_dir.mkdir()
+        run(webui_dir, origin, extra=["--enable-webui=true"], exit_case="webui")
         for case, expected, extra in (
                 ("prefixes", 0, []),
                 ("waiting", 7, ["-j1"]),

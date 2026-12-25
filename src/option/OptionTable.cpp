@@ -803,7 +803,28 @@ namespace aria2_next::option
              .description_ = "Truncate live progress readout line to fit terminal width.",
              },
 
-            // RPC
+        // RPC
+#if defined(ARIA2_NEXT_ENABLE_WEBUI)
+            {
+             .id_ = PrefId::enable_webui,
+             .name_ = "enable-webui",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "false",
+             .help_tags_ = tag::rpc,
+             .description_ = "Serve the embedded Vue WebUI at /ui/ on the RPC HTTP server.",
+             },
+#endif
+#if defined(ARIA2_NEXT_ENABLE_WEBUI_DIR)
+            {
+             .id_ = PrefId::webui_dir,
+             .name_ = "webui-dir",
+             .validator_ = ValidatorKind::local_file_path,
+             .help_tags_ = tag::rpc,
+             .value_hint_ = "DIR",
+             .description_ = "Override embedded WebUI files from a local directory (dev only).",
+             },
+#endif
             {
              .id_ = PrefId::rpc_allow_origin_all,
              .name_ = "rpc-allow-origin-all",

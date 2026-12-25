@@ -1,0 +1,240 @@
+import type { GlobalStat, TaskStatus, UriEntry, VersionInfo } from '../types'
+
+interface PendingCall {
+  resolve: (value: unknown) => void
+  reject: (err: Error) => void
+}
+
+interface JsonRpcResponse {
+  id?: string | number | null
+  result?: unknown
+  error?: { code: number; message: string }
+}
+
+const STORAGE_TOKEN_KEY = 'aria2_next_rpc_token'
+const STORAGE_ENDPOINT_KEY = 'aria2_next_rpc_endpoint'
+
+export class RpcClient {
+  private ws: WebSocket | null = null
+  private pending = new Map<string, PendingCall>()
+  private seq = 1
+  private reconnectTimer: number | null = null
+  private closed = false
+  public onStatusChange: ((connected: boolean) => void) | null = null
+
+  get token(): string {
+    return localStorage.getItem(STORAGE_TOKEN_KEY) ?? ''
+  }
+
+  set token(value: string) {
+    localStorage.setItem(STORAGE_TOKEN_KEY, value.trim())
+  }
+
+  get endpoint(): string {
+    const saved = localStorage.getItem(STORAGE_ENDPOINT_KEY)
+    if (saved) return saved
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    return `${proto}//${window.location.host}/jsonrpc`
+  }
+
+  set endpoint(value: string) {
+    localStorage.setItem(STORAGE_ENDPOINT_KEY, value.trim())
+    this.reconnect()
+  }
+
+  private httpEndpoint(): string {
+    const ep = this.endpoint
+    if (ep.startsWith('wss://')) return 'https://' + ep.slice(6)
+    if (ep.startsWith('ws://')) return 'http://' + ep.slice(5)
+    return ep
+  }
+
+  connect(): void {
+    this.closed = false
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return
+    }
+    try {
+      const ws = new WebSocket(this.endpoint)
+      this.ws = ws
+      ws.onopen = () => {
+        this.onStatusChange?.(true)
+      }
+      ws.onclose = () => {
+        this.onStatusChange?.(false)
+        this.rejectAll(new Error('WebSocket disconnected'))
+        if (!this.closed) {
+          this.scheduleReconnect()
+        }
+      }
+      ws.onerror = () => {
+        ws.close()
+      }
+      ws.onmessage = (evt) => {
+        try {
+          const data = JSON.parse(String(evt.data)) as JsonRpcResponse
+          if (data.id === undefined || data.id === null) return
+          const key = String(data.id)
+          const waiter = this.pending.get(key)
+          if (!waiter) return
+          this.pending.delete(key)
+          if (data.error) {
+            waiter.reject(new Error(`${data.error.message} (${data.error.code})`))
+          } else {
+            waiter.resolve(data.result)
+          }
+        } catch {
+          // ignore malformed push frame
+        }
+      }
+    } catch {
+      this.onStatusChange?.(false)
+      this.scheduleReconnect()
+    }
+  }
+
+  reconnect(): void {
+    this.disconnect()
+    this.connect()
+  }
+
+  disconnect(): void {
+    this.closed = true
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    if (this.ws) {
+      this.ws.close()
+      this.ws = null
+    }
+    this.rejectAll(new Error('Disconnected'))
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer !== null) return
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null
+      this.connect()
+    }, 2000)
+  }
+
+  private rejectAll(err: Error): void {
+    for (const waiter of this.pending.values()) {
+      waiter.reject(err)
+    }
+    this.pending.clear()
+  }
+
+  async call<T>(method: string, params: unknown[] = []): Promise<T> {
+    const authParams = this.token ? [`token:${this.token}`, ...params] : params
+    const id = `ui-${this.seq++}`
+    const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params: authParams })
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return new Promise<T>((resolve, reject) => {
+        this.pending.set(id, {
+          resolve: (v) => resolve(v as T),
+          reject
+        })
+        this.ws!.send(payload)
+      })
+    }
+
+    const res = await fetch(this.httpEndpoint(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload
+    })
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`)
+    }
+    const data = (await res.json()) as JsonRpcResponse
+    if (data.error) {
+      throw new Error(`${data.error.message} (${data.error.code})`)
+    }
+    return data.result as T
+  }
+
+  getVersion(): Promise<VersionInfo> {
+    return this.call('aria2.getVersion')
+  }
+
+  getGlobalStat(): Promise<GlobalStat> {
+    return this.call('aria2.getGlobalStat')
+  }
+
+  getGlobalOption(): Promise<Record<string, string>> {
+    return this.call('aria2.getGlobalOption')
+  }
+
+  changeGlobalOption(options: Record<string, string>): Promise<string> {
+    return this.call('aria2.changeGlobalOption', [options])
+  }
+
+  tellActive(): Promise<TaskStatus[]> {
+    return this.call('aria2.tellActive')
+  }
+
+  tellWaiting(offset = 0, num = 100): Promise<TaskStatus[]> {
+    return this.call('aria2.tellWaiting', [offset, num])
+  }
+
+  tellStopped(offset = 0, num = 100): Promise<TaskStatus[]> {
+    return this.call('aria2.tellStopped', [offset, num])
+  }
+
+  getUris(gid: string): Promise<UriEntry[]> {
+    return this.call('aria2.getUris', [gid])
+  }
+
+  addUri(uris: string[], options: Record<string, string> = {}): Promise<string> {
+    return this.call('aria2.addUri', [uris, options])
+  }
+
+  addTorrent(base64: string, options: Record<string, string> = {}): Promise<string> {
+    return this.call('aria2.addTorrent', [base64, [], options])
+  }
+
+  pause(gid: string): Promise<string> {
+    return this.call('aria2.pause', [gid])
+  }
+
+  unpause(gid: string): Promise<string> {
+    return this.call('aria2.unpause', [gid])
+  }
+
+  remove(gid: string): Promise<string> {
+    return this.call('aria2.remove', [gid])
+  }
+
+  removeDownloadResult(gid: string): Promise<string> {
+    return this.call('aria2.removeDownloadResult', [gid])
+  }
+
+  pauseAll(): Promise<string> {
+    return this.call('aria2.pauseAll')
+  }
+
+  unpauseAll(): Promise<string> {
+    return this.call('aria2.unpauseAll')
+  }
+
+  purgeDownloadResult(): Promise<string> {
+    return this.call('aria2.purgeDownloadResult')
+  }
+
+  saveSession(): Promise<string> {
+    return this.call('aria2.saveSession')
+  }
+
+  changeUri(gid: string, delUris: string[], addUris: string[], pos = 0): Promise<[number, number]> {
+    return this.call('aria2.changeUri', [gid, 1, delUris, addUris, pos])
+  }
+
+  relocate(gid: string, options: { dir?: string; out?: string }): Promise<string> {
+    return this.call('aria2next.relocate', [gid, options])
+  }
+}
+
+export const rpc = new RpcClient()

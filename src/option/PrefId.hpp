@@ -89,6 +89,7 @@ namespace aria2_next::option
         truncate_console_readout,
 
         // RPC
+        enable_webui,
         rpc_allow_origin_all,
         rpc_certificate,
         rpc_listen_all,
@@ -100,6 +101,7 @@ namespace aria2_next::option
         rpc_secure,
         rpc_user,
         rpc_passwd,
+        webui_dir,
 
         // HTTP / FTP shared
         checksum,

@@ -27,3 +27,7 @@ CMakeUserPresets.json
 *.suo
 *.swp
 *~
+
+# Frontend dependencies & staging output (published assets live in data/ui)
+/frontend/node_modules/
+/frontend/dist/

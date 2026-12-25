@@ -1,0 +1,393 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import TaskModal, { type ModalMode } from './components/TaskModal.vue'
+import { rpc } from './rpc/client'
+import type { GlobalStat, TaskStatus, VersionInfo } from './types'
+import { formatBytes, formatEta, formatSpeed, progressPercent, taskDisplayName } from './utils/format'
+
+type Tab = 'active' | 'waiting' | 'paused' | 'stopped' | 'settings'
+
+const tab = ref<Tab>('active')
+const connected = ref(false)
+const version = ref<VersionInfo | null>(null)
+const stat = ref<GlobalStat>({
+  downloadSpeed: '0',
+  uploadSpeed: '0',
+  numActive: '0',
+  numWaiting: '0',
+  numStopped: '0'
+})
+const activeTasks = ref<TaskStatus[]>([])
+const waitingTasks = ref<TaskStatus[]>([])
+const stoppedTasks = ref<TaskStatus[]>([])
+const globalOpts = ref<Record<string, string>>({})
+const settingsDir = ref('')
+const settingsMaxConcurrent = ref('')
+const settingsDownLimit = ref('')
+const settingsEtaSplit = ref('true')
+
+const modalMode = ref<ModalMode | null>(null)
+const modalGid = ref('')
+const modalDir = ref('')
+const modalOut = ref('')
+const modalUris = ref<string[]>([])
+
+const toast = ref<{ msg: string; error: boolean } | null>(null)
+let toastTimer: number | null = null
+let pollTimer: number | null = null
+
+const pausedTasks = computed(() => waitingTasks.value.filter((t) => t.status === 'paused'))
+const queuedTasks = computed(() => waitingTasks.value.filter((t) => t.status === 'waiting'))
+
+const visibleTasks = computed(() => {
+  if (tab.value === 'active') return activeTasks.value
+  if (tab.value === 'waiting') return queuedTasks.value
+  if (tab.value === 'paused') return pausedTasks.value
+  if (tab.value === 'stopped') return stoppedTasks.value
+  return []
+})
+
+function showToast(msg: string, error = false): void {
+  toast.value = { msg, error }
+  if (toastTimer !== null) window.clearTimeout(toastTimer)
+  toastTimer = window.setTimeout(() => {
+    toast.value = null
+  }, 3000)
+}
+
+async function refresh(): Promise<void> {
+  try {
+    const [gs, act, wait, stop] = await Promise.all([
+      rpc.getGlobalStat(),
+      rpc.tellActive(),
+      rpc.tellWaiting(0, 200),
+      rpc.tellStopped(0, 200)
+    ])
+    stat.value = gs
+    activeTasks.value = act
+    waitingTasks.value = wait
+    stoppedTasks.value = stop
+    if (!version.value) {
+      version.value = await rpc.getVersion()
+    }
+    connected.value = true
+  } catch (err) {
+    connected.value = false
+    if (err instanceof Error && err.message.includes('Unauthorized')) {
+      modalMode.value = 'rpc'
+    }
+  }
+}
+
+async function loadSettings(): Promise<void> {
+  try {
+    const opts = await rpc.getGlobalOption()
+    globalOpts.value = opts
+    settingsDir.value = opts.dir ?? ''
+    settingsMaxConcurrent.value = opts['max-concurrent-downloads'] ?? ''
+    settingsDownLimit.value = opts['max-overall-download-limit'] ?? ''
+    settingsEtaSplit.value = opts['enable-eta-tail-split'] ?? 'true'
+  } catch (err) {
+    showToast(String(err), true)
+  }
+}
+
+function selectTab(next: Tab): void {
+  tab.value = next
+  if (next === 'settings') void loadSettings()
+}
+
+async function saveGlobalSettings(): Promise<void> {
+  try {
+    await rpc.changeGlobalOption({
+      dir: settingsDir.value,
+      'max-concurrent-downloads': settingsMaxConcurrent.value,
+      'max-overall-download-limit': settingsDownLimit.value,
+      'enable-eta-tail-split': settingsEtaSplit.value
+    })
+    showToast('全局设置已保存')
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true)
+  }
+}
+
+async function openChangeUri(task: TaskStatus): Promise<void> {
+  try {
+    const uris = await rpc.getUris(task.gid)
+    modalGid.value = task.gid
+    modalUris.value = uris.map((u) => u.uri)
+    modalMode.value = 'changeUri'
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true)
+  }
+}
+
+function openRelocate(task: TaskStatus): void {
+  const leaf = task.files?.[0]?.path?.split(/[/\\]/).pop() ?? ''
+  modalGid.value = task.gid
+  modalDir.value = task.dir
+  modalOut.value = task.bittorrent ? '' : leaf
+  modalMode.value = 'relocate'
+}
+
+async function onSubmitNew(payload: {
+  uris: string[]
+  torrentBase64: string
+  options: Record<string, string>
+}): Promise<void> {
+  try {
+    if (payload.torrentBase64) {
+      await rpc.addTorrent(payload.torrentBase64, payload.options)
+    } else if (payload.uris.length > 0) {
+      await rpc.addUri(payload.uris, payload.options)
+    } else {
+      showToast('请输入链接或选择 .torrent 文件', true)
+      return
+    }
+    modalMode.value = null
+    showToast('已添加任务')
+    await refresh()
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true)
+  }
+}
+
+async function onSubmitChangeUri(payload: {
+  gid: string
+  delUris: string[]
+  addUris: string[]
+}): Promise<void> {
+  try {
+    await rpc.changeUri(payload.gid, payload.delUris, payload.addUris, 0)
+    modalMode.value = null
+    showToast('已更换下载地址并同步断点')
+    await refresh()
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true)
+  }
+}
+
+async function onSubmitRelocate(payload: {
+  gid: string
+  dir?: string
+  out?: string
+}): Promise<void> {
+  try {
+    await rpc.relocate(payload.gid, { dir: payload.dir, out: payload.out })
+    modalMode.value = null
+    showToast('已更新文件路径与 resume.db')
+    await refresh()
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true)
+  }
+}
+
+function onSubmitRpc(payload: { endpoint: string; token: string }): void {
+  rpc.token = payload.token
+  if (payload.endpoint) rpc.endpoint = payload.endpoint
+  modalMode.value = null
+  showToast('已更新 RPC 设置')
+  void refresh()
+}
+
+async function runAction(fn: () => Promise<unknown>, okMsg: string): Promise<void> {
+  try {
+    await fn()
+    showToast(okMsg)
+    await refresh()
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true)
+  }
+}
+
+onMounted(() => {
+  rpc.onStatusChange = (ok) => {
+    connected.value = ok
+    if (ok) void refresh()
+  }
+  rpc.connect()
+  void refresh()
+  pollTimer = window.setInterval(() => {
+    void refresh()
+  }, 1000)
+})
+
+onBeforeUnmount(() => {
+  if (pollTimer !== null) window.clearInterval(pollTimer)
+  if (toastTimer !== null) window.clearTimeout(toastTimer)
+  rpc.disconnect()
+})
+</script>
+
+<template>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-dot" :class="{ offline: !connected }" />
+        <span>aria2-next</span>
+      </div>
+
+      <button class="nav-item" :class="{ active: tab === 'active' }" @click="selectTab('active')">
+        <span>正在下载</span>
+        <span class="badge">{{ activeTasks.length }}</span>
+      </button>
+      <button class="nav-item" :class="{ active: tab === 'waiting' }" @click="selectTab('waiting')">
+        <span>等待中</span>
+        <span class="badge">{{ queuedTasks.length }}</span>
+      </button>
+      <button class="nav-item" :class="{ active: tab === 'paused' }" @click="selectTab('paused')">
+        <span>已暂停</span>
+        <span class="badge">{{ pausedTasks.length }}</span>
+      </button>
+      <button class="nav-item" :class="{ active: tab === 'stopped' }" @click="selectTab('stopped')">
+        <span>已完成 / 停止</span>
+        <span class="badge">{{ stoppedTasks.length }}</span>
+      </button>
+      <button class="nav-item" :class="{ active: tab === 'settings' }" @click="selectTab('settings')">
+        <span>全局设置</span>
+      </button>
+
+      <div class="sidebar-footer">
+        <div>↓ {{ formatSpeed(stat.downloadSpeed) }}</div>
+        <div>↑ {{ formatSpeed(stat.uploadSpeed) }}</div>
+        <div v-if="version">v{{ version.version }}</div>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="toolbar">
+        <button class="btn btn-primary" @click="modalMode = 'new'">+ 新建任务</button>
+        <button class="btn" @click="runAction(() => rpc.unpauseAll(), '已全部继续')">全部开始</button>
+        <button class="btn" @click="runAction(() => rpc.pauseAll(), '已全部暂停')">全部暂停</button>
+        <button class="btn" @click="runAction(() => rpc.purgeDownloadResult(), '已清空停止列表')">
+          清空已完成
+        </button>
+        <button class="btn" @click="runAction(() => rpc.saveSession(), '已保存会话')">
+          保存会话
+        </button>
+        <div class="toolbar-spacer" />
+        <button class="btn" @click="modalMode = 'rpc'">
+          {{ connected ? 'RPC 已连接' : 'RPC 未连接' }}
+        </button>
+      </header>
+
+      <main class="content">
+        <div v-if="tab === 'settings'" class="settings-card">
+          <h3 style="margin-top: 0">全局下载设置</h3>
+          <div class="field">
+            <label>默认保存目录（dir）</label>
+            <input v-model="settingsDir" />
+          </div>
+          <div class="field">
+            <label>最大同时下载数（max-concurrent-downloads）</label>
+            <input v-model="settingsMaxConcurrent" />
+          </div>
+          <div class="field">
+            <label>全局下载限速（max-overall-download-limit，0 为不限速）</label>
+            <input v-model="settingsDownLimit" />
+          </div>
+          <div class="field">
+            <label>ETA 动态尾段切分（enable-eta-tail-split：true / false）</label>
+            <input v-model="settingsEtaSplit" />
+          </div>
+          <button class="btn btn-primary" @click="saveGlobalSettings">保存设置</button>
+        </div>
+
+        <template v-else>
+          <div v-if="visibleTasks.length === 0" class="empty-state">当前列表暂无任务</div>
+          <div v-for="task in visibleTasks" :key="task.gid" class="task-card">
+            <div class="task-header">
+              <div class="task-title" :title="taskDisplayName(task)">
+                {{ taskDisplayName(task) }}
+              </div>
+              <div class="task-actions">
+                <button
+                  v-if="task.status === 'active'"
+                  class="btn btn-sm"
+                  @click="runAction(() => rpc.pause(task.gid), '已暂停')"
+                >
+                  暂停
+                </button>
+                <button
+                  v-if="task.status === 'paused' || task.status === 'waiting'"
+                  class="btn btn-sm btn-primary"
+                  @click="runAction(() => rpc.unpause(task.gid), '已恢复')"
+                >
+                  开始
+                </button>
+                <button
+                  v-if="!task.bittorrent && (task.status === 'paused' || task.status === 'waiting')"
+                  class="btn btn-sm"
+                  @click="openChangeUri(task)"
+                >
+                  换地址
+                </button>
+                <button
+                  v-if="task.status === 'paused' || task.status === 'waiting'"
+                  class="btn btn-sm"
+                  @click="openRelocate(task)"
+                >
+                  移文件
+                </button>
+                <button
+                  v-if="task.status === 'complete' || task.status === 'error' || task.status === 'removed'"
+                  class="btn btn-sm btn-danger"
+                  @click="runAction(() => rpc.removeDownloadResult(task.gid), '已移除记录')"
+                >
+                  移除记录
+                </button>
+                <button
+                  v-else
+                  class="btn btn-sm btn-danger"
+                  @click="runAction(() => rpc.remove(task.gid), '已移除任务')"
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+
+            <div class="progress-track">
+              <div
+                class="progress-fill"
+                :class="task.status"
+                :style="{ width: `${progressPercent(task.totalLength, task.completedLength).toFixed(1)}%` }"
+              />
+            </div>
+
+            <div class="task-meta">
+              <span>{{ progressPercent(task.totalLength, task.completedLength).toFixed(1) }}%</span>
+              <span>{{ formatBytes(task.completedLength) }} / {{ formatBytes(task.totalLength) }}</span>
+              <span v-if="task.status === 'active'">↓ {{ formatSpeed(task.downloadSpeed) }}</span>
+              <span v-if="task.status === 'active' && Number(task.uploadSpeed) > 0">
+                ↑ {{ formatSpeed(task.uploadSpeed ?? 0) }}
+              </span>
+              <span v-if="task.status === 'active'">
+                ETA {{ formatEta(task.totalLength, task.completedLength, task.downloadSpeed) }}
+              </span>
+              <span v-if="task.btBackend" class="tag">BT: {{ task.btBackend }}</span>
+              <span v-if="task.errorMessage" style="color: var(--danger)">{{ task.errorMessage }}</span>
+              <span class="tag">{{ task.gid }}</span>
+            </div>
+          </div>
+        </template>
+      </main>
+    </div>
+
+    <TaskModal
+      :mode="modalMode"
+      :gid="modalGid"
+      :initial-dir="modalDir"
+      :initial-out="modalOut"
+      :initial-uris="modalUris"
+      :initial-endpoint="rpc.endpoint"
+      :initial-token="rpc.token"
+      @close="modalMode = null"
+      @submit-new="onSubmitNew"
+      @submit-change-uri="onSubmitChangeUri"
+      @submit-relocate="onSubmitRelocate"
+      @submit-rpc="onSubmitRpc"
+    />
+
+    <div v-if="toast" class="toast" :class="{ error: toast.error }">{{ toast.msg }}</div>
+  </div>
+</template>
