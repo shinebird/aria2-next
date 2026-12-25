@@ -204,6 +204,12 @@ namespace aria2_next::rpc
                 o["uploadSpeed"] = std::to_string(st.upload_speed_);
                 o["connections"] = std::to_string(st.connections_);
                 o["numSeeders"] = std::to_string(st.seeds_);
+                if (st.scrape_seeders_)
+                    o["scrapeSeeders"] = std::to_string(*st.scrape_seeders_);
+                if (st.scrape_leechers_)
+                    o["scrapeLeechers"] = std::to_string(*st.scrape_leechers_);
+                if (st.scrape_downloaded_)
+                    o["scrapeDownloaded"] = std::to_string(*st.scrape_downloaded_);
                 o["pieceLength"] = std::to_string(st.piece_length_);
                 o["numPieces"] = std::to_string(st.pieces_);
                 o["seeder"] = st.seeding_ ? "true" : "false";

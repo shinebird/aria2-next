@@ -5,6 +5,11 @@
 #include "protocol/bt/native/PeerPriority.hpp"
 #include "protocol/bt/native/PeerProtocol.hpp"
 #include "protocol/bt/native/PieceWindow.hpp"
+#include "protocol/bt/native/SeedListener.hpp"
+#include "protocol/bt/native/SeedPeer.hpp"
+#include "protocol/bt/native/SeedSource.hpp"
+#include "protocol/bt/native/TrackerReply.hpp"
+#include "protocol/bt/native/TrackerSession.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
 #include "protocol/bt/native/VerifiedPieces.hpp"
 
@@ -18,8 +23,17 @@
 #include <string_view>
 #include <vector>
 
+#include <boost/asio/buffer.hpp>
 #include <boost/asio/ip/address.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ip/udp.hpp>
+#include <boost/asio/read_until.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/cobalt/op.hpp>
+#include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/run.hpp>
+#include <boost/cobalt/task.hpp>
+#include <boost/cobalt/this_thread.hpp>
 #include <boost/test/unit_test.hpp>
 
 using namespace aria2_next::bt::native;
@@ -250,4 +264,182 @@ BOOST_AUTO_TEST_CASE(pieceWindowRarestFirstPromoteReadyEndgameAndBep6Hints)
     const auto hint_pick = bw.pick(0, three_bits, {}, suggested);
     BOOST_REQUIRE(hint_pick.has_value());
     BOOST_CHECK_EQUAL(hint_pick->piece_, 1U);
+}
+
+BOOST_AUTO_TEST_CASE(trackerScrapeDerivationAndDecoding)
+{
+    BOOST_CHECK_EQUAL(*deriveScrapeUrl("http://tracker.example/announce"),
+                      "http://tracker.example/scrape");
+    BOOST_CHECK_EQUAL(*deriveScrapeUrl("https://tracker.example:443/sub/announce.php?passkey=abc"),
+                      "https://tracker.example:443/sub/scrape.php?passkey=abc");
+    BOOST_CHECK(!deriveScrapeUrl("http://tracker.example/other/path"));
+    BOOST_CHECK(!deriveScrapeUrl("http://tracker.example/announce/foo"));
+
+    InfoHash ih{};
+    ih.fill(std::byte{0x33});
+    const std::string key(reinterpret_cast<const char*>(ih.data()), ih.size());
+    const std::string body =
+        "d5:filesd20:" + key + "d8:completei12e10:downloadedi99e10:incompletei5eeee";
+    const auto res = decodeScrapeReply(body, ih);
+    BOOST_CHECK(res.valid_);
+    BOOST_CHECK_EQUAL(res.complete_, 12U);
+    BOOST_CHECK_EQUAL(res.downloaded_, 99U);
+    BOOST_CHECK_EQUAL(res.incomplete_, 5U);
+
+    // UDP BEP 15 scrape reply (action=2, tx=0x12345678, seeders=7, completed=42, leechers=3)
+    const std::array<unsigned char, 20> udp_pkt{
+        0x00, 0x00, 0x00, 0x02, 0x12, 0x34, 0x56, 0x78, 0x00, 0x00,
+        0x00, 0x07, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x03,
+    };
+    const auto ures = decodeUdpScrapeReply(udp_pkt, 0x12345678U);
+    BOOST_CHECK(ures.valid_);
+    BOOST_CHECK_EQUAL(ures.complete_, 7U);
+    BOOST_CHECK_EQUAL(ures.downloaded_, 42U);
+    BOOST_CHECK_EQUAL(ures.incomplete_, 3U);
+    BOOST_CHECK_THROW(static_cast<void>(decodeUdpScrapeReply(udp_pkt, 0xdeadbeefU)), ProtocolError);
+}
+
+BOOST_AUTO_TEST_CASE(filePrioritiesAndGlobalUnchokeAndAdaptiveWatermark)
+{
+    const auto fp = parseFilePriorities("1=top,2=low,4=high", 4);
+    BOOST_REQUIRE_EQUAL(fp.size(), 4U);
+    BOOST_CHECK_EQUAL(fp[0], 3U);
+    BOOST_CHECK_EQUAL(fp[1], 0U);
+    BOOST_CHECK_EQUAL(fp[2], 1U); // default normal
+    BOOST_CHECK_EQUAL(fp[3], 2U);
+    BOOST_CHECK_THROW(static_cast<void>(parseFilePriorities("5=top", 4)), std::invalid_argument);
+    BOOST_CHECK_THROW(static_cast<void>(parseFilePriorities("1=urgent", 4)), std::invalid_argument);
+
+    // PieceWindow chooses highest weight first (top -> high -> normal -> low).
+    V1Payload file;
+    file.piece_size_ = block_size;
+    file.length_ = block_size * 4;
+    file.piece_hashes_.resize(4);
+    VerifiedPieces verified(file);
+    PieceWindow pw(file, block_size);
+    const std::array<std::uint8_t, 4> weights{0, 2, 1, 3}; // piece 3 is top, piece 1 is high
+    pw.setPiecePriorities(weights);
+    pw.allocate(verified);
+    const std::array<std::byte, 1> all_bits{std::byte{0xf0}};
+    auto first = pw.pick(0, all_bits);
+    BOOST_REQUIRE(first.has_value());
+    BOOST_CHECK_EQUAL(first->piece_, 3U);
+
+    // Global cross-task unchoke quota.
+    UploadBudget budget;
+    budget.max_global_unchoked_ = 2;
+    BOOST_CHECK(budget.tryAcquireUnchoke());
+    BOOST_CHECK(budget.tryAcquireUnchoke());
+    BOOST_CHECK(!budget.tryAcquireUnchoke());
+    budget.releaseUnchoke();
+    BOOST_CHECK(budget.tryAcquireUnchoke());
+    budget.max_global_unchoked_ = 0; // unlimited
+    BOOST_CHECK(budget.tryAcquireUnchoke());
+
+    // Adaptive send watermark clamps to [64 KiB, 2 MiB].
+    BOOST_CHECK_EQUAL(UploadBudget::adaptiveSendWatermark(0, std::chrono::milliseconds(50)),
+                      64U * 1024U);
+    BOOST_CHECK_EQUAL(
+        UploadBudget::adaptiveSendWatermark(100'000'000, std::chrono::milliseconds(200)),
+        2U * 1024U * 1024U);
+    const auto mid = UploadBudget::adaptiveSendWatermark(2'000'000, std::chrono::milliseconds(100));
+    BOOST_CHECK_EQUAL(mid, 300'000U); // 2 MB/s * 0.1 s * 1.5
+}
+
+BOOST_AUTO_TEST_CASE(trackerSessionScrapeLoopback)
+{
+    namespace asio = boost::asio;
+    namespace co = boost::cobalt;
+    InfoHash ih{};
+    ih.fill(std::byte{0x44});
+    PeerId pid{};
+    pid.fill(std::byte{0x55});
+
+    auto run_test = [&]() -> co::task<void>
+    {
+        auto exec = co::this_thread::get_executor();
+        asio::ip::tcp::acceptor acceptor(exec, {asio::ip::address_v4::loopback(), 0});
+        const auto port = acceptor.local_endpoint().port();
+
+        auto server = [&]() -> co::promise<void>
+        {
+            const std::string key(reinterpret_cast<const char*>(ih.data()), ih.size());
+            const std::string ann_body = "d8:intervali120e5:peers0:e";
+            const std::string scr_body =
+                "d5:filesd20:" + key + "d8:completei11e10:downloadedi88e10:incompletei4eeee";
+            for (int i = 0; i < 2; ++i)
+            {
+                asio::ip::tcp::socket sock(exec);
+                co_await acceptor.async_accept(sock, co::use_op);
+                std::string req;
+                co_await asio::async_read_until(sock, asio::dynamic_buffer(req), "\r\n\r\n",
+                                                co::use_op);
+                const bool is_scrape = req.starts_with("GET /scrape?");
+                const auto& body = is_scrape ? scr_body : ann_body;
+                if (i == 0)
+                    BOOST_CHECK(req.starts_with("GET /announce?"));
+                else
+                    BOOST_CHECK(is_scrape);
+                const std::string resp =
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " +
+                    std::to_string(body.size()) + "\r\n\r\n" + body;
+                co_await asio::async_write(sock, asio::buffer(resp), co::use_op);
+            }
+        };
+
+        auto server_task = server();
+        const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/announce";
+        const std::array<TrackerUrl, 1> urls{
+            TrackerUrl{url, 0}
+        };
+        TrackerSession session(urls, ih, pid, 6881, std::chrono::milliseconds(3000));
+        BOOST_CHECK(session.nextScrape() == TrackerSession::Clock::time_point::max());
+        static_cast<void>(co_await session.announce({0, 1024, 0}));
+        BOOST_CHECK(session.nextScrape() < TrackerSession::Clock::time_point::max());
+        const auto scr = co_await session.scrape();
+        BOOST_CHECK(scr.valid_);
+        BOOST_CHECK_EQUAL(scr.complete_, 11U);
+        BOOST_CHECK_EQUAL(scr.downloaded_, 88U);
+        BOOST_CHECK_EQUAL(scr.incomplete_, 4U);
+        co_await server_task;
+    };
+
+    co::run(run_test());
+}
+
+BOOST_AUTO_TEST_CASE(uploadQueueAdaptiveCapacity)
+{
+    auto run_test = [&]() -> boost::cobalt::task<void>
+    {
+        aria2_next::core::BlockingPool pool(1);
+        V1Payload payload;
+        payload.piece_size_ = block_size;
+        payload.length_ = block_size;
+        payload.piece_hashes_.resize(1);
+        const std::array<aria2_next::bt::File, 1> files{
+            aria2_next::bt::File{.slot_ = 1,
+                                 .path_ = "test.bin",
+                                 .length_ = static_cast<std::int64_t>(payload.length_),
+                                 .selected_ = true}
+        };
+        SeedSource source({}, files, payload, pool);
+        SeedOptions opts;
+        SeedSwarm swarm{.source_ = source, .options_ = opts, .fail_ = {}, .changed_ = {}};
+        UploadQueue queue(swarm);
+
+        // Before sampling, keep the full default pipeline depth.
+        BOOST_CHECK_EQUAL(queue.effectiveCapacity(), UploadQueue::capacity);
+        // Low throughput + high RTT tightens to minimum 4 blocks.
+        queue.recordWatermarkSample(10'000, 100);
+        BOOST_CHECK_EQUAL(queue.effectiveCapacity(), 4U);
+        // High throughput widens back to capacity (64 blocks = 1 MiB / 16 KiB).
+        queue.recordWatermarkSample(50'000'000, 100);
+        BOOST_CHECK_EQUAL(queue.effectiveCapacity(), UploadQueue::capacity);
+        // Mid-range: 2 MB/s * 0.1 s * 1.5 = 300,000 B -> ceil(300000 / 16384) = 19 blocks.
+        queue.recordWatermarkSample(2'000'000, 100);
+        BOOST_CHECK_EQUAL(queue.effectiveCapacity(), 19U);
+        co_return;
+    };
+
+    boost::cobalt::run(run_test());
 }

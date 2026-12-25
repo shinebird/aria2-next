@@ -178,6 +178,8 @@ namespace aria2_next::bt::native
                 ++started_;
             }
             const auto now = Clock::now();
+            if (next_scrape_ == Clock::time_point{})
+                next_scrape_ = now + 5s;
             const auto interval =
                 interval_override_.count() > 0 ? interval_override_ : reply.interval_;
             it->due_ = now + interval;
@@ -210,6 +212,38 @@ namespace aria2_next::bt::native
         if (failure)
             std::rethrow_exception(failure);
         throw ProtocolError("No tracker due");
+    }
+
+    auto TrackerSession::scrape() -> co::promise<ScrapeResult>
+    {
+        cancelled_ = false;
+        next_scrape_ = Clock::now() + 5min;
+        for (auto& entry : entries_)
+        {
+            if (!entry.started_ || cancelled_)
+                continue;
+            try
+            {
+                ScrapeResult res;
+                if (const auto* target = std::get_if<UdpTracker::Target>(&entry.tracker_))
+                    res = co_await udp_->scrape(*target, timeout_);
+                else
+                {
+                    active_ = std::get<std::unique_ptr<HttpTracker>>(entry.tracker_).get();
+                    res = co_await active_->scrape(timeout_);
+                }
+                active_ = nullptr;
+                if (res.valid_)
+                    co_return res;
+            }
+            catch (...)
+            {
+                active_ = nullptr;
+                if (cancelled_)
+                    throw;
+            }
+        }
+        co_return ScrapeResult{};
     }
 
     auto TrackerSession::report(std::string_view event, AnnounceStats stats) -> co::promise<bool>

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace aria2_next::bt::native
@@ -21,6 +22,7 @@ namespace aria2_next::bt::native
             void allocate(const VerifiedPieces& verified,
                           std::span<const std::uint32_t> priority = {});
             void setRarestFirst(bool enabled) noexcept { rarest_first_ = enabled; }
+            void setPiecePriorities(std::span<const std::uint8_t> weights);
             void updateAvailability(std::span<const std::uint16_t> counts);
             [[nodiscard]] auto canSupply(std::span<const std::byte> available) const -> bool;
             auto pick(std::uint8_t peer, std::span<const std::byte> available,
@@ -72,9 +74,14 @@ namespace aria2_next::bt::native
             std::size_t priority_pos_{};
             std::vector<std::uint32_t> priority_;
             std::vector<std::uint8_t> in_priority_;
+            std::vector<std::uint8_t> piece_weights_;
             std::vector<std::uint16_t> availability_;
             std::vector<Piece> slots_;
             bool rarest_first_{false};
             [[nodiscard]] auto activePiece(std::uint32_t piece) const noexcept -> bool;
     };
+
+    // Parse "1=top,2=high,3=normal,4=low" or numeric "1=3,2=2,3=1,4=0" (1-based indices).
+    [[nodiscard]] auto parseFilePriorities(std::string_view spec, std::size_t file_count)
+        -> std::vector<std::uint8_t>;
 } // namespace aria2_next::bt::native

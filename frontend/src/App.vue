@@ -42,6 +42,7 @@ const settingsFastExt = ref('true')
 const settingsTitForTat = ref('true')
 const settingsSequential = ref('false')
 const settingsEndgame = ref('true')
+const settingsMaxGlobalUnchoked = ref('16')
 const settingsHolepunch = ref('true')
 const settingsDhtBep42 = ref('false')
 const settingsSeedGuard = ref('true')
@@ -167,6 +168,7 @@ async function loadSettings(): Promise<void> {
       'bt-enable-tit-for-tat' in opts ||
       'bt-sequential-download' in opts ||
       'bt-enable-endgame' in opts ||
+      'bt-max-global-unchoked' in opts ||
       'bt-enable-holepunch' in opts ||
       'bt-dht-enforce-bep42' in opts
     if (hasBtSchedOpts.value) {
@@ -177,6 +179,7 @@ async function loadSettings(): Promise<void> {
       settingsTitForTat.value = opts['bt-enable-tit-for-tat'] ?? 'true'
       settingsSequential.value = opts['bt-sequential-download'] ?? 'false'
       settingsEndgame.value = opts['bt-enable-endgame'] ?? 'true'
+      settingsMaxGlobalUnchoked.value = opts['bt-max-global-unchoked'] ?? '16'
       settingsHolepunch.value = opts['bt-enable-holepunch'] ?? 'true'
       settingsDhtBep42.value = opts['bt-dht-enforce-bep42'] ?? 'false'
     }
@@ -228,6 +231,9 @@ async function saveGlobalSettings(): Promise<void> {
       }
       if ('bt-enable-endgame' in globalOpts.value) {
         payload['bt-enable-endgame'] = settingsEndgame.value
+      }
+      if ('bt-max-global-unchoked' in globalOpts.value) {
+        payload['bt-max-global-unchoked'] = settingsMaxGlobalUnchoked.value
       }
       if ('bt-enable-holepunch' in globalOpts.value) {
         payload['bt-enable-holepunch'] = settingsHolepunch.value
@@ -479,6 +485,10 @@ onBeforeUnmount(() => {
               <label>Endgame 尾段抢块（bt-enable-endgame：true / false）</label>
               <input v-model="settingsEndgame" />
             </div>
+            <div v-if="'bt-max-global-unchoked' in globalOpts" class="field">
+              <label>跨任务全局 Unchoke 上限（bt-max-global-unchoked，0 为不限）</label>
+              <input v-model="settingsMaxGlobalUnchoked" />
+            </div>
             <div v-if="'bt-enable-holepunch' in globalOpts" class="field">
               <label>BEP 55 NAT 打洞（bt-enable-holepunch：true / false）</label>
               <input v-model="settingsHolepunch" />
@@ -625,6 +635,9 @@ onBeforeUnmount(() => {
                 ETA {{ formatEta(task.totalLength, task.completedLength, task.downloadSpeed) }}
               </span>
               <span v-if="task.btBackend" class="tag">BT: {{ task.btBackend }}</span>
+              <span v-if="task.scrapeSeeders !== undefined" class="tag">
+                S/L: {{ task.scrapeSeeders }}/{{ task.scrapeLeechers ?? '0' }}
+              </span>
               <span v-if="task.errorMessage" style="color: var(--danger)">{{ task.errorMessage }}</span>
               <span class="tag">{{ task.gid }}</span>
             </div>

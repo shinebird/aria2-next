@@ -175,4 +175,83 @@ namespace aria2_next::bt::native
         }
         return reply;
     }
+
+    auto deriveScrapeUrl(std::string_view announce_url) -> std::optional<std::string>
+    {
+        const auto scheme_end = announce_url.find("://");
+        if (scheme_end == std::string_view::npos)
+            return std::nullopt;
+        const auto auth_start = scheme_end + 3;
+        const auto path_start = announce_url.find('/', auth_start);
+        if (path_start == std::string_view::npos)
+            return std::nullopt;
+        const auto frag_pos = announce_url.find('#', path_start);
+        const auto without_frag =
+            frag_pos == std::string_view::npos ? announce_url : announce_url.substr(0, frag_pos);
+        const auto query_pos = without_frag.find('?', path_start);
+        const auto path = query_pos == std::string_view::npos
+                              ? without_frag.substr(path_start)
+                              : without_frag.substr(path_start, query_pos - path_start);
+        const auto last_slash = path.rfind('/');
+        if (last_slash == std::string_view::npos)
+            return std::nullopt;
+        const auto leaf = path.substr(last_slash + 1);
+        if (!leaf.starts_with("announce"))
+            return std::nullopt;
+        std::string out;
+        out.reserve(without_frag.size());
+        out.append(without_frag.substr(0, path_start + last_slash + 1));
+        out.append("scrape");
+        out.append(leaf.substr(8));
+        if (query_pos != std::string_view::npos)
+            out.append(without_frag.substr(query_pos));
+        return out;
+    }
+
+    auto decodeScrapeReply(std::string_view body, std::span<const std::byte, 20> info_hash)
+        -> ScrapeResult
+    {
+        const auto doc = bdecode(body, {32, 256 * 1024, false});
+        if (!doc || doc->root().type() != BencodeView::Type::dict ||
+            doc->root().dictFind("failure reason"))
+            throw ProtocolError("Scrape reply rejected");
+        const auto files = doc->root().dictFind("files");
+        if (!files || files.type() != BencodeView::Type::dict)
+            throw ProtocolError("Scrape reply missing files dictionary");
+        const std::string_view key(reinterpret_cast<const char*>(info_hash.data()),
+                                   info_hash.size());
+        const auto entry = files.dictFind(key);
+        if (!entry || entry.type() != BencodeView::Type::dict)
+            return {};
+        ScrapeResult res;
+        res.complete_ =
+            static_cast<std::uint32_t>(std::max<std::int64_t>(0, entry.dictFindInt("complete", 0)));
+        res.incomplete_ = static_cast<std::uint32_t>(
+            std::max<std::int64_t>(0, entry.dictFindInt("incomplete", 0)));
+        res.downloaded_ = static_cast<std::uint32_t>(
+            std::max<std::int64_t>(0, entry.dictFindInt("downloaded", 0)));
+        res.valid_ = true;
+        return res;
+    }
+
+    auto decodeUdpScrapeReply(std::span<const unsigned char> packet, std::uint32_t expected_tx)
+        -> ScrapeResult
+    {
+        if (packet.size() < 8)
+            throw ProtocolError("UDP scrape reply too short");
+        const auto action = boost::endian::load_big_u32(packet.data());
+        const auto tx = boost::endian::load_big_u32(packet.data() + 4);
+        if (tx != expected_tx)
+            throw ProtocolError("UDP scrape transaction mismatch");
+        if (action == 3)
+            throw ProtocolError("UDP tracker scrape error");
+        if (action != 2 || packet.size() < 20)
+            throw ProtocolError("Invalid UDP scrape reply");
+        ScrapeResult res;
+        res.complete_ = boost::endian::load_big_u32(packet.data() + 8);
+        res.downloaded_ = boost::endian::load_big_u32(packet.data() + 12);
+        res.incomplete_ = boost::endian::load_big_u32(packet.data() + 16);
+        res.valid_ = true;
+        return res;
+    }
 } // namespace aria2_next::bt::native

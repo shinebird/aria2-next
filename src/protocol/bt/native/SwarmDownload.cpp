@@ -1,4 +1,5 @@
 #include "protocol/bt/native/SwarmDownload.hpp"
+#include "net/SamClient.hpp"
 #include "net/UtpContext.hpp"
 
 #include "protocol/bt/native/BudgetSlot.hpp"
@@ -62,7 +63,11 @@ namespace aria2_next::bt::native
                 V2Mode mode_;
                 bool alternate_{}, pex_{}, retried_{};
                 Failure failure_{};
-                auto operator==(const Endpoint& ep) const -> bool { return endpoint_ == ep; }
+                std::string i2p_host_{};
+                auto operator==(const Endpoint& ep) const -> bool
+                {
+                    return i2p_host_.empty() && endpoint_ == ep;
+                }
         };
 
         struct Incoming
@@ -172,7 +177,9 @@ namespace aria2_next::bt::native
                         else if (!options.upload_ || (!options.upload_->options_.dht_ &&
                                                       !options.upload_->options_.lpd_))
                         {
-                            if (!mirrors_.available() && options.initial_peers_.empty())
+                            const bool has_i2p_peers = options.sam_ && !options.i2p_peers_.empty();
+                            if (!mirrors_.available() && options.initial_peers_.empty() &&
+                                !has_i2p_peers)
                             {
                                 // Allow passive incoming-only mode when a listening port is open.
                                 if (!options.upload_ || !options.upload_->listening_)
@@ -180,7 +187,7 @@ namespace aria2_next::bt::native
                             }
                             else
                             {
-                                web_only_ = options.initial_peers_.empty();
+                                web_only_ = options.initial_peers_.empty() && !has_i2p_peers;
                             }
                         }
                     }
@@ -199,6 +206,8 @@ namespace aria2_next::bt::native
                         pieces_.setRarestFirst(true);
                         piece_availability_.assign(file_.pieceCount(), 0U);
                     }
+                    if (!options.piece_priorities_.empty())
+                        pieces_.setPiecePriorities(options.piece_priorities_);
                     if (options.enable_tit_for_tat_)
                         choke_scheduler_.emplace(ChokeScheduler::kDefaultUnchoked);
                     if (!disk || !options.max_peers_ || !options.max_discoveries_ ||
@@ -501,7 +510,8 @@ namespace aria2_next::bt::native
                             std::vector<Candidate> subset;
                             for (std::size_t i = cursor_; i < candidates_.size(); ++i)
                             {
-                                if (candidates_[i].endpoint_.address().is_v6() == want_v6)
+                                if (candidates_[i].i2p_host_.empty() &&
+                                    candidates_[i].endpoint_.address().is_v6() == want_v6)
                                 {
                                     slots.push_back(i);
                                     subset.push_back(candidates_[i]);
@@ -716,6 +726,27 @@ namespace aria2_next::bt::native
                         std::max(route.session_.discovery(), Clock::now() + options_.retry_delay_);
                 }
 
+                auto scrapeRoute(Route& route) -> co::promise<void>
+                {
+                    const boost::scope::scope_exit wake(
+                        [&]
+                        {
+                            if (refreshing_)
+                                refresh_timer_.cancel();
+                            else
+                                event_.cancel();
+                        });
+                    try
+                    {
+                        const auto res = co_await route.session_.scrape();
+                        if (!cancelled_ && !stale_ && res.valid_ && options_.scrape_updated_)
+                            options_.scrape_updated_(res);
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+
                 auto refresh() -> co::promise<void>
                 {
                     std::uint64_t prev_received = result_.received_;
@@ -756,9 +787,15 @@ namespace aria2_next::bt::native
                                 else
                                     probe_after_ = Clock::time_point::max();
                             }
+                            else if (options_.scrape_updated_ && session.nextScrape() <= now)
+                                route.pending_.emplace(scrapeRoute(route));
                             if (!route.busy())
+                            {
                                 next = std::min({next, session.next(),
                                                  std::max(probeAt(), session.nextUntried())});
+                                if (options_.scrape_updated_)
+                                    next = std::min(next, session.nextScrape());
+                            }
                         }
                         if (options_.request_peer_speed_limit_ > 0U && live_ < capacity())
                         {
@@ -818,6 +855,17 @@ namespace aria2_next::bt::native
                                                            ? V2Mode::offer_upgrade
                                                            : V2Mode::direct);
                     }
+                    if (!resumeRound && options_.sam_ && !options_.i2p_peers_.empty())
+                    {
+                        const auto mode =
+                            file_.v2_ && !file_.pureV2() ? V2Mode::offer_upgrade : V2Mode::direct;
+                        for (const auto& dest : options_.i2p_peers_)
+                        {
+                            if (!dest.empty() && candidates_.size() < PeerExchange::capacity)
+                                candidates_.push_back(
+                                    {.endpoint_ = {}, .mode_ = mode, .i2p_host_ = dest});
+                        }
+                    }
                     startDht();
                     if (!tracker_)
                     {
@@ -853,7 +901,8 @@ namespace aria2_next::bt::native
                     {
                         check();
                         if (canStartPeer() && (tracker_->started() || dht_ || lpd_ ||
-                                               !options_.initial_peers_.empty()))
+                                               !options_.initial_peers_.empty() ||
+                                               (options_.sam_ && !options_.i2p_peers_.empty())))
                             co_return;
                         auto next = Clock::time_point::max();
                         bool pending = false;
@@ -895,7 +944,8 @@ namespace aria2_next::bt::native
                                 next = Clock::now();
                         }
                         if (canStartPeer() && (tracker_->started() || dht_ || lpd_ ||
-                                               !options_.initial_peers_.empty()))
+                                               !options_.initial_peers_.empty() ||
+                                               (options_.sam_ && !options_.i2p_peers_.empty())))
                             co_return;
                         if (!pending && next == Clock::time_point::max() && !first_lookup_ && !lpd_)
                         {
@@ -1671,27 +1721,40 @@ namespace aria2_next::bt::native
                     wakeSenders();
                 }
 
-                auto receive(Peer& peer, Endpoint endpoint, V2Mode mode, Handshake remote = {})
-                    -> co::promise<void>
+                auto receive(Peer& peer, Endpoint endpoint, V2Mode mode, Handshake remote = {},
+                             std::string i2p_host = {}) -> co::promise<void>
                 {
                     const boost::scope::scope_exit leave([&] { wakeRefill(peer); });
                     const bool outbound = !peer.wire_;
+                    const bool is_i2p = !i2p_host.empty();
                     try
                     {
                         peer.endpoint_ = endpoint;
                         Endpoint local;
                         if (outbound)
                         {
-                            const bool want_local = exchange_ && exchange_->port();
-                            auto conn = co_await connectBtPeerStream(
-                                peer.socket_, endpoint, options_.tracker_tls_.network_.get(),
-                                connect_seq_++, options_.utp_, &peer.utp_cancel_, peer.alive_,
-                                want_local);
-                            if (!peer.alive_)
-                                co_return;
-                            if (want_local)
-                                local = conn.local_endpoint_;
-                            auto stream = std::move(conn.stream_);
+                            net::AnyStream stream;
+                            if (is_i2p)
+                            {
+                                if (!options_.sam_)
+                                    throw ProtocolError("Missing SAM client for I2P peer");
+                                stream = co_await options_.sam_->asyncConnectStream(i2p_host);
+                                if (!peer.alive_)
+                                    co_return;
+                            }
+                            else
+                            {
+                                const bool want_local = exchange_ && exchange_->port();
+                                auto conn = co_await connectBtPeerStream(
+                                    peer.socket_, endpoint, options_.tracker_tls_.network_.get(),
+                                    connect_seq_++, options_.utp_, &peer.utp_cancel_, peer.alive_,
+                                    want_local);
+                                if (!peer.alive_)
+                                    co_return;
+                                if (want_local)
+                                    local = conn.local_endpoint_;
+                                stream = std::move(conn.stream_);
+                            }
                             if (options_.crypto_.enabled())
                             {
                                 stream = co_await initiateMseHandshake(
@@ -1738,8 +1801,9 @@ namespace aria2_next::bt::native
                                 holepunch_ ? HolePunchState::local_id : std::uint8_t{};
                             const auto peer_addr = peer.endpoint_.address();
                             const auto* your_ip =
-                                (options_.anonymous_mode_ || peer_addr.is_loopback()) ? nullptr
-                                                                                      : &peer_addr;
+                                (options_.anonymous_mode_ || is_i2p || peer_addr.is_loopback())
+                                    ? nullptr
+                                    : &peer_addr;
                             co_await wire.startExtensions(size ? 1 : 0, size,
                                                           exchange_ ? PeerExchange::local_id : 0,
                                                           pex_port, agent, hp_id, your_ip);
@@ -1753,7 +1817,7 @@ namespace aria2_next::bt::native
                         }
                         if (!peer.alive_)
                             co_return;
-                        if (exchange_)
+                        if (exchange_ && !is_i2p)
                         {
                             exchange_->connected(peer.slot_, endpoint, remote.peer_id_, !outbound,
                                                  local);
@@ -1763,8 +1827,9 @@ namespace aria2_next::bt::native
                         if (options_.peer_changed_)
                         {
                             peer.state_.id_ = remote.peer_id_;
-                            peer.state_.address_ = endpoint.address().to_string();
-                            peer.state_.port_ = endpoint.port();
+                            peer.state_.address_ =
+                                is_i2p ? i2p_host : endpoint.address().to_string();
+                            peer.state_.port_ = is_i2p ? std::uint16_t{} : endpoint.port();
                             options_.peer_changed_(peer.slot_, &peer.state_);
                         }
                         peer.writer_.emplace(send(peer));
@@ -1884,6 +1949,7 @@ namespace aria2_next::bt::native
                         if (incoming_.empty())
                         {
                             while (options_.enable_smart_ban_ && cursor_ < candidates_.size() &&
+                                   candidates_[cursor_].i2p_host_.empty() &&
                                    smart_ban_.isBanned(candidates_[cursor_].endpoint_.address()))
                                 ++cursor_;
                             if (cursor_ == candidates_.size())
@@ -1905,10 +1971,14 @@ namespace aria2_next::bt::native
                         if (incoming_.empty())
                         {
                             const auto candidate = candidates_[cursor_++];
-                            rememberPeerTag(p->tag_, candidate.endpoint_.address());
-                            if (exchange_)
-                                exchange_->endorse(candidate.endpoint_, std::nullopt);
-                            p->reader_.emplace(receive(*p, candidate.endpoint_, candidate.mode_));
+                            if (candidate.i2p_host_.empty())
+                            {
+                                rememberPeerTag(p->tag_, candidate.endpoint_.address());
+                                if (exchange_)
+                                    exchange_->endorse(candidate.endpoint_, std::nullopt);
+                            }
+                            p->reader_.emplace(receive(*p, candidate.endpoint_, candidate.mode_, {},
+                                                       candidate.i2p_host_));
                         }
                         else
                         {

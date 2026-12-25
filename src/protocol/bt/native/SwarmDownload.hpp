@@ -23,8 +23,9 @@
 
 namespace aria2_next::net
 {
+    class SamClient;
     class UtpContext;
-}
+} // namespace aria2_next::net
 
 namespace aria2_next::bt::native
 {
@@ -97,6 +98,9 @@ namespace aria2_next::bt::native
             bool enable_holepunch_{false}, anonymous_mode_{false};
             bool enable_fast_ext_{false}, enable_tit_for_tat_{true}, sequential_{false};
             bool enable_endgame_{true}, rarest_first_{false};
+            std::vector<std::uint8_t> piece_priorities_{};
+            std::vector<std::string> i2p_peers_{};
+            net::SamClient* sam_{};
             std::vector<std::uint32_t> priority_pieces_{};
             // A non-null source requests a read-only recheck before any writes.
             // Publish only a finished scan, then credit each successful piece write.
@@ -112,6 +116,7 @@ namespace aria2_next::bt::native
             std::uint64_t task_rate_{};
             std::function<void(std::uint64_t, std::uint64_t)> progress_;
             std::function<void(std::uint8_t, const SwarmPeer*)> peer_changed_;
+            std::function<void(const ScrapeResult&)> scrape_updated_;
     };
 
     struct SwarmResult

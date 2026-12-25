@@ -20,8 +20,9 @@
 
 namespace aria2_next::net
 {
+    class SamClient;
     class UtpContext;
-}
+} // namespace aria2_next::net
 
 namespace aria2_next::pal
 {
@@ -86,6 +87,7 @@ namespace aria2_next::bt::native
             // One connection may never request file data. Track the sum of peer
             // piece sizes separately from the buffers actually reserved for uploads.
             std::size_t connections_{}, capacity_{}, bytes_{};
+            std::size_t max_global_unchoked_{16}, active_unchoked_{};
             bool blocked_{};
             SeedPressureMonitor pressure_;
 
@@ -94,6 +96,11 @@ namespace aria2_next::bt::native
             void release(std::size_t size) noexcept;
             auto reservePiece(std::size_t size) -> bool;
             void releasePiece(std::size_t size) noexcept;
+            [[nodiscard]] auto tryAcquireUnchoke() noexcept -> bool;
+            void releaseUnchoke() noexcept;
+            [[nodiscard]] static auto adaptiveSendWatermark(std::uint64_t rate_bps,
+                                                            std::chrono::milliseconds rtt) noexcept
+                -> std::size_t;
             [[nodiscard]] auto seedPressure(std::chrono::steady_clock::time_point now =
                                                 std::chrono::steady_clock::now()) const noexcept
                 -> SeedPressure
@@ -133,6 +140,8 @@ namespace aria2_next::bt::native
                             std::function<void(std::exception_ptr)> fail,
                             std::function<void()> released = {}, CryptoPolicy crypto = {});
             void detachSeed(const InfoHash& hash, const std::optional<InfoHash>& alias) noexcept;
+            void attachSamAcceptor(net::SamClient& sam);
+            [[nodiscard]] auto hasSamAcceptor() const noexcept -> bool;
             UploadBudget uploads_;
 
         private:

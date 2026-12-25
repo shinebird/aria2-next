@@ -28,6 +28,7 @@ namespace aria2_next::bt::native
             auto announce(std::string_view event, std::uint64_t downloaded, std::uint64_t left,
                           std::chrono::milliseconds timeout, std::uint64_t uploaded = 0)
                 -> boost::cobalt::promise<TrackerReply>;
+            auto scrape(std::chrono::milliseconds timeout) -> boost::cobalt::promise<ScrapeResult>;
             void cancel() noexcept;
 
         private:
@@ -35,6 +36,9 @@ namespace aria2_next::bt::native
                 -> boost::cobalt::promise<TrackerReply>;
             BtHttpConnection connection_;
             std::string target_;
+            InfoHash info_hash_{};
+            std::string scrape_url_;
+            TrackerTls tls_{};
             bool tls_disable_ipv6_{};
     };
 } // namespace aria2_next::bt::native

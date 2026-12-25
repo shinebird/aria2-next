@@ -65,10 +65,13 @@ namespace aria2_next::bt::native
 
     HttpTracker::HttpTracker(std::string_view url, const InfoHash& hash, const PeerId& id,
                              std::uint16_t port, TrackerTls tls)
-        : connection_(url, BtHttpConnection::Role::tracker, tls), target_(connection_.path())
+        : connection_(url, BtHttpConnection::Role::tracker, tls), target_(connection_.path()),
+          info_hash_(hash), tls_(std::move(tls))
     {
         if (!port)
             throw ProtocolError("Missing tracker announce port");
+        if (auto derived = deriveScrapeUrl(url))
+            scrape_url_ = std::move(*derived);
         if (connection_.query().size() > 1)
         {
             target_ += connection_.query();
@@ -78,11 +81,48 @@ namespace aria2_next::bt::native
             target_ += '?';
         target_ += "info_hash=" + escape(hash) + "&peer_id=" + escape(id) +
                    "&port=" + std::to_string(port) + "&compact=1&numwant=64";
-        if (tls.network_ && !tls.network_->external_ip_.empty())
-            target_ += "&ip=" + tls.network_->external_ip_;
-        tls_disable_ipv6_ = tls.network_ && tls.network_->disable_ipv6_;
+        if (tls_.network_ && !tls_.network_->external_ip_.empty())
+            target_ += "&ip=" + tls_.network_->external_ip_;
+        tls_disable_ipv6_ = tls_.network_ && tls_.network_->disable_ipv6_;
     }
     void HttpTracker::cancel() noexcept { connection_.cancel(); }
+
+    auto HttpTracker::scrape(std::chrono::milliseconds timeout) -> co::promise<ScrapeResult>
+    {
+        if (scrape_url_.empty())
+            co_return ScrapeResult{};
+        BtHttpConnection conn(scrape_url_, BtHttpConnection::Role::tracker, tls_);
+        std::string target(conn.path());
+        if (conn.query().size() > 1)
+        {
+            target += conn.query();
+            target += '&';
+        }
+        else
+            target += '?';
+        target += "info_hash=" + escape(info_hash_);
+        conn.begin(timeout);
+        ScrapeResult result;
+        std::exception_ptr failure;
+        try
+        {
+            auto* stream = co_await conn.connect();
+            const auto req_target = conn.requestTarget(target);
+            auto body = co_await protocol::http::getSmallBody(*stream, conn.authority(), req_target,
+                                                              conn.proxyAuth());
+            if (!body)
+                throw ProtocolError("Tracker scrape HTTP error");
+            result = decodeScrapeReply(*body, info_hash_);
+        }
+        catch (...)
+        {
+            failure = std::current_exception();
+        }
+        co_await conn.finish(false);
+        if (failure)
+            std::rethrow_exception(failure);
+        co_return result;
+    }
 
     auto HttpTracker::announce(std::string_view event, std::uint64_t downloaded, std::uint64_t left,
                                std::chrono::milliseconds timeout, std::uint64_t uploaded)

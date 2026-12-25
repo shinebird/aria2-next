@@ -1,5 +1,6 @@
 #include "protocol/bt/native/SeedListener.hpp"
 #include "net/ProxyTunnel.hpp"
+#include "net/SamClient.hpp"
 #include "net/UtpContext.hpp"
 #include "pal/Platform.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
@@ -242,6 +243,36 @@ namespace aria2_next::bt::native
         bytes_ -= size;
     }
 
+    auto UploadBudget::tryAcquireUnchoke() noexcept -> bool
+    {
+        if (max_global_unchoked_ > 0 && active_unchoked_ >= max_global_unchoked_)
+            return false;
+        ++active_unchoked_;
+        return true;
+    }
+
+    void UploadBudget::releaseUnchoke() noexcept
+    {
+        if (active_unchoked_ > 0)
+            --active_unchoked_;
+    }
+
+    auto UploadBudget::adaptiveSendWatermark(std::uint64_t rate_bps,
+                                             std::chrono::milliseconds rtt) noexcept -> std::size_t
+    {
+        constexpr std::size_t min_bytes = 64U * 1024U;
+        constexpr std::size_t max_bytes = 2U * 1024U * 1024U;
+        if (!rate_bps || rtt.count() <= 0)
+            return min_bytes;
+        const double bdp =
+            static_cast<double>(rate_bps) * (static_cast<double>(rtt.count()) / 1000.0) * 1.5;
+        if (bdp <= static_cast<double>(min_bytes))
+            return min_bytes;
+        if (bdp >= static_cast<double>(max_bytes))
+            return max_bytes;
+        return static_cast<std::size_t>(bdp);
+    }
+
     struct SeedListener::Impl
     {
             struct Route
@@ -278,7 +309,8 @@ namespace aria2_next::bt::native
             tcp::acceptor v4_{co::this_thread::get_executor()},
                 v6_{co::this_thread::get_executor()};
             std::unique_ptr<net::UtpContext> utp_;
-            std::optional<co::promise<void>> accept4_, accept6_, accept_utp_;
+            net::SamClient* sam_{};
+            std::optional<co::promise<void>> accept4_, accept6_, accept_utp_, accept_sam_;
             std::array<Pending, 8> pending_;
             std::map<InfoHash, Route> routes_;
             std::chrono::milliseconds timeout_;
@@ -369,6 +401,8 @@ namespace aria2_next::bt::native
                 boost::system::error_code ignored;
                 v4_.close(ignored);
                 v6_.close(ignored);
+                if (sam_)
+                    sam_->close();
                 for (auto& p : pending_)
                 {
                     if (p.wire_)
@@ -632,6 +666,8 @@ namespace aria2_next::bt::native
             co_await *state->accept6_;
         if (state->accept_utp_)
             co_await *state->accept_utp_;
+        if (state->accept_sam_)
+            co_await *state->accept_sam_;
         for (auto& p : state->pending_)
             if (p.job_)
                 co_await *p.job_;
@@ -682,5 +718,48 @@ namespace aria2_next::bt::native
         if (alias)
             detach(*alias);
         detach(hash);
+    }
+
+    auto SeedListener::hasSamAcceptor() const noexcept -> bool
+    {
+        return impl_ && impl_->accept_sam_.has_value();
+    }
+
+    void SeedListener::attachSamAcceptor(net::SamClient& sam)
+    {
+        if (!impl_ || impl_->closing_ || impl_->accept_sam_)
+            return;
+        auto* state = impl_.get();
+        state->sam_ = &sam;
+        auto loop = [state, &sam]() -> co::promise<void>
+        {
+            while (!state->closing_)
+            {
+                bool error_backoff = false;
+                try
+                {
+                    auto accepted = co_await sam.asyncAcceptStream();
+                    if (state->closing_)
+                    {
+                        accepted.stream_.close();
+                        break;
+                    }
+                    co_await state->dispatchAccepted(std::move(accepted.stream_), {});
+                }
+                catch (...)
+                {
+                    if (state->closing_)
+                        break;
+                    error_backoff = true;
+                }
+                if (error_backoff)
+                {
+                    asio::steady_timer backoff(co::this_thread::get_executor());
+                    backoff.expires_after(std::chrono::milliseconds(250));
+                    static_cast<void>(co_await co::as_tuple(backoff.async_wait(co::use_op)));
+                }
+            }
+        };
+        state->accept_sam_.emplace(loop());
     }
 } // namespace aria2_next::bt::native

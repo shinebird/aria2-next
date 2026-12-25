@@ -33,6 +33,7 @@ const speedLimit = ref('')
 const uploadLimit = ref('')
 const superSeeding = ref('false')
 const sequentialDownload = ref('false')
+const filePriority = ref('')
 const torrentBase64 = ref('')
 const torrentName = ref('')
 const oldUris = ref<string[]>([])
@@ -63,6 +64,7 @@ watch(
     uploadLimit.value = ''
     superSeeding.value = 'false'
     sequentialDownload.value = 'false'
+    filePriority.value = ''
     dir.value = props.initialDir ?? ''
     out.value = props.initialOut ?? ''
     oldUris.value = [...(props.initialUris ?? [])]
@@ -99,6 +101,9 @@ function submit(): void {
     }
     if (isBtNewTask.value && sequentialDownload.value === 'true') {
       options['bt-sequential-download'] = 'true'
+    }
+    if (isBtNewTask.value && filePriority.value.trim()) {
+      options['bt-file-priority'] = filePriority.value.trim()
     }
     const uris = uriText.value
       .split(/\r?\n/)
@@ -180,6 +185,10 @@ function submit(): void {
               <option value="true">开启</option>
             </select>
           </div>
+        </div>
+        <div v-if="isBtNewTask" class="field">
+          <label>文件优先级（bt-file-priority，可选，如 1=top,2=low）</label>
+          <input v-model="filePriority" placeholder="1=top,2=high,3=normal,4=low" />
         </div>
       </template>
 

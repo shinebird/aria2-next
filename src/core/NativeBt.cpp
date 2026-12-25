@@ -7,6 +7,7 @@
 #include "protocol/bt/native/G2Scheduler.hpp"
 #include "protocol/bt/native/MetadataSession.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
+#include "protocol/bt/native/PieceWindow.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
 #include "protocol/bt/native/TrackerSession.hpp"
@@ -470,6 +471,44 @@ namespace aria2_next::core
             swarm.sequential_ = opts.getBool(PrefId::bt_sequential_download);
             swarm.enable_endgame_ = opts.getBool(PrefId::bt_enable_endgame);
             swarm.rarest_first_ = !swarm.sequential_ && !task.status_.metadata_;
+            if (!task.status_.metadata_ && task.native_file_ && !task.status_.files_.empty())
+            {
+                const auto prio_spec = opts.getView(PrefId::bt_file_priority);
+                if (!prio_spec.empty())
+                {
+                    try
+                    {
+                        const auto file_prios =
+                            native::parseFilePriorities(prio_spec, task.status_.files_.size());
+                        const auto piece_count = task.native_file_->pieceCount();
+                        const auto piece_size = static_cast<std::uint64_t>(
+                            std::max<std::uint32_t>(1U, task.native_file_->piece_size_));
+                        swarm.piece_priorities_.assign(piece_count, 0U);
+                        std::uint64_t offset = 0;
+                        for (std::size_t i = 0; i < task.status_.files_.size(); ++i)
+                        {
+                            const auto len = static_cast<std::uint64_t>(
+                                std::max<std::int64_t>(0, task.status_.files_[i].length_));
+                            if (len > 0)
+                            {
+                                const auto first = static_cast<std::size_t>(offset / piece_size);
+                                const auto last = std::min(
+                                    piece_count - 1,
+                                    static_cast<std::size_t>((offset + len - 1) / piece_size));
+                                for (std::size_t p = first; p <= last; ++p)
+                                    swarm.piece_priorities_[p] =
+                                        std::max(swarm.piece_priorities_[p], file_prios[i]);
+                            }
+                            offset += len;
+                        }
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        A2_LOG_WARN("Ignoring invalid bt-file-priority: {}", ex.what());
+                        swarm.piece_priorities_.clear();
+                    }
+                }
+            }
             swarm.anonymous_mode_ = opts.getBool(PrefId::bt_anonymous_mode);
             const bool peer_proxied =
                 swarm.tracker_tls_.network_ &&
@@ -529,8 +568,14 @@ namespace aria2_next::core
                 peers ? std::min<std::int64_t>(native::G2Scheduler::max_peers, peers)
                       : native::G2Scheduler::max_peers);
             swarm.task_rate_ = opts.getInt64(PrefId::max_download_limit);
+            const auto i2p_sam = opts.getView(PrefId::i2p_sam_proxy);
             for (const auto& [host, port] : task.explicit_peers_)
             {
+                if (!i2p_sam.empty() && (net::isI2pHost(host) || host.size() >= 512U))
+                {
+                    swarm.i2p_peers_.push_back(host);
+                    continue;
+                }
                 if (!port)
                     continue;
                 boost::system::error_code ec;
@@ -540,6 +585,22 @@ namespace aria2_next::core
                 swarm.initial_peers_.emplace_back(addr, port);
             }
             return swarm;
+        }
+
+        auto ensureSharedSam(NativeResources& shared, const option::OptionStore& opts)
+            -> net::SamClient*
+        {
+            const auto spec = opts.getView(PrefId::i2p_sam_proxy);
+            if (spec.empty())
+                return nullptr;
+            if (!shared.sam_ || shared.sam_endpoint_ != spec)
+            {
+                if (shared.sam_)
+                    shared.sam_->close();
+                shared.sam_ = std::make_unique<net::SamClient>(net::parseSamEndpoint(spec));
+                shared.sam_endpoint_.assign(spec);
+            }
+            return shared.sam_.get();
         }
 
         auto peerId(const native::PeerId& id) -> std::string
@@ -733,7 +794,10 @@ namespace aria2_next::core
         A2_LOG_INFO("[{}] BT backend native ({})", item.gid_,
                     content ? "piece layers" : "magnet metadata");
         net::ClientTlsContext tls(pool, trackerTlsOptions(opts));
+        shared.listener_.uploads_.max_global_unchoked_ = static_cast<std::size_t>(
+            std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_max_global_unchoked)));
         auto swarm = swarmOptions(task, opts, tls);
+        swarm.sam_ = ensureSharedSam(shared, opts);
         swarm.shared_rate_ = &shared.shared_rate_;
         std::optional<net::UtpContext> local_utp;
         if (!swarm.anonymous_mode_)
@@ -846,7 +910,12 @@ namespace aria2_next::core
         const auto dir = opts.getView(PrefId::dir);
         const auto root = fs::u8path(dir.empty() ? "." : dir);
         net::ClientTlsContext tls(pool, trackerTlsOptions(opts));
+        shared.listener_.uploads_.max_global_unchoked_ = static_cast<std::size_t>(
+            std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_max_global_unchoked)));
         auto swarm = swarmOptions(task, opts, tls);
+        swarm.sam_ = ensureSharedSam(shared, opts);
+        if (swarm.sam_ && events.listening_ && !shared.listener_.hasSamAcceptor())
+            shared.listener_.attachSamAcceptor(*swarm.sam_);
         const SeedPolicy policy(opts);
         const bool check_only = opts.getBool(PrefId::hash_check_only);
         const bool continuing = !check_only && policy.limit_ != 0;
@@ -956,6 +1025,16 @@ namespace aria2_next::core
         };
         swarm.peer_changed_ = [&](std::uint8_t index, const native::SwarmPeer* peer)
         { peers.change(index, peer, Clock::now()); };
+        auto on_scrape = [&](const native::ScrapeResult& res)
+        {
+            if (!res.valid_)
+                return;
+            st.scrape_seeders_ = res.complete_;
+            st.scrape_leechers_ = res.incomplete_;
+            st.scrape_downloaded_ = res.downloaded_;
+        };
+        swarm.scrape_updated_ = on_scrape;
+        seed.scrape_updated_ = on_scrape;
         native::SwarmDownload op(shared.budget_, pool);
         boost::asio::steady_timer event(co::this_thread::get_executor());
         struct ResetCallbacks

@@ -49,6 +49,7 @@ namespace aria2_next::bt
             std::vector<File> files_;
             std::vector<Peer> peers_;
             std::vector<std::string> trackers_;
+            std::optional<std::uint32_t> scrape_seeders_, scrape_leechers_, scrape_downloaded_;
             bool metadata_{}, multi_{}, private_{}, restored_{}, seeding_{};
     };
     struct Source;

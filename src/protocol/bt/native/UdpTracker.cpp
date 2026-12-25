@@ -261,6 +261,62 @@ namespace aria2_next::bt::native
                 }
             }
 
+            auto scrapeExchange(const Target& target, Clock::time_point end)
+                -> co::promise<ScrapeResult>
+            {
+                if (host_ != target.host_ || service_ != target.service_)
+                {
+                    disconnect();
+                    host_ = target.host_;
+                    service_ = target.service_;
+                }
+                const auto endpoints =
+                    co_await resolver_.async_resolve(host_, service_, co::use_op);
+                std::exception_ptr failure;
+                for (const auto& address : endpoints)
+                {
+                    check(end);
+                    const auto endpoint = address.endpoint();
+                    if (network_ && network_->disable_ipv6_ && endpoint.address().is_v6())
+                        continue;
+                    try
+                    {
+                        co_await socket_.async_connect(endpoint, co::use_op);
+                        ipv6_ = endpoint.address().is_v6();
+                        std::array<unsigned char, 16> connect{};
+                        be::store_big_u64(connect.data(), protocol_id);
+                        be::store_big_u32(connect.data() + 12, random_());
+                        std::array<unsigned char, 64> reply{};
+                        if (Clock::now() >= expires_)
+                        {
+                            const auto csz = co_await exchange(connect, reply, end);
+                            if (csz < 16)
+                                throw ProtocolError("Short UDP connect reply for scrape");
+                            connection_ = be::load_big_u64(reply.data() + 8);
+                            expires_ = Clock::now() + 60s;
+                        }
+                        std::array<unsigned char, 36> req{};
+                        const std::uint32_t tx = random_();
+                        be::store_big_u64(req.data(), connection_);
+                        be::store_big_u32(req.data() + 8, 2U); // BEP 15 scrape action
+                        be::store_big_u32(req.data() + 12, tx);
+                        std::memcpy(req.data() + 16, hash_.data(), hash_.size());
+                        const auto ssz = co_await exchange(req, reply, end);
+                        if (ssz < 20)
+                            throw ProtocolError("Short UDP scrape reply");
+                        co_return decodeUdpScrapeReply(std::span(reply.data(), ssz), tx);
+                    }
+                    catch (...)
+                    {
+                        failure = std::current_exception();
+                        disconnect();
+                    }
+                }
+                if (failure)
+                    std::rethrow_exception(failure);
+                throw ProtocolError("No UDP tracker address for scrape");
+            }
+
             auto request(const Target& target, std::string_view event, AnnounceStats stats,
                          Clock::time_point end) -> co::promise<TrackerReply>
             {
@@ -405,6 +461,39 @@ namespace aria2_next::bt::native
             state.disconnect();
         if (state.stopped_)
             throw ProtocolError("UDP tracker timed out or cancelled");
+        if (failure)
+            std::rethrow_exception(failure);
+        co_return result;
+    }
+
+    auto UdpTracker::scrape(const Target& target, std::chrono::milliseconds timeout)
+        -> co::promise<ScrapeResult>
+    {
+        auto& state = *impl_;
+        if (state.active_)
+            throw std::logic_error("Overlapping UDP tracker requests");
+        state.stopped_ = false;
+        state.active_ = true;
+        const auto end = Clock::now() + timeout;
+        state.timer_.expires_at(end);
+        auto timer = state.deadline();
+        ScrapeResult result;
+        std::exception_ptr failure;
+        try
+        {
+            result = co_await state.scrapeExchange(target, end);
+        }
+        catch (...)
+        {
+            failure = std::current_exception();
+        }
+        state.timer_.cancel();
+        co_await timer;
+        state.active_ = false;
+        if (failure || state.stopped_)
+            state.disconnect();
+        if (state.stopped_)
+            throw ProtocolError("UDP tracker scrape timed out or cancelled");
         if (failure)
             std::rethrow_exception(failure);
         co_return result;

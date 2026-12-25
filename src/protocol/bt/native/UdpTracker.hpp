@@ -33,6 +33,8 @@ namespace aria2_next::bt::native
             auto announce(const Target& target, std::string_view event, AnnounceStats stats,
                           std::chrono::milliseconds timeout)
                 -> boost::cobalt::promise<TrackerReply>;
+            auto scrape(const Target& target, std::chrono::milliseconds timeout)
+                -> boost::cobalt::promise<ScrapeResult>;
             void cancel() noexcept;
 
         private:

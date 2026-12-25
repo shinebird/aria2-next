@@ -1,8 +1,12 @@
 #pragma once
 
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,6 +19,14 @@ namespace aria2_next::bt::native
     {
             std::vector<boost::asio::ip::tcp::endpoint> peers_;
             std::chrono::seconds interval_{};
+    };
+
+    struct ScrapeResult
+    {
+            std::uint32_t complete_{};
+            std::uint32_t incomplete_{};
+            std::uint32_t downloaded_{};
+            bool valid_{false};
     };
 
     struct TrackerHost
@@ -42,4 +54,11 @@ namespace aria2_next::bt::native
     [[nodiscard]] auto decodeTrackerReply(std::string_view body,
                                           std::vector<TrackerHost>* hosts = nullptr)
         -> TrackerReply;
+
+    // BEP 48: derive scrape URL only when the final path segment starts with "announce".
+    [[nodiscard]] auto deriveScrapeUrl(std::string_view announce_url) -> std::optional<std::string>;
+    [[nodiscard]] auto decodeScrapeReply(std::string_view body,
+                                         std::span<const std::byte, 20> info_hash) -> ScrapeResult;
+    [[nodiscard]] auto decodeUdpScrapeReply(std::span<const unsigned char> packet,
+                                            std::uint32_t expected_tx) -> ScrapeResult;
 } // namespace aria2_next::bt::native

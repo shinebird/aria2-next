@@ -339,4 +339,31 @@ namespace aria2_next::net
         }
         co_return wrapTcpSocket(std::move(data));
     }
+
+    auto SamClient::asyncAcceptStream() -> co::promise<SamAccepted>
+    {
+        co_await asyncEnsureSession();
+        DnsResolver resolver;
+        auto data = co_await connectTcpDirect(resolver, impl_->bridge_.host_, impl_->bridge_.port_);
+        co_await asyncHello(data);
+        std::string cmd = "STREAM ACCEPT ID=";
+        cmd.append(impl_->session_id_);
+        cmd.append(" SILENT=false");
+        const auto [verb, kv] = co_await asyncSendCommand(data, std::move(cmd));
+        const auto res = kv.find("RESULT");
+        if (verb != "STREAM STATUS" || res == kv.end() || res->second != "OK")
+        {
+            throw std::runtime_error("SAMv3 STREAM ACCEPT failed");
+        }
+        // With SILENT=false, the SAM bridge sends the remote peer base64 destination line next.
+        const auto remote_line = co_await asyncReadLine(data);
+        if (remote_line.empty())
+        {
+            throw std::runtime_error("SAMv3 STREAM ACCEPT missing remote destination");
+        }
+        const auto space = remote_line.find(' ');
+        const auto remote_dest =
+            (space == std::string::npos) ? remote_line : remote_line.substr(0, space);
+        co_return SamAccepted{wrapTcpSocket(std::move(data)), remote_dest};
+    }
 } // namespace aria2_next::net

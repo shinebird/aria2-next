@@ -214,6 +214,20 @@ namespace aria2_next::bt::native
                 update_.cancel();
             }
 
+            auto scrape(TrackerSession& session) -> co::promise<void>
+            {
+                try
+                {
+                    const auto res = co_await session.scrape();
+                    if (!stopping_ && res.valid_ && options_.scrape_updated_)
+                        options_.scrape_updated_(res);
+                }
+                catch (...)
+                {
+                }
+                update_.cancel();
+            }
+
             auto announce(std::uint64_t downloaded, std::uint64_t left) -> co::promise<void>
             {
                 while (!stopping_)
@@ -223,11 +237,18 @@ namespace aria2_next::bt::native
                     {
                         if (route.busy())
                             continue;
-                        if (route.session_.next() <= Clock::now())
+                        const auto now = Clock::now();
+                        if (route.session_.next() <= now)
                             route.pending_.emplace(
                                 update(route.session_, {downloaded, left, swarm_.uploaded_}));
+                        else if (options_.scrape_updated_ && route.session_.nextScrape() <= now)
+                            route.pending_.emplace(scrape(route.session_));
                         if (!route.busy())
+                        {
                             next = std::min(next, route.session_.next());
+                            if (options_.scrape_updated_)
+                                next = std::min(next, route.session_.nextScrape());
+                        }
                     }
                     update_.expires_at(next);
                     static_cast<void>(co_await co::as_tuple(update_.async_wait(co::use_op)));

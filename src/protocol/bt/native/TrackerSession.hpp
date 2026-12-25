@@ -41,6 +41,11 @@ namespace aria2_next::bt::native
                            TrackerTls tls = {}, std::chrono::seconds interval_override = {});
             [[nodiscard]] auto started() const -> bool { return started_ != 0; }
             [[nodiscard]] auto next() const -> Clock::time_point { return next_; }
+            [[nodiscard]] auto nextScrape() const -> Clock::time_point
+            {
+                return next_scrape_ == Clock::time_point{} ? Clock::time_point::max()
+                                                           : next_scrape_;
+            }
             [[nodiscard]] auto discovery() const -> Clock::time_point { return discovery_; }
             [[nodiscard]] auto nextUntried() const -> Clock::time_point;
             // A discovery round can yield several batches before a new round is due.
@@ -52,6 +57,7 @@ namespace aria2_next::bt::native
             };
             auto announce(AnnounceStats stats, Mode mode = Mode::refresh)
                 -> boost::cobalt::promise<TrackerReply>;
+            auto scrape() -> boost::cobalt::promise<ScrapeResult>;
             void interruptProbe() noexcept;
             auto report(std::string_view event, AnnounceStats stats)
                 -> boost::cobalt::promise<bool>;
@@ -75,7 +81,7 @@ namespace aria2_next::bt::native
             std::unique_ptr<UdpTracker> udp_;
             std::chrono::milliseconds timeout_;
             std::chrono::seconds interval_override_{};
-            Clock::time_point next_{}, discovery_{};
+            Clock::time_point next_{}, next_scrape_{}, discovery_{};
             std::chrono::seconds backoff_{1};
             std::size_t started_{};
             HttpTracker* active_{};

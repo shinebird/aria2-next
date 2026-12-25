@@ -251,6 +251,8 @@ namespace aria2_next::core
                 auto& d = demand;
                 auto& listener = d.native.listener_;
                 auto& budget = listener.uploads_;
+                budget.max_global_unchoked_ = static_cast<std::size_t>(
+                    std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_max_global_unchoked)));
                 const auto overall = opts.getInt64(PrefId::max_overall_upload_limit);
                 const auto bt = opts.getInt64(PrefId::max_bt_upload_limit);
                 const auto limit = overall && bt ? std::min(overall, bt) : std::max(overall, bt);

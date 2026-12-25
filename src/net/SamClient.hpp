@@ -28,6 +28,12 @@ namespace aria2_next::net
     [[nodiscard]] auto parseSamReplyLine(std::string_view line)
         -> std::pair<std::string, std::map<std::string, std::string>>;
 
+    struct SamAccepted
+    {
+            AnyStream stream_;
+            std::string remote_destination_;
+    };
+
     // Single-executor SAMv3 (3.0-3.1) streaming client for I2P connections.
     class SamClient
     {
@@ -43,6 +49,7 @@ namespace aria2_next::net
                 -> boost::cobalt::promise<std::string>;
             [[nodiscard]] auto asyncConnectStream(std::string_view destination_or_host)
                 -> boost::cobalt::promise<AnyStream>;
+            [[nodiscard]] auto asyncAcceptStream() -> boost::cobalt::promise<SamAccepted>;
             void close() noexcept;
 
         private:

@@ -64,6 +64,7 @@ namespace aria2_next::bt::native
             std::uint64_t upload_rate_{};
             // Borrow the same task bucket across download and seeding.
             core::TokenBucket* task_upload_{};
+            std::function<void(const ScrapeResult&)> scrape_updated_;
             std::chrono::milliseconds peer_timeout_{30000}, tracker_timeout_{5000};
             std::chrono::seconds tracker_interval_{};
             std::chrono::seconds keep_alive_interval_{120};

@@ -22,6 +22,9 @@ export interface TaskStatus {
   uploadSpeed?: string
   connections?: string
   numSeeders?: string
+  scrapeSeeders?: string
+  scrapeLeechers?: string
+  scrapeDownloaded?: string
   dir: string
   errorCode?: string
   errorMessage?: string

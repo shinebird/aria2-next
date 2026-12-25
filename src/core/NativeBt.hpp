@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/DownloadItem.hpp"
+#include "net/SamClient.hpp"
 #include "protocol/bt/native/NativeDht.hpp"
 #include "protocol/bt/native/NativeLpd.hpp"
 #include "protocol/bt/native/SeedListener.hpp"
@@ -11,7 +12,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 #include <boost/cobalt/task.hpp>
@@ -25,6 +28,8 @@ namespace aria2_next::core
             bt::native::SeedListener listener_;
             bt::native::NativeDht dht_;
             bt::native::NativeLpd lpd_;
+            std::unique_ptr<net::SamClient> sam_;
+            std::string sam_endpoint_;
     };
 
     // The task executor owns both the sampler and the RPC snapshot. A connection

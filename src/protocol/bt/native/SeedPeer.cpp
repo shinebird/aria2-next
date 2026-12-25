@@ -45,8 +45,32 @@ namespace aria2_next::bt::native
         const auto rate =
             static_cast<double>(sent_) / std::chrono::duration<double>(now - since_).count();
         stats_.up_ = static_cast<int>(std::min<double>(std::numeric_limits<int>::max(), rate));
+        if (rate > 0.0)
+            upload_.recordWatermarkSample(static_cast<std::uint64_t>(rate), -1);
         sent_ = 0;
         since_ = now;
+    }
+
+    void UploadQueue::recordWatermarkSample(std::uint64_t rate_bps, std::int64_t rtt_ms) noexcept
+    {
+        if (rate_bps > 0)
+            last_rate_bps_ = rate_bps;
+        if (rtt_ms >= 0)
+        {
+            const auto clamped = std::max<std::int64_t>(1, rtt_ms);
+            write_rtt_ms_ = write_rtt_ms_ <= 0 ? clamped : (write_rtt_ms_ * 3 + clamped) / 4;
+        }
+        has_watermark_sample_ = (last_rate_bps_ > 0 && write_rtt_ms_ > 0);
+    }
+
+    auto UploadQueue::effectiveCapacity() const noexcept -> std::uint32_t
+    {
+        if (!has_watermark_sample_)
+            return capacity;
+        const auto watermark = UploadBudget::adaptiveSendWatermark(
+            last_rate_bps_, std::chrono::milliseconds(std::max<std::int64_t>(1, write_rtt_ms_)));
+        const auto blocks = static_cast<std::uint32_t>((watermark + block_size - 1U) / block_size);
+        return std::clamp<std::uint32_t>(blocks, 4U, capacity);
     }
 
     UploadQueue::UploadQueue(SeedSwarm& swarm)
@@ -61,6 +85,8 @@ namespace aria2_next::bt::native
             hashes_->requests_.clear();
         cached_.reset();
         current_.reset();
+        if (std::exchange(holds_global_unchoke_, false) && swarm_.budget_)
+            swarm_.budget_->releaseUnchoke();
         wake_.cancel();
     }
 
@@ -316,6 +342,10 @@ namespace aria2_next::bt::native
                 return (wire.isV2() || wire.fastNegotiated()) && enqueue({r, Kind::reject});
             if (!swarm_.verified_->has(r.piece_))
                 return (wire.isV2() || wire.fastNegotiated()) && enqueue({r, Kind::reject});
+            const auto in_flight = static_cast<std::uint32_t>(queue_.size() + current_.has_value());
+            if ((wire.isV2() || wire.fastNegotiated()) && in_flight >= effectiveCapacity() &&
+                in_flight < capacity)
+                return enqueue({r, Kind::reject});
             return enqueue({r, Kind::piece});
         }
         default:
@@ -327,8 +357,23 @@ namespace aria2_next::bt::native
     {
         if (!controlPending())
             return std::nullopt;
-        unchoked_ = interested_ && allow_unchoke_;
-        return unchoked_ ? MessageId::unchoke : MessageId::choke;
+        const bool want = interested_ && allow_unchoke_;
+        if (want && !unchoked_)
+        {
+            if (swarm_.budget_ && !swarm_.budget_->tryAcquireUnchoke())
+                return std::nullopt;
+            holds_global_unchoke_ = true;
+            unchoked_ = true;
+            return MessageId::unchoke;
+        }
+        if (!want && unchoked_)
+        {
+            if (std::exchange(holds_global_unchoke_, false) && swarm_.budget_)
+                swarm_.budget_->releaseUnchoke();
+            unchoked_ = false;
+            return MessageId::choke;
+        }
+        return std::nullopt;
     }
 
     auto SeedPeer::read() -> co::promise<void>
@@ -505,8 +550,13 @@ namespace aria2_next::bt::native
         // Cancellation after the frame header can only close the connection or
         // finish this frame. Neither path reuses the buffer until the write returns.
         sending_ = true;
+        const auto write_start = std::chrono::steady_clock::now();
         co_await wire.writePiece(r, {bytes_.get() + r.offset_, r.length_});
+        const auto write_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - write_start)
+                                  .count();
         sending_ = false;
+        recordWatermarkSample(0, write_ms);
         current_.reset();
         swarm_.uploaded_ += r.length_;
         if (auto* status = swarm_.options_.status_)
@@ -589,7 +639,7 @@ namespace aria2_next::bt::native
                 co_return;
             }
             // A choke arriving during disk or token waits must precede rejects.
-            if (!upload_.ready() || (wire_->isV2() && upload_.controlPending()))
+            if (!upload_.ready() || (wire_->isV2() && upload_.chokePending()))
                 continue;
             const bool payload = upload_.hasPayload();
             const auto sent = co_await upload_.write(*wire_);
@@ -623,9 +673,9 @@ namespace aria2_next::bt::native
                 const auto* exchange = swarm_.exchange_;
                 const auto hp_id = swarm_.holepunch_ ? HolePunchState::local_id : std::uint8_t{};
                 const auto peer_addr = endpoint_.address();
-                const auto* your_ip =
-                    (swarm_.options_.anonymous_mode_ || peer_addr.is_loopback()) ? nullptr
-                                                                                 : &peer_addr;
+                const auto* your_ip = (swarm_.options_.anonymous_mode_ || peer_addr.is_loopback())
+                                          ? nullptr
+                                          : &peer_addr;
                 co_await wire_->startExtensions(
                     size ? 1 : 0, size, exchange ? PeerExchange::local_id : 0,
                     exchange ? exchange->port() : 0, swarm_.options_.peer_agent_, hp_id, your_ip);

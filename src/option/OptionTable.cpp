@@ -1761,6 +1761,27 @@ namespace aria2_next::option
              .description_ = "Enable endgame duplicate block requests for the last remaining "
                                 "pieces on the native BitTorrent backend.", },
             {
+             .id_ = PrefId::bt_file_priority,
+             .name_ = "bt-file-priority",
+             .validator_ = ValidatorKind::string_any,
+             .help_tags_ = tag::bittorrent,
+             .flags_ = perm::initial | perm::change_reserved,
+             .value_hint_ = "INDEX=PRIORITY[,...]",
+             .description_ = "Set per-file download priority (low/normal/high/top or 0-3) "
+                                "for multi-file torrents on the native backend.", },
+            {
+             .id_ = PrefId::bt_max_global_unchoked,
+             .name_ = "bt-max-global-unchoked",
+             .validator_ = ValidatorKind::integer,
+             .default_value_ = "16",
+             .min_int_ = 0,
+             .max_int_ = 1024,
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = perm::initial | perm::change_global,
+             .value_hint_ = "NUM",
+             .description_ = "Maximum cross-task unchoked upload peer slots across all native "
+                                "BitTorrent transfers (0 for unlimited).", },
+            {
              .id_ = PrefId::bt_dht_enforce_bep42,
              .name_ = "bt-dht-enforce-bep42",
              .arg_kind_ = ArgKind::opt_arg,

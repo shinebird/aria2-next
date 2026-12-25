@@ -57,11 +57,17 @@ namespace aria2_next::bt::native
                 const bool target = interested_ && allow_unchoke_;
                 return unchoked_ != target;
             }
+            auto chokePending() const -> bool
+            {
+                return unchoked_ && !(interested_ && allow_unchoke_);
+            }
             void setAllowUnchoke(bool allow) noexcept { allow_unchoke_ = allow; }
             void setAllowedFast(std::vector<std::uint32_t> pieces) noexcept
             {
                 allowed_fast_ = std::move(pieces);
             }
+            void recordWatermarkSample(std::uint64_t rate_bps, std::int64_t rtt_ms) noexcept;
+            [[nodiscard]] auto effectiveCapacity() const noexcept -> std::uint32_t;
             [[nodiscard]] auto interested() const noexcept -> bool { return interested_; }
             auto receive(MessageView message, const PeerWire& wire) -> bool;
             auto control() -> std::optional<MessageId>;
@@ -113,7 +119,11 @@ namespace aria2_next::bt::native
             std::unique_ptr<std::byte[]> bytes_;
             std::optional<std::uint32_t> cached_;
             std::vector<std::uint32_t> allowed_fast_;
-            bool interested_{}, unchoked_{}, allow_unchoke_{true}, pacing_{};
+            std::uint64_t last_rate_bps_{};
+            std::int64_t write_rtt_ms_{};
+            bool has_watermark_sample_{false};
+            bool interested_{}, unchoked_{}, allow_unchoke_{true}, holds_global_unchoke_{false},
+                pacing_{};
     };
 
     class SeedPeer

@@ -56,6 +56,11 @@ namespace aria2_next::bt::native
             fill(slot);
     }
 
+    void PieceWindow::setPiecePriorities(std::span<const std::uint8_t> weights)
+    {
+        piece_weights_.assign(weights.begin(), weights.end());
+    }
+
     void PieceWindow::updateAvailability(std::span<const std::uint16_t> counts)
     {
         availability_.assign(counts.begin(), counts.end());
@@ -80,23 +85,36 @@ namespace aria2_next::bt::native
             reset(slot, candidate);
             return;
         }
-        if (rarest_first_ && !availability_.empty())
+        if (!piece_weights_.empty() || (rarest_first_ && !availability_.empty()))
         {
             std::optional<std::uint32_t> best;
+            int best_weight = -1;
             std::uint16_t best_count = std::numeric_limits<std::uint16_t>::max();
             const auto total = static_cast<std::uint32_t>(file_.pieceCount());
-            const auto limit = std::min<std::size_t>(total, availability_.size());
-            for (std::uint32_t i = 0; i < limit; ++i)
+            for (std::uint32_t i = 0; i < total; ++i)
             {
-                const auto c = availability_[i];
-                if (!c || c >= best_count || verified_->has(i) || activePiece(i) ||
+                if (verified_->has(i) || activePiece(i) ||
                     (file_.selection_ && !file_.selection_->wanted_[i]) ||
                     (!in_priority_.empty() && in_priority_[i]))
                     continue;
-                best = i;
-                best_count = c;
-                if (best_count == 1)
-                    break;
+                const int w = i < piece_weights_.size() ? static_cast<int>(piece_weights_[i]) : 1;
+                const std::uint16_t c =
+                    (rarest_first_ && i < availability_.size()) ? availability_[i] : 0U;
+                // When rarest-first is enabled without priorities, skip zero-availability pieces
+                // so the ascending fallback can cover them uniformly.
+                if (piece_weights_.empty() && rarest_first_ && !c)
+                    continue;
+                const bool better =
+                    !best || w > best_weight ||
+                    (w == best_weight && rarest_first_ && c && (!best_count || c < best_count));
+                if (better)
+                {
+                    best = i;
+                    best_weight = w;
+                    best_count = c ? c : std::numeric_limits<std::uint16_t>::max();
+                    if (piece_weights_.empty() && best_count == 1)
+                        break;
+                }
             }
             if (best)
             {
@@ -290,7 +308,7 @@ namespace aria2_next::bt::native
         const auto* p = reinterpret_cast<const unsigned char*>(message.payload_.data());
         const auto i = boost::endian::load_big_u32(p);
         // A late duplicate can land in a gap between two active slots.
-        if (!in_priority_.empty() || rarest_first_)
+        if (!in_priority_.empty() || rarest_first_ || !piece_weights_.empty())
         {
             if (verified_->has(i))
                 return 0;
@@ -421,5 +439,62 @@ namespace aria2_next::bt::native
     {
         fill(slots_[head_]);
         head_ = (head_ + 1) % count_;
+    }
+
+    auto parseFilePriorities(std::string_view spec, std::size_t file_count)
+        -> std::vector<std::uint8_t>
+    {
+        std::vector<std::uint8_t> priorities(file_count, 1U); // default = normal
+        if (spec.empty() || !file_count)
+            return priorities;
+        auto trim = [](std::string_view s) noexcept -> std::string_view
+        {
+            while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+                s.remove_prefix(1);
+            while (!s.empty() && (s.back() == ' ' || s.back() == '\t'))
+                s.remove_suffix(1);
+            return s;
+        };
+        auto parse_level = [](std::string_view v) -> std::uint8_t
+        {
+            if (v == "0" || v == "low")
+                return 0U;
+            if (v == "1" || v == "normal")
+                return 1U;
+            if (v == "2" || v == "high")
+                return 2U;
+            if (v == "3" || v == "top")
+                return 3U;
+            throw std::invalid_argument("Invalid bt-file-priority level");
+        };
+        std::size_t pos = 0;
+        while (pos <= spec.size())
+        {
+            const auto comma = spec.find(',', pos);
+            const auto token = trim(spec.substr(
+                pos, comma == std::string_view::npos ? spec.size() - pos : comma - pos));
+            if (!token.empty())
+            {
+                const auto eq = token.find('=');
+                if (eq == std::string_view::npos)
+                    throw std::invalid_argument("Expected INDEX=PRIORITY in bt-file-priority");
+                const auto idx_str = trim(token.substr(0, eq));
+                const auto val_str = trim(token.substr(eq + 1));
+                std::size_t idx = 0;
+                for (char ch : idx_str)
+                {
+                    if (ch < '0' || ch > '9')
+                        throw std::invalid_argument("Invalid file index in bt-file-priority");
+                    idx = idx * 10 + static_cast<std::size_t>(ch - '0');
+                }
+                if (idx == 0 || idx > file_count)
+                    throw std::invalid_argument("File index out of range in bt-file-priority");
+                priorities[idx - 1] = parse_level(val_str);
+            }
+            if (comma == std::string_view::npos)
+                break;
+            pos = comma + 1;
+        }
+        return priorities;
     }
 } // namespace aria2_next::bt::native
