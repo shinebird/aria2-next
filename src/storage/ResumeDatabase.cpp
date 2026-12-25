@@ -721,6 +721,125 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                 stmt.execute();
             });
     }
+    auto ResumeDatabase::asyncReplaceSources(std::int64_t task_id, std::vector<std::string> uris)
+        -> boost::cobalt::promise<void>
+    {
+        auto state = impl_;
+        co_await state->pool_->asyncRunSerial(
+            *state->queue_, [state, task_id, uris = std::move(uris)]() -> void
+            {
+                if (state->db_ == nullptr)
+                {
+                    return;
+                }
+                TxGuard tx(state->db_);
+                std::unordered_map<std::string, std::pair<std::string, std::string>> existing;
+                {
+                    const StmtGuard sel(
+                        state->db_,
+                        "SELECT uri, etag, last_modified FROM task_sources WHERE task_id = ?;");
+                    sqlite3_bind_int64(sel.raw(), 1, task_id);
+                    while (sqlite3_step(sel.raw()) == SQLITE_ROW)
+                    {
+                        const auto* u = sqlite3_column_text(sel.raw(), 0);
+                        const auto* e = sqlite3_column_text(sel.raw(), 1);
+                        const auto* lm = sqlite3_column_text(sel.raw(), 2);
+                        if (u != nullptr)
+                        {
+                            existing.emplace(
+                                reinterpret_cast<const char*>(u),
+                                std::pair<std::string, std::string>{
+                                    e != nullptr ? reinterpret_cast<const char*>(e) : "",
+                                    lm != nullptr ? reinterpret_cast<const char*>(lm) : ""});
+                        }
+                    }
+                }
+                {
+                    const StmtGuard del(state->db_, "DELETE FROM task_sources WHERE task_id = ?;");
+                    sqlite3_bind_int64(del.raw(), 1, task_id);
+                    del.execute();
+                }
+                {
+                    const StmtGuard ins(state->db_,
+                                        "INSERT INTO task_sources (task_id, ord, uri, etag, "
+                                        "last_modified) VALUES (?, ?, ?, ?, ?);");
+                    for (std::size_t idx = 0U; idx < uris.size(); ++idx)
+                    {
+                        const auto& uri = uris[idx];
+                        std::string etag;
+                        std::string last_mod;
+                        if (const auto it = existing.find(uri); it != existing.end())
+                        {
+                            etag = it->second.first;
+                            last_mod = it->second.second;
+                        }
+                        sqlite3_reset(ins.raw());
+                        sqlite3_clear_bindings(ins.raw());
+                        sqlite3_bind_int64(ins.raw(), 1, task_id);
+                        sqlite3_bind_int64(ins.raw(), 2, static_cast<sqlite3_int64>(idx));
+                        bindText(ins.raw(), 3, uri);
+                        bindText(ins.raw(), 4, etag);
+                        bindText(ins.raw(), 5, last_mod);
+                        ins.execute();
+                    }
+                }
+                {
+                    const StmtGuard upd(state->db_,
+                                        "UPDATE tasks SET updated_at = ? WHERE task_id = ?;");
+                    sqlite3_bind_int64(upd.raw(), 1, unixNowSeconds());
+                    sqlite3_bind_int64(upd.raw(), 2, task_id);
+                    upd.execute();
+                }
+                tx.commit();
+            });
+    }
+
+    auto ResumeDatabase::asyncRelocateTask(
+        std::int64_t task_id, std::string new_base_dir, std::string new_primary_path,
+        std::vector<std::pair<std::uint32_t, std::pair<std::string, std::string>>> updated_files)
+        -> boost::cobalt::promise<void>
+    {
+        auto state = impl_;
+        co_await state->pool_->asyncRunSerial(
+            *state->queue_,
+            [state, task_id, base_dir = std::move(new_base_dir),
+             primary_path = std::move(new_primary_path), files = std::move(updated_files)]() -> void
+            {
+                if (state->db_ == nullptr)
+                {
+                    return;
+                }
+                TxGuard tx(state->db_);
+                {
+                    const StmtGuard upd(state->db_,
+                                        "UPDATE tasks SET base_dir = ?, primary_path = ?, "
+                                        "updated_at = ? WHERE task_id = ?;");
+                    bindText(upd.raw(), 1, base_dir);
+                    bindText(upd.raw(), 2, primary_path);
+                    sqlite3_bind_int64(upd.raw(), 3, unixNowSeconds());
+                    sqlite3_bind_int64(upd.raw(), 4, task_id);
+                    upd.execute();
+                }
+                {
+                    const StmtGuard upd_file(state->db_,
+                                             "UPDATE task_files SET rel_path = ?, abs_path = ? "
+                                             "WHERE task_id = ? AND file_index = ?;");
+                    for (const auto& [file_index, paths] : files)
+                    {
+                        sqlite3_reset(upd_file.raw());
+                        sqlite3_clear_bindings(upd_file.raw());
+                        bindText(upd_file.raw(), 1, paths.first);
+                        bindText(upd_file.raw(), 2, paths.second);
+                        sqlite3_bind_int64(upd_file.raw(), 3, task_id);
+                        sqlite3_bind_int64(upd_file.raw(), 4,
+                                           static_cast<sqlite3_int64>(file_index));
+                        upd_file.execute();
+                    }
+                }
+                tx.commit();
+            });
+    }
+
     auto ResumeDatabase::asyncDeleteTask(std::int64_t task_id) -> boost::cobalt::promise<void>
     {
         auto state = impl_;

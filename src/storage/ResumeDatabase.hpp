@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <boost/cobalt/promise.hpp>
@@ -100,6 +101,12 @@ namespace aria2_next::storage
                                      std::uint64_t uploaded_bytes,
                                      segment::ByteRangeSet completed_ranges)
                 -> boost::cobalt::promise<void>;
+            auto asyncReplaceSources(std::int64_t task_id, std::vector<std::string> uris)
+                -> boost::cobalt::promise<void>;
+            auto asyncRelocateTask(
+                std::int64_t task_id, std::string new_base_dir, std::string new_primary_path,
+                std::vector<std::pair<std::uint32_t, std::pair<std::string, std::string>>>
+                    updated_files) -> boost::cobalt::promise<void>;
             auto asyncDeleteTask(std::int64_t task_id) -> boost::cobalt::promise<void>;
 
         private:

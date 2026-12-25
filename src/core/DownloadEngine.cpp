@@ -495,6 +495,264 @@ namespace aria2_next::core
         sources.swap(next);
         return {removed, add.size()};
     }
+    auto DownloadEngine::asyncChangeUris(std::string_view gid,
+                                         std::span<const std::string_view> drop,
+                                         std::vector<std::string> add, std::int64_t position)
+        -> boost::cobalt::promise<std::pair<std::size_t, std::size_t>>
+    {
+        auto result = changeUris(gid, drop, std::move(add), position);
+        auto& item = impl_->find(gid);
+        auto updated_uris = item.request_.uris_;
+        if (auto existing = co_await impl_->db.asyncFindByGid(item.gid_))
+        {
+            co_await impl_->db.asyncReplaceSources(existing->task_id_, std::move(updated_uris));
+        }
+        co_return result;
+    }
+    namespace
+    {
+        auto moveFileAcrossVolumes(const std::filesystem::path& from,
+                                   const std::filesystem::path& to) -> void
+        {
+            if (to.has_parent_path())
+            {
+                std::filesystem::create_directories(to.parent_path());
+            }
+            std::error_code ec;
+            std::filesystem::rename(from, to, ec);
+            if (!ec)
+            {
+                return;
+            }
+            std::filesystem::copy_file(from, to, std::filesystem::copy_options::none);
+            const auto src_size = std::filesystem::file_size(from);
+            const auto dst_size = std::filesystem::file_size(to);
+            if (src_size != dst_size)
+            {
+                std::error_code rm_ec;
+                std::filesystem::remove(to, rm_ec);
+                throw std::runtime_error("Cross-volume move size mismatch");
+            }
+            std::filesystem::remove(from);
+        }
+
+        auto pathToUtf8(const std::filesystem::path& path) -> std::string
+        {
+            auto u8 = path.generic_u8string();
+            return {u8.begin(), u8.end()};
+        }
+
+        auto utf8ToPath(std::string_view text) -> std::filesystem::path
+        {
+            return std::filesystem::path(
+                std::u8string_view(reinterpret_cast<const char8_t*>(text.data()), text.size()));
+        }
+
+        auto normalizePath(const std::filesystem::path& path) -> std::filesystem::path
+        {
+            std::error_code ec;
+            auto abs = std::filesystem::absolute(path, ec);
+            if (ec)
+            {
+                abs = path;
+            }
+            ec.clear();
+            auto canon = std::filesystem::weakly_canonical(abs, ec);
+            return ec ? abs.lexically_normal() : canon;
+        }
+    } // namespace
+    auto DownloadEngine::asyncRelocate(std::string_view gid, std::optional<std::string> new_dir,
+                                       std::optional<std::string> new_out)
+        -> boost::cobalt::promise<void>
+    {
+        auto& item = impl_->find(gid);
+        if (item.state_ != State::waiting && item.state_ != State::paused)
+            throw std::invalid_argument("Expected a waiting or paused download");
+        const bool has_dir = new_dir.has_value() && !new_dir->empty();
+        const bool has_out = new_out.has_value() && !new_out->empty();
+        if (!has_dir && !has_out)
+            throw std::invalid_argument("Specify at least one of 'dir' or 'out'");
+        if (item.request_.torrent_ && has_out)
+            throw std::invalid_argument("Cannot change 'out' for a BitTorrent download");
+
+        const std::string item_gid = item.gid_;
+        const bool is_torrent = item.request_.torrent_ != nullptr;
+        auto existing = co_await impl_->db.asyncFindByGid(item_gid);
+
+        // Re-check after suspension in case state changed while querying SQLite.
+        auto& live = impl_->find(item_gid);
+        if (live.state_ != State::waiting && live.state_ != State::paused)
+            throw std::invalid_argument("Task is no longer waiting or paused");
+
+        if (!is_torrent)
+        {
+            std::filesystem::path old_dir = utf8ToPath(live.request_.options_.getView(PrefId::dir));
+            if (old_dir.empty())
+                old_dir = std::filesystem::current_path();
+            std::filesystem::path target_dir = has_dir ? utf8ToPath(*new_dir) : old_dir;
+
+            std::filesystem::path old_path;
+            if (existing && !existing->primary_path_.empty())
+            {
+                old_path = utf8ToPath(existing->primary_path_);
+            }
+            else
+            {
+                std::lock_guard lock(live.runtime_.metadata_mutex_);
+                if (!live.runtime_.output_path_.empty())
+                    old_path = utf8ToPath(live.runtime_.output_path_);
+                else if (const auto opt_out = live.request_.options_.getView(PrefId::out);
+                         !opt_out.empty())
+                {
+                    auto p = utf8ToPath(opt_out);
+                    old_path = p.is_absolute() ? p : (old_dir / p);
+                }
+            }
+
+            std::filesystem::path out_rel;
+            if (has_out)
+            {
+                out_rel = utf8ToPath(*new_out);
+            }
+            else if (!old_path.empty())
+            {
+                out_rel = old_path.filename();
+            }
+            else if (const auto opt_out = live.request_.options_.getView(PrefId::out);
+                     !opt_out.empty())
+            {
+                out_rel = utf8ToPath(opt_out);
+            }
+            else
+            {
+                throw std::invalid_argument("Cannot determine target filename; specify 'out'");
+            }
+
+            const std::filesystem::path new_path =
+                out_rel.is_absolute() ? out_rel : (target_dir / out_rel);
+            const auto norm_new_path = normalizePath(new_path);
+            const auto norm_new_dir =
+                normalizePath(out_rel.is_absolute() ? new_path.parent_path() : target_dir);
+            const auto norm_old_path =
+                old_path.empty() ? std::filesystem::path{} : normalizePath(old_path);
+
+            if (!norm_old_path.empty() && norm_old_path != norm_new_path)
+            {
+                co_await impl_->pool.asyncRun(
+                    [norm_old_path, norm_new_path]
+                    {
+                        std::error_code ec;
+                        const bool old_exists = std::filesystem::exists(norm_old_path, ec);
+                        ec.clear();
+                        const bool new_exists = std::filesystem::exists(norm_new_path, ec);
+                        if (old_exists && new_exists)
+                        {
+                            throw std::runtime_error("Destination file already exists");
+                        }
+                        if (old_exists && !new_exists)
+                        {
+                            moveFileAcrossVolumes(norm_old_path, norm_new_path);
+                        }
+                    });
+            }
+
+            const std::string new_primary_str = pathToUtf8(norm_new_path);
+            const std::string new_dir_str = pathToUtf8(norm_new_dir);
+            const std::string new_out_str =
+                out_rel.is_absolute() ? new_primary_str : pathToUtf8(out_rel);
+
+            if (existing)
+            {
+                std::vector<std::pair<std::uint32_t, std::pair<std::string, std::string>>>
+                    updated_files;
+                updated_files.emplace_back(
+                    0U, std::pair<std::string, std::string>{pathToUtf8(norm_new_path.filename()),
+                                                            new_primary_str});
+                co_await impl_->db.asyncRelocateTask(existing->task_id_, new_dir_str,
+                                                     new_primary_str, std::move(updated_files));
+            }
+
+            auto& refreshed = impl_->find(item_gid);
+            refreshed.request_.options_.put(PrefId::dir, new_dir_str);
+            refreshed.request_.options_.put(PrefId::out, new_out_str);
+            {
+                std::lock_guard lock(refreshed.runtime_.metadata_mutex_);
+                refreshed.runtime_.output_path_ = new_primary_str;
+            }
+            co_return;
+        }
+
+        // BitTorrent task: relocate base_dir and per-file paths.
+        const auto norm_new_dir = normalizePath(utf8ToPath(*new_dir));
+        const std::string new_dir_str = pathToUtf8(norm_new_dir);
+        if (existing)
+        {
+            const auto norm_old_dir = existing->base_dir_.empty()
+                                          ? std::filesystem::path{}
+                                          : normalizePath(utf8ToPath(existing->base_dir_));
+            std::vector<std::pair<std::filesystem::path, std::filesystem::path>> moves;
+            std::vector<std::pair<std::uint32_t, std::pair<std::string, std::string>>>
+                updated_files;
+            std::string new_primary = existing->primary_path_;
+            moves.reserve(existing->files_.size());
+            updated_files.reserve(existing->files_.size());
+
+            for (const auto& f : existing->files_)
+            {
+                const auto rel = utf8ToPath(f.rel_path_);
+                const auto dst = normalizePath(norm_new_dir / rel);
+                const auto src = normalizePath(utf8ToPath(f.abs_path_));
+                if (src != dst)
+                {
+                    moves.emplace_back(src, dst);
+                }
+                const auto dst_str = pathToUtf8(dst);
+                if (existing->primary_path_ == f.abs_path_)
+                {
+                    new_primary = dst_str;
+                }
+                updated_files.emplace_back(
+                    f.file_index_, std::pair<std::string, std::string>{f.rel_path_, dst_str});
+            }
+
+            if (!moves.empty())
+            {
+                co_await impl_->pool.asyncRun(
+                    [moves = std::move(moves)]
+                    {
+                        for (const auto& [src, dst] : moves)
+                        {
+                            std::error_code ec;
+                            const bool old_exists = std::filesystem::exists(src, ec);
+                            ec.clear();
+                            const bool new_exists = std::filesystem::exists(dst, ec);
+                            if (old_exists && new_exists)
+                            {
+                                throw std::runtime_error("Destination file already exists");
+                            }
+                        }
+                        for (const auto& [src, dst] : moves)
+                        {
+                            std::error_code ec;
+                            if (std::filesystem::exists(src, ec))
+                            {
+                                moveFileAcrossVolumes(src, dst);
+                            }
+                        }
+                    });
+            }
+            if (new_primary == existing->primary_path_ && !norm_old_dir.empty() &&
+                existing->primary_path_ == existing->base_dir_)
+            {
+                new_primary = new_dir_str;
+            }
+            co_await impl_->db.asyncRelocateTask(existing->task_id_, new_dir_str, new_primary,
+                                                 std::move(updated_files));
+        }
+
+        auto& refreshed = impl_->find(item_gid);
+        refreshed.request_.options_.put(PrefId::dir, new_dir_str);
+    }
     void DownloadEngine::setOptions(std::string_view gid, option::OptionStore opts)
     {
         if (gid.empty())

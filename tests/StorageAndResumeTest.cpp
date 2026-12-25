@@ -468,3 +468,83 @@ BOOST_AUTO_TEST_CASE(diskCacheDigestAndSqliteResumeDbTest)
 
     boost::cobalt::run(run_coro());
 }
+
+BOOST_AUTO_TEST_CASE(resumeDatabaseReplaceSourcesAndRelocateTest)
+{
+    auto run_coro = []() -> boost::cobalt::task<void>
+    {
+        aria2_next::core::BlockingPool pool(2U);
+        const auto temp_dir = std::filesystem::temp_directory_path() / "aria2_next_relocate_test";
+        std::filesystem::remove_all(temp_dir);
+        std::filesystem::create_directories(temp_dir);
+
+        const auto db_file = temp_dir / "resume.db";
+        const auto old_file = temp_dir / "old" / "file.bin";
+        const auto new_dir = temp_dir / "new";
+        const auto new_file = new_dir / "renamed.bin";
+
+        aria2_next::storage::ResumeDatabase db(pool);
+        co_await db.asyncOpen(db_file.string());
+
+        aria2_next::storage::ResumeRecord rec;
+        rec.gid_ = "fedcba9876543210";
+        rec.protocol_ = "http";
+        rec.base_dir_ = (temp_dir / "old").string();
+        rec.primary_path_ = old_file.string();
+        rec.total_length_ = 4096ULL;
+        rec.downloaded_bytes_ = 2048ULL;
+        rec.completed_ranges_.add(0ULL, 2048ULL);
+        rec.files_.push_back({
+            .file_index_ = 0U,
+            .rel_path_ = "file.bin",
+            .abs_path_ = old_file.string(),
+            .offset_ = 0ULL,
+            .length_ = 4096ULL,
+        });
+        rec.sources_.push_back({
+            .uri_ = "https://a.example/file.bin",
+            .etag_ = "\"etag-a\"",
+            .last_modified_ = "Mon, 01 Jan 2026 00:00:00 GMT",
+        });
+        rec.sources_.push_back({
+            .uri_ = "https://b.example/file.bin",
+            .etag_ = "\"etag-b\"",
+            .last_modified_ = "",
+        });
+
+        const auto task_id = co_await db.asyncUpsertTask(rec);
+        BOOST_REQUIRE_GT(task_id, 0LL);
+
+        // Replace sources: new primary URI has empty ETag, retained URI keeps its ETag.
+        co_await db.asyncReplaceSources(
+            task_id, {"https://new.example/file.bin", "https://b.example/file.bin"});
+        const auto after_sources = co_await db.asyncFindByGid(rec.gid_);
+        BOOST_REQUIRE(after_sources.has_value());
+        BOOST_REQUIRE_EQUAL(after_sources->sources_.size(), 2U);
+        BOOST_CHECK_EQUAL(after_sources->sources_[0].uri_, "https://new.example/file.bin");
+        BOOST_CHECK(after_sources->sources_[0].etag_.empty());
+        BOOST_CHECK_EQUAL(after_sources->sources_[1].uri_, "https://b.example/file.bin");
+        BOOST_CHECK_EQUAL(after_sources->sources_[1].etag_, "\"etag-b\"");
+
+        // Relocate task atomically updates base_dir, primary_path, and task_files.
+        co_await db.asyncRelocateTask(task_id, new_dir.string(), new_file.string(),
+                                      {
+                                          {0U, {"renamed.bin", new_file.string()}}
+        });
+        const auto after_reloc = co_await db.asyncFindByPrimaryPath(new_file.string());
+        BOOST_REQUIRE(after_reloc.has_value());
+        BOOST_CHECK_EQUAL(after_reloc->gid_, rec.gid_);
+        BOOST_CHECK_EQUAL(after_reloc->base_dir_, new_dir.string());
+        BOOST_CHECK_EQUAL(after_reloc->primary_path_, new_file.string());
+        BOOST_REQUIRE_EQUAL(after_reloc->files_.size(), 1U);
+        BOOST_CHECK_EQUAL(after_reloc->files_[0].rel_path_, "renamed.bin");
+        BOOST_CHECK_EQUAL(after_reloc->files_[0].abs_path_, new_file.string());
+        BOOST_CHECK_EQUAL(after_reloc->completed_ranges_.completedBytes(), 2048ULL);
+        BOOST_CHECK(!(co_await db.asyncFindByPrimaryPath(old_file.string())).has_value());
+
+        co_await db.asyncClose();
+        std::filesystem::remove_all(temp_dir);
+    };
+
+    boost::cobalt::run(run_coro());
+}

@@ -5,12 +5,13 @@
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <span>
 #include <utility>
-
-#include <boost/endian/conversion.hpp>
 
 namespace aria2_next::core
 {
@@ -23,6 +24,26 @@ namespace aria2_next::core
         {
             auto text = path.generic_u8string();
             return {text.begin(), text.end()};
+        }
+
+        auto loadBigU64(std::span<const std::byte> bytes) noexcept -> std::uint64_t
+        {
+            std::uint64_t value = 0ULL;
+            std::memcpy(&value, bytes.data(), sizeof(value));
+            if constexpr (std::endian::native == std::endian::little)
+            {
+                return std::byteswap(value);
+            }
+            return value;
+        }
+
+        auto storeBigU64(std::span<std::byte> bytes, std::uint64_t value) noexcept -> void
+        {
+            if constexpr (std::endian::native == std::endian::little)
+            {
+                value = std::byteswap(value);
+            }
+            std::memcpy(bytes.data(), &value, sizeof(value));
         }
         auto base(const option::OptionStore& opts) -> fs::path
         {
@@ -174,8 +195,7 @@ namespace aria2_next::core
                 if (ext.proto_ns_ != "bt.cobalt" || ext.ext_version_ != 1 ||
                     ext.payload_blob_.size() != 8)
                     continue;
-                const auto hint = boost::endian::load_big_u64(
-                    reinterpret_cast<const unsigned char*>(ext.payload_blob_.data()));
+                const auto hint = loadBigU64(ext.payload_blob_);
                 if (hint <= static_cast<std::uint64_t>(st.total_) &&
                     (hint == static_cast<std::uint64_t>(st.total_) || hint % st.piece_length_ == 0))
                 {
@@ -306,8 +326,7 @@ namespace aria2_next::core
             marker.ext_version_ = 1;
             marker.payload_blob_.resize(8);
             const auto prefix = t.verified_ ? t.verified_->prefixBytes() : r.downloaded_bytes_;
-            boost::endian::store_big_u64(
-                reinterpret_cast<unsigned char*>(marker.payload_blob_.data()), prefix);
+            storeBigU64(marker.payload_blob_, prefix);
             if (t.verified_ && prefix != r.downloaded_bytes_)
             {
                 auto& ext = r.proto_extensions_.emplace_back();

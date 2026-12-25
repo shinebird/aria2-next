@@ -61,7 +61,8 @@ namespace aria2_next::rpc
                                               "aria2.purgeDownloadResult",
                                               "aria2.saveSession",
                                               "aria2.shutdown",
-                                              "aria2.forceShutdown"};
+                                              "aria2.forceShutdown",
+                                              "aria2next.relocate"};
         json::value error(json::value id, int code, std::string_view why)
         {
             return json::object{
@@ -328,6 +329,20 @@ namespace aria2_next::rpc
                 throw std::invalid_argument("Unauthorized");
             p.erase(p.begin());
         }
+        if (method == "aria2next.relocate")
+        {
+            auto gid = util::toLowerAscii(stringAt(p, 0));
+            if (gid.empty())
+                throw std::invalid_argument("Expected GID");
+            const auto& obj = p.at(1).as_object();
+            std::optional<std::string> new_dir, new_out;
+            if (const auto* d = obj.if_contains("dir"); d != nullptr && d->is_string())
+                new_dir = std::string(d->as_string());
+            if (const auto* o = obj.if_contains("out"); o != nullptr && o->is_string())
+                new_out = std::string(o->as_string());
+            co_await engine_.asyncRelocate(gid, std::move(new_dir), std::move(new_out));
+            co_return "OK";
+        }
         if (!method.starts_with("aria2."))
             throw std::invalid_argument("Unknown method");
         auto m = method.substr(6);
@@ -497,7 +512,8 @@ namespace aria2_next::rpc
             for (const auto& u : p.at(3).as_array())
                 if (u.is_string() && !downloadUriError(u.as_string()))
                     add.emplace_back(u.as_string());
-            auto [removed, added] = engine_.changeUris(gid, drop, std::move(add), pos);
+            auto [removed, added] =
+                co_await engine_.asyncChangeUris(gid, drop, std::move(add), pos);
             co_return json::array{removed, added};
         }
         if (m == "saveSession")

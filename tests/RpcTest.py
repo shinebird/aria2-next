@@ -83,7 +83,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(DATA)}")
         self.end_headers()
         if body:
-            if self.path in ("/slow", "/replacement"):
+            if self.path in ("/slow", "/replacement", "/no-etag-repl"):
                 RESUME_OFFSETS.append(start)
             try:
                 if self.path.startswith("/hold/"):
@@ -265,6 +265,57 @@ def change_sources(call, origin, root, restore):
     return [partial, queued]
 
 
+def relocate_and_uri_sync(call, post, request, origin, root):
+    def wait_state(gid, expected):
+        until(lambda: call("tellStatus", gid, ["status"])["status"] == expected)
+
+    # 1) Active task must reject relocate; paused task auto-moves file & resumes from 262144.
+    RESUME_OFFSETS.clear()
+    gid = call("addUri", [origin + "/hold/no-etag"], {"out": "move-src.bin", "split": "1"})
+    until(lambda: call("tellStatus", gid, ["completedLength"])["completedLength"] == "262144")
+    active_err = post(request("aria2next.relocate", "token:test", gid, {"out": "nope.bin"}))
+    assert "error" in active_err, active_err
+
+    assert call("pause", gid) == gid
+    wait_state(gid, "paused")
+
+    moved_dir = root / "moved"
+    moved_file = moved_dir / "move-dst.bin"
+    reloc = post(request("aria2next.relocate", "token:test", gid,
+                         {"dir": str(moved_dir), "out": "move-dst.bin"}))
+    assert reloc.get("result") == "OK", reloc
+    assert not (root / "move-src.bin").exists() and moved_file.exists()
+
+    # Conflict check: destination exists while source is missing is OK (manual move),
+    # whereas both existing must fail without overwriting either file.
+    conflict_dir = root / "conflict"
+    conflict_dir.mkdir(exist_ok=True)
+    conflict_file = conflict_dir / "dup.bin"
+    conflict_file.write_bytes(b"keep-me")
+    conflict_err = post(request("aria2next.relocate", "token:test", gid,
+                                {"dir": str(conflict_dir), "out": "dup.bin"}))
+    assert "error" in conflict_err, conflict_err
+    assert conflict_file.read_bytes() == b"keep-me" and moved_file.exists()
+
+    # Manual move: move partial file externally, then relocate records new location.
+    manual_dir = root / "manual"
+    manual_dir.mkdir(exist_ok=True)
+    manual_file = manual_dir / "manual.bin"
+    shutil.move(str(moved_file), str(manual_file))
+    reloc_manual = post(request("aria2next.relocate", "token:test", gid,
+                                {"dir": str(manual_dir), "out": "manual.bin"}))
+    assert reloc_manual.get("result") == "OK", reloc_manual
+
+    # Replace URL with a different URI that sends NO strong ETag -> must still resume at 262144.
+    assert call("changeUri", gid, 1, [origin + "/hold/no-etag"],
+                [origin + "/no-etag-repl"]) == [1, 1]
+    assert call("unpause", gid) == gid
+    wait_state(gid, "complete")
+    assert RESUME_OFFSETS == [262144], RESUME_OFFSETS
+    assert manual_file.read_bytes() == DATA
+    assert call("shutdown") == "OK"
+
+
 def gid_prefixes(call, origin):
     prefix = "0abcdef12345678"
     first, second = prefix + "a", prefix + "b"
@@ -425,7 +476,9 @@ def exercise(root, port, origin, tls, redirect, exit_case):
             return False
 
     until(ready)
-    if exit_case in ("sources", "restore-sources"):
+    if exit_case == "relocate":
+        return relocate_and_uri_sync(call, post, request, origin, root)
+    if exit_case == "sources" or exit_case == "restore-sources":
         return change_sources(call, origin, root, exit_case == "restore-sources")
     if exit_case == "cancel":
         return cancel_during_setup(call, origin, root)
@@ -442,6 +495,7 @@ def exercise(root, port, origin, tls, redirect, exit_case):
     assert "aria2.addUri" in batch[0]["result"] and batch[1]["result"]["sessionId"]
     assert "aria2.changeUri" in batch[0]["result"]
     assert "aria2.getServers" in batch[0]["result"]
+    assert "aria2next.relocate" in batch[0]["result"]
     call("getServers", "0000000000000001", error=True)
     paused_srv = call("addUri", [origin + "/unused"], {"pause": "true"})
     assert call("getServers", paused_srv) == []
@@ -601,6 +655,10 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         sources.mkdir()
         run(sources, origin, extra=["-j1"], exit_case="sources", expected_exit=7)
         run(sources, origin, extra=["-j1", "-i", "session.txt"], exit_case="restore-sources")
+        reloc_dir = Path(tmp) / "relocate"
+        reloc_dir.mkdir()
+        run(reloc_dir, origin, extra=["-j1", "--disk-cache=0", "--auto-save-interval=1"],
+            exit_case="relocate")
         for case, expected, extra in (
                 ("prefixes", 0, []),
                 ("waiting", 7, ["-j1"]),

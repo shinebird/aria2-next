@@ -98,6 +98,11 @@ namespace aria2_next::core
             auto changeUris(std::string_view gid, std::span<const std::string_view> drop,
                             std::vector<std::string> add, std::int64_t position)
                 -> std::pair<std::size_t, std::size_t>;
+            auto asyncChangeUris(std::string_view gid, std::span<const std::string_view> drop,
+                                 std::vector<std::string> add, std::int64_t position)
+                -> boost::cobalt::promise<std::pair<std::size_t, std::size_t>>;
+            auto asyncRelocate(std::string_view gid, std::optional<std::string> new_dir,
+                               std::optional<std::string> new_out) -> boost::cobalt::promise<void>;
             void setOptions(std::string_view gid, option::OptionStore options);
             std::size_t move(std::string_view gid, std::int64_t position, std::string_view how);
             void clearResults(std::string_view gid = {});
