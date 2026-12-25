@@ -2,6 +2,7 @@
 #include "core/BtCheckpoint.hpp"
 #include "net/ProxyTunnel.hpp"
 #include "net/TlsContextFactory.hpp"
+#include "net/UtpContext.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
 #include "protocol/bt/native/MetadataSession.hpp"
 #include "protocol/bt/native/MultiFileDisk.hpp"
@@ -691,6 +692,33 @@ namespace aria2_next::core
         net::ClientTlsContext tls(pool, trackerTlsOptions(opts));
         auto swarm = swarmOptions(task, opts, tls);
         swarm.shared_rate_ = &shared.shared_rate_;
+        std::optional<net::UtpContext> local_utp;
+        if (auto* shared_utp = shared.listener_.utpContext())
+        {
+            swarm.utp_ = shared_utp;
+        }
+        else if (swarm.tracker_tls_.network_ &&
+                 swarm.tracker_tls_.network_->peer_proxy_.kind_ == net::ProxyKind::none)
+        {
+            net::UtpOptions utp_opts;
+            utp_opts.enable_ipv6_ = !swarm.tracker_tls_.network_->disable_ipv6_;
+            if (!swarm.tracker_tls_.network_->bind_v4_.empty())
+                utp_opts.bind_address_v4_ = swarm.tracker_tls_.network_->bind_v4_.front().to_v4();
+            if (!swarm.tracker_tls_.network_->bind_v6_.empty())
+                utp_opts.bind_address_v6_ = swarm.tracker_tls_.network_->bind_v6_.front().to_v6();
+            utp_opts.recv_buffer_size_ = swarm.tracker_tls_.network_->socket_recv_buffer_size_;
+            utp_opts.max_retransmissions_ = 4U;
+            try
+            {
+                local_utp.emplace(std::move(utp_opts));
+                local_utp->open();
+                swarm.utp_ = &*local_utp;
+            }
+            catch (const boost::system::system_error&)
+            {
+                local_utp.reset();
+            }
+        }
         const auto baseline = item.runtime_.received_.load();
         swarm.progress_ = [&](std::uint64_t, std::uint64_t received)
         {
@@ -744,6 +772,8 @@ namespace aria2_next::core
                 failure = std::current_exception();
             }
         }
+        if (local_utp)
+            co_await local_utp->shutdown();
         if (item.pending_ != TaskAction::remove &&
             (cancelled() || failure || (!content && opts.getBool(PrefId::force_save))))
             co_await saveBt(task, opts, Saved::paused, pool, db);
@@ -826,7 +856,10 @@ namespace aria2_next::core
         if (check_only || resume || seed_unverified || opts.getBool(PrefId::check_integrity))
             swarm.existing_ = &source;
         if (events.listening_ && shared.listener_.port())
+        {
             swarm.announce_port_ = shared.listener_.port();
+            swarm.utp_ = shared.listener_.utpContext();
+        }
         if (continuing)
         {
             swarm.handoff_ = &handoff;

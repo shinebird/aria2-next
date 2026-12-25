@@ -1,4 +1,5 @@
 #include "protocol/bt/native/SwarmDownload.hpp"
+#include "net/UtpContext.hpp"
 
 #include "protocol/bt/native/BudgetSlot.hpp"
 #include "protocol/bt/native/ContentTrackers.hpp"
@@ -94,6 +95,7 @@ namespace aria2_next::bt::native
                 const std::uint8_t slot_;
                 std::vector<std::byte> bits_;
                 net::CobaltTcpSocket socket_{co::this_thread::get_executor()};
+                net::UtpConnectCancel utp_cancel_;
                 std::unique_ptr<PeerWire> wire_;
                 std::optional<UploadQueue> upload_;
                 UploadBudget* budget_{};
@@ -755,7 +757,7 @@ namespace aria2_next::bt::native
                     if (!tracker_)
                     {
                         // DHT and LPD may provide a peer while the first HTTP piece is read.
-                        if (mirrors_.available())
+                        if (mirrors_.available() || !options_.upload_)
                             co_return;
                         const auto& upload = *options_.upload_;
                         auto* announce = upload.options_.dht_;
@@ -983,6 +985,7 @@ namespace aria2_next::bt::native
                         peer.wire_->cancel();
                     else
                     {
+                        peer.utp_cancel_.cancel();
                         boost::system::error_code ignored;
                         peer.socket_.close(ignored);
                     }
@@ -1459,15 +1462,16 @@ namespace aria2_next::bt::native
                         const bool outbound = !peer.wire_;
                         if (outbound)
                         {
-                            co_await connectBtPeer(peer.socket_, endpoint,
-                                                   options_.tracker_tls_.network_.get(),
-                                                   connect_seq_++);
+                            const bool want_local = exchange_ && exchange_->port();
+                            auto conn = co_await connectBtPeerStream(
+                                peer.socket_, endpoint, options_.tracker_tls_.network_.get(),
+                                connect_seq_++, options_.utp_, &peer.utp_cancel_, peer.alive_,
+                                want_local);
                             if (!peer.alive_)
                                 co_return;
-                            peer.socket_.set_option(asio::ip::tcp::no_delay(true));
-                            if (exchange_ && exchange_->port())
-                                local = peer.socket_.local_endpoint();
-                            auto stream = net::wrapTcpSocket(std::move(peer.socket_));
+                            if (want_local)
+                                local = conn.local_endpoint_;
+                            auto stream = std::move(conn.stream_);
                             if (options_.crypto_.enabled())
                             {
                                 stream = co_await initiateMseHandshake(

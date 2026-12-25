@@ -52,6 +52,7 @@ namespace aria2_next::bt::native
             std::uint16_t port_{}, last_port_{};
             // Empty falls back to the single [port_, last_port_] range.
             std::vector<std::pair<std::uint16_t, std::uint16_t>> port_ranges_{};
+            bool enable_utp_{true};
             std::uint32_t max_peers_{4};
             Status* status_{};
             std::function<bool()> goal_reached_;

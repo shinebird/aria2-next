@@ -21,6 +21,12 @@ namespace aria2_next::net
     class ClientTlsContext;
 } // namespace aria2_next::net
 
+namespace aria2_next::net
+{
+    class UtpConnectCancel;
+    class UtpContext;
+} // namespace aria2_next::net
+
 namespace aria2_next::bt::native
 {
     struct BtNetworkOptions
@@ -46,10 +52,26 @@ namespace aria2_next::bt::native
             }
     };
 
+    struct BtPeerConnection
+    {
+            net::AnyStream stream_;
+            bool is_utp_{};
+            boost::asio::ip::tcp::endpoint local_endpoint_{};
+    };
+
     [[nodiscard]] auto connectBtPeer(net::CobaltTcpSocket& socket,
                                      const boost::asio::ip::tcp::endpoint& endpoint,
                                      const BtNetworkOptions* net, std::size_t bind_index)
         -> boost::cobalt::promise<void>;
+
+    // Tries uTP first when allowed (no applicable proxy and matching address family),
+    // falling back to TCP on connect error unless cancelled or !alive.
+    [[nodiscard]] auto connectBtPeerStream(net::CobaltTcpSocket& socket,
+                                           const boost::asio::ip::tcp::endpoint& endpoint,
+                                           const BtNetworkOptions* net, std::size_t bind_index,
+                                           net::UtpContext* utp, net::UtpConnectCancel* utp_cancel,
+                                           const bool& alive, bool query_local_endpoint = false)
+        -> boost::cobalt::promise<BtPeerConnection>;
 
     struct BtHttpTls
     {

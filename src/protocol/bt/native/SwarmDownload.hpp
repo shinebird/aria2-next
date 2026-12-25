@@ -21,6 +21,11 @@
 
 #include <proxy/proxy.h>
 
+namespace aria2_next::net
+{
+    class UtpContext;
+}
+
 namespace aria2_next::bt::native
 {
     struct BudgetUsage
@@ -98,6 +103,7 @@ namespace aria2_next::bt::native
             const SeedSource* existing_{};
             TrackerHandoff* handoff_{};
             const SwarmUpload* upload_{};
+            net::UtpContext* utp_{};
             core::TokenBucket* shared_rate_{};
             std::uint64_t task_rate_{};
             std::function<void(std::uint64_t, std::uint64_t)> progress_;

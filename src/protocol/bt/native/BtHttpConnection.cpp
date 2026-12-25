@@ -5,6 +5,7 @@
 #include "net/ProxyTunnel.hpp"
 #include "net/TlsContextFactory.hpp"
 #include "net/TlsStream.hpp"
+#include "net/UtpContext.hpp"
 #include "protocol/bt/native/PeerProtocol.hpp"
 
 #include <optional>
@@ -112,6 +113,57 @@ namespace aria2_next::bt::native
         {
             net::applySocketRecvBufferSize(socket, recv_buf_bytes);
         }
+    }
+
+    auto connectBtPeerStream(net::CobaltTcpSocket& socket, const asio::ip::tcp::endpoint& endpoint,
+                             const BtNetworkOptions* net, std::size_t bind_index,
+                             net::UtpContext* utp, net::UtpConnectCancel* utp_cancel,
+                             const bool& alive, bool query_local_endpoint)
+        -> co::promise<BtPeerConnection>
+    {
+        const bool v6 = endpoint.address().is_v6();
+        if (net && net->disable_ipv6_ && v6)
+            throw ProtocolError("IPv6 disabled");
+        const auto target_ip = endpoint.address().to_string();
+        const bool proxied = net && net->peer_proxy_.kind_ != net::ProxyKind::none &&
+                             !net::matchesNoProxy(target_ip, net->no_proxy_);
+        const bool utp_family_ready = utp != nullptr && (!v6 || utp->localPortV6() != 0U);
+        if (utp_family_ready && !proxied)
+        {
+            try
+            {
+                const asio::ip::udp::endpoint udp_ep(endpoint.address(), endpoint.port());
+                auto stream = co_await utp->asyncConnect(udp_ep, utp_cancel);
+                if (!alive)
+                {
+                    stream.close();
+                    co_return BtPeerConnection{};
+                }
+                asio::ip::tcp::endpoint local;
+                if (query_local_endpoint)
+                {
+                    const auto port = v6 ? utp->localPortV6() : utp->localPort();
+                    local = v6 ? asio::ip::tcp::endpoint(asio::ip::address_v6::any(), port)
+                               : asio::ip::tcp::endpoint(asio::ip::address_v4::any(), port);
+                }
+                co_return BtPeerConnection{std::move(stream), true, local};
+            }
+            catch (const boost::system::system_error& ex)
+            {
+                if (!alive || ex.code() == asio::error::operation_aborted)
+                    throw;
+                // Fall back to TCP when the remote peer does not speak uTP or UDP fails.
+            }
+        }
+        co_await connectBtPeer(socket, endpoint, net, bind_index);
+        if (!alive)
+            co_return BtPeerConnection{};
+        boost::system::error_code ignored;
+        socket.set_option(asio::ip::tcp::no_delay(true), ignored);
+        asio::ip::tcp::endpoint local;
+        if (query_local_endpoint)
+            local = socket.local_endpoint(ignored);
+        co_return BtPeerConnection{net::wrapTcpSocket(std::move(socket)), false, local};
     }
 
     struct BtHttpConnection::State

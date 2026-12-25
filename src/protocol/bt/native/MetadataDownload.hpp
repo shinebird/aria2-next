@@ -21,6 +21,11 @@ namespace aria2_next::core
     class TokenBucket;
 } // namespace aria2_next::core
 
+namespace aria2_next::net
+{
+    class UtpContext;
+}
+
 namespace aria2_next::bt::native
 {
     struct V2Transfer
@@ -49,7 +54,7 @@ namespace aria2_next::bt::native
             MetadataDownload(SessionBudget& budget, core::BlockingPool& pool,
                              const MetadataFlow* flow = nullptr,
                              std::shared_ptr<const BtNetworkOptions> network = {},
-                             CryptoPolicy crypto = {});
+                             CryptoPolicy crypto = {}, net::UtpContext* utp = nullptr);
             MetadataDownload(const MetadataDownload&) = delete;
             auto operator=(const MetadataDownload&) -> MetadataDownload& = delete;
             auto run(InfoHash hash, PeerId local, std::vector<boost::asio::ip::tcp::endpoint> peers,
@@ -65,6 +70,7 @@ namespace aria2_next::bt::native
             const MetadataFlow* flow_;
             std::shared_ptr<const BtNetworkOptions> network_;
             CryptoPolicy crypto_{};
+            net::UtpContext* utp_{};
             BudgetSlot* slot_{};
             Attempt* active_{};
             bool started_{}, cancelled_{};

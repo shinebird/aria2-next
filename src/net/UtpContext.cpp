@@ -24,6 +24,7 @@
 #include <boost/asio/ip/udp.hpp>
 #include <boost/asio/ip/v6_only.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/socket_base.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
@@ -1381,6 +1382,13 @@ namespace aria2_next::net
             impl_->shutting_down_ = true;
             boost::system::error_code ec;
             impl_->timer_.cancel();
+            while (!impl_->accept_waiters_.empty())
+            {
+                auto h = std::move(impl_->accept_waiters_.front());
+                impl_->accept_waiters_.pop_front();
+                asio::post(impl_->executor_, [h = std::move(h)]() mutable -> void
+                           { h(asio::error::operation_aborted, nullptr); });
+            }
             impl_->sock_v4_.close(ec);
             impl_->sock_v6_.close(ec);
         }
@@ -1393,15 +1401,29 @@ namespace aria2_next::net
             return;
         }
         impl_->sock_v4_.open(udp::v4());
-        impl_->sock_v4_.bind({asio::ip::address_v4::any(), impl_->options_.listen_port_});
+        if (impl_->options_.recv_buffer_size_ > 0U)
+        {
+            boost::system::error_code ec;
+            const int bytes = static_cast<int>(std::min<std::size_t>(
+                impl_->options_.recv_buffer_size_, std::numeric_limits<int>::max()));
+            impl_->sock_v4_.set_option(asio::socket_base::receive_buffer_size(bytes), ec);
+        }
+        impl_->sock_v4_.bind({impl_->options_.bind_address_v4_, impl_->options_.listen_port_});
         if (impl_->options_.enable_ipv6_)
         {
             impl_->sock_v6_.open(udp::v6());
             impl_->sock_v6_.set_option(asio::ip::v6_only(true));
+            if (impl_->options_.recv_buffer_size_ > 0U)
+            {
+                boost::system::error_code ec;
+                const int bytes = static_cast<int>(std::min<std::size_t>(
+                    impl_->options_.recv_buffer_size_, std::numeric_limits<int>::max()));
+                impl_->sock_v6_.set_option(asio::socket_base::receive_buffer_size(bytes), ec);
+            }
             const auto port = impl_->options_.listen_port_
                                   ? impl_->options_.listen_port_
                                   : impl_->sock_v4_.local_endpoint().port();
-            impl_->sock_v6_.bind({asio::ip::address_v6::any(), port});
+            impl_->sock_v6_.bind({impl_->options_.bind_address_v6_, port});
         }
         impl_->open_ = true;
         impl_->recv_task_v4_.emplace(impl_->recvLoop(false));
@@ -1445,8 +1467,13 @@ namespace aria2_next::net
         return s;
     }
 
-    auto UtpContext::asyncConnect(const udp::endpoint& remote) -> co::promise<AnyStream>
+    auto UtpContext::asyncConnect(const udp::endpoint& remote, UtpConnectCancel* cancel)
+        -> co::promise<AnyStream>
     {
+        if (impl_->shutting_down_)
+        {
+            throw boost::system::system_error(asio::error::operation_aborted);
+        }
         if (!impl_->open_)
         {
             open();
@@ -1458,6 +1485,18 @@ namespace aria2_next::net
         conn->state_ = ConnState::syn_sent;
         conn->seq_nr_ = impl_->initialSeq();
         impl_->connections_.emplace(key, conn);
+
+        if (cancel)
+        {
+            std::weak_ptr<Impl::UtpConnection> weak = conn;
+            cancel->cancel_ = [weak]() noexcept -> void
+            {
+                if (auto c = weak.lock())
+                {
+                    c->fail(asio::error::operation_aborted);
+                }
+            };
+        }
 
         struct ConnectOp final : co::op<boost::system::error_code>
         {
@@ -1475,6 +1514,10 @@ namespace aria2_next::net
         };
 
         auto [ec] = co_await co::as_tuple(ConnectOp{conn});
+        if (cancel)
+        {
+            cancel->reset();
+        }
         if (ec)
         {
             throw boost::system::system_error(ec);
@@ -1484,6 +1527,12 @@ namespace aria2_next::net
 
     auto UtpContext::asyncAccept() -> co::promise<AnyStream>
     {
+        auto accepted = co_await asyncAcceptWithEndpoint();
+        co_return std::move(accepted.stream_);
+    }
+
+    auto UtpContext::asyncAcceptWithEndpoint() -> co::promise<UtpAccepted>
+    {
         if (!impl_->open_)
         {
             open();
@@ -1492,8 +1541,10 @@ namespace aria2_next::net
         {
             auto conn = std::move(impl_->accept_queue_.front());
             impl_->accept_queue_.pop_front();
-            co_return AnyStream(
-                pro::make_proxy<StreamFacade, Impl::UtpStreamAdapter>(std::move(conn)));
+            const auto remote = conn->key_.remote_;
+            co_return UtpAccepted{
+                AnyStream(pro::make_proxy<StreamFacade, Impl::UtpStreamAdapter>(std::move(conn))),
+                remote};
         }
 
         struct AcceptOp final
@@ -1522,7 +1573,10 @@ namespace aria2_next::net
         {
             throw boost::system::system_error(ec);
         }
-        co_return AnyStream(pro::make_proxy<StreamFacade, Impl::UtpStreamAdapter>(std::move(conn)));
+        const auto remote = conn->key_.remote_;
+        co_return UtpAccepted{
+            AnyStream(pro::make_proxy<StreamFacade, Impl::UtpStreamAdapter>(std::move(conn))),
+            remote};
     }
 
     auto UtpContext::shutdown() -> co::promise<void>

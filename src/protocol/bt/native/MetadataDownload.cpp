@@ -1,4 +1,5 @@
 #include "protocol/bt/native/MetadataDownload.hpp"
+#include "net/UtpContext.hpp"
 
 #include "checksum/DigestEngine.hpp"
 #include "core/BlockingPool.hpp"
@@ -57,23 +58,27 @@ namespace aria2_next::bt::native
             const MetadataFlow* flow_;
             const BtNetworkOptions* network_;
             CryptoPolicy crypto_{};
+            net::UtpContext* utp_{};
             std::size_t bind_index_{};
             net::CobaltTcpSocket socket_{co::this_thread::get_executor()};
+            net::UtpConnectCancel utp_cancel_;
             std::optional<PeerWire> wire_{};
             asio::steady_timer timer_{co::this_thread::get_executor()};
             Clock::time_point deadline_{Clock::now() + timeout_};
             std::optional<asio::steady_timer> pacing_{};
-            bool done_{}, expired_{}, closed_{};
+            bool done_{}, expired_{}, closed_{}, alive_{true};
 
             void close() noexcept
             {
                 closed_ = true;
+                alive_ = false;
                 if (pacing_)
                     pacing_->cancel();
                 if (wire_)
                     wire_->cancel();
                 else
                 {
+                    utp_cancel_.cancel();
                     boost::system::error_code ignored;
                     socket_.close(ignored);
                 }
@@ -225,8 +230,11 @@ namespace aria2_next::bt::native
                          V2Metadata* v2, V2Mode mode, core::BlockingPool& pool)
                 -> co::promise<std::string>
             {
-                co_await connectBtPeer(socket_, endpoint, network_, bind_index_);
-                auto stream = net::wrapTcpSocket(std::move(socket_));
+                auto conn = co_await connectBtPeerStream(socket_, endpoint, network_, bind_index_,
+                                                         utp_, &utp_cancel_, alive_);
+                if (!alive_)
+                    throw boost::system::system_error(asio::error::operation_aborted);
+                auto stream = std::move(conn.stream_);
                 if (crypto_.enabled())
                     stream = co_await initiateMseHandshake(std::move(stream), hash, crypto_);
                 auto& wire = wire_.emplace(std::move(stream));
@@ -323,8 +331,9 @@ namespace aria2_next::bt::native
     MetadataDownload::MetadataDownload(SessionBudget& budget, core::BlockingPool& pool,
                                        const MetadataFlow* flow,
                                        std::shared_ptr<const BtNetworkOptions> network,
-                                       CryptoPolicy crypto)
-        : budget_(budget), pool_(pool), flow_(flow), network_(std::move(network)), crypto_(crypto)
+                                       CryptoPolicy crypto, net::UtpContext* utp)
+        : budget_(budget), pool_(pool), flow_(flow), network_(std::move(network)), crypto_(crypto),
+          utp_(utp)
     {
     }
 
@@ -386,7 +395,7 @@ namespace aria2_next::bt::native
                     Attempt peer{slot,           static_cast<std::uint32_t>(bytes - overhead),
                                  timeout,        flow_,
                                  network_.get(), crypto_,
-                                 connect_seq++};
+                                 utp_,           connect_seq++};
                     active_ = &peer;
                     const boost::scope::scope_exit clear([&] { active_ = nullptr; });
                     torrent = co_await peer.fetch(endpoint, hash, local, v2, mode, pool_);

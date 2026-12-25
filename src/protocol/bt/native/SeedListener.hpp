@@ -16,6 +16,11 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/promise.hpp>
 
+namespace aria2_next::net
+{
+    class UtpContext;
+}
+
 namespace aria2_next::bt::native
 {
     struct SeedOptions;
@@ -45,6 +50,7 @@ namespace aria2_next::bt::native
             SeedListener();
             ~SeedListener();
             auto port() const noexcept -> std::uint16_t;
+            [[nodiscard]] auto utpContext() const noexcept -> net::UtpContext*;
             // Each successful open must be paired with close, including failed downloads.
             auto open(const SeedOptions& options, bool required = true) -> std::uint16_t;
             auto close(bool required = true) -> boost::cobalt::promise<void>;

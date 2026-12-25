@@ -1,5 +1,6 @@
 #include "protocol/bt/native/SeedListener.hpp"
 #include "net/ProxyTunnel.hpp"
+#include "net/UtpContext.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 
 #include <algorithm>
@@ -98,7 +99,8 @@ namespace aria2_next::bt::native
             std::function<void(std::uint16_t)> observer_;
             tcp::acceptor v4_{co::this_thread::get_executor()},
                 v6_{co::this_thread::get_executor()};
-            std::optional<co::promise<void>> accept4_, accept6_;
+            std::unique_ptr<net::UtpContext> utp_;
+            std::optional<co::promise<void>> accept4_, accept6_, accept_utp_;
             std::array<Pending, 8> pending_;
             std::map<InfoHash, Route> routes_;
             std::chrono::milliseconds timeout_;
@@ -208,6 +210,32 @@ namespace aria2_next::bt::native
                     route.fail_(failure);
             }
 
+            auto dispatchAccepted(net::AnyStream raw, tcp::endpoint remote) -> co::promise<void>
+            {
+                if (closing_ || std::ranges::none_of(routes_, [](const auto& entry)
+                                                     { return entry.second.available_(); }))
+                {
+                    raw.close();
+                    co_return;
+                }
+                for (auto& p : pending_)
+                {
+                    if (p.job_ && !p.job_->ready())
+                        continue;
+                    if (p.job_)
+                        co_await *p.job_;
+                    const bool sniff_mse = std::ranges::any_of(
+                        routes_, [](const auto& entry) { return entry.second.crypto_.enabled(); });
+                    if (sniff_mse)
+                        p.raw_ = std::move(raw);
+                    else
+                        p.wire_ = std::make_unique<PeerWire>(std::move(raw));
+                    p.job_.emplace(handshake(p, remote, generation_));
+                    co_return;
+                }
+                raw.close();
+            }
+
             auto accept(tcp::acceptor& listener) -> co::promise<void>
             {
                 try
@@ -218,27 +246,30 @@ namespace aria2_next::bt::native
                         tcp::endpoint remote;
                         co_await listener.async_accept(socket, remote, co::use_op);
                         net::applySocketRecvBufferSize(socket, recv_buffer_size_);
-                        if (closing_ || std::ranges::none_of(routes_, [](const auto& entry)
-                                                             { return entry.second.available_(); }))
-                            continue;
-                        for (auto& p : pending_)
-                        {
-                            if (p.job_ && !p.job_->ready())
-                                continue;
-                            if (p.job_)
-                                co_await *p.job_;
-                            const bool sniff_mse =
-                                std::ranges::any_of(routes_, [](const auto& entry)
-                                                    { return entry.second.crypto_.enabled(); });
-                            auto raw = net::wrapTcpSocket(std::move(socket));
-                            if (sniff_mse)
-                                p.raw_ = std::move(raw);
-                            else
-                                p.wire_ = std::make_unique<PeerWire>(std::move(raw));
-                            p.job_.emplace(handshake(p, remote, generation_));
-                            break;
-                        }
+                        co_await dispatchAccepted(net::wrapTcpSocket(std::move(socket)), remote);
                     }
+                }
+                catch (...)
+                {
+                    fail(std::current_exception());
+                }
+            }
+
+            auto acceptUtp() -> co::promise<void>
+            {
+                try
+                {
+                    while (!closing_ && utp_)
+                    {
+                        auto accepted = co_await utp_->asyncAcceptWithEndpoint();
+                        const tcp::endpoint remote{accepted.remote_.address(),
+                                                   accepted.remote_.port()};
+                        co_await dispatchAccepted(std::move(accepted.stream_), remote);
+                    }
+                }
+                catch (const boost::system::system_error&)
+                {
+                    // Closing/shutdown cancels asyncAcceptWithEndpoint().
                 }
                 catch (...)
                 {
@@ -279,6 +310,25 @@ namespace aria2_next::bt::native
                                 v6_.listen();
                             }
                             v4_.listen();
+                            if (options.enable_utp_)
+                            {
+                                net::UtpOptions utp_opts;
+                                utp_opts.listen_port_ = port_;
+                                utp_opts.bind_address_v4_ = options.address_;
+                                utp_opts.bind_address_v6_ = options.address6_;
+                                utp_opts.enable_ipv6_ = options.ipv6_;
+                                utp_opts.recv_buffer_size_ = recv_buffer_size_;
+                                utp_opts.max_retransmissions_ = 4U;
+                                try
+                                {
+                                    utp_ = std::make_unique<net::UtpContext>(std::move(utp_opts));
+                                    utp_->open();
+                                }
+                                catch (const boost::system::system_error&)
+                                {
+                                    utp_.reset();
+                                }
+                            }
                             return;
                         }
                         catch (const boost::system::system_error& ex)
@@ -308,6 +358,11 @@ namespace aria2_next::bt::native
 
     auto SeedListener::port() const noexcept -> std::uint16_t { return impl_ ? impl_->port_ : 0; }
 
+    auto SeedListener::utpContext() const noexcept -> net::UtpContext*
+    {
+        return (impl_ && !impl_->closing_) ? impl_->utp_.get() : nullptr;
+    }
+
     auto SeedListener::open(const SeedOptions& options, bool required) -> std::uint16_t
     {
         if (!impl_)
@@ -320,6 +375,8 @@ namespace aria2_next::bt::native
             state->accept4_.emplace(state->accept(state->v4_));
             if (options.ipv6_)
                 state->accept6_.emplace(state->accept(state->v6_));
+            if (state->utp_)
+                state->accept_utp_.emplace(state->acceptUtp());
             impl_ = std::move(state);
         }
         if (impl_->failure_)
@@ -350,6 +407,7 @@ namespace aria2_next::bt::native
         if (!impl_ || impl_->required_)
             return false;
         impl_->shutdown();
+        impl_->utp_.reset();
         impl_->port_ = 0;
         for (auto& entry : impl_->routes_)
             if (entry.second.released_)
@@ -365,10 +423,14 @@ namespace aria2_next::bt::native
             co_return;
         auto state = std::move(impl_);
         state->shutdown();
+        if (state->utp_)
+            co_await state->utp_->shutdown();
         if (state->accept4_)
             co_await *state->accept4_;
         if (state->accept6_)
             co_await *state->accept6_;
+        if (state->accept_utp_)
+            co_await *state->accept_utp_;
         for (auto& p : state->pending_)
             if (p.job_)
                 co_await *p.job_;

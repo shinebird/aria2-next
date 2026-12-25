@@ -347,6 +347,12 @@ if(BUILD_TESTING)
             # Exercise the allocator boundary with the same build flags as the BT target.
             aria2_next_add_test(aria2_next_bt_disk_buffer_tests tests/BtDiskBufferTest.cpp
                                 LibtorrentRasterbar::torrent-rasterbar)
+            add_library(aria2_next_bt_utp_lt_fixture STATIC tests/BtUtpLibtorrentFixture.cpp)
+            target_link_libraries(aria2_next_bt_utp_lt_fixture
+                                  PRIVATE LibtorrentRasterbar::torrent-rasterbar)
+            aria2_next_add_test(aria2_next_bt_utp_interop_tests tests/BtUtpInteropTest.cpp
+                                aria2next_core aria2_next_bt_utp_lt_fixture)
+            set_tests_properties(aria2_next_bt_utp_interop_tests PROPERTIES TIMEOUT 60)
         endif()
     endif()
 
