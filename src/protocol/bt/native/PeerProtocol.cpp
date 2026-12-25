@@ -35,10 +35,14 @@ namespace aria2_next::bt::native
             case MessageId::unchoke:
             case MessageId::interested:
             case MessageId::not_interested:
+            case MessageId::have_all:
+            case MessageId::have_none:
                 return payload == 0;
             case MessageId::extended:
                 return payload >= 1 && payload <= 1 + max_extension_bytes;
             case MessageId::have:
+            case MessageId::suggest_piece:
+            case MessageId::allowed_fast:
                 return payload == 4;
             case MessageId::bitfield:
                 return payload > 0 && payload <= max_bitfield_bytes;
@@ -115,8 +119,11 @@ namespace aria2_next::bt::native
 
     auto MessageView::haveIndex() const -> std::uint32_t
     {
-        if (id_ != MessageId::have || payload_.size() != 4)
-            throw ProtocolError("Expected have message");
+        if (id_ != MessageId::have && id_ != MessageId::suggest_piece &&
+            id_ != MessageId::allowed_fast)
+            throw ProtocolError("Expected piece index message");
+        if (payload_.size() != 4)
+            throw ProtocolError("Expected 4-byte piece index payload");
         return readWord(payload_.data());
     }
 
@@ -141,7 +148,7 @@ namespace aria2_next::bt::native
         return payload_.subspan(8);
     }
 
-    auto decodeMessage(std::span<const std::byte> input, bool v2)
+    auto decodeMessage(std::span<const std::byte> input, bool v2, bool fast)
         -> std::variant<std::size_t, MessageView>
     {
         if (input.size() < 4)
@@ -156,9 +163,14 @@ namespace aria2_next::bt::native
 
         // Check the message type before growing a receive buffer for its payload.
         const auto id = static_cast<MessageId>(input[4]);
-        if (!v2 && (id == MessageId::reject || id == MessageId::hash_request ||
-                    id == MessageId::hashes || id == MessageId::hash_reject))
+        if (!v2 && (id == MessageId::hash_request || id == MessageId::hashes ||
+                    id == MessageId::hash_reject))
             throw ProtocolError("Unexpected v2 message");
+        if (!v2 && !fast &&
+            (id == MessageId::reject || id == MessageId::suggest_piece ||
+             id == MessageId::have_all || id == MessageId::have_none ||
+             id == MessageId::allowed_fast))
+            throw ProtocolError("Unexpected fast extension message");
         if (!validSize(id, length - 1))
             throw ProtocolError("Invalid peer message type or length");
         if (input.size() < 4 + length)
@@ -178,9 +190,17 @@ namespace aria2_next::bt::native
 
     auto encodeHave(std::uint32_t piece) -> std::array<std::byte, 9>
     {
+        return encodePieceIndex(MessageId::have, piece);
+    }
+
+    auto encodePieceIndex(MessageId id, std::uint32_t piece) -> std::array<std::byte, 9>
+    {
+        if (id != MessageId::have && id != MessageId::suggest_piece &&
+            id != MessageId::allowed_fast)
+            throw ProtocolError("Invalid piece index message");
         std::array<std::byte, 9> bytes{};
         writeWord(bytes.data(), 5);
-        bytes[4] = static_cast<std::byte>(MessageId::have);
+        bytes[4] = static_cast<std::byte>(id);
         writeWord(bytes.data() + 5, piece);
         return bytes;
     }

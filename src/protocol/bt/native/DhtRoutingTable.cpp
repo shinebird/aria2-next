@@ -1,7 +1,10 @@
 #include "protocol/bt/native/DhtRoutingTable.hpp"
+#include "protocol/bt/native/PeerPriority.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -105,11 +108,75 @@ namespace aria2_next::bt::native
                       });
     }
 
+    namespace
+    {
+        auto computeBep42Crc(const boost::asio::ip::address& raw_address,
+                             std::uint8_t rand_byte) noexcept -> std::uint32_t
+        {
+            const auto addr = (raw_address.is_v6() && raw_address.to_v6().is_v4_mapped())
+                                  ? boost::asio::ip::address(boost::asio::ip::make_address_v4(
+                                        boost::asio::ip::v4_mapped, raw_address.to_v6()))
+                                  : raw_address;
+            const std::uint8_t r = static_cast<std::uint8_t>(rand_byte & 0x07U);
+            if (addr.is_v4())
+            {
+                constexpr std::array<std::uint8_t, 4> mask{0x03U, 0x0fU, 0x3fU, 0xffU};
+                const auto octets = addr.to_v4().to_bytes();
+                std::array<std::byte, 4> buf{};
+                for (std::size_t i = 0; i < 4; ++i)
+                    buf[i] = std::byte(octets[i] & mask[i]);
+                buf[0] |= std::byte(r << 5U);
+                return crc32c(buf);
+            }
+            constexpr std::array<std::uint8_t, 8> mask{0x01U, 0x03U, 0x07U, 0x0fU,
+                                                       0x1fU, 0x3fU, 0x7fU, 0xffU};
+            const auto octets = addr.to_v6().to_bytes();
+            std::array<std::byte, 8> buf{};
+            for (std::size_t i = 0; i < 8; ++i)
+                buf[i] = std::byte(octets[i] & mask[i]);
+            buf[0] |= std::byte(r << 5U);
+            return crc32c(buf);
+        }
+    } // namespace
+
+    auto bep42NodeIdValid(const NodeId& id, const boost::asio::ip::address& address) noexcept
+        -> bool
+    {
+        if (scope(address) != Scope::global)
+            return true;
+        const std::uint32_t expected =
+            computeBep42Crc(address, std::to_integer<std::uint8_t>(id[19]));
+        const auto b0 = std::to_integer<std::uint8_t>(id[0]);
+        const auto b1 = std::to_integer<std::uint8_t>(id[1]);
+        const auto b2 = std::to_integer<std::uint8_t>(id[2]);
+        return b0 == static_cast<std::uint8_t>((expected >> 24U) & 0xffU) &&
+               b1 == static_cast<std::uint8_t>((expected >> 16U) & 0xffU) &&
+               (b2 & 0xf8U) == static_cast<std::uint8_t>((expected >> 8U) & 0xf8U);
+    }
+
+    auto generateBep42NodeId(const boost::asio::ip::address& address,
+                             std::uint8_t rand_byte) noexcept -> NodeId
+    {
+        NodeId id{};
+        std::random_device rd;
+        for (std::size_t i = 0; i < id.size(); ++i)
+            id[i] = static_cast<std::byte>(rd() & 0xffU);
+        const std::uint32_t crc = computeBep42Crc(address, rand_byte);
+        id[0] = static_cast<std::byte>((crc >> 24U) & 0xffU);
+        id[1] = static_cast<std::byte>((crc >> 16U) & 0xffU);
+        id[2] = static_cast<std::byte>(((crc >> 8U) & 0xf8U) |
+                                       (std::to_integer<std::uint8_t>(id[2]) & 0x07U));
+        id[19] = static_cast<std::byte>(rand_byte);
+        return id;
+    }
+
     auto DhtRoutingTable::accepts(const DhtNode& node) const -> bool
     {
         if (node.id_ == local_.id_ || node.endpoint_ == local_.endpoint_ ||
             node.endpoint_.protocol() != local_.endpoint_.protocol() || !node.endpoint_.port() ||
             !validDhtAddress(node.endpoint_.address()))
+            return false;
+        if (enforce_bep42_ && !bep42NodeIdValid(node.id_, node.endpoint_.address()))
             return false;
         const auto conflict = [&](const Entry& e)
         { return (e.node_.id_ == node.id_) != (e.node_.endpoint_ == node.endpoint_); };

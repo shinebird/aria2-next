@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -19,6 +20,52 @@ namespace aria2_next::bt::native
     [[nodiscard]] auto canonicalPeerPriority(const boost::asio::ip::address& local,
                                              const boost::asio::ip::address& remote) noexcept
         -> std::uint32_t;
+
+    // BEP 6 Allowed Fast Set (deterministic SHA-1 iteration over /24 IPv4 prefix + info_hash).
+    [[nodiscard]] auto allowedFastSet(const boost::asio::ip::address& remote_ip,
+                                      std::span<const std::byte, 20> info_hash,
+                                      std::uint32_t num_pieces, std::size_t k = 10)
+        -> std::vector<std::uint32_t>;
+
+    // Single-executor Tit-for-Tat + Optimistic Unchoke + Anti-snubbing scheduler.
+    class ChokeScheduler
+    {
+        public:
+            using Clock = std::chrono::steady_clock;
+            static constexpr std::size_t kDefaultUnchoked = 4;
+            static constexpr std::chrono::seconds kRechokeInterval{10};
+            static constexpr std::chrono::seconds kOptimisticInterval{30};
+            static constexpr std::chrono::seconds kSnubTimeout{60};
+
+            struct PeerMetrics
+            {
+                    std::size_t slot_{};
+                    bool interested_{false};
+                    bool snubbed_{false};
+                    std::uint64_t recent_bytes_{};
+            };
+
+            explicit ChokeScheduler(std::size_t max_unchoked = kDefaultUnchoked) noexcept
+                : max_unchoked_(max_unchoked ? max_unchoked : 1)
+            {
+            }
+
+            // Returns sorted slot indices that should be unchoked.
+            auto evaluate(std::span<const PeerMetrics> peers, Clock::time_point now)
+                -> std::vector<std::size_t>;
+
+            [[nodiscard]] auto optimisticSlot() const noexcept -> std::optional<std::size_t>
+            {
+                return optimistic_slot_;
+            }
+
+        private:
+            std::size_t max_unchoked_{kDefaultUnchoked};
+            std::size_t optimistic_cursor_{};
+            std::optional<std::size_t> optimistic_slot_;
+            Clock::time_point last_rechoke_{};
+            Clock::time_point last_optimistic_{};
+    };
 
     // Per-block CRC32C blame tracker. Zero memory/CPU cost until a piece fails verification.
     class SmartBan

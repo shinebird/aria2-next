@@ -571,15 +571,29 @@ def exercise(root, port, origin, tls, redirect, exit_case):
             "bt-super-seeding": "true",
             "bt-enable-peer-priority": "false",
             "bt-enable-smart-ban": "false",
+            "bt-enable-fast-ext": "false",
+            "bt-enable-tit-for-tat": "false",
+            "bt-sequential-download": "true",
+            "bt-enable-holepunch": "false",
         }) == "OK"
         bt_opts = call("getGlobalOption")
         assert bt_opts["bt-super-seeding"] == "true", bt_opts.get("bt-super-seeding")
         assert bt_opts["bt-enable-peer-priority"] == "false", bt_opts.get("bt-enable-peer-priority")
         assert bt_opts["bt-enable-smart-ban"] == "false", bt_opts.get("bt-enable-smart-ban")
+        assert bt_opts["bt-enable-fast-ext"] == "false", bt_opts.get("bt-enable-fast-ext")
+        assert bt_opts["bt-enable-tit-for-tat"] == "false", bt_opts.get("bt-enable-tit-for-tat")
+        assert bt_opts["bt-sequential-download"] == "true", bt_opts.get("bt-sequential-download")
+        assert bt_opts["bt-enable-holepunch"] == "false", bt_opts.get("bt-enable-holepunch")
+        assert "bt-dht-enforce-bep42" in bt_opts
+        call("changeGlobalOption", {"bt-dht-enforce-bep42": "true"}, error=True)
         assert call("changeGlobalOption", {
             "bt-super-seeding": "false",
             "bt-enable-peer-priority": "true",
             "bt-enable-smart-ban": "true",
+            "bt-enable-fast-ext": "true",
+            "bt-enable-tit-for-tat": "true",
+            "bt-sequential-download": "false",
+            "bt-enable-holepunch": "true",
         }) == "OK"
     else:
         call("getUpnpStatus", error=True)

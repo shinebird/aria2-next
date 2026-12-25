@@ -31,6 +31,7 @@ namespace aria2_next::bt::native
             std::chrono::milliseconds timeout_{std::chrono::seconds(10)};
             std::chrono::milliseconds maintenance_{std::chrono::minutes(5)};
             std::chrono::milliseconds save_{std::chrono::minutes(30)};
+            bool enforce_bep42_{false};
     };
 
     // One serialized executor. The pool must outlive shutdown, which also drains callers' lookups.

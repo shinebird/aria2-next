@@ -38,6 +38,11 @@ const settingsEtaSplit = ref('true')
 const settingsSuperSeeding = ref('false')
 const settingsPeerPriority = ref('true')
 const settingsSmartBan = ref('true')
+const settingsFastExt = ref('true')
+const settingsTitForTat = ref('true')
+const settingsSequential = ref('false')
+const settingsHolepunch = ref('true')
+const settingsDhtBep42 = ref('false')
 const settingsSeedGuard = ref('true')
 const settingsMaxTimeWait = ref('12000')
 const settingsMaxNonpaged = ref('0')
@@ -156,11 +161,21 @@ async function loadSettings(): Promise<void> {
     hasBtSchedOpts.value =
       'bt-super-seeding' in opts ||
       'bt-enable-peer-priority' in opts ||
-      'bt-enable-smart-ban' in opts
+      'bt-enable-smart-ban' in opts ||
+      'bt-enable-fast-ext' in opts ||
+      'bt-enable-tit-for-tat' in opts ||
+      'bt-sequential-download' in opts ||
+      'bt-enable-holepunch' in opts ||
+      'bt-dht-enforce-bep42' in opts
     if (hasBtSchedOpts.value) {
       settingsSuperSeeding.value = opts['bt-super-seeding'] ?? 'false'
       settingsPeerPriority.value = opts['bt-enable-peer-priority'] ?? 'true'
       settingsSmartBan.value = opts['bt-enable-smart-ban'] ?? 'true'
+      settingsFastExt.value = opts['bt-enable-fast-ext'] ?? 'true'
+      settingsTitForTat.value = opts['bt-enable-tit-for-tat'] ?? 'true'
+      settingsSequential.value = opts['bt-sequential-download'] ?? 'false'
+      settingsHolepunch.value = opts['bt-enable-holepunch'] ?? 'true'
+      settingsDhtBep42.value = opts['bt-dht-enforce-bep42'] ?? 'false'
     }
     hasSeedGuardOpts.value = 'bt-seed-buffer-guard' in opts
     if (hasSeedGuardOpts.value) {
@@ -198,6 +213,18 @@ async function saveGlobalSettings(): Promise<void> {
       }
       if ('bt-enable-smart-ban' in globalOpts.value) {
         payload['bt-enable-smart-ban'] = settingsSmartBan.value
+      }
+      if ('bt-enable-fast-ext' in globalOpts.value) {
+        payload['bt-enable-fast-ext'] = settingsFastExt.value
+      }
+      if ('bt-enable-tit-for-tat' in globalOpts.value) {
+        payload['bt-enable-tit-for-tat'] = settingsTitForTat.value
+      }
+      if ('bt-sequential-download' in globalOpts.value) {
+        payload['bt-sequential-download'] = settingsSequential.value
+      }
+      if ('bt-enable-holepunch' in globalOpts.value) {
+        payload['bt-enable-holepunch'] = settingsHolepunch.value
       }
     }
     if (hasSeedGuardOpts.value) {
@@ -429,6 +456,26 @@ onBeforeUnmount(() => {
             <div v-if="'bt-enable-smart-ban' in globalOpts" class="field">
               <label>块级 Smart Ban（bt-enable-smart-ban：true / false）</label>
               <input v-model="settingsSmartBan" />
+            </div>
+            <div v-if="'bt-enable-fast-ext' in globalOpts" class="field">
+              <label>BEP 6 Fast Extension（bt-enable-fast-ext：true / false）</label>
+              <input v-model="settingsFastExt" />
+            </div>
+            <div v-if="'bt-enable-tit-for-tat' in globalOpts" class="field">
+              <label>Tit-for-Tat / 乐观解锁 / 反阻塞（bt-enable-tit-for-tat：true / false）</label>
+              <input v-model="settingsTitForTat" />
+            </div>
+            <div v-if="'bt-sequential-download' in globalOpts" class="field">
+              <label>顺序下载模式（bt-sequential-download：true / false）</label>
+              <input v-model="settingsSequential" />
+            </div>
+            <div v-if="'bt-enable-holepunch' in globalOpts" class="field">
+              <label>BEP 55 NAT 打洞（bt-enable-holepunch：true / false）</label>
+              <input v-model="settingsHolepunch" />
+            </div>
+            <div v-if="'bt-dht-enforce-bep42' in globalOpts" class="field">
+              <label>BEP 42 DHT 节点校验（bt-dht-enforce-bep42，只读，仅支持启动时配置）</label>
+              <input :value="settingsDhtBep42" disabled />
             </div>
           </template>
           <template v-if="hasSeedGuardOpts">

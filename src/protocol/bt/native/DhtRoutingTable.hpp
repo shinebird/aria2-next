@@ -23,6 +23,8 @@ namespace aria2_next::bt::native
             };
 
             explicit DhtRoutingTable(DhtNode local);
+            void setEnforceBep42(bool enforce) noexcept { enforce_bep42_ = enforce; }
+            [[nodiscard]] auto enforceBep42() const noexcept -> bool { return enforce_bep42_; }
             [[nodiscard]] auto local() const noexcept -> const DhtNode& { return local_; }
             [[nodiscard]] auto bucketCount() const noexcept -> std::size_t
             {
@@ -61,6 +63,7 @@ namespace aria2_next::bt::native
             std::vector<Bucket> buckets_{1};
             std::uint64_t revision_{};
             std::size_t cursor_{};
+            bool enforce_bep42_{false};
 
             [[nodiscard]] auto index(const NodeId& id) const noexcept -> std::size_t;
             void split();
@@ -70,4 +73,9 @@ namespace aria2_next::bt::native
     // Untrusted referrals may only lead to contacts in the source's network scope.
     [[nodiscard]] auto dhtReferralAllowed(const boost::asio::ip::address& source,
                                           const boost::asio::ip::address& contact) -> bool;
+    // BEP 42 DHT security extension (global IPs only; loopback/private return true).
+    [[nodiscard]] auto bep42NodeIdValid(const NodeId& id,
+                                        const boost::asio::ip::address& address) noexcept -> bool;
+    [[nodiscard]] auto generateBep42NodeId(const boost::asio::ip::address& address,
+                                           std::uint8_t rand_byte) noexcept -> NodeId;
 } // namespace aria2_next::bt::native

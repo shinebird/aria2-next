@@ -38,9 +38,14 @@ namespace aria2_next::bt::native
             // Offer BEP 10 on outbound connections and reply in kind on inbound ones.
             auto writeHandshake(const InfoHash& hash, const PeerId& id)
                 -> boost::cobalt::promise<void>;
+            void enableFastHandshake(bool enable) noexcept { offer_fast_ = enable; }
             [[nodiscard]] auto extensionsNegotiated() const noexcept -> bool
             {
                 return local_extensions_.value_or(false) && remote_extensions_.value_or(false);
+            }
+            [[nodiscard]] auto fastNegotiated() const noexcept -> bool
+            {
+                return local_fast_.value_or(false) && remote_fast_.value_or(false);
             }
 
             // Explicit BEP 52 negotiation. The ordinary handshake never enables v2.
@@ -62,8 +67,14 @@ namespace aria2_next::bt::native
             // Call after checking the remote identity, before starting the regular writer.
             auto startExtensions(std::uint8_t metadata_id = 0, std::uint32_t metadata_size = 0,
                                  std::uint8_t pex_id = 0, std::uint16_t listen_port = 0,
-                                 std::string_view peer_agent = {}, std::uint8_t holepunch_id = 0)
+                                 std::string_view peer_agent = {}, std::uint8_t holepunch_id = 0,
+                                 const boost::asio::ip::address* your_ip = nullptr)
                 -> boost::cobalt::promise<void>;
+            [[nodiscard]] auto yourIp() const noexcept
+                -> const std::optional<boost::asio::ip::address>&
+            {
+                return extensions_.your_ip_;
+            }
             [[nodiscard]] auto remoteMetadataId() const noexcept -> std::uint8_t
             {
                 return extensions_.remote_metadata_;
@@ -107,6 +118,8 @@ namespace aria2_next::bt::native
             auto writeKeepAlive() -> boost::cobalt::promise<void>;
             auto writeControl(MessageId id) -> boost::cobalt::promise<void>;
             auto writeHave(std::uint32_t piece) -> boost::cobalt::promise<void>;
+            auto writePieceIndex(MessageId id, std::uint32_t piece) -> boost::cobalt::promise<void>;
+            auto writeFastReject(BlockRequest request) -> boost::cobalt::promise<void>;
             auto writeBitfield(std::span<const std::byte> bits) -> boost::cobalt::promise<void>;
             auto writeRequest(BlockRequest request) -> boost::cobalt::promise<void>;
             auto writeCancel(BlockRequest request) -> boost::cobalt::promise<void>;
@@ -143,6 +156,9 @@ namespace aria2_next::bt::native
             PeerExtensions extensions_;
             std::optional<bool> remote_extensions_;
             std::optional<bool> local_extensions_;
+            std::optional<bool> remote_fast_;
+            std::optional<bool> local_fast_;
+            bool offer_fast_{false};
             bool reading_{};
             bool writing_{};
             bool closed_{};

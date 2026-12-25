@@ -4,8 +4,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <utility>
+
+#include <boost/endian/conversion.hpp>
+
+#include <openssl/evp.h>
 
 namespace aria2_next::bt::native
 {
@@ -274,5 +279,126 @@ namespace aria2_next::bt::native
         if (slot >= allowed_.size() || piece >= pieces_.size())
             return false;
         return pieces_[piece].propagated_ || allowed_[slot].contains(piece);
+    }
+
+    auto allowedFastSet(const boost::asio::ip::address& remote_ip,
+                        std::span<const std::byte, 20> info_hash, std::uint32_t num_pieces,
+                        std::size_t k) -> std::vector<std::uint32_t>
+    {
+        std::vector<std::uint32_t> result;
+        if (!num_pieces || !k)
+            return result;
+        const auto norm = normalizeAddress(remote_ip);
+        const std::size_t target = std::min<std::size_t>(k, num_pieces);
+        result.reserve(target);
+
+        // BEP 6: x = (ipv4 & 0xffffff00) || info_hash (IPv6 uses first 4 bytes & 0xffffff00)
+        std::array<unsigned char, 24> x{};
+        if (norm.is_v4())
+        {
+            const auto octets = norm.to_v4().to_bytes();
+            x[0] = octets[0];
+            x[1] = octets[1];
+            x[2] = octets[2];
+            x[3] = 0U;
+        }
+        else
+        {
+            const auto octets = norm.to_v6().to_bytes();
+            x[0] = octets[0];
+            x[1] = octets[1];
+            x[2] = octets[2];
+            x[3] = 0U;
+        }
+        std::memcpy(x.data() + 4, info_hash.data(), info_hash.size());
+
+        std::array<unsigned char, 20> digest{};
+        unsigned int digest_len = 0;
+        if (EVP_Digest(x.data(), x.size(), digest.data(), &digest_len, EVP_sha1(), nullptr) != 1 ||
+            digest_len != 20U)
+            return result;
+
+        constexpr std::size_t max_rounds = 1024;
+        std::size_t round = 0;
+        while (result.size() < target && round++ < max_rounds)
+        {
+            for (std::size_t i = 0; i < 5 && result.size() < target; ++i)
+            {
+                const std::uint32_t val = boost::endian::load_big_u32(digest.data() + i * 4);
+                const std::uint32_t index = val % num_pieces;
+                if (std::ranges::find(result, index) == result.end())
+                    result.push_back(index);
+            }
+            if (result.size() < target)
+            {
+                std::array<unsigned char, 20> next{};
+                if (EVP_Digest(digest.data(), digest.size(), next.data(), &digest_len, EVP_sha1(),
+                               nullptr) != 1 ||
+                    digest_len != 20U)
+                    break;
+                digest = next;
+            }
+        }
+        return result;
+    }
+
+    auto ChokeScheduler::evaluate(std::span<const PeerMetrics> peers, Clock::time_point now)
+        -> std::vector<std::size_t>
+    {
+        std::vector<PeerMetrics> interested;
+        interested.reserve(peers.size());
+        for (const auto& p : peers)
+            if (p.interested_)
+                interested.push_back(p);
+
+        // Sort: non-snubbed ahead of snubbed, higher recent_bytes_ first, deterministic slot
+        // tie-break.
+        std::ranges::sort(interested,
+                          [](const PeerMetrics& a, const PeerMetrics& b)
+                          {
+                              if (a.snubbed_ != b.snubbed_)
+                                  return !a.snubbed_;
+                              if (a.recent_bytes_ != b.recent_bytes_)
+                                  return a.recent_bytes_ > b.recent_bytes_;
+                              return a.slot_ < b.slot_;
+                          });
+
+        std::vector<std::size_t> unchoked;
+        unchoked.reserve(max_unchoked_ + 1);
+        for (const auto& p : interested)
+        {
+            if (unchoked.size() >= max_unchoked_)
+                break;
+            unchoked.push_back(p.slot_);
+        }
+
+        // Collect choked interested candidates for optimistic unchoke rotation.
+        std::vector<std::size_t> choked;
+        for (const auto& p : interested)
+            if (std::ranges::find(unchoked, p.slot_) == unchoked.end())
+                choked.push_back(p.slot_);
+
+        if (choked.empty())
+        {
+            optimistic_slot_.reset();
+        }
+        else
+        {
+            const bool keep_current =
+                optimistic_slot_.has_value() &&
+                std::ranges::find(choked, *optimistic_slot_) != choked.end() &&
+                last_optimistic_ != Clock::time_point{} &&
+                now - last_optimistic_ < kOptimisticInterval;
+            if (!keep_current)
+            {
+                std::ranges::sort(choked);
+                optimistic_slot_ = choked[optimistic_cursor_++ % choked.size()];
+                last_optimistic_ = now;
+            }
+            unchoked.push_back(*optimistic_slot_);
+        }
+        last_rechoke_ = now;
+        std::ranges::sort(unchoked);
+        return unchoked;
     }
 } // namespace aria2_next::bt::native

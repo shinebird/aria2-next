@@ -71,6 +71,7 @@ namespace aria2_next::bt::native
             co_await fillInput(size);
             const auto hello = decodeHandshake(std::span(input_).subspan(begin_).first<size>());
             remote_extensions_ = hello.supportsExtensions();
+            remote_fast_ = hello.supportsFast();
             begin_ += size;
             co_return hello;
         }
@@ -89,7 +90,7 @@ namespace aria2_next::bt::native
             for (;;)
             {
                 const auto input = std::span(input_).subspan(begin_, end_ - begin_);
-                const auto parsed = decodeMessage(input, isV2());
+                const auto parsed = decodeMessage(input, isV2(), fastNegotiated());
                 if (auto* msg = std::get_if<MessageView>(&parsed))
                 {
                     begin_ += msg->keepAlive() ? 4 : 5 + msg->payload_.size();
@@ -138,6 +139,7 @@ namespace aria2_next::bt::native
         const auto bytes = encodeHandshake(hello);
         co_await writeFrame(bytes);
         local_extensions_ = hello.supportsExtensions();
+        local_fast_ = hello.supportsFast();
     }
 
     auto PeerWire::writeHandshake(const InfoHash& hash, const PeerId& id)
@@ -146,6 +148,8 @@ namespace aria2_next::bt::native
         Handshake hello{{}, hash, id};
         if (remote_extensions_.value_or(true))
             hello.enableExtensions();
+        if (offer_fast_ && remote_fast_.value_or(true))
+            hello.enableFast();
         return writeHandshake(hello);
     }
 
@@ -253,7 +257,8 @@ namespace aria2_next::bt::native
 
     auto PeerWire::startExtensions(std::uint8_t metadata_id, std::uint32_t metadata_size,
                                    std::uint8_t pex_id, std::uint16_t listen_port,
-                                   std::string_view peer_agent, std::uint8_t holepunch_id)
+                                   std::string_view peer_agent, std::uint8_t holepunch_id,
+                                   const boost::asio::ip::address* your_ip)
         -> boost::cobalt::promise<void>
     {
         if (!extensionsNegotiated())
@@ -306,6 +311,29 @@ namespace aria2_next::bt::native
             packet += std::to_string(v.size());
             packet += ':';
             packet += v;
+        }
+        if (your_ip && !your_ip->is_unspecified())
+        {
+            if (your_ip->is_v4())
+            {
+                const auto octets = your_ip->to_v4().to_bytes();
+                packet += "6:yourip4:";
+                packet.append(reinterpret_cast<const char*>(octets.data()), octets.size());
+            }
+            else if (your_ip->is_v6() && your_ip->to_v6().is_v4_mapped())
+            {
+                const auto v4 =
+                    boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, your_ip->to_v6());
+                const auto octets = v4.to_bytes();
+                packet += "6:yourip4:";
+                packet.append(reinterpret_cast<const char*>(octets.data()), octets.size());
+            }
+            else
+            {
+                const auto octets = your_ip->to_v6().to_bytes();
+                packet += "6:yourip16:";
+                packet.append(reinterpret_cast<const char*>(octets.data()), octets.size());
+            }
         }
         packet += 'e';
         const auto header = encodeExtensionHeader(0, packet.size() - 6);
@@ -381,6 +409,21 @@ namespace aria2_next::bt::native
     auto PeerWire::writeHave(std::uint32_t piece) -> boost::cobalt::promise<void>
     {
         const auto header = encodeHave(piece);
+        co_await writeFrame(header);
+    }
+
+    auto PeerWire::writePieceIndex(MessageId id, std::uint32_t piece)
+        -> boost::cobalt::promise<void>
+    {
+        const auto header = encodePieceIndex(id, piece);
+        co_await writeFrame(header);
+    }
+
+    auto PeerWire::writeFastReject(BlockRequest request) -> boost::cobalt::promise<void>
+    {
+        if (!isV2() && !fastNegotiated())
+            throw ProtocolError("Fast extension not negotiated");
+        const auto header = encodeRequest(MessageId::reject, request);
         co_await writeFrame(header);
     }
 

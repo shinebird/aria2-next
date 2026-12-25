@@ -52,7 +52,17 @@ namespace aria2_next::bt::native
         public:
             static constexpr std::uint32_t capacity = 64;
             explicit UploadQueue(SeedSwarm& swarm);
-            auto controlPending() const -> bool { return unchoked_ != interested_; }
+            auto controlPending() const -> bool
+            {
+                const bool target = interested_ && allow_unchoke_;
+                return unchoked_ != target;
+            }
+            void setAllowUnchoke(bool allow) noexcept { allow_unchoke_ = allow; }
+            void setAllowedFast(std::vector<std::uint32_t> pieces) noexcept
+            {
+                allowed_fast_ = std::move(pieces);
+            }
+            [[nodiscard]] auto interested() const noexcept -> bool { return interested_; }
             auto receive(MessageView message, const PeerWire& wire) -> bool;
             auto control() -> std::optional<MessageId>;
             auto pending() const -> bool { return current_ || !queue_.empty(); }
@@ -102,7 +112,8 @@ namespace aria2_next::bt::native
             std::unique_ptr<Hashes> hashes_;
             std::unique_ptr<std::byte[]> bytes_;
             std::optional<std::uint32_t> cached_;
-            bool interested_{}, unchoked_{}, pacing_{};
+            std::vector<std::uint32_t> allowed_fast_;
+            bool interested_{}, unchoked_{}, allow_unchoke_{true}, pacing_{};
     };
 
     class SeedPeer
@@ -136,6 +147,14 @@ namespace aria2_next::bt::native
                     wake_.cancel();
                 }
             }
+            [[nodiscard]] auto interested() const noexcept -> bool { return upload_.interested(); }
+            void setAllowUnchoke(bool allow) noexcept
+            {
+                const bool before = upload_.controlPending();
+                upload_.setAllowUnchoke(allow);
+                if (!before && upload_.controlPending())
+                    wake_.cancel();
+            }
             void queueSuperHave(std::uint32_t piece)
             {
                 pending_haves_.push_back(piece);
@@ -160,6 +179,7 @@ namespace aria2_next::bt::native
             Clock::time_point deadline_;
             UploadQueue upload_;
             std::deque<std::string> holepunch_out_;
+            std::deque<std::uint32_t> pending_allowed_fast_;
             std::deque<std::uint32_t> pending_haves_;
             std::size_t slot_;
             bool stopped_{};

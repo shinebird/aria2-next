@@ -38,6 +38,8 @@ namespace aria2_next::bt::native
             std::unique_ptr<PeerExchange> exchange_;
             std::unique_ptr<HolePunchState> holepunch_;
             std::unique_ptr<SuperSeeder> super_seeder_;
+            std::optional<ChokeScheduler> choke_scheduler_;
+            Clock::time_point last_rechoke_{};
             std::vector<Slot> slots_;
             asio::steady_timer update_{co::this_thread::get_executor()};
             std::unique_ptr<ContentTrackers> tracker_;
@@ -88,6 +90,32 @@ namespace aria2_next::bt::native
                         {
                             slot.peer_->stop();
                             ++dropped;
+                        }
+                    }
+                }
+                if (choke_scheduler_ && (last_rechoke_ == Clock::time_point{} ||
+                                         now - last_rechoke_ >= ChokeScheduler::kRechokeInterval))
+                {
+                    last_rechoke_ = now;
+                    std::vector<ChokeScheduler::PeerMetrics> metrics;
+                    metrics.reserve(slots_.size());
+                    for (std::size_t i = 0; i < slots_.size(); ++i)
+                    {
+                        if (slots_[i].peer_ && slots_[i].peer_->active())
+                        {
+                            metrics.push_back({.slot_ = i,
+                                               .interested_ = slots_[i].peer_->interested(),
+                                               .snubbed_ = false,
+                                               .recent_bytes_ = 0});
+                        }
+                    }
+                    const auto unchoked = choke_scheduler_->evaluate(metrics, now);
+                    for (std::size_t i = 0; i < slots_.size(); ++i)
+                    {
+                        if (slots_[i].peer_ && slots_[i].peer_->active())
+                        {
+                            const bool allow = std::ranges::find(unchoked, i) != unchoked.end();
+                            slots_[i].peer_->setAllowUnchoke(allow);
                         }
                     }
                 }
@@ -224,6 +252,8 @@ namespace aria2_next::bt::native
                                 slot.peer_->notifyPex();
                     };
                 }
+                if (options_.tit_for_tat_)
+                    choke_scheduler_.emplace(ChokeScheduler::kDefaultUnchoked);
                 if (options_.holepunch_)
                 {
                     holepunch_ = std::make_unique<HolePunchState>();

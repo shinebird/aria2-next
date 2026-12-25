@@ -273,6 +273,10 @@ namespace aria2_next::option
         bt_enable_holepunch,
         bt_anonymous_mode,
         i2p_sam_proxy,
+        bt_enable_fast_ext,
+        bt_enable_tit_for_tat,
+        bt_sequential_download,
+        bt_dht_enforce_bep42,
         count
     };
 } // namespace aria2_next::option

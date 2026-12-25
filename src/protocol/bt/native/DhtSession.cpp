@@ -305,6 +305,9 @@ namespace aria2_next::bt::native
             }
         }
         auto session = std::unique_ptr<DhtSession>(new DhtSession(state));
+        for (auto fam : {Udp::v4(), Udp::v6()})
+            if (auto* table = state->lookup_.routes(fam))
+                table->setEnforceBep42(timing.enforce_bep42_);
         for (auto& cache : state->cached_)
             if (!cache.empty())
                 Impl::run(state, state->verify(&cache));

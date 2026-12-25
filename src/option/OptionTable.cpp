@@ -1720,6 +1720,46 @@ namespace aria2_next::option
              .value_hint_ = "HOST[:PORT]",
              .description_ = "I2P SAMv3 bridge endpoint (default port 7656) for .i2p tracker "
                                 "connections.", },
+            {
+             .id_ = PrefId::bt_enable_fast_ext,
+             .name_ = "bt-enable-fast-ext",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "true",
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = task_rw,
+             .description_ = "Enable BEP 6 Fast Extension (have_all, have_none, suggest_piece, "
+                                "allowed_fast) on the native BitTorrent backend.", },
+            {
+             .id_ = PrefId::bt_enable_tit_for_tat,
+             .name_ = "bt-enable-tit-for-tat",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "true",
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = task_rw,
+             .description_ = "Enable Tit-for-Tat, Optimistic Unchoke, and Anti-snubbing "
+                                "scheduling on the native BitTorrent backend.", },
+            {
+             .id_ = PrefId::bt_sequential_download,
+             .name_ = "bt-sequential-download",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "false",
+             .help_tags_ = tag::bittorrent,
+             .flags_ = task_rw,
+             .description_ = "Download BitTorrent pieces strictly in ascending sequential order "
+                                "(useful for media streaming).", },
+            {
+             .id_ = PrefId::bt_dht_enforce_bep42,
+             .name_ = "bt-dht-enforce-bep42",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "false",
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = perm::initial,
+             .description_ = "Enforce BEP 42 CRC32C node ID validation for global-scope DHT "
+                                "peers on the native BitTorrent backend.", },
 #endif
             {
              .id_ = PrefId::bt_enable_lpd,

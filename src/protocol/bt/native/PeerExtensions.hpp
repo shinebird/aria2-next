@@ -3,6 +3,9 @@
 #include "protocol/bt/native/PeerProtocol.hpp"
 
 #include <cstdint>
+#include <optional>
+
+#include <boost/asio/ip/address.hpp>
 
 namespace aria2_next::bt::native
 {
@@ -16,6 +19,7 @@ namespace aria2_next::bt::native
             std::uint8_t local_pex_{}, remote_pex_{};
             std::uint8_t local_holepunch_{}, remote_holepunch_{};
             std::uint16_t listen_port_{};
+            std::optional<boost::asio::ip::address> your_ip_;
 
             // Deliver mapping changes and locally enabled messages only.
             [[nodiscard]] auto receive(ExtensionView message) -> bool;

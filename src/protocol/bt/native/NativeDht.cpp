@@ -198,6 +198,7 @@ namespace aria2_next::bt::native
                     DhtTiming timing;
                     timing.timeout_ =
                         std::chrono::seconds(opts.getInt64(PrefId::dht_message_timeout));
+                    timing.enforce_bep42_ = opts.getBool(PrefId::bt_dht_enforce_bep42);
                     if (ipv4)
                         bindings.push_back(binding(opts, {Udp::v4(), 0}));
                     if (ipv6)

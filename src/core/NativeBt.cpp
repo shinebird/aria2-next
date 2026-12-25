@@ -438,7 +438,7 @@ namespace aria2_next::core
                 const auto end = begin + length;
                 if (head)
                     addRange(begin, std::min(end, begin + std::min(head, length)));
-                if (tail)
+                if (tail && !opts.getBool(PrefId::bt_sequential_download))
                     addRange(end - std::min(tail, length), end);
             }
             std::ranges::sort(result);
@@ -465,6 +465,9 @@ namespace aria2_next::core
             };
             swarm.enable_peer_priority_ = opts.getBool(PrefId::bt_enable_peer_priority);
             swarm.enable_smart_ban_ = opts.getBool(PrefId::bt_enable_smart_ban);
+            swarm.enable_fast_ext_ = opts.getBool(PrefId::bt_enable_fast_ext);
+            swarm.enable_tit_for_tat_ = opts.getBool(PrefId::bt_enable_tit_for_tat);
+            swarm.sequential_ = opts.getBool(PrefId::bt_sequential_download);
             swarm.anonymous_mode_ = opts.getBool(PrefId::bt_anonymous_mode);
             const bool peer_proxied =
                 swarm.tracker_tls_.network_ &&
@@ -861,6 +864,9 @@ namespace aria2_next::core
         seed.pex_ = !check_only && opts.getBool(PrefId::enable_peer_exchange) && !st.metadata_ &&
                     !st.private_ && !swarm.anonymous_mode_;
         seed.holepunch_ = swarm.enable_holepunch_ && !check_only;
+        seed.fast_ext_ = swarm.enable_fast_ext_ && !check_only;
+        seed.tit_for_tat_ = swarm.enable_tit_for_tat_ && !check_only;
+        seed.anonymous_mode_ = swarm.anonymous_mode_;
         seed.super_seeding_ = !check_only && opts.getBool(PrefId::bt_super_seeding);
         if (!check_only && useNativeLpd(st, opts))
         {

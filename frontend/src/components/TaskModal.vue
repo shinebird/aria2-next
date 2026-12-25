@@ -32,6 +32,7 @@ const split = ref('')
 const speedLimit = ref('')
 const uploadLimit = ref('')
 const superSeeding = ref('false')
+const sequentialDownload = ref('false')
 const torrentBase64 = ref('')
 const torrentName = ref('')
 const oldUris = ref<string[]>([])
@@ -61,6 +62,7 @@ watch(
     speedLimit.value = ''
     uploadLimit.value = ''
     superSeeding.value = 'false'
+    sequentialDownload.value = 'false'
     dir.value = props.initialDir ?? ''
     out.value = props.initialOut ?? ''
     oldUris.value = [...(props.initialUris ?? [])]
@@ -94,6 +96,9 @@ function submit(): void {
     if (uploadLimit.value.trim()) options['max-upload-limit'] = uploadLimit.value.trim()
     if (isBtNewTask.value && superSeeding.value === 'true') {
       options['bt-super-seeding'] = 'true'
+    }
+    if (isBtNewTask.value && sequentialDownload.value === 'true') {
+      options['bt-sequential-download'] = 'true'
     }
     const uris = uriText.value
       .split(/\r?\n/)
@@ -160,12 +165,21 @@ function submit(): void {
             <input v-model="uploadLimit" placeholder="0 = 不限速" />
           </div>
         </div>
-        <div v-if="isBtNewTask" class="field">
-          <label>超级做种（bt-super-seeding，BEP 16 仅原生 BT）</label>
-          <select v-model="superSeeding">
-            <option value="false">关闭（默认）</option>
-            <option value="true">开启</option>
-          </select>
+        <div v-if="isBtNewTask" style="display: flex; gap: 10px">
+          <div class="field" style="flex: 1">
+            <label>超级做种（bt-super-seeding，BEP 16）</label>
+            <select v-model="superSeeding">
+              <option value="false">关闭（默认）</option>
+              <option value="true">开启</option>
+            </select>
+          </div>
+          <div class="field" style="flex: 1">
+            <label>顺序下载（bt-sequential-download）</label>
+            <select v-model="sequentialDownload">
+              <option value="false">关闭（默认）</option>
+              <option value="true">开启</option>
+            </select>
+          </div>
         </div>
       </template>
 

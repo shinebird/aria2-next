@@ -4,6 +4,7 @@
 #include "protocol/bt/native/MetadataProtocol.hpp"
 
 #include <cstddef>
+#include <cstring>
 #include <optional>
 
 namespace aria2_next::bt::native
@@ -26,10 +27,32 @@ namespace aria2_next::bt::native
         std::optional<std::uint8_t> next, pex, holepunch;
         std::optional<std::uint16_t> port;
         std::optional<std::uint32_t> size;
+        std::optional<boost::asio::ip::address> observed_ip;
         bool mapped = false;
         for (std::size_t i = 0; i < root.dictSize(); ++i)
         {
             const auto [key, mapping] = root.dictAt(i);
+            if (key == "yourip")
+            {
+                if (observed_ip || mapping.type() != BencodeView::Type::string)
+                    throw ProtocolError("Invalid yourip field");
+                const auto raw_ip = mapping.stringValue();
+                if (raw_ip.size() == 4)
+                {
+                    boost::asio::ip::address_v4::bytes_type b{};
+                    std::memcpy(b.data(), raw_ip.data(), 4);
+                    observed_ip = boost::asio::ip::address_v4(b);
+                }
+                else if (raw_ip.size() == 16)
+                {
+                    boost::asio::ip::address_v6::bytes_type b{};
+                    std::memcpy(b.data(), raw_ip.data(), 16);
+                    observed_ip = boost::asio::ip::address_v6(b);
+                }
+                else
+                    throw ProtocolError("Invalid yourip length");
+                continue;
+            }
             if (local_metadata_ && key == "metadata_size")
             {
                 const auto bytes = metadataInteger(mapping.raw());
@@ -84,6 +107,8 @@ namespace aria2_next::bt::native
             remote_metadata_size_ = *size;
         if (next)
             remote_metadata_ = *next;
+        if (observed_ip)
+            your_ip_ = *observed_ip;
         return true;
     }
 } // namespace aria2_next::bt::native

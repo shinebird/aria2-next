@@ -306,12 +306,16 @@ namespace aria2_next::bt::native
             if (r.piece_ >= swarm_.verified_->count() ||
                 !validRequest(r, swarm_.source_.pieceLength(r.piece_)))
             {
-                if (wire.isV2())
+                if (wire.isV2() || wire.fastNegotiated())
                     return enqueue({r, Kind::reject});
                 throw ProtocolError("Invalid seed request");
             }
-            if (!interested_ || !unchoked_ || !swarm_.verified_->has(r.piece_))
-                return wire.isV2() && enqueue({r, Kind::reject});
+            const bool is_fast = wire.fastNegotiated() &&
+                                 std::ranges::find(allowed_fast_, r.piece_) != allowed_fast_.end();
+            if ((!interested_ || !unchoked_) && !is_fast)
+                return (wire.isV2() || wire.fastNegotiated()) && enqueue({r, Kind::reject});
+            if (!swarm_.verified_->has(r.piece_))
+                return (wire.isV2() || wire.fastNegotiated()) && enqueue({r, Kind::reject});
             return enqueue({r, Kind::piece});
         }
         default:
@@ -323,7 +327,7 @@ namespace aria2_next::bt::native
     {
         if (!controlPending())
             return std::nullopt;
-        unchoked_ = interested_;
+        unchoked_ = interested_ && allow_unchoke_;
         return unchoked_ ? MessageId::unchoke : MessageId::choke;
     }
 
@@ -469,7 +473,10 @@ namespace aria2_next::bt::native
         }
         if (current_->kind_ == Kind::reject)
         {
-            co_await wire.writeReject(r);
+            if (wire.isV2())
+                co_await wire.writeReject(r);
+            else
+                co_await wire.writeFastReject(r);
             current_.reset();
             co_return 0;
         }
@@ -538,6 +545,14 @@ namespace aria2_next::bt::native
                     continue;
                 }
             }
+            if (!pending_allowed_fast_.empty())
+            {
+                const auto piece = pending_allowed_fast_.front();
+                pending_allowed_fast_.pop_front();
+                co_await wire_->writePieceIndex(MessageId::allowed_fast, piece);
+                last_sent_ = Clock::now();
+                continue;
+            }
             if (!pending_haves_.empty())
             {
                 const auto piece = pending_haves_.front();
@@ -598,27 +613,56 @@ namespace aria2_next::bt::native
             if (file.pureV2() || swarm_.alias_)
                 co_await wire_->acceptV2(file.identity(), id, hello_, !file.pureV2());
             else
+            {
+                wire_->enableFastHandshake(swarm_.options_.fast_ext_);
                 co_await wire_->writeHandshake(file.info_hash_, id);
+            }
             if (wire_->extensionsNegotiated())
             {
                 const auto size = swarm_.source_.payload().info_size_;
                 const auto* exchange = swarm_.exchange_;
                 const auto hp_id = swarm_.holepunch_ ? HolePunchState::local_id : std::uint8_t{};
+                const auto peer_addr = endpoint_.address();
+                const auto* your_ip =
+                    (swarm_.options_.anonymous_mode_ || peer_addr.is_loopback()) ? nullptr
+                                                                                 : &peer_addr;
                 co_await wire_->startExtensions(
                     size ? 1 : 0, size, exchange ? PeerExchange::local_id : 0,
-                    exchange ? exchange->port() : 0, swarm_.options_.peer_agent_, hp_id);
+                    exchange ? exchange->port() : 0, swarm_.options_.peer_agent_, hp_id, your_ip);
             }
             if (swarm_.super_seeder_)
             {
                 // BEP 16: withhold full bitfield and advertise one rare piece at a time.
-                std::vector<std::byte> empty_bits(swarm_.verified_->bitmap().size());
-                co_await wire_->writeBitfield(empty_bits);
+                if (wire_->fastNegotiated())
+                    co_await wire_->writeControl(MessageId::have_none);
+                else
+                {
+                    std::vector<std::byte> empty_bits(swarm_.verified_->bitmap().size());
+                    co_await wire_->writeBitfield(empty_bits);
+                }
                 if (const auto first = swarm_.super_seeder_->assignNext(slot_))
                     pending_haves_.push_back(*first);
+            }
+            else if (wire_->fastNegotiated() &&
+                     swarm_.verified_->bytes() >= swarm_.source_.payload().length_)
+            {
+                co_await wire_->writeControl(MessageId::have_all);
+            }
+            else if (wire_->fastNegotiated() && swarm_.verified_->bytes() == 0U)
+            {
+                co_await wire_->writeControl(MessageId::have_none);
             }
             else
             {
                 co_await wire_->writeBitfield(swarm_.verified_->bitmap());
+            }
+            if (wire_->fastNegotiated() && !swarm_.super_seeder_ && !file.pureV2())
+            {
+                auto fast = allowedFastSet(endpoint_.address(), file.info_hash_,
+                                           static_cast<std::uint32_t>(swarm_.verified_->count()));
+                for (const auto p : fast)
+                    pending_allowed_fast_.push_back(p);
+                upload_.setAllowedFast(std::move(fast));
             }
             reader.emplace(read());
             co_await write();

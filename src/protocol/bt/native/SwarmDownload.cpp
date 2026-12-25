@@ -102,6 +102,7 @@ namespace aria2_next::bt::native
                 net::UtpConnectCancel utp_cancel_;
                 std::unique_ptr<PeerWire> wire_;
                 std::deque<std::string> holepunch_out_;
+                std::vector<std::uint32_t> allowed_fast_;
                 std::optional<UploadQueue> upload_;
                 UploadBudget* budget_{};
                 std::size_t reserved_{};
@@ -116,12 +117,14 @@ namespace aria2_next::bt::native
                 asio::steady_timer wake_{co::this_thread::get_executor()};
                 Clock::time_point progress_ = Clock::now();
                 Clock::time_point last_sent_ = Clock::now();
+                Clock::time_point last_piece_at_ = Clock::now();
                 std::uint32_t pending_{}, rejected_{}, choked_rejections_{};
                 Endpoint endpoint_;
                 SwarmPeer state_;
                 std::size_t available_{};
                 bool pacing_{};
-                bool alive_{true}, handshaken_{}, choked_{true}, announced_{}, waiting_{};
+                bool alive_{true}, handshaken_{}, choked_{true}, announced_{}, waiting_{},
+                    snubbed_{};
                 std::optional<co::promise<void>> reader_, writer_;
         };
 
@@ -1443,6 +1446,37 @@ namespace aria2_next::bt::native
                     case MessageId::reject:
                         reject(peer, message.request());
                         return;
+                    case MessageId::have_all:
+                    {
+                        for (std::size_t i = 0; i < peer.bits_.size(); ++i)
+                        {
+                            const auto used = std::min<std::size_t>(8, count - 8 * i);
+                            peer.bits_[i] = std::byte(0xffU << (8 - used));
+                        }
+                        peer.available_ = count;
+                        peer.announced_ = true;
+                        break;
+                    }
+                    case MessageId::have_none:
+                        peer.announced_ = true;
+                        break;
+                    case MessageId::suggest_piece:
+                    {
+                        const auto idx = message.haveIndex();
+                        if (idx >= count)
+                            throw ProtocolError("Invalid suggested piece");
+                        return;
+                    }
+                    case MessageId::allowed_fast:
+                    {
+                        const auto idx = message.haveIndex();
+                        if (idx >= count)
+                            throw ProtocolError("Invalid allowed_fast piece");
+                        if (peer.allowed_fast_.size() < 32 &&
+                            std::ranges::find(peer.allowed_fast_, idx) == peer.allowed_fast_.end())
+                            peer.allowed_fast_.push_back(idx);
+                        return;
+                    }
                     case MessageId::bitfield:
                     {
                         if (message.payload_.size() != peer.bits_.size() ||
@@ -1568,6 +1602,7 @@ namespace aria2_next::bt::native
                         }
                         else
                         {
+                            wire.enableFastHandshake(options_.enable_fast_ext_);
                             co_await wire.writeHandshake(file_.info_hash_, options_.peer_id_);
                             if (outbound)
                             {
@@ -1587,9 +1622,20 @@ namespace aria2_next::bt::native
                                                    : std::string_view(options_.peer_agent_);
                             const auto hp_id =
                                 holepunch_ ? HolePunchState::local_id : std::uint8_t{};
+                            const auto peer_addr = peer.endpoint_.address();
+                            const auto* your_ip =
+                                (options_.anonymous_mode_ || peer_addr.is_loopback()) ? nullptr
+                                                                                      : &peer_addr;
                             co_await wire.startExtensions(size ? 1 : 0, size,
                                                           exchange_ ? PeerExchange::local_id : 0,
-                                                          pex_port, agent, hp_id);
+                                                          pex_port, agent, hp_id, your_ip);
+                            if (const auto& obs = wire.yourIp(); obs && !obs->is_unspecified())
+                            {
+                                if (obs->is_v6())
+                                    observed_external_v6_ = *obs;
+                                else
+                                    observed_external_v4_ = *obs;
+                            }
                         }
                         if (!peer.alive_)
                             co_return;
@@ -1635,7 +1681,8 @@ namespace aria2_next::bt::native
                             result_.received_ += bytes;
                             progress();
                             ++result_.blocks_by_slot_[peer.slot_];
-                            last_data_ = peer.progress_ = Clock::now();
+                            last_data_ = peer.progress_ = peer.last_piece_at_ = Clock::now();
+                            peer.snubbed_ = false;
                             scheduler_.delivered(peer.slot_, last_data_);
                             if (peer.pending_ <= quota(peer) / 2)
                                 wakeSenders();
@@ -2211,6 +2258,9 @@ namespace aria2_next::bt::native
                         return;
                     }
                 }
+                std::optional<boost::asio::ip::address> observed_external_v4_;
+                std::optional<boost::asio::ip::address> observed_external_v6_;
+
                 auto priorityLocalIp(bool want_v6) const noexcept -> boost::asio::ip::address
                 {
                     if (const auto* net = options_.tracker_tls_.network_.get())
@@ -2226,6 +2276,10 @@ namespace aria2_next::bt::native
                         if (const auto* addr = net->bindAddress(want_v6, 0))
                             return *addr;
                     }
+                    if (want_v6 && observed_external_v6_)
+                        return *observed_external_v6_;
+                    if (!want_v6 && observed_external_v4_)
+                        return *observed_external_v4_;
                     return want_v6 ? boost::asio::ip::address(boost::asio::ip::address_v6::any())
                                    : boost::asio::ip::address(boost::asio::ip::address_v4::any());
                 }

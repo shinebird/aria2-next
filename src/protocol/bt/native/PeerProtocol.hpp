@@ -36,7 +36,12 @@ namespace aria2_next::bt::native
             {
                 return (reserved_[7] & std::byte{0x10}) != std::byte{};
             }
+            [[nodiscard]] auto supportsFast() const noexcept -> bool
+            {
+                return (reserved_[7] & std::byte{0x04}) != std::byte{};
+            }
             void offerV2() noexcept { reserved_[7] |= std::byte{0x10}; }
+            void enableFast() noexcept { reserved_[7] |= std::byte{0x04}; }
             void enableExtensions() noexcept { reserved_[5] |= std::byte{0x10}; }
     };
 
@@ -60,7 +65,11 @@ namespace aria2_next::bt::native
         request = 6,
         piece = 7,
         cancel = 8,
+        suggest_piece = 13,
+        have_all = 14,
+        have_none = 15,
         reject = 16,
+        allowed_fast = 17,
         extended = 20,
         hash_request = 21,
         hashes = 22,
@@ -94,10 +103,11 @@ namespace aria2_next::bt::native
     auto decodeHandshake(std::span<const std::byte, 68> bytes) -> Handshake;
 
     // Incomplete input returns the minimum total size needed for the next parsing step.
-    auto decodeMessage(std::span<const std::byte> input, bool v2 = false)
+    auto decodeMessage(std::span<const std::byte> input, bool v2 = false, bool fast = false)
         -> std::variant<std::size_t, MessageView>;
     auto encodeControl(MessageId id) -> std::array<std::byte, 5>;
     auto encodeHave(std::uint32_t piece) -> std::array<std::byte, 9>;
+    auto encodePieceIndex(MessageId id, std::uint32_t piece) -> std::array<std::byte, 9>;
     auto encodeBitfieldHeader(std::size_t size) -> std::array<std::byte, 5>;
     auto encodeExtensionHeader(std::uint8_t id, std::size_t size) -> std::array<std::byte, 6>;
     auto encodeRequest(MessageId id, BlockRequest request) -> std::array<std::byte, 17>;
