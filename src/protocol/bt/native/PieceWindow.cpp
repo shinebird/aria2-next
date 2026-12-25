@@ -84,6 +84,7 @@ namespace aria2_next::bt::native
         slot.next_ = 0;
         slot.remaining_ = (length + block_size - 1) / block_size;
         slot.owners_.assign(slot.remaining_, missing);
+        slot.contributors_.assign(slot.remaining_, 0U);
         // Keep the original request size for mixed blocks. A fully virtual
         // block, including a short last one, never needs an owner.
         for (const auto& pad : file_.paddingFor(index))
@@ -143,7 +144,7 @@ namespace aria2_next::bt::native
         return std::nullopt;
     }
     auto PieceWindow::accept(std::uint8_t peer, const MessageView& message,
-                             const BlockRequest* unsent) -> std::size_t
+                             const BlockRequest* unsent, std::uint64_t contributor) -> std::size_t
     {
         if (message.id_ != MessageId::piece || message.payload_.size() < 9)
             throw ProtocolError("Expected piece data");
@@ -179,6 +180,7 @@ namespace aria2_next::bt::native
         if (owner != peer)
             return 0;
         std::ranges::copy(bytes, slot.data_.begin() + offset);
+        slot.contributors_[b] = contributor;
         owner = complete;
         --slot.remaining_;
         return bytes.size();
@@ -221,6 +223,12 @@ namespace aria2_next::bt::native
         if (slot.remaining_)
             return {};
         return slot.data_;
+    }
+    auto PieceWindow::frontContributors() const -> std::span<const std::uint64_t>
+    {
+        if (index() >= file_.pieceCount())
+            return {};
+        return slots_[head_].contributors_;
     }
     auto PieceWindow::nextGap() -> Gap
     {

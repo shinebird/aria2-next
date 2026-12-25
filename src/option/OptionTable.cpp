@@ -1661,6 +1661,16 @@ namespace aria2_next::option
              .value_hint_ = "MIB",
              .description_ = "Minimum available physical memory in MiB before seeding buffer "
                                 "guard triggers (0 disables).", },
+            {
+             .id_ = PrefId::bt_super_seeding,
+             .name_ = "bt-super-seeding",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "false",
+             .help_tags_ = tag::bittorrent,
+             .flags_ = task_rw,
+             .description_ = "Enable BEP 16 super-seeding (initial seeding) mode on the "
+                                "native BitTorrent backend.", },
 #endif
             {
              .id_ = PrefId::bt_enable_lpd,

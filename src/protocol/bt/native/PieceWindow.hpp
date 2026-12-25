@@ -24,13 +24,15 @@ namespace aria2_next::bt::native
             auto pick(std::uint8_t peer, std::span<const std::byte> available)
                 -> std::optional<BlockRequest>;
             auto accept(std::uint8_t peer, const MessageView& message,
-                        const BlockRequest* unsent = nullptr) -> std::size_t;
+                        const BlockRequest* unsent = nullptr, std::uint64_t contributor = 0)
+                -> std::size_t;
             // Only the exact owner may release or hand off one outstanding block.
             [[nodiscard]] auto release(std::uint8_t peer, BlockRequest request,
                                        std::optional<std::uint8_t> next = {}) -> bool;
             auto reclaim(std::uint8_t peer) -> std::uint32_t;
             [[nodiscard]] auto index() const -> std::uint32_t;
             [[nodiscard]] auto front() -> std::span<std::byte>;
+            [[nodiscard]] auto frontContributors() const -> std::span<const std::uint64_t>;
             // Only the collector may borrow this range, after all peer I/O has drained.
             struct Gap
             {
@@ -47,6 +49,7 @@ namespace aria2_next::bt::native
             {
                     std::vector<std::byte> data_;
                     std::vector<std::uint8_t> owners_;
+                    std::vector<std::uint64_t> contributors_;
                     std::uint32_t index_{}, next_{}, remaining_{};
                     auto request(std::uint32_t index, std::uint32_t block) const -> BlockRequest;
             };

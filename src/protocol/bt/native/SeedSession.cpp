@@ -36,6 +36,7 @@ namespace aria2_next::bt::native
             SeedOptions options_;
             SeedSwarm swarm_;
             std::unique_ptr<PeerExchange> exchange_;
+            std::unique_ptr<SuperSeeder> super_seeder_;
             std::vector<Slot> slots_;
             asio::steady_timer update_{co::this_thread::get_executor()};
             std::unique_ptr<ContentTrackers> tracker_;
@@ -220,6 +221,19 @@ namespace aria2_next::bt::native
                         for (auto& slot : slots_)
                             if (slot.peer_ && slot.peer_->active())
                                 slot.peer_->notifyPex();
+                    };
+                }
+                if (options_.super_seeding_)
+                {
+                    super_seeder_ = std::make_unique<SuperSeeder>(verified.count(), slots_.size());
+                    swarm_.super_seeder_ = super_seeder_.get();
+                    swarm_.notify_super_ = [this](std::size_t idx)
+                    {
+                        if (idx >= slots_.size() || !slots_[idx].peer_ ||
+                            !slots_[idx].peer_->active() || !super_seeder_)
+                            return;
+                        if (const auto next = super_seeder_->assignNext(idx))
+                            slots_[idx].peer_->queueSuperHave(*next);
                     };
                 }
                 previous_ = swarm_.uploaded_ = handoff.uploaded_;

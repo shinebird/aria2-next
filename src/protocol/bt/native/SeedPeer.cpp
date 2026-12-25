@@ -125,6 +125,8 @@ namespace aria2_next::bt::native
                 swarm_.exchange_->disconnected(slot_);
                 swarm_.notify_pex_();
             }
+            if (swarm_.super_seeder_)
+                swarm_.super_seeder_->disconnect(slot_);
             upload_.discard();
             wake_.cancel();
             wire_->cancel();
@@ -170,6 +172,28 @@ namespace aria2_next::bt::native
         case MessageId::unchoke:
             stats_.peer_choking_ = *message.id_ == MessageId::choke;
             swarm_.changed_();
+            break;
+        case MessageId::have:
+            if (swarm_.super_seeder_ && message.payload_.size() == 4)
+            {
+                const auto* p = reinterpret_cast<const unsigned char*>(message.payload_.data());
+                const std::uint32_t piece = (std::uint32_t(p[0]) << 24) |
+                                            (std::uint32_t(p[1]) << 16) |
+                                            (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
+                for (const auto wake_slot : swarm_.super_seeder_->onPeerHave(slot_, piece))
+                    if (swarm_.notify_super_)
+                        swarm_.notify_super_(wake_slot);
+            }
+            break;
+        case MessageId::request:
+            if (swarm_.super_seeder_)
+            {
+                const auto r = message.request();
+                if (!swarm_.super_seeder_->isAllowed(slot_, r.piece_))
+                    break;
+            }
+            if (upload_.receive(message, *wire_))
+                wake_.cancel();
             break;
         case MessageId::piece:
             throw ProtocolError("Unexpected piece at seed");
@@ -496,6 +520,14 @@ namespace aria2_next::bt::native
                     continue;
                 }
             }
+            if (!pending_haves_.empty())
+            {
+                const auto piece = pending_haves_.front();
+                pending_haves_.pop_front();
+                co_await wire_->writeHave(piece);
+                last_sent_ = Clock::now();
+                continue;
+            }
             if (!upload_.pending())
             {
                 const auto now = Clock::now();
@@ -557,7 +589,18 @@ namespace aria2_next::bt::native
                     size ? 1 : 0, size, exchange ? PeerExchange::local_id : 0,
                     exchange ? exchange->port() : 0, swarm_.options_.peer_agent_);
             }
-            co_await wire_->writeBitfield(swarm_.verified_->bitmap());
+            if (swarm_.super_seeder_)
+            {
+                // BEP 16: withhold full bitfield and advertise one rare piece at a time.
+                std::vector<std::byte> empty_bits(swarm_.verified_->bitmap().size());
+                co_await wire_->writeBitfield(empty_bits);
+                if (const auto first = swarm_.super_seeder_->assignNext(slot_))
+                    pending_haves_.push_back(*first);
+            }
+            else
+            {
+                co_await wire_->writeBitfield(swarm_.verified_->bitmap());
+            }
             reader.emplace(read());
             co_await write();
         }

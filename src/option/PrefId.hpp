@@ -267,6 +267,7 @@ namespace aria2_next::option
         bt_seed_max_nonpaged_mib,
         bt_seed_max_tcp_fail_rate,
         bt_seed_min_avail_mem_mib,
+        bt_super_seeding,
         count
     };
 } // namespace aria2_next::option

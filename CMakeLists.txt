@@ -131,6 +131,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/TrackerReply.cpp
         src/protocol/bt/native/PeerExtensions.cpp
         src/protocol/bt/native/PeerExchange.cpp
+        src/protocol/bt/native/PeerPriority.cpp
         src/protocol/bt/native/DhtProtocol.cpp
         src/protocol/bt/native/MetadataProtocol.cpp
         src/protocol/bt/native/V2Payload.cpp
@@ -400,6 +401,8 @@ if(BUILD_TESTING)
         set_tests_properties(aria2_next_bt_seed_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_port_map_tests tests/PortMapTest.cpp)
         set_tests_properties(aria2_next_port_map_tests PROPERTIES TIMEOUT 30)
+        aria2_next_add_test(aria2_next_bt_scheduling_tests tests/BtSchedulingTest.cpp)
+        set_tests_properties(aria2_next_bt_scheduling_tests PROPERTIES TIMEOUT 30)
         aria2_next_add_test(aria2_next_seed_pressure_tests tests/SeedPressureTest.cpp)
         set_tests_properties(aria2_next_seed_pressure_tests PROPERTIES TIMEOUT 30)
         if(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)

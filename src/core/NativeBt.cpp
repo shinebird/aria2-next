@@ -822,6 +822,7 @@ namespace aria2_next::core
         // public content task can enable exchange, including during seeding.
         seed.pex_ = !check_only && opts.getBool(PrefId::enable_peer_exchange) && !st.metadata_ &&
                     !st.private_;
+        seed.super_seeding_ = !check_only && opts.getBool(PrefId::bt_super_seeding);
         if (!check_only && useNativeLpd(st, opts))
         {
             const auto device = opts.getView(PrefId::bt_lpd_interface);

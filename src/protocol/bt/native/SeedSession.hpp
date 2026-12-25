@@ -43,6 +43,7 @@ namespace aria2_next::bt::native
             std::string tracker_;
             bool pex_{};
             bool incoming_only_{};
+            bool super_seeding_{};
             DhtAnnounce* dht_{};
             LpdSession* lpd_{};
             PeerId peer_id_{};

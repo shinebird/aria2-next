@@ -7,6 +7,7 @@
 #include "protocol/bt/native/LpdSession.hpp"
 #include "protocol/bt/native/NativeDht.hpp"
 #include "protocol/bt/native/PeerExchange.hpp"
+#include "protocol/bt/native/PeerPriority.hpp"
 #include "protocol/bt/native/PeerWire.hpp"
 #include "protocol/bt/native/PieceWindow.hpp"
 #include "protocol/bt/native/SeedPeer.hpp"
@@ -22,6 +23,7 @@
 #include <cstddef>
 #include <deque>
 #include <exception>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -93,6 +95,7 @@ namespace aria2_next::bt::native
                            (!writer_ || writer_->ready()) && (!preparing_ || preparing_->ready());
                 }
                 const std::uint8_t slot_;
+                std::uint64_t tag_{};
                 std::vector<std::byte> bits_;
                 net::CobaltTcpSocket socket_{co::this_thread::get_executor()};
                 net::UtpConnectCancel utp_cancel_;
@@ -464,6 +467,41 @@ namespace aria2_next::bt::native
                     for (const auto& ep : std::span(fresh).first(count))
                         candidates_.push_back(
                             {.endpoint_ = ep, .mode_ = mode, .pex_ = source.has_value()});
+                    if (count && cursor_ < candidates_.size())
+                    {
+                        // BEP 40: sort undialed tail candidates by canonical priority within
+                        // each address family so dual-stack order is preserved without starving
+                        // IPv6 behind IPv4 when external_ip is unspecified.
+                        const auto local_v4 = priorityLocalIp(false);
+                        const auto local_v6 = priorityLocalIp(true);
+                        auto sortFamily = [&](bool want_v6)
+                        {
+                            const auto& local_ip = want_v6 ? local_v6 : local_v4;
+                            std::vector<std::size_t> slots;
+                            std::vector<Candidate> subset;
+                            for (std::size_t i = cursor_; i < candidates_.size(); ++i)
+                            {
+                                if (candidates_[i].endpoint_.address().is_v6() == want_v6)
+                                {
+                                    slots.push_back(i);
+                                    subset.push_back(candidates_[i]);
+                                }
+                            }
+                            if (subset.size() < 2)
+                                return;
+                            std::stable_sort(
+                                subset.begin(), subset.end(),
+                                [&](const Candidate& a, const Candidate& b)
+                                {
+                                    return canonicalPeerPriority(local_ip, a.endpoint_.address()) <
+                                           canonicalPeerPriority(local_ip, b.endpoint_.address());
+                                });
+                            for (std::size_t i = 0; i < slots.size(); ++i)
+                                candidates_[slots[i]] = std::move(subset[i]);
+                        };
+                        sortFamily(false);
+                        sortFamily(true);
+                    }
                     if (source)
                         exchange_->remember(std::span(fresh).first(count), *source);
                     if (count && (canStartPeer() || probe_after_ != Clock::time_point::max()))
@@ -901,7 +939,7 @@ namespace aria2_next::bt::native
                         [this](std::unique_ptr<PeerWire> wire, const Handshake& hello,
                                const Endpoint& endpoint)
                         {
-                            if (!available())
+                            if (!available() || smart_ban_.isBanned(endpoint.address()))
                                 return;
                             const auto& expected =
                                 uploads_->alias_ && hello.info_hash_ == *uploads_->alias_
@@ -1553,7 +1591,8 @@ namespace aria2_next::bt::native
                             }
                             const auto bytes = pieces_.accept(
                                 peer.slot_, message,
-                                wire.isV2() && peer.request_ ? &*peer.request_ : nullptr);
+                                wire.isV2() && peer.request_ ? &*peer.request_ : nullptr,
+                                peer.tag_);
                             if (!bytes)
                             {
                                 if (wire.isV2())
@@ -1595,13 +1634,31 @@ namespace aria2_next::bt::native
                         auto& p = peers_[i];
                         if (p && !p->settled())
                             continue;
+                        if (incoming_.empty())
+                        {
+                            while (cursor_ < candidates_.size() &&
+                                   smart_ban_.isBanned(candidates_[cursor_].endpoint_.address()))
+                                ++cursor_;
+                            if (cursor_ == candidates_.size())
+                                break;
+                        }
+                        else
+                        {
+                            while (!incoming_.empty() &&
+                                   smart_ban_.isBanned(incoming_.front().endpoint_.address()))
+                                incoming_.pop_front();
+                            if (incoming_.empty() && cursor_ == candidates_.size())
+                                break;
+                        }
                         p = std::make_unique<Peer>(static_cast<std::uint8_t>(i),
                                                    file_.pieceCount());
+                        p->tag_ = next_peer_tag_++;
                         slot_.openPeer();
                         ++live_;
                         if (incoming_.empty())
                         {
                             const auto candidate = candidates_[cursor_++];
+                            rememberPeerTag(p->tag_, candidate.endpoint_.address());
                             if (exchange_)
                                 exchange_->endorse(candidate.endpoint_, std::nullopt);
                             p->reader_.emplace(receive(*p, candidate.endpoint_, candidate.mode_));
@@ -1610,6 +1667,7 @@ namespace aria2_next::bt::native
                         {
                             auto incoming = std::move(incoming_.front());
                             incoming_.pop_front();
+                            rememberPeerTag(p->tag_, incoming.endpoint_.address());
                             p->wire_ = std::move(incoming.wire_);
                             p->reader_.emplace(
                                 receive(*p, incoming.endpoint_, V2Mode::direct, incoming.hello_));
@@ -1873,6 +1931,21 @@ namespace aria2_next::bt::native
                             const auto index = pieces_.index();
                             if (!(co_await matches(index, bytes)))
                             {
+                                if (!fromWeb)
+                                {
+                                    const auto tags = pieces_.frontContributors();
+                                    std::vector<boost::asio::ip::address> ips;
+                                    ips.reserve(tags.size());
+                                    for (const auto tag : tags)
+                                    {
+                                        if (const auto found = peer_tag_ips_.find(tag);
+                                            found != peer_tag_ips_.end())
+                                            ips.push_back(found->second);
+                                        else
+                                            ips.emplace_back();
+                                    }
+                                    smart_ban_.recordFailedPiece(index, bytes, block_size, ips);
+                                }
                                 if (attempt++ >= SingleFileDownload::max_retries)
                                     throw ProtocolError("Piece verification retry limit reached");
                                 ++result_.retries_;
@@ -1892,6 +1965,13 @@ namespace aria2_next::bt::native
                             }
                             else
                             {
+                                for (const auto& bad_ip :
+                                     smart_ban_.recordGoodPiece(index, bytes, block_size))
+                                {
+                                    for (auto& p : peers_)
+                                        if (p && p->alive_ && p->endpoint_.address() == bad_ip)
+                                            drop(*p, true);
+                                }
                                 if (uploads_ && !file_.partial() &&
                                     verified_->bytes() + file_.slotLength(index) == file_.length_)
                                 {
@@ -1981,6 +2061,35 @@ namespace aria2_next::bt::native
                 }
 
                 std::unique_ptr<PeerExchange> exchange_;
+                auto priorityLocalIp(bool want_v6) const noexcept -> boost::asio::ip::address
+                {
+                    if (const auto* net = options_.tracker_tls_.network_.get())
+                    {
+                        if (!net->external_ip_.empty())
+                        {
+                            boost::system::error_code ec;
+                            const auto parsed =
+                                boost::asio::ip::make_address(net->external_ip_, ec);
+                            if (!ec && parsed.is_v6() == want_v6)
+                                return parsed;
+                        }
+                        if (const auto* addr = net->bindAddress(want_v6, 0))
+                            return *addr;
+                    }
+                    return want_v6 ? boost::asio::ip::address(boost::asio::ip::address_v6::any())
+                                   : boost::asio::ip::address(boost::asio::ip::address_v4::any());
+                }
+
+                void rememberPeerTag(std::uint64_t tag, const boost::asio::ip::address& ip)
+                {
+                    if (peer_tag_ips_.size() >= 512U)
+                        peer_tag_ips_.erase(peer_tag_ips_.begin());
+                    peer_tag_ips_[tag] = ip;
+                }
+
+                SmartBan smart_ban_;
+                std::uint64_t next_peer_tag_{1};
+                std::map<std::uint64_t, boost::asio::ip::address> peer_tag_ips_;
                 std::unique_ptr<SeedSwarm> uploads_;
                 std::deque<Incoming> incoming_;
                 std::exception_ptr stale_, listener_error_;

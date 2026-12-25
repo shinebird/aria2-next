@@ -2,6 +2,7 @@
 
 #include "core/RateLimiter.hpp"
 #include "protocol/bt/native/PeerExchange.hpp"
+#include "protocol/bt/native/PeerPriority.hpp"
 #include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
@@ -37,6 +38,8 @@ namespace aria2_next::bt::native
             std::optional<InfoHash> alias_{};
             PeerExchange* exchange_{};
             std::function<void()> notify_pex_{};
+            SuperSeeder* super_seeder_{};
+            std::function<void(std::size_t)> notify_super_{};
     };
 
     // A connection owns one read buffer. Disk and token waits never own the wire.
@@ -114,6 +117,11 @@ namespace aria2_next::bt::native
             auto run() -> boost::cobalt::promise<void>;
             void stop() noexcept;
             void notifyPex() { wake_.cancel(); }
+            void queueSuperHave(std::uint32_t piece)
+            {
+                pending_haves_.push_back(piece);
+                wake_.cancel();
+            }
 
         private:
             using Clock = std::chrono::steady_clock;
@@ -131,6 +139,7 @@ namespace aria2_next::bt::native
             boost::asio::steady_timer wake_, timeout_;
             Clock::time_point deadline_;
             UploadQueue upload_;
+            std::deque<std::uint32_t> pending_haves_;
             std::size_t slot_;
             bool stopped_{};
     };
