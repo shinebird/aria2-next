@@ -12,6 +12,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import struct
 import time
 import subprocess
 import sys
@@ -25,6 +26,7 @@ THIRD = threading.Event()
 SLOW = threading.Event()
 PARTIAL_RANGES = []
 PROBES = []
+CAPTURED_HEADERS = {}
 RELEASE = threading.Event()
 
 
@@ -36,12 +38,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/stall":
             RELEASE.wait(16)
             return
+        if self.path in ("/legacy-ok", "/legacy-ctrl", "/legacy-conf"):
+            CAPTURED_HEADERS[self.path] = {k.lower(): v for k, v in self.headers.items()}
         start, end = 0, len(DATA) - 1
         ranges = self.headers.get("Range")
         if ranges:
             first, _, last = ranges.removeprefix("bytes=").partition("-")
             start = int(first)
             end = int(last) if last else end
+            if self.path == "/legacy-ctrl":
+                PARTIAL_RANGES.append(start)
         self.send_response(206 if ranges else 200)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
@@ -332,6 +338,112 @@ def exercise(root, base):
         if sentinel.poll() is None:
             sentinel.kill()
             sentinel.wait()
+
+    check_legacy_session(root, base, cli)
+
+
+def make_legacy_aria2_v1(piece_len, total_len, completed_pieces):
+    num_pieces = (total_len + piece_len - 1) // piece_len
+    bf_len = (num_pieces + 7) // 8
+    bf = bytearray(bf_len)
+    for idx in range(completed_pieces):
+        bf[idx // 8] |= 0x80 >> (idx % 8)
+    return (
+        struct.pack(">H", 1)           # version 1 (big-endian)
+        + b"\x00\x00\x00\x00"          # ext (non-BT)
+        + struct.pack(">I", 0)         # info_hash length
+        + struct.pack(">I", piece_len) # piece length
+        + struct.pack(">Q", total_len) # total length
+        + struct.pack(">Q", 0)         # upload length
+        + struct.pack(">I", bf_len)    # bitfield length
+        + bytes(bf)                    # bitfield
+        + struct.pack(">I", 0)         # num inflight pieces
+    )
+
+
+def check_legacy_session(root, base, cli):
+    legacy_dir = root / "legacy_import"
+    legacy_dir.mkdir(exist_ok=True)
+
+    # Task C pre-populated partial file + legacy v1 .aria2 control file.
+    ctrl_target = legacy_dir / "legacy-ctrl.bin"
+    ctrl_file = legacy_dir / "legacy-ctrl.bin.aria2"
+    ctrl_target.write_bytes(DATA[:PARTIAL_BYTES])
+    ctrl_file.write_bytes(make_legacy_aria2_v1(PARTIAL_BYTES, len(DATA), 1))
+
+    # Realistic legacy aria2.session: UTF-8 BOM, CRLF, comments, blank lines,
+    # tab-separated mirrors, cumulative headers, referer containing '=', UTF-8 out with space,
+    # unknown legacy option (must warn and skip, not abort), and legacy .aria2 task.
+    session_file = root / "legacy.aria2.session"
+    session_text = (
+        "\ufeff"
+        "# Legacy aria2 session export\r\n"
+        "\r\n"
+        f"{base}/missing\t{base}/legacy-ok\r\n"
+        "  gid=b123456789abcdef\r\n"
+        f"  dir={legacy_dir}\r\n"
+        "  out=\u4e2d\u6587 \u6587\u4ef6.bin\r\n"
+        "  header=X-Alpha: 1\r\n"
+        "  header=X-Beta: 2\r\n"
+        "  referer=http://example.test/page?a=1&b=2\r\n"
+        "  obsolete-legacy-opt=foo\r\n"
+        "\r\n"
+        f"{base}/legacy-ctrl\r\n"
+        "  gid=d123456789abcdef\r\n"
+        f"  dir={legacy_dir}\r\n"
+        "  out=legacy-ctrl.bin\r\n"
+        "  continue=true\r\n"
+    )
+    session_file.write_bytes(session_text.encode("utf-8"))
+
+    CAPTURED_HEADERS.clear()
+    PARTIAL_RANGES.clear()
+    cli("--remove-control-file=true", "-j2", "-i", str(session_file))
+
+    ok_out = legacy_dir / "\u4e2d\u6587 \u6587\u4ef6.bin"
+    assert ok_out.read_bytes() == DATA
+    hdrs = CAPTURED_HEADERS.get("/legacy-ok", {})
+    assert hdrs.get("x-alpha") == "1", hdrs
+    assert hdrs.get("x-beta") == "2", hdrs
+    assert hdrs.get("referer") == "http://example.test/page?a=1&b=2", hdrs
+
+    assert ctrl_target.read_bytes() == DATA
+    assert PARTIAL_BYTES in PARTIAL_RANGES, PARTIAL_RANGES
+    assert not ctrl_file.exists(), "Expected legacy .aria2 control file to be removed"
+
+    # Paused entry preserved across --save-session round-trip.
+    paused_session = root / "legacy-paused.session"
+    saved_paused = root / "legacy-paused-saved.session"
+    paused_session.write_bytes(
+        (
+            "\ufeff# Paused entry\r\n"
+            f"{base}/stall\r\n"
+            "  gid=c123456789abcdef\r\n"
+            "  out=paused-legacy.bin\r\n"
+            "  pause=true\r\n"
+        ).encode("utf-8")
+    )
+    cli("--stop=1", "-i", str(paused_session), f"--save-session={saved_paused}", expected=7)
+    saved_text = saved_paused.read_text(encoding="utf-8")
+    assert "c123456789abcdef" in saved_text and "pause=true" in saved_text, saved_text
+
+    # aria2.conf referencing input-file without passing --no-conf or -i on CLI.
+    conf_session = root / "conf.session"
+    conf_session.write_bytes(
+        (f"{base}/legacy-conf\r\n  dir={legacy_dir}\r\n  out=from-conf.bin\r\n").encode("utf-8")
+    )
+    conf_file = root / "aria2.conf"
+    conf_file.write_text(
+        f"no-proxy=127.0.0.1,localhost\nresume-db={root / 'resume.db'}\n"
+        f"file-allocation=none\ninput-file={conf_session}\n",
+        encoding="utf-8",
+    )
+    res_conf = subprocess.run(
+        [str(EXE), f"--conf-path={conf_file}"],
+        cwd=root, capture_output=True, text=True, timeout=15,
+    )
+    assert res_conf.returncode == 0, (res_conf.stdout, res_conf.stderr)
+    assert (legacy_dir / "from-conf.bin").read_bytes() == DATA
 
 
 def check_interrupt(executable):
