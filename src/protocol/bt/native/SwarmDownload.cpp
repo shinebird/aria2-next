@@ -150,11 +150,12 @@ namespace aria2_next::bt::native
                                  std::max<std::size_t>(
                                      1, std::min(slot_.limits().peers_, options.max_peers_))),
                       mirrors_(options.web_seeds_, !options.web_paths_.empty(),
-                               options.tracker_tls_),
+                               options.tracker_tls_, options.http_seeds_, file.info_hash_,
+                               file.piece_size_),
                       peers_(std::max<std::size_t>(
                           1, std::min(slot_.limits().peers_, options.max_peers_)))
                 {
-                    if (mirrors_.available())
+                    if (!options.web_seeds_.empty())
                     {
                         const bool multi = !options.web_paths_.empty();
                         if (multi &&
@@ -2163,9 +2164,10 @@ namespace aria2_next::bt::native
                     -> co::promise<std::size_t>
                 {
                     check();
+                    const auto global_offset = offset;
                     std::string_view name = options_.web_name_;
                     auto length = file_.targetLength();
-                    if (!options_.web_paths_.empty())
+                    if (!options_.web_paths_.empty() && !mirrors_.isBep17())
                     {
                         const auto& layout = options_.upload_->source_.layout();
                         const auto k = layout.locate(offset);
@@ -2191,8 +2193,13 @@ namespace aria2_next::bt::native
                         slot_.request();
                         const boost::scope::scope_exit release([&] { slot_.release(1); });
                         result_.peak_requests_ = std::max(result_.peak_requests_, 1U);
-                        const auto error = co_await co::as_tuple(mirrors_.current().read(
-                            name, length, offset, out.first(count), options_.peer_timeout_));
+                        const auto error = co_await co::as_tuple(
+                            mirrors_.isBep17()
+                                ? mirrors_.current().readBep17(
+                                      mirrors_.infoHash(), mirrors_.pieceSize(), global_offset,
+                                      out.first(count), options_.peer_timeout_)
+                                : mirrors_.current().read(name, length, offset, out.first(count),
+                                                          options_.peer_timeout_));
                         check();
                         if (error)
                         {

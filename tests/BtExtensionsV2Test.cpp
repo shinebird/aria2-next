@@ -1,7 +1,9 @@
 #define BOOST_TEST_MODULE aria2_next_bt_ext_v2_tests
 
+#include "protocol/bt/native/DhtLookup.hpp"
 #include "protocol/bt/native/DhtProtocol.hpp"
 #include "protocol/bt/native/DhtRoutingTable.hpp"
+#include "protocol/bt/native/DhtRpc.hpp"
 #include "protocol/bt/native/IpFilter.hpp"
 #include "protocol/bt/native/PeerExtensions.hpp"
 #include "protocol/bt/native/PeerPriority.hpp"
@@ -675,4 +677,112 @@ BOOST_AUTO_TEST_CASE(trackerSessionDynamicAddRemove)
     BOOST_CHECK(session.addTracker("http://127.0.0.1:9992/announce", 1));
     BOOST_CHECK(session.removeTracker("http://127.0.0.1:9992/announce"));
     BOOST_CHECK(!session.removeTracker("http://127.0.0.1:9992/announce"));
+}
+
+BOOST_AUTO_TEST_CASE(webSeedMirrorsBep17Loopback)
+{
+    namespace asio = boost::asio;
+    namespace co = boost::cobalt;
+    InfoHash ih{};
+    ih.fill(std::byte{0x77});
+    const std::string expected = "0123456789ABCDEF";
+
+    auto run_test = [&]() -> co::task<void>
+    {
+        auto exec = co::this_thread::get_executor();
+        asio::ip::tcp::acceptor acceptor(exec, {asio::ip::address_v4::loopback(), 0});
+        const auto port = acceptor.local_endpoint().port();
+
+        auto server = [&]() -> co::promise<void>
+        {
+            asio::ip::tcp::socket sock(exec);
+            co_await acceptor.async_accept(sock, co::use_op);
+            std::string req;
+            co_await asio::async_read_until(sock, asio::dynamic_buffer(req), "\r\n\r\n",
+                                            co::use_op);
+            BOOST_CHECK(req.starts_with("GET /seed?info_hash=wwwwwwwwwwwwwwwwwwww"));
+            BOOST_CHECK(req.contains("&piece=1&ranges=4-19"));
+            BOOST_CHECK(!req.contains("Range:"));
+            const std::string resp =
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 16\r\n\r\n" + expected;
+            co_await asio::async_write(sock, asio::buffer(resp), co::use_op);
+        };
+
+        auto server_task = server();
+        const std::array<std::string, 1> http_seeds{"http://127.0.0.1:" + std::to_string(port) +
+                                                    "/seed"};
+        WebSeedMirrors mirrors({}, false, {}, http_seeds, ih, 16384U);
+        BOOST_CHECK(mirrors.available());
+        BOOST_CHECK(mirrors.isBep17());
+        std::vector<std::byte> buf(expected.size());
+        co_await mirrors.current().readBep17(mirrors.infoHash(), mirrors.pieceSize(), 16388U, buf,
+                                             std::chrono::milliseconds(3000));
+        mirrors.close();
+        co_await server_task;
+        const std::string actual(reinterpret_cast<const char*>(buf.data()), buf.size());
+        BOOST_CHECK_EQUAL(actual, expected);
+    };
+
+    co::run(run_test());
+}
+
+BOOST_AUTO_TEST_CASE(dhtLookupBep33ScrapeAggregation)
+{
+    namespace asio = boost::asio;
+    namespace co = boost::cobalt;
+    namespace ip = asio::ip;
+    NodeId local_id{}, remote_id{};
+    local_id.fill(std::byte{0x10});
+    remote_id.fill(std::byte{0x20});
+    InfoHash ih{};
+    ih.fill(std::byte{0x30});
+
+    auto run_test = [&]() -> co::task<void>
+    {
+        auto exec = co::this_thread::get_executor();
+        ip::udp::socket mock(exec, ip::udp::endpoint(ip::address_v4::loopback(), 0));
+        const auto mock_ep = mock.local_endpoint();
+
+        auto responder = [&]() -> co::promise<void>
+        {
+            std::array<char, 2048> buf{};
+            ip::udp::endpoint sender;
+            const auto n = co_await mock.async_receive_from(asio::buffer(buf), sender, co::use_op);
+            const auto pkt = decodeDhtPacket(std::string_view(buf.data(), n));
+            const auto* req = std::get_if<DhtRequest>(&pkt);
+            BOOST_REQUIRE(req != nullptr);
+            BOOST_CHECK(req->query_.method_ == DhtMethod::get_peers);
+            std::array<std::byte, 256> bloom_s{};
+            std::array<std::byte, 256> bloom_p{};
+            bloom_s[0] = std::byte{0x03}; // 2 bits -> ~1
+            bloom_p[0] = std::byte{0x0F}; // 4 bits -> ~2
+            const std::string bfs(reinterpret_cast<const char*>(bloom_s.data()), bloom_s.size());
+            const std::string bfp(reinterpret_cast<const char*>(bloom_p.data()), bloom_p.size());
+            const std::string rid(reinterpret_cast<const char*>(remote_id.data()),
+                                  remote_id.size());
+            const std::string resp = "d1:rd4:BFpe256:" + bfp + "4:BFsd256:" + bfs +
+                                     "2:id20:" + rid + "5:nodes0:5:token2:tke1:t" +
+                                     std::to_string(req->transaction_.size()) + ":" +
+                                     req->transaction_ + "1:y1:re";
+            co_await mock.async_send_to(asio::buffer(resp), sender, co::use_op);
+        };
+
+        auto responder_task = responder();
+        DhtRpc rpc({
+            DhtNode{local_id, ip::udp::endpoint(ip::address_v4::loopback(), 0)}
+        });
+        DhtLookup lookup(rpc, std::chrono::milliseconds(1000), std::chrono::milliseconds(3000));
+        auto* tbl = lookup.routes(ip::udp::v4());
+        BOOST_REQUIRE(tbl != nullptr);
+        tbl->confirm({remote_id, mock_ep}, std::chrono::steady_clock::now());
+        const auto res = co_await lookup.getPeers(ih, 0);
+        co_await responder_task;
+        co_await rpc.shutdown();
+        BOOST_REQUIRE(res.scrape_seeders_.has_value());
+        BOOST_REQUIRE(res.scrape_leechers_.has_value());
+        BOOST_CHECK_EQUAL(*res.scrape_seeders_, 1U);
+        BOOST_CHECK_EQUAL(*res.scrape_leechers_, 2U);
+    };
+
+    co::run(run_test());
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol/bt/native/BtHttpConnection.hpp"
+#include "protocol/bt/native/PeerProtocol.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -35,11 +36,16 @@ namespace aria2_next::bt::native
             auto read(std::string_view originalPath, std::uint64_t fileSize, std::uint64_t first,
                       std::span<std::byte> out, std::chrono::milliseconds timeout)
                 -> boost::cobalt::promise<void>;
+            auto readBep17(const InfoHash& info_hash, std::uint32_t piece_size,
+                           std::uint64_t global_offset, std::span<std::byte> out,
+                           std::chrono::milliseconds timeout) -> boost::cobalt::promise<void>;
             void cancel() noexcept;
 
         private:
             auto fetch(std::string_view path, std::uint64_t size, std::uint64_t first,
                        std::span<std::byte> out) -> boost::cobalt::promise<bool>;
+            auto fetchBep17(const InfoHash& info_hash, std::uint32_t piece, std::uint64_t begin,
+                            std::span<std::byte> out) -> boost::cobalt::promise<bool>;
             BtHttpConnection connection_;
             bool multi_;
             std::string last_path_, target_;
@@ -49,8 +55,19 @@ namespace aria2_next::bt::native
     class WebSeedMirrors
     {
         public:
-            WebSeedMirrors(std::span<const std::string> urls, bool multi, BtHttpTls tls);
-            [[nodiscard]] auto available() const noexcept -> bool { return !urls_.empty(); }
+            WebSeedMirrors(std::span<const std::string> urls, bool multi, BtHttpTls tls,
+                           std::span<const std::string> http_seeds = {}, InfoHash info_hash = {},
+                           std::uint32_t piece_size = 0);
+            [[nodiscard]] auto available() const noexcept -> bool
+            {
+                return !urls_.empty() || !http_seeds_.empty();
+            }
+            [[nodiscard]] auto isBep17() const noexcept -> bool
+            {
+                return urls_.empty() && !http_seeds_.empty();
+            }
+            [[nodiscard]] auto infoHash() const noexcept -> const InfoHash& { return info_hash_; }
+            [[nodiscard]] auto pieceSize() const noexcept -> std::uint32_t { return piece_size_; }
             auto current() -> WebSeed&;
             auto advance() noexcept -> bool;
             void retryPiece() noexcept;
@@ -59,6 +76,9 @@ namespace aria2_next::bt::native
 
         private:
             std::span<const std::string> urls_;
+            std::span<const std::string> http_seeds_;
+            InfoHash info_hash_{};
+            std::uint32_t piece_size_{};
             bool multi_;
             BtHttpTls tls_;
             std::unique_ptr<WebSeed> active_;

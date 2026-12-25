@@ -129,29 +129,77 @@ namespace aria2_next::bt::native
 
     void WebSeed::cancel() noexcept { connection_.cancel(); }
 
-    WebSeedMirrors::WebSeedMirrors(std::span<const std::string> urls, bool multi, BtHttpTls tls)
-        : urls_(urls), multi_(multi), tls_(tls)
+    auto WebSeed::fetchBep17(const InfoHash& info_hash, std::uint32_t piece, std::uint64_t begin,
+                             std::span<std::byte> out) -> co::promise<bool>
+    {
+        std::string base(connection_.path());
+        base += connection_.query();
+        const auto target =
+            buildBep17Target(base, info_hash, piece, std::pair{begin, begin + out.size() - 1U});
+        auto* stream = co_await connection_.connect();
+        const auto request_target = connection_.requestTarget(target);
+        co_return co_await protocol::http::getExactBytes(
+            *stream, connection_.authority(), request_target, out, connection_.proxyAuth(),
+            connection_.basicAuth());
+    }
+
+    auto WebSeed::readBep17(const InfoHash& info_hash, std::uint32_t piece_size,
+                            std::uint64_t global_offset, std::span<std::byte> out,
+                            std::chrono::milliseconds timeout) -> co::promise<void>
+    {
+        if (out.empty() || out.size() > V1Payload::max_piece_size || !piece_size ||
+            timeout.count() <= 0)
+            throw ProtocolError("Invalid BEP 17 WebSeed request");
+        std::size_t done = 0;
+        while (done < out.size())
+        {
+            const auto off = global_offset + done;
+            const auto piece = static_cast<std::uint32_t>(off / piece_size);
+            const auto begin = off % piece_size;
+            const auto chunk = std::min<std::size_t>(out.size() - done,
+                                                     piece_size - static_cast<std::size_t>(begin));
+            connection_.begin(timeout);
+            const auto [error, reusable] = co_await co::as_tuple(
+                fetchBep17(info_hash, piece, begin, out.subspan(done, chunk)));
+            co_await connection_.finish(!error && reusable);
+            if (error)
+                std::rethrow_exception(error);
+            done += chunk;
+        }
+    }
+
+    WebSeedMirrors::WebSeedMirrors(std::span<const std::string> urls, bool multi, BtHttpTls tls,
+                                   std::span<const std::string> http_seeds, InfoHash info_hash,
+                                   std::uint32_t piece_size)
+        : urls_(urls), http_seeds_(http_seeds), info_hash_(info_hash), piece_size_(piece_size),
+          multi_(multi), tls_(tls)
     {
     }
 
     auto WebSeedMirrors::current() -> WebSeed&
     {
         if (!active_)
-            active_ = std::make_unique<WebSeed>(urls_.front(), multi_, tls_);
+        {
+            const auto& url = !urls_.empty() ? urls_.front() : http_seeds_.front();
+            active_ = std::make_unique<WebSeed>(url, multi_, tls_);
+        }
         return *active_;
     }
 
     auto WebSeedMirrors::advance() noexcept -> bool
     {
         close();
-        urls_ = urls_.subspan(1);
+        if (!urls_.empty())
+            urls_ = urls_.subspan(1);
+        else if (!http_seeds_.empty())
+            http_seeds_ = http_seeds_.subspan(1);
         return available();
     }
 
     void WebSeedMirrors::retryPiece() noexcept
     {
         // Preserve the single-source retry policy if there is no fresh mirror.
-        if (urls_.size() > 1)
+        if (urls_.size() + http_seeds_.size() > 1)
             advance();
     }
 

@@ -306,7 +306,8 @@ namespace aria2_next::core
         // once listen_port is validated below.
         if (!check_only && (v2Parent ? (st.trackers_.empty() && task.explicit_peers_.empty() &&
                                         !useNativeDht(st, opts))
-                                     : (task.has_web_seeds_ && task.native_web_seeds_.empty())))
+                                     : (task.has_web_seeds_ && task.native_web_seeds_.empty() &&
+                                        task.native_http_seeds_.empty())))
             return false;
         if (opts.getView(PrefId::bt_backend) != "native" ||
             (!st.metadata_ && !v2Parent && opts.getBool(PrefId::bt_metadata_only)))
@@ -528,6 +529,8 @@ namespace aria2_next::core
                 if (task.status_.multi_)
                     swarm.web_paths_ = paths;
             }
+            if (!task.native_http_seeds_.empty())
+                swarm.http_seeds_ = task.native_http_seeds_;
             const auto& skipped = task.skipped_trackers_;
             if (!skipped.empty())
                 A2_LOG_WARN("Native BT skipped {} WebSocket tracker(s)", skipped.size());
@@ -994,6 +997,15 @@ namespace aria2_next::core
         {
             shared.dht_.start(pool, opts);
             announce.emplace(shared.dht_, task.dht_nodes_, *task.native_file_);
+            announce->setScrapeCallback(
+                [&](std::uint32_t seeders, std::uint32_t leechers)
+                {
+                    if (!st.scrape_seeders_.has_value())
+                    {
+                        st.scrape_seeders_ = seeders;
+                        st.scrape_leechers_ = leechers;
+                    }
+                });
             seed.dht_ = &*announce;
         }
         seed.incoming_only_ = events.listening_ && swarm.trackers_.empty() &&

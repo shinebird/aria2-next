@@ -32,6 +32,7 @@ export interface TaskStatus {
   infoHash?: string
   files?: TaskFile[]
   bittorrent?: {
+    announceList?: string[][]
     info?: {
       name?: string
     }

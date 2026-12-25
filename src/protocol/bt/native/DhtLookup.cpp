@@ -230,6 +230,7 @@ namespace aria2_next::bt::native
                     ++lane.issued_;
                     request = {method_, lane.target_};
                     request.want_both_ = bootstrap_ && owner_.v4_ && owner_.v6_;
+                    request.scrape_ = (method_ == DhtMethod::get_peers);
                     break;
                 }
                 case Phase::announce:
@@ -308,6 +309,12 @@ namespace aria2_next::bt::native
                 {
                     candidate->status_ = Status::verified;
                     candidate->token_ = std::move(reply.token_);
+                    if (reply.seeders_)
+                        result_.scrape_seeders_ =
+                            std::max(result_.scrape_seeders_.value_or(0U), *reply.seeders_);
+                    if (reply.leechers_)
+                        result_.scrape_leechers_ =
+                            std::max(result_.scrape_leechers_.value_or(0U), *reply.leechers_);
                     const auto source = responder.endpoint_.address();
                     for (const auto& peer : reply.peers_)
                     {

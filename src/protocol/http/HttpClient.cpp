@@ -794,6 +794,47 @@ namespace aria2_next::protocol::http
         co_return parser.keep_alive();
     }
 
+    auto getExactBytes(net::AnyStream& stream, std::string_view authority, std::string_view target,
+                       std::span<std::byte> out, std::string_view proxy_auth,
+                       std::string_view authorization) -> boost::cobalt::promise<bool>
+    {
+        namespace bh = boost::beast::http;
+        if (out.empty())
+            throw std::invalid_argument("Invalid HTTP response buffer");
+        bh::request<bh::empty_body> request(bh::verb::get, target, 11);
+        request.set(bh::field::host, authority);
+        if (!proxy_auth.empty())
+            request.set(bh::field::proxy_authorization, proxy_auth);
+        if (!authorization.empty())
+            request.set(bh::field::authorization, authorization);
+        request.set(bh::field::accept_encoding, "identity");
+        PrivateBeastStreamBridge bridge{stream};
+        co_await bh::async_write(bridge, request, boost::cobalt::use_op);
+
+        boost::beast::flat_buffer buffer(64 * 1024);
+        bh::response_parser<bh::buffer_body> parser;
+        parser.header_limit(16384);
+        parser.body_limit(out.size());
+        co_await bh::async_read_header(bridge, buffer, parser, boost::cobalt::use_op);
+        auto& msg = parser.get();
+        if (msg.result() != bh::status::ok)
+            throw std::runtime_error("Expected HTTP 200 OK for BEP 17 webseed");
+        if (const auto length = parser.content_length(); length && *length != out.size())
+            throw std::runtime_error("HTTP BEP 17 body length mismatch");
+        if (msg.count(bh::field::content_encoding) &&
+            !util::iequalsAscii(msg[bh::field::content_encoding], "identity"))
+            throw std::runtime_error("Unexpected HTTP content encoding");
+
+        auto& body = msg.body();
+        body.data = out.data();
+        body.size = out.size();
+        buffer.reserve(std::min<std::size_t>(buffer.max_size(), out.size()));
+        co_await bh::async_read(bridge, buffer, parser, boost::cobalt::use_op);
+        if (body.size || buffer.size())
+            throw std::runtime_error("Invalid HTTP BEP 17 body");
+        co_return parser.keep_alive();
+    }
+
     struct HttpRangeStream::Impl
     {
             net::AnyStream stream_;

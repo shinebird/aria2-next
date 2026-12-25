@@ -42,6 +42,13 @@ namespace aria2_next::protocol::http
                   std::string_view proxy_auth = {}, std::string_view authorization = {})
         -> boost::cobalt::promise<bool>;
 
+    // Plain identity GET without Range header (used by BEP 17 httpseeds query endpoints).
+    [[nodiscard]] auto getExactBytes(net::AnyStream& stream, std::string_view authority,
+                                     std::string_view target, std::span<std::byte> out,
+                                     std::string_view proxy_auth = {},
+                                     std::string_view authorization = {})
+        -> boost::cobalt::promise<bool>;
+
     struct HttpClientConfig
     {
             std::string user_agent_ = "aria2-next/0.1.0";

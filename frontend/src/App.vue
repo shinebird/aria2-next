@@ -53,6 +53,9 @@ const createTorrentOutput = ref('')
 const createTorrentTrackers = ref('')
 const createTorrentPrivate = ref(false)
 const createTorrentResult = ref('')
+const trackerPanelGid = ref<string | null>(null)
+const newTrackerUrl = ref('')
+const newTrackerTier = ref('0')
 const settingsSeedGuard = ref('true')
 const settingsMaxTimeWait = ref('12000')
 const settingsMaxNonpaged = ref('0')
@@ -271,6 +274,54 @@ async function saveGlobalSettings(): Promise<void> {
     }
     await rpc.changeGlobalOption(payload)
     showToast('全局设置已生效并写入配置文件（--no-conf 时不落盘）')
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true)
+  }
+}
+
+function taskTrackers(task: TaskStatus): Array<{ url: string; tier: number }> {
+  const list = task.bittorrent?.announceList ?? []
+  const out: Array<{ url: string; tier: number }> = []
+  list.forEach((group, tier) => {
+    for (const url of group) {
+      out.push({ url, tier })
+    }
+  })
+  return out
+}
+
+function toggleTrackerPanel(task: TaskStatus): void {
+  if (trackerPanelGid.value === task.gid) {
+    trackerPanelGid.value = null
+    return
+  }
+  trackerPanelGid.value = task.gid
+  newTrackerUrl.value = ''
+  newTrackerTier.value = '0'
+}
+
+async function onAddTracker(gid: string): Promise<void> {
+  const url = newTrackerUrl.value.trim()
+  if (!url) {
+    showToast('请输入 Tracker URL', true)
+    return
+  }
+  try {
+    const tier = Math.max(0, Number.parseInt(newTrackerTier.value, 10) || 0)
+    const res = await rpc.addTracker(gid, url, tier)
+    newTrackerUrl.value = ''
+    showToast(res === 'OK' ? '已添加 Tracker' : 'Tracker 已存在')
+    await refresh()
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true)
+  }
+}
+
+async function onRemoveTracker(gid: string, url: string): Promise<void> {
+  try {
+    const res = await rpc.removeTracker(gid, url)
+    showToast(res === 'OK' ? '已移除 Tracker' : 'Tracker 正在请求中或不存在', res !== 'OK')
+    await refresh()
   } catch (err) {
     showToast(err instanceof Error ? err.message : String(err), true)
   }
@@ -659,6 +710,13 @@ onBeforeUnmount(() => {
                   换地址
                 </button>
                 <button
+                  v-if="task.bittorrent && task.status !== 'removed' && task.status !== 'error'"
+                  class="btn btn-sm"
+                  @click="toggleTrackerPanel(task)"
+                >
+                  Tracker
+                </button>
+                <button
                   v-if="task.status === 'paused' || task.status === 'waiting'"
                   class="btn btn-sm"
                   @click="openRelocate(task)"
@@ -720,6 +778,37 @@ onBeforeUnmount(() => {
               </span>
               <span v-if="task.errorMessage" style="color: var(--danger)">{{ task.errorMessage }}</span>
               <span class="tag">{{ task.gid }}</span>
+            </div>
+            <div
+              v-if="trackerPanelGid === task.gid && task.bittorrent"
+              style="
+                margin-top: 8px;
+                padding: 8px;
+                border-top: 1px solid var(--border);
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+              "
+            >
+              <div style="display: flex; gap: 6px; align-items: center">
+                <input
+                  v-model="newTrackerUrl"
+                  placeholder="http(s):// 或 udp:// Tracker URL"
+                  style="flex: 1"
+                />
+                <input v-model="newTrackerTier" placeholder="tier" style="width: 56px" />
+                <button class="btn btn-sm btn-primary" @click="onAddTracker(task.gid)">添加</button>
+              </div>
+              <div v-if="taskTrackers(task).length === 0" class="task-meta">暂无 Tracker</div>
+              <div
+                v-for="tr in taskTrackers(task)"
+                :key="`${tr.tier}:${tr.url}`"
+                class="task-meta"
+                style="justify-content: space-between; display: flex; gap: 8px; align-items: center"
+              >
+                <span style="word-break: break-all">[tier {{ tr.tier }}] {{ tr.url }}</span>
+                <button class="btn btn-sm" @click="onRemoveTracker(task.gid, tr.url)">删除</button>
+              </div>
             </div>
           </div>
         </template>

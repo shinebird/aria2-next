@@ -476,6 +476,9 @@ namespace aria2_next::bt::native
                     if (first && result.nodes_.empty())
                         A2_LOG_WARN("Native DHT has no responding nodes");
                     route.schedule_.completed(Clock::now(), announceDue, result.announced_ != 0);
+                    if (scrape_callback_ && (result.scrape_seeders_ || result.scrape_leechers_))
+                        scrape_callback_(result.scrape_seeders_.value_or(0U),
+                                         result.scrape_leechers_.value_or(0U));
                     if (receive)
                     {
                         delivered = true;

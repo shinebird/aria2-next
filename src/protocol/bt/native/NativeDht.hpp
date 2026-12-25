@@ -72,6 +72,10 @@ namespace aria2_next::bt::native
                 -> boost::cobalt::promise<void>;
             void releasePort() noexcept;
             void search(bool needed);
+            void setScrapeCallback(std::function<void(std::uint32_t, std::uint32_t)> callback)
+            {
+                scrape_callback_ = std::move(callback);
+            }
 
         private:
             struct Route
@@ -92,5 +96,6 @@ namespace aria2_next::bt::native
             std::optional<Route> secondary_;
             bool searching_{};
             boost::asio::steady_timer* bootstrapping_{};
+            std::function<void(std::uint32_t, std::uint32_t)> scrape_callback_;
     };
 } // namespace aria2_next::bt::native

@@ -90,14 +90,9 @@ namespace aria2_next::bt
         {
             const auto& src = *task.source_;
             const auto& st = task.status_;
-            if (!src.has_info_ || !src.parsed_torrent_ || st.private_ || src.url_seeds_.empty() ||
-                !src.http_seeds_.empty())
+            if (!src.has_info_ || !src.parsed_torrent_ || st.private_ || src.url_seeds_.empty())
                 return {};
             const auto& info = src.parsed_torrent_->info_;
-
-            const auto doc = native::bdecode(task.torrent_, {100, 4'000'000, false});
-            if (!doc || doc->root().dictFind("httpseeds"))
-                return {};
 
             std::unordered_set<std::string_view> seen;
             std::vector<std::string> urls;
@@ -339,7 +334,11 @@ namespace aria2_next::bt
         src.url_seeds_.insert(src.url_seeds_.end(), web_seeds.begin(), web_seeds.end());
         task->has_web_seeds_ = !src.url_seeds_.empty() || !src.http_seeds_.empty();
         if (task->has_web_seeds_ && opts.getView(PrefId::bt_backend) == "native")
+        {
             task->native_web_seeds_ = webSeeds(*task);
+            if (!st.private_)
+                task->native_http_seeds_ = src.http_seeds_;
+        }
         return task;
     }
 

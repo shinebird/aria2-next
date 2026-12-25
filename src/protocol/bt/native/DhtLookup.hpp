@@ -16,6 +16,7 @@ namespace aria2_next::bt::native
             // Up to eight responders per family, in XOR order within each family.
             std::vector<DhtNode> nodes_;
             std::vector<boost::asio::ip::tcp::endpoint> peers_;
+            std::optional<std::uint32_t> scrape_seeders_, scrape_leechers_;
             std::size_t announced_{};
             bool deadline_reached_{}, rpc_full_{};
     };

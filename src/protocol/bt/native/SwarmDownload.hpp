@@ -82,6 +82,8 @@ namespace aria2_next::bt::native
             std::vector<boost::asio::ip::tcp::endpoint> initial_peers_;
             // BEP 19 addresses and original paths are borrowed until the transfer settles.
             std::span<const std::string> web_seeds_, web_paths_;
+            // BEP 17 httpseeds endpoints (used after BEP 19 mirrors or standalone).
+            std::span<const std::string> http_seeds_;
             std::string web_name_;
             TrackerTls tracker_tls_;
             CryptoPolicy crypto_{};
