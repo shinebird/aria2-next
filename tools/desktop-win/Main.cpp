@@ -373,33 +373,146 @@ namespace
         return port;
     }
 
-    auto waitForBackendReady(std::uint16_t port, DWORD timeout_ms) -> bool
+    enum class BackendWaitResult
+    {
+        ready,
+        exited,
+        timeout,
+    };
+
+    auto drainStderrPipe(HANDLE pipe, std::string& out) -> void
+    {
+        if (!pipe)
+            return;
+        constexpr std::size_t kMaxStderrBytes = 4096;
+        char buf[1024];
+        for (;;)
+        {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr) || avail == 0)
+                break;
+            const DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
+            DWORD read = 0;
+            if (!ReadFile(pipe, buf, to_read, &read, nullptr) || read == 0)
+                break;
+            out.append(buf, read);
+            if (out.size() > kMaxStderrBytes)
+                out.erase(0, out.size() - kMaxStderrBytes);
+        }
+    }
+
+    auto trimAsciiWhitespace(std::string_view text) -> std::string_view
+    {
+        while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
+                                 text.front() == '\r' || text.front() == '\n'))
+        {
+            text.remove_prefix(1);
+        }
+        while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' ||
+                                 text.back() == '\n'))
+        {
+            text.remove_suffix(1);
+        }
+        return text;
+    }
+
+    auto waitForBackendReady(HANDLE child, std::uint16_t port, DWORD timeout_ms, HANDLE stderr_read,
+                             DWORD* exit_code, std::string* stderr_out) -> BackendWaitResult
     {
         WSADATA wsa{};
         WSAStartup(MAKEWORD(2, 2), &wsa);
         const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-        bool ready = false;
+        auto result = BackendWaitResult::timeout;
         while (GetTickCount64() < deadline)
         {
+            if (stderr_out)
+                drainStderrPipe(stderr_read, *stderr_out);
+            if (child && WaitForSingleObject(child, 0) == WAIT_OBJECT_0)
+            {
+                if (exit_code)
+                    GetExitCodeProcess(child, exit_code);
+                if (stderr_out)
+                    drainStderrPipe(stderr_read, *stderr_out);
+                result = BackendWaitResult::exited;
+                break;
+            }
+            constexpr DWORD kPollIntervalMs = 50;
+            bool waited_in_select = false;
             SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
             if (sock != INVALID_SOCKET)
             {
+                u_long nonblocking = 1;
+                ioctlsocket(sock, FIONBIO, &nonblocking);
+
                 sockaddr_in addr{};
                 addr.sin_family = AF_INET;
                 addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
                 addr.sin_port = htons(port);
-                if (connect(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0)
+
+                const int rc =
+                    connect(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+                if (rc == 0)
                 {
-                    ready = true;
+                    result = BackendWaitResult::ready;
                     closesocket(sock);
                     break;
                 }
+                if (WSAGetLastError() == WSAEWOULDBLOCK)
+                {
+                    const ULONGLONG now = GetTickCount64();
+                    const ULONGLONG wait_ms =
+                        now < deadline ? std::min<ULONGLONG>(kPollIntervalMs, deadline - now) : 0;
+                    fd_set write_fds;
+                    fd_set except_fds;
+                    FD_ZERO(&write_fds);
+                    FD_ZERO(&except_fds);
+                    FD_SET(sock, &write_fds);
+                    FD_SET(sock, &except_fds);
+                    timeval tv{};
+                    tv.tv_usec = static_cast<long>(wait_ms * 1000);
+                    const int sel = select(0, nullptr, &write_fds, &except_fds, &tv);
+                    if (sel == 0)
+                    {
+                        waited_in_select = true;
+                    }
+                    else if (sel > 0 && FD_ISSET(sock, &write_fds))
+                    {
+                        int so_error = 0;
+                        int opt_len = sizeof(so_error);
+                        if (getsockopt(sock, SOL_SOCKET, SO_ERROR,
+                                       reinterpret_cast<char*>(&so_error), &opt_len) == 0 &&
+                            so_error == 0)
+                        {
+                            result = BackendWaitResult::ready;
+                            closesocket(sock);
+                            break;
+                        }
+                    }
+                }
                 closesocket(sock);
             }
-            Sleep(50);
+            if (!waited_in_select)
+            {
+                if (child)
+                {
+                    if (WaitForSingleObject(child, kPollIntervalMs) == WAIT_OBJECT_0)
+                    {
+                        if (exit_code)
+                            GetExitCodeProcess(child, exit_code);
+                        if (stderr_out)
+                            drainStderrPipe(stderr_read, *stderr_out);
+                        result = BackendWaitResult::exited;
+                        break;
+                    }
+                }
+                else
+                {
+                    Sleep(kPollIntervalMs);
+                }
+            }
         }
         WSACleanup();
-        return ready;
+        return result;
     }
 
     auto sendRpcMethod(std::string_view method) -> void
@@ -717,19 +830,73 @@ namespace
         }
         cmd.append(L" --stop-with-process=" + std::to_wstring(GetCurrentProcessId()));
 
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE stderr_read = nullptr;
+        HANDLE stderr_write = nullptr;
+        HANDLE nul_out = INVALID_HANDLE_VALUE;
+        BOOL inherit_handles = FALSE;
+
         STARTUPINFOW si{};
         si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(backend.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                            nullptr, self_dir.c_str(), &si, &pi))
+        if (CreatePipe(&stderr_read, &stderr_write, &sa, 0))
         {
+            SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0);
+            nul_out = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = INVALID_HANDLE_VALUE;
+            si.hStdOutput = nul_out;
+            si.hStdError = stderr_write;
+            inherit_handles = TRUE;
+        }
+
+        PROCESS_INFORMATION pi{};
+        const BOOL created =
+            CreateProcessW(backend.c_str(), cmd.data(), nullptr, nullptr, inherit_handles,
+                           CREATE_NO_WINDOW, nullptr, self_dir.c_str(), &si, &pi);
+        if (stderr_write)
+            CloseHandle(stderr_write);
+        if (nul_out != INVALID_HANDLE_VALUE)
+            CloseHandle(nul_out);
+        if (!created)
+        {
+            if (stderr_read)
+                CloseHandle(stderr_read);
             MessageBoxW(nullptr, L"无法启动 aria2-next.exe。", L"aria2-next", MB_OK | MB_ICONERROR);
             return false;
         }
         CloseHandle(pi.hThread);
         g_state.child_process_ = pi.hProcess;
         g_state.child_pid_ = pi.dwProcessId;
-        waitForBackendReady(g_state.rpc_port_, 4000);
+
+        DWORD exit_code = 0;
+        std::string stderr_tail;
+        const auto wait_res = waitForBackendReady(g_state.child_process_, g_state.rpc_port_, 4000,
+                                                  stderr_read, &exit_code, &stderr_tail);
+        if (stderr_read)
+            CloseHandle(stderr_read);
+        if (wait_res == BackendWaitResult::exited)
+        {
+            CloseHandle(g_state.child_process_);
+            g_state.child_process_ = nullptr;
+            g_state.child_pid_ = 0;
+            std::wstring msg =
+                L"aria2-next.exe 启动后提前退出（退出码：" + std::to_wstring(exit_code) + L"）。";
+            const auto trimmed = trimAsciiWhitespace(stderr_tail);
+            if (!trimmed.empty())
+            {
+                msg.append(L"\n\n");
+                msg.append(utf8ToWide(trimmed));
+            }
+            else
+            {
+                msg.append(L"\n请检查传入的命令行参数或配置文件。");
+            }
+            MessageBoxW(nullptr, msg.c_str(), L"aria2-next", MB_OK | MB_ICONERROR);
+            return false;
+        }
 
         const std::string ws_url =
             "ws://127.0.0.1:" + std::to_string(g_state.rpc_port_) + "/jsonrpc";
