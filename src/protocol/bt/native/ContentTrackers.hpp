@@ -49,6 +49,8 @@ namespace aria2_next::bt::native
             auto drain() -> boost::cobalt::promise<void>;
             auto report(std::string_view event, AnnounceStats stats)
                 -> boost::cobalt::promise<bool>;
+            auto addTracker(std::string_view url, int tier = 0) -> bool;
+            auto removeTracker(std::string_view url) -> bool;
 
         private:
             std::vector<Route> routes_;

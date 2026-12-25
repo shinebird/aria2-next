@@ -23,6 +23,8 @@ namespace aria2_next::net
             std::size_t recv_buffer_size_ = 0U;
             std::size_t max_connections_ = 256U;
             std::size_t max_payload_size_ = 1200U;
+            bool enable_pmtud_ = true;
+            std::size_t pmtud_max_payload_ = 0U; // 0 = auto (1452 IPv4 / 1432 IPv6)
             std::size_t recv_window_bytes_ = 1024U * 1024U;
             std::size_t max_send_buffer_bytes_ = 1024U * 1024U;
             std::uint32_t target_delay_us_ = 100000U; // LEDBAT 100 ms

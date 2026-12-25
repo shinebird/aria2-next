@@ -2,6 +2,7 @@
 
 #include "core/DownloadItem.hpp"
 #include "net/SamClient.hpp"
+#include "protocol/bt/native/IpFilter.hpp"
 #include "protocol/bt/native/NativeDht.hpp"
 #include "protocol/bt/native/NativeLpd.hpp"
 #include "protocol/bt/native/SeedListener.hpp"
@@ -30,6 +31,8 @@ namespace aria2_next::core
             bt::native::NativeLpd lpd_;
             std::unique_ptr<net::SamClient> sam_;
             std::string sam_endpoint_;
+            bt::native::IpFilter ip_filter_;
+            std::string ip_filter_spec_;
     };
 
     // The task executor owns both the sampler and the RPC snapshot. A connection

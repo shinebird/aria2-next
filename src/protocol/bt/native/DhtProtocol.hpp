@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -42,6 +43,8 @@ namespace aria2_next::bt::native
             std::string token_{};
             // Omit BEP 32 want for same-family lookups after bootstrap.
             bool want_both_{true};
+            // BEP 33 scrape request flag on get_peers queries.
+            bool scrape_{false};
     };
 
     struct DhtRequest
@@ -66,12 +69,16 @@ namespace aria2_next::bt::native
             std::vector<boost::asio::ip::tcp::endpoint> peers_;
             std::string token_;
             std::optional<DhtError> error_;
+            std::optional<std::uint32_t> seeders_, leechers_;
             // An empty compact list is still a response to a lookup.
             bool has_nodes_{}, has_values_{};
 
             [[nodiscard]] auto matches(DhtMethod method) const noexcept -> bool;
     };
 
+    // BEP 33 bloom filter cardinality estimation (256-byte filter, 2048 bits, 2 hashes).
+    [[nodiscard]] auto estimateDhtBloomCount(std::span<const std::byte, 256> filter) noexcept
+        -> std::uint32_t;
     auto encodeDhtQuery(const DhtQuery& query, const NodeId& local, std::string_view transaction,
                         bool readOnly = true) -> std::string;
     using DhtPacket = std::variant<DhtReply, DhtRequest>;

@@ -280,6 +280,9 @@ namespace aria2_next::option
         bt_file_priority,
         bt_max_global_unchoked,
         bt_dht_enforce_bep42,
+        bt_ip_filter,
+        bt_seed_cache_size,
+        bt_seed_choking_algorithm,
         count
     };
 } // namespace aria2_next::option

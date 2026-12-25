@@ -1,24 +1,15 @@
 CompileFlags:                     # Tweak the parse settings
   CompilationDatabase: build
-  Add: 
+  Add:
   [
     -fms-compatibility,
     -fms-extensions,
-    '-D__INTEL_LLVM_COMPILER',
-    '-D__INTEL_CLANG_COMPILER',
-    '-D__PURE_INTEL_C99_HEADERS__',
-    '-ID:/Library/llvm-project/llvm/build1/release/include/c++/v1',
-    '-ID:/Library/llvm-project/llvm/build1/release/include/x86_64-pc-windows-msvc/c++/v1',
-    '-ID:/Software/IDE/Library/Intel/oneAPI/compiler/latest/windows/compiler/include',
-    '-ID:/Library/boost/build/install_zen5/include/boost-1_93', 
-    '-ID:/Library/opencv/build1/install_zen5/include', 
-    '-ID:/Software/IDE/Library/NVIDIA GPU Computing Toolkit/CUDA/v13.0/include',
     '-Zc:__cplusplus',
     '-clang:-fsafe-buffer-usage-suggestions',
-    '-Wall', 
-    '-Wextra',
-    '-Wno-c++98-compat',
-    '-Wno-c++98-compat-pedantic',
+    '-clang:-Wall',
+    '-clang:-Wextra',
+    '-clang:-Wno-c++98-compat',
+    '-clang:-Wno-c++98-compat-pedantic',
     '-clang:-std=c++26'
   ]
   Remove: [-Q*, -fuse-complex-intrinsics, -W*, -w, /W*, /w]
@@ -65,3 +56,14 @@ InlayHints:
   DeducedTypes: Yes
   DefaultArguments: Yes
   TypeNameLimit: 0
+
+---
+If:
+  PathExclude:
+    - 'src/.*'
+    - 'include/.*'
+    - 'tests/.*'
+Diagnostics:
+  Suppress: '*'
+  ClangTidy:
+    Remove: ['*']

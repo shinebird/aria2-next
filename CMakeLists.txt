@@ -133,6 +133,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/PeerExtensions.cpp
         src/protocol/bt/native/PeerExchange.cpp
         src/protocol/bt/native/HolePunch.cpp
+        src/protocol/bt/native/IpFilter.cpp
         src/protocol/bt/native/PeerPriority.cpp
         src/protocol/bt/native/DhtProtocol.cpp
         src/protocol/bt/native/MetadataProtocol.cpp
@@ -205,6 +206,7 @@ if(ARIA2_NEXT_ENABLE_BT)
         src/protocol/bt/native/SeedSource.cpp
         src/protocol/bt/native/ContentTrackers.cpp
         src/protocol/bt/native/SwarmDownload.cpp
+        src/protocol/bt/native/TorrentCreator.cpp
     )
     target_link_libraries(aria2next_core PRIVATE aria2next_tracker_reply
                           $<$<PLATFORM_ID:Windows>:iphlpapi>)

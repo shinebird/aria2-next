@@ -401,4 +401,87 @@ namespace aria2_next::bt::native
         std::ranges::sort(unchoked);
         return unchoked;
     }
+
+    auto parseSeedChokingAlgorithm(std::string_view name) noexcept -> SeedChokingAlgorithm
+    {
+        if (name == "fastest_upload")
+            return SeedChokingAlgorithm::fastest_upload;
+        if (name == "anti_leech")
+            return SeedChokingAlgorithm::anti_leech;
+        return SeedChokingAlgorithm::round_robin;
+    }
+
+    auto SeedChokeScheduler::evaluate(std::span<const PeerMetrics> peers, Clock::time_point now)
+        -> std::vector<std::size_t>
+    {
+        std::vector<PeerMetrics> eligible;
+        eligible.reserve(peers.size());
+        for (const auto& p : peers)
+        {
+            if (p.interested_)
+                eligible.push_back(p);
+        }
+        if (eligible.empty())
+            return {};
+
+        auto anti_leech_score = [](const PeerMetrics& p) noexcept -> double
+        {
+            // Prefer peers near completion (about to become seeds) or near start (bootstrap).
+            const double x = std::clamp(p.progress_, 0.0, 1.0);
+            const double u = std::abs(x - 0.5) * 2.0; // 1.0 at edges, 0.0 at midpoint
+            return u + static_cast<double>(p.upload_rate_) * 1e-9;
+        };
+
+        std::vector<std::size_t> chosen;
+        chosen.reserve(std::min(max_unchoked_, eligible.size()));
+        if (algo_ == SeedChokingAlgorithm::fastest_upload)
+        {
+            std::stable_sort(eligible.begin(), eligible.end(),
+                             [](const PeerMetrics& a, const PeerMetrics& b)
+                             {
+                                 return a.upload_rate_ != b.upload_rate_
+                                            ? a.upload_rate_ > b.upload_rate_
+                                            : a.slot_ < b.slot_;
+                             });
+            for (std::size_t i = 0; i < eligible.size() && chosen.size() < max_unchoked_; ++i)
+                chosen.push_back(eligible[i].slot_);
+        }
+        else if (algo_ == SeedChokingAlgorithm::anti_leech)
+        {
+            std::stable_sort(eligible.begin(), eligible.end(),
+                             [&](const PeerMetrics& a, const PeerMetrics& b)
+                             {
+                                 const double sa = anti_leech_score(a);
+                                 const double sb = anti_leech_score(b);
+                                 return sa != sb ? sa > sb : a.slot_ < b.slot_;
+                             });
+            for (std::size_t i = 0; i < eligible.size() && chosen.size() < max_unchoked_; ++i)
+                chosen.push_back(eligible[i].slot_);
+        }
+        else
+        {
+            // round_robin: order by oldest unchoke timestamp, breaking ties via rotating cursor.
+            const std::size_t start = rr_cursor_ % eligible.size();
+            std::rotate(eligible.begin(), eligible.begin() + static_cast<std::ptrdiff_t>(start),
+                        eligible.end());
+            std::stable_sort(eligible.begin(), eligible.end(),
+                             [&](const PeerMetrics& a, const PeerMetrics& b)
+                             {
+                                 const auto ta = last_unchoked_.contains(a.slot_)
+                                                     ? last_unchoked_[a.slot_]
+                                                     : Clock::time_point{};
+                                 const auto tb = last_unchoked_.contains(b.slot_)
+                                                     ? last_unchoked_[b.slot_]
+                                                     : Clock::time_point{};
+                                 return ta < tb;
+                             });
+            for (std::size_t i = 0; i < eligible.size() && chosen.size() < max_unchoked_; ++i)
+                chosen.push_back(eligible[i].slot_);
+            rr_cursor_ = (rr_cursor_ + 1U) % eligible.size();
+        }
+        for (const auto slot : chosen)
+            last_unchoked_[slot] = now;
+        std::sort(chosen.begin(), chosen.end());
+        return chosen;
+    }
 } // namespace aria2_next::bt::native

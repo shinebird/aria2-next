@@ -76,4 +76,20 @@ namespace aria2_next::bt::native
                 success = false;
         co_return success;
     }
+
+    auto ContentTrackers::addTracker(std::string_view url, int tier) -> bool
+    {
+        bool added = false;
+        for (auto& r : routes_)
+            added = r.session_.addTracker(url, tier) || added;
+        return added;
+    }
+
+    auto ContentTrackers::removeTracker(std::string_view url) -> bool
+    {
+        bool removed = false;
+        for (auto& r : routes_)
+            removed = r.session_.removeTracker(url) || removed;
+        return removed;
+    }
 } // namespace aria2_next::bt::native

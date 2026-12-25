@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <iosfwd>
+#include <list>
 #include <memory>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 #include <boost/cobalt/promise.hpp>
@@ -49,8 +51,21 @@ namespace aria2_next::bt::native
                 -> boost::cobalt::promise<void>;
             auto readVerified(std::uint32_t index, std::span<std::byte> buffer) const
                 -> boost::cobalt::promise<void>;
+            // Configure shared bounded LRU read cache (0 disables caching).
+            void setCacheBudget(std::size_t max_bytes) noexcept;
+            [[nodiscard]] auto cacheBytes() const noexcept -> std::size_t { return cache_bytes_; }
+            [[nodiscard]] auto cacheHits() const noexcept -> std::uint64_t { return cache_hits_; }
+            [[nodiscard]] auto cacheMisses() const noexcept -> std::uint64_t
+            {
+                return cache_misses_;
+            }
 
         private:
+            struct CacheEntry
+            {
+                    std::uint32_t index_{};
+                    std::vector<std::byte> bytes_;
+            };
             auto readPiece(std::uint32_t index, std::span<std::byte> buffer, bool strictSize) const
                 -> boost::cobalt::promise<bool>;
             FileLayout layout_;
@@ -58,5 +73,10 @@ namespace aria2_next::bt::native
             core::BlockingPool& pool_;
             std::vector<std::filesystem::path> paths_;
             std::unique_ptr<V2HashSource> hashes_;
+            std::size_t cache_budget_{};
+            mutable std::size_t cache_bytes_{};
+            mutable std::uint64_t cache_hits_{}, cache_misses_{};
+            mutable std::list<CacheEntry> cache_lru_;
+            mutable std::unordered_map<std::uint32_t, std::list<CacheEntry>::iterator> cache_map_;
     };
 } // namespace aria2_next::bt::native

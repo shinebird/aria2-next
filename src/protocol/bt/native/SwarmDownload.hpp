@@ -29,6 +29,7 @@ namespace aria2_next::net
 
 namespace aria2_next::bt::native
 {
+    class IpFilter;
     struct BudgetUsage
     {
             std::uint32_t tasks_{}, peers_{}, requests_{};
@@ -97,10 +98,11 @@ namespace aria2_next::bt::native
             bool enable_peer_priority_{true}, enable_smart_ban_{true};
             bool enable_holepunch_{false}, anonymous_mode_{false};
             bool enable_fast_ext_{false}, enable_tit_for_tat_{true}, sequential_{false};
-            bool enable_endgame_{true}, rarest_first_{false};
+            bool enable_endgame_{true}, rarest_first_{false}, enable_donthave_{false};
             std::vector<std::uint8_t> piece_priorities_{};
             std::vector<std::string> i2p_peers_{};
             net::SamClient* sam_{};
+            const IpFilter* ip_filter_{};
             std::vector<std::uint32_t> priority_pieces_{};
             // A non-null source requests a read-only recheck before any writes.
             // Publish only a finished scan, then credit each successful piece write.
@@ -140,6 +142,8 @@ namespace aria2_next::bt::native
             auto runShared(std::shared_ptr<const V1Payload> file, SwarmOptions options,
                            pro::proxy<storage::DiskAdaptorFacade> disk)
                 -> boost::cobalt::promise<SwarmResult>;
+            auto addTracker(std::string_view url, int tier = 0) -> bool;
+            auto removeTracker(std::string_view url) -> bool;
             void cancel() noexcept;
 
         private:

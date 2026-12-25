@@ -1,6 +1,8 @@
 #define BOOST_TEST_MODULE aria2_next_bt_ext_v2_tests
 
+#include "protocol/bt/native/DhtProtocol.hpp"
 #include "protocol/bt/native/DhtRoutingTable.hpp"
+#include "protocol/bt/native/IpFilter.hpp"
 #include "protocol/bt/native/PeerExtensions.hpp"
 #include "protocol/bt/native/PeerPriority.hpp"
 #include "protocol/bt/native/PeerProtocol.hpp"
@@ -8,16 +10,21 @@
 #include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SeedPeer.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
+#include "protocol/bt/native/TorrentCreator.hpp"
+#include "protocol/bt/native/TorrentInfo.hpp"
 #include "protocol/bt/native/TrackerReply.hpp"
 #include "protocol/bt/native/TrackerSession.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
 #include "protocol/bt/native/VerifiedPieces.hpp"
+#include "protocol/bt/native/WebSeed.hpp"
 
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <span>
 #include <string>
 #include <string_view>
@@ -442,4 +449,230 @@ BOOST_AUTO_TEST_CASE(uploadQueueAdaptiveCapacity)
     };
 
     boost::cobalt::run(run_test());
+}
+
+BOOST_AUTO_TEST_CASE(ipFilterCidrAndRangeAndEmuleFile)
+{
+    IpFilter filter;
+    filter.addSpec("192.0.2.0/24, 198.51.100.10-198.51.100.20, 2001:db8::/32");
+    BOOST_CHECK(!filter.empty());
+    BOOST_CHECK(filter.isBlocked(ip::make_address("192.0.2.42")));
+    BOOST_CHECK(filter.isBlocked(ip::make_address("::ffff:192.0.2.1"))); // v4-mapped v6
+    BOOST_CHECK(!filter.isBlocked(ip::make_address("192.0.3.1")));
+    BOOST_CHECK(filter.isBlocked(ip::make_address("198.51.100.15")));
+    BOOST_CHECK(!filter.isBlocked(ip::make_address("198.51.100.21")));
+    BOOST_CHECK(filter.isBlocked(ip::make_address("2001:db8::1234")));
+    BOOST_CHECK(!filter.isBlocked(ip::make_address("2001:db9::1")));
+
+    // eMule ipfilter.dat format (level < 128 blocks, level >= 128 allows).
+    const auto path = std::filesystem::temp_directory_path() / "aria2_next_ipfilter_test.dat";
+    {
+        std::ofstream out(path);
+        out << "# comment line\n";
+        out << "10.0.0.1 - 10.0.0.50 , 000 , blocked range\n";
+        out << "10.0.1.1 - 10.0.1.50 , 128 , allowed range\n";
+    }
+    IpFilter file_filter;
+    file_filter.loadFile(path);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    BOOST_CHECK(file_filter.isBlocked(ip::make_address("10.0.0.25")));
+    BOOST_CHECK(!file_filter.isBlocked(ip::make_address("10.0.1.25")));
+}
+
+BOOST_AUTO_TEST_CASE(peerExtensionsDontHave)
+{
+    PeerExtensions ext;
+    ext.local_metadata_ = 1;
+    ext.local_donthave_ = 4;
+    BOOST_CHECK(ext.receive({0, asBytes("d1:md11:lt_donthavei7e11:ut_metadatai2eee")}));
+    BOOST_CHECK_EQUAL(ext.remote_donthave_, 7U);
+    BOOST_CHECK(ext.receive({4, asBytes("\x00\x00\x00\x05")}));
+    // Conflicting extension IDs must be rejected.
+    BOOST_CHECK_THROW(static_cast<void>(ext.receive({0, asBytes("d1:md11:lt_donthavei2eee")})),
+                      ProtocolError);
+}
+
+BOOST_AUTO_TEST_CASE(dhtScrapeBep33BloomAndQuery)
+{
+    NodeId local{};
+    local.fill(std::byte{0x11});
+    DhtQuery q;
+    q.method_ = DhtMethod::get_peers;
+    q.target_.fill(std::byte{0x22});
+    q.scrape_ = true;
+    q.want_both_ = false;
+    const auto encoded = encodeDhtQuery(q, local, "ab", true);
+    BOOST_CHECK(encoded.contains("6:scrapei1e"));
+
+    // All-zero bloom filter -> 0 peers; a few bits set -> small positive count.
+    std::array<std::byte, 256> bloom{};
+    BOOST_CHECK_EQUAL(estimateDhtBloomCount(bloom), 0U);
+    bloom[0] = std::byte{0x03}; // 2 bits set ~ 1 peer
+    BOOST_CHECK_EQUAL(estimateDhtBloomCount(bloom), 1U);
+    std::string bf_str(reinterpret_cast<const char*>(bloom.data()), bloom.size());
+    const std::string reply_pkt = "d1:rd4:BFpe256:" + bf_str + "4:BFsd256:" + bf_str +
+                                  "2:id20:" + std::string(20, 'A') + "e1:t2:ab1:y1:re";
+    const auto decoded = decodeDhtReply(reply_pkt);
+    BOOST_REQUIRE(decoded.seeders_.has_value());
+    BOOST_REQUIRE(decoded.leechers_.has_value());
+    BOOST_CHECK_EQUAL(*decoded.seeders_, 1U);
+    BOOST_CHECK_EQUAL(*decoded.leechers_, 1U);
+}
+
+BOOST_AUTO_TEST_CASE(seedSourceSharedLruCache)
+{
+    namespace fs = std::filesystem;
+    const auto tmp = fs::temp_directory_path() / "aria2_next_seed_lru_test.bin";
+    std::vector<std::byte> data(block_size * 3);
+    for (std::size_t i = 0; i < data.size(); ++i)
+        data[i] = static_cast<std::byte>(i & 0xFFU);
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    }
+    V1Payload payload;
+    payload.piece_size_ = block_size;
+    payload.length_ = data.size();
+    for (std::size_t p = 0; p < 3; ++p)
+        payload.piece_hashes_.push_back(
+            sha1Digest(std::span(data).subspan(p * block_size, block_size)));
+
+    auto run_test = [&]() -> boost::cobalt::task<void>
+    {
+        aria2_next::core::BlockingPool pool(1);
+        const std::array<aria2_next::bt::File, 1> files{
+            aria2_next::bt::File{.slot_ = 1,
+                                 .path_ = tmp.filename().string(),
+                                 .length_ = static_cast<std::int64_t>(data.size()),
+                                 .selected_ = true}
+        };
+        SeedSource source(tmp.parent_path(), files, payload, pool);
+        // Room for exactly 2 pieces (each piece == block_size == budget / 2).
+        source.setCacheBudget(block_size * 2);
+        std::vector<std::byte> buf(block_size);
+        co_await source.readVerified(0, buf);
+        co_await source.readVerified(0, buf); // hit
+        BOOST_CHECK_EQUAL(source.cacheMisses(), 1U);
+        BOOST_CHECK_EQUAL(source.cacheHits(), 1U);
+        co_await source.readVerified(1, buf);
+        co_await source.readVerified(2, buf); // evicts piece 0
+        BOOST_CHECK_EQUAL(source.cacheBytes(), block_size * 2);
+        co_await source.readVerified(0, buf); // miss again
+        BOOST_CHECK_EQUAL(source.cacheMisses(), 4U);
+        source.setCacheBudget(0);
+        BOOST_CHECK_EQUAL(source.cacheBytes(), 0U);
+        co_return;
+    };
+
+    boost::cobalt::run(run_test());
+    std::error_code ec;
+    fs::remove(tmp, ec);
+}
+
+BOOST_AUTO_TEST_CASE(seedChokeAlgorithms)
+{
+    using Clock = SeedChokeScheduler::Clock;
+    const auto t0 = Clock::now();
+    const std::array<SeedChokeScheduler::PeerMetrics, 3> peers{
+        SeedChokeScheduler::PeerMetrics{0, true, 100, 0.50}, // midpoint leech
+        SeedChokeScheduler::PeerMetrics{1, true, 900, 0.50}, // fastest
+        SeedChokeScheduler::PeerMetrics{2, true, 200, 0.98}, // almost seed
+    };
+    BOOST_CHECK(parseSeedChokingAlgorithm("fastest_upload") ==
+                SeedChokingAlgorithm::fastest_upload);
+    BOOST_CHECK(parseSeedChokingAlgorithm("anti_leech") == SeedChokingAlgorithm::anti_leech);
+
+    SeedChokeScheduler fast(1, SeedChokingAlgorithm::fastest_upload);
+    const auto f = fast.evaluate(peers, t0);
+    BOOST_REQUIRE_EQUAL(f.size(), 1U);
+    BOOST_CHECK_EQUAL(f[0], 1U);
+
+    SeedChokeScheduler anti(1, SeedChokingAlgorithm::anti_leech);
+    const auto a = anti.evaluate(peers, t0);
+    BOOST_REQUIRE_EQUAL(a.size(), 1U);
+    BOOST_CHECK_EQUAL(a[0], 2U);
+
+    SeedChokeScheduler rr(1, SeedChokingAlgorithm::round_robin);
+    const auto r1 = rr.evaluate(peers, t0);
+    const auto r2 = rr.evaluate(peers, t0 + std::chrono::seconds(10));
+    BOOST_REQUIRE_EQUAL(r1.size(), 1U);
+    BOOST_REQUIRE_EQUAL(r2.size(), 1U);
+    BOOST_CHECK_NE(r1[0], r2[0]);
+}
+
+BOOST_AUTO_TEST_CASE(webSeedBep17TargetBuilder)
+{
+    InfoHash ih{};
+    ih.fill(std::byte{0xAB});
+    const auto url =
+        WebSeed::buildBep17Target("http://seed.example/webseed", ih, 3, std::pair{0ULL, 16383ULL});
+    BOOST_CHECK(url.starts_with("http://seed.example/webseed?info_hash=%AB%AB"));
+    BOOST_CHECK(url.ends_with("&piece=3&ranges=0-16383"));
+}
+
+BOOST_AUTO_TEST_CASE(createTorrentAndParseRoundtrip)
+{
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / "aria2_next_create_torrent_dir";
+    const auto out_file = fs::temp_directory_path() / "aria2_next_create_torrent_out.torrent";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::remove(out_file, ec);
+    fs::create_directories(dir / "sub");
+    {
+        std::ofstream f1(dir / "a.bin", std::ios::binary);
+        f1 << std::string(10000, 'X');
+        std::ofstream f2(dir / "sub" / "b.bin", std::ios::binary);
+        f2 << std::string(10000, 'Y');
+    }
+
+    CreateTorrentResult res;
+    auto run_test = [&]() -> boost::cobalt::task<void>
+    {
+        aria2_next::core::BlockingPool pool(1);
+        CreateTorrentOptions opts;
+        opts.source_ = dir;
+        opts.output_ = out_file;
+        opts.trackers_ = {"http://127.0.0.1:8080/announce", "http://127.0.0.1:8081/announce"};
+        opts.comment_ = "unit test";
+        opts.is_private_ = true;
+        res = co_await asyncCreateTorrent(std::move(opts), pool);
+    };
+    boost::cobalt::run(run_test());
+
+    BOOST_CHECK_EQUAL(res.total_length_, 20000ULL);
+    BOOST_CHECK_EQUAL(res.piece_length_, 16384U);
+    BOOST_CHECK_EQUAL(res.pieces_, 2U);
+
+    std::ifstream in(out_file, std::ios::binary);
+    const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    fs::remove_all(dir, ec);
+    fs::remove(out_file, ec);
+
+    const auto parsed = parseTorrent(raw);
+    BOOST_REQUIRE(parsed.has_value());
+    BOOST_CHECK(parsed->info_.multi_);
+    BOOST_CHECK(parsed->info_.private_);
+    BOOST_CHECK_EQUAL(parsed->info_.total_length_, 20000);
+    BOOST_CHECK_EQUAL(parsed->trackers_.size(), 2U);
+    BOOST_CHECK(parsed->info_.hash_v1_ == res.info_hash_);
+}
+
+BOOST_AUTO_TEST_CASE(trackerSessionDynamicAddRemove)
+{
+    InfoHash ih{};
+    ih.fill(std::byte{0x12});
+    PeerId pid{};
+    pid.fill(std::byte{0x34});
+    const std::array<TrackerUrl, 1> urls{
+        TrackerUrl{"http://127.0.0.1:9991/announce", 0}
+    };
+    TrackerSession session(urls, ih, pid, 6881, std::chrono::milliseconds(1000));
+    BOOST_CHECK(!session.addTracker("http://127.0.0.1:9991/announce", 0)); // duplicate
+    BOOST_CHECK(session.addTracker("http://127.0.0.1:9992/announce", 1));
+    BOOST_CHECK(session.removeTracker("http://127.0.0.1:9992/announce"));
+    BOOST_CHECK(!session.removeTracker("http://127.0.0.1:9992/announce"));
 }

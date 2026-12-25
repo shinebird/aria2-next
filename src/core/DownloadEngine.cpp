@@ -21,6 +21,7 @@
     #include "checksum/DigestEngine.hpp"
     #include "core/BtCheckpoint.hpp"
     #include "core/NativeBt.hpp"
+    #include "protocol/bt/native/TrackerSession.hpp"
     #include "protocol/bt/upnp/Service.hpp"
 #endif
 
@@ -630,6 +631,71 @@ namespace aria2_next::core
             return ec ? abs.lexically_normal() : canon;
         }
     } // namespace
+    auto DownloadEngine::addTracker(std::string_view gid, std::string_view url, int tier) -> bool
+    {
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        auto& item = impl_->find(gid);
+        auto& task = item.request_.torrent_;
+        if (!task)
+            throw std::invalid_argument("Not a BitTorrent download");
+        if (url.empty())
+            throw std::invalid_argument("Tracker URL must not be empty");
+        // Validate URL syntax upfront (reuses native tracker parser rules).
+        static_cast<void>(
+            bt::native::TrackerSession::validate(std::array<std::string, 1>{std::string(url)}));
+        auto& trackers = task->status_.trackers_;
+        if (std::ranges::find(trackers, url) != trackers.end())
+            return false;
+        trackers.emplace_back(url);
+        task->tracker_tiers_.push_back(tier);
+        if (task->add_tracker_)
+            static_cast<void>(task->add_tracker_(url, tier));
+        return true;
+#else
+        static_cast<void>(gid);
+        static_cast<void>(url);
+        static_cast<void>(tier);
+        throw std::invalid_argument("BitTorrent is disabled");
+#endif
+    }
+
+    auto DownloadEngine::removeTracker(std::string_view gid, std::string_view url) -> bool
+    {
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        auto& item = impl_->find(gid);
+        auto& task = item.request_.torrent_;
+        if (!task)
+            throw std::invalid_argument("Not a BitTorrent download");
+        auto& trackers = task->status_.trackers_;
+        const auto it = std::ranges::find(trackers, url);
+        if (it == trackers.end())
+            return false;
+        if (task->remove_tracker_ && !task->remove_tracker_(url))
+            return false;
+        const auto idx = static_cast<std::size_t>(it - trackers.begin());
+        trackers.erase(it);
+        if (idx < task->tracker_tiers_.size())
+            task->tracker_tiers_.erase(task->tracker_tiers_.begin() +
+                                       static_cast<std::ptrdiff_t>(idx));
+        return true;
+#else
+        static_cast<void>(gid);
+        static_cast<void>(url);
+        throw std::invalid_argument("BitTorrent is disabled");
+#endif
+    }
+
+    auto DownloadEngine::asyncCreateTorrent(bt::native::CreateTorrentOptions opts)
+        -> boost::cobalt::promise<bt::native::CreateTorrentResult>
+    {
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        co_return co_await bt::native::asyncCreateTorrent(std::move(opts), impl_->pool);
+#else
+        static_cast<void>(opts);
+        throw std::invalid_argument("BitTorrent is disabled");
+#endif
+    }
+
     auto DownloadEngine::asyncRelocate(std::string_view gid, std::optional<std::string> new_dir,
                                        std::optional<std::string> new_out)
         -> boost::cobalt::promise<void>

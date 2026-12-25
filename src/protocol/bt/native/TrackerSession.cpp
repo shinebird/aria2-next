@@ -50,7 +50,8 @@ namespace aria2_next::bt::native
                                    const PeerId& id, std::uint16_t port,
                                    std::chrono::milliseconds timeout, TrackerTls tls,
                                    std::chrono::seconds interval_override)
-        : timeout_(timeout), interval_override_(interval_override)
+        : hash_(hash), id_(id), port_(port), tls_(tls), timeout_(timeout),
+          interval_override_(interval_override)
     {
         if (urls.empty())
             throw ProtocolError("No tracker");
@@ -67,7 +68,7 @@ namespace aria2_next::bt::native
             }
             else if (!udp_)
                 udp_ = std::make_unique<UdpTracker>(hash, id, port, tls.network_);
-            entries_.push_back({std::move(tracker), tier});
+            entries_.push_back({std::move(tracker), tier, url});
         }
         // Metadata and appended options are already in tier order. Shuffle each
         // tier just once, keeping the RPC and libtorrent lists in their original order.
@@ -244,6 +245,46 @@ namespace aria2_next::bt::native
             }
         }
         co_return ScrapeResult{};
+    }
+
+    auto TrackerSession::addTracker(std::string_view url, int tier) -> bool
+    {
+        for (const auto& e : entries_)
+            if (e.url_ == url)
+                return false;
+        auto tracker = parse(url, hash_, id_, port_, tls_);
+        if (const auto* http = std::get_if<std::unique_ptr<HttpTracker>>(&tracker))
+        {
+            if ((*http)->https() && !tls_.context_)
+                throw ProtocolError("Missing HTTPS tracker context");
+        }
+        else if (!udp_)
+            udp_ = std::make_unique<UdpTracker>(hash_, id_, port_, tls_.network_);
+        entries_.push_back({std::move(tracker), tier, std::string(url)});
+        // Make the newly added tracker immediately eligible on the next refresh cycle.
+        const auto now = Clock::now();
+        if (now < next_)
+            next_ = now;
+        return true;
+    }
+
+    auto TrackerSession::removeTracker(std::string_view url) -> bool
+    {
+        for (auto it = entries_.begin(); it != entries_.end(); ++it)
+        {
+            if (it->url_ != url)
+                continue;
+            if (const auto* http = std::get_if<std::unique_ptr<HttpTracker>>(&it->tracker_))
+            {
+                if (active_ && http->get() == active_)
+                    return false;
+            }
+            if (it->started_ && started_ > 0)
+                --started_;
+            entries_.erase(it);
+            return true;
+        }
+        return false;
     }
 
     auto TrackerSession::report(std::string_view event, AnnounceStats stats) -> co::promise<bool>

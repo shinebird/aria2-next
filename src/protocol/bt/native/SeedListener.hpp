@@ -31,6 +31,7 @@ namespace aria2_next::pal
 
 namespace aria2_next::bt::native
 {
+    class IpFilter;
     struct SeedOptions;
 
     enum class SeedPressure : std::uint8_t
@@ -142,10 +143,12 @@ namespace aria2_next::bt::native
             void detachSeed(const InfoHash& hash, const std::optional<InfoHash>& alias) noexcept;
             void attachSamAcceptor(net::SamClient& sam);
             [[nodiscard]] auto hasSamAcceptor() const noexcept -> bool;
+            void setIpFilter(const IpFilter* filter) noexcept;
             UploadBudget uploads_;
 
         private:
             struct Impl;
+            const IpFilter* ip_filter_{};
             std::function<void(std::uint16_t)> observer_;
             std::unique_ptr<Impl> impl_;
     };

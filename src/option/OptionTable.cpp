@@ -50,6 +50,8 @@ namespace aria2_next::option
         constexpr std::array<std::string_view, 2> ftp_type_values{"binary", "ascii"};
         constexpr std::array<std::string_view, 2> proxy_method_values{"get", "tunnel"};
         constexpr std::array<std::string_view, 2> bt_crypto_values{"plain", "arc4"};
+        constexpr std::array<std::string_view, 3> bt_seed_choking_values{
+            "round_robin", "fastest_upload", "anti_leech"};
 #if defined(ARIA2_NEXT_ENABLE_BT_LIBTORRENT)
         constexpr std::array<std::string_view, 2> bt_backend_values{"libtorrent", "native"};
 #else
@@ -1791,6 +1793,38 @@ namespace aria2_next::option
              .flags_ = perm::initial,
              .description_ = "Enforce BEP 42 CRC32C node ID validation for global-scope DHT "
                                 "peers on the native BitTorrent backend.", },
+            {
+             .id_ = PrefId::bt_ip_filter,
+             .name_ = "bt-ip-filter",
+             .validator_ = ValidatorKind::string_any,
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = perm::initial | perm::change_global,
+             .value_hint_ = "PATH_OR_CIDRS",
+             .description_ = "Path to an ipfilter.dat file or comma-separated IPv4/IPv6 CIDR "
+                                "ranges to block on the native BitTorrent backend.", },
+            {
+             .id_ = PrefId::bt_seed_cache_size,
+             .name_ = "bt-seed-cache-size",
+             .validator_ = ValidatorKind::unit_number,
+             .default_value_ = "16M",
+             .min_int_ = 0,
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = perm::initial | perm::change_global,
+             .value_hint_ = "SIZE",
+             .description_ = "Shared LRU read cache budget per seeding torrent (0 to disable).",
+             },
+            {
+             .id_ = PrefId::bt_seed_choking_algorithm,
+             .name_ = "bt-seed-choking-algorithm",
+             .validator_ = ValidatorKind::enumeration,
+             .default_value_ = "round_robin",
+             .allowed_values_ = bt_seed_choking_values,
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = perm::initial | perm::change_global,
+             .value_hint_ = "ALGO",
+             .description_ =
+                    "Choking algorithm used while seeding (round_robin, fastest_upload, "
+                    "anti_leech).", },
 #endif
             {
              .id_ = PrefId::bt_enable_lpd,

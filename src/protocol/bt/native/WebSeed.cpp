@@ -62,6 +62,40 @@ namespace aria2_next::bt::native
         return result;
     }
 
+    auto WebSeed::buildBep17Target(std::string_view base_url,
+                                   std::span<const std::byte, 20> info_hash, std::uint32_t piece,
+                                   std::optional<std::pair<std::uint64_t, std::uint64_t>> range)
+        -> std::string
+    {
+        constexpr char hex[] = "0123456789ABCDEF";
+        std::string out(base_url);
+        out += out.contains('?') ? '&' : '?';
+        out += "info_hash=";
+        for (const auto b : info_hash)
+        {
+            const auto u = std::to_integer<unsigned char>(b);
+            if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') ||
+                u == '-' || u == '_' || u == '.' || u == '~')
+                out.push_back(static_cast<char>(u));
+            else
+            {
+                out.push_back('%');
+                out.push_back(hex[u >> 4]);
+                out.push_back(hex[u & 15]);
+            }
+        }
+        out += "&piece=";
+        out += std::to_string(piece);
+        if (range)
+        {
+            out += "&ranges=";
+            out += std::to_string(range->first);
+            out.push_back('-');
+            out += std::to_string(range->second);
+        }
+        return out;
+    }
+
     auto WebSeed::fetch(std::string_view path, std::uint64_t size, std::uint64_t first,
                         std::span<std::byte> out) -> co::promise<bool>
     {

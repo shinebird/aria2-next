@@ -18,6 +18,7 @@ namespace aria2_next::bt::native
 
             std::uint8_t local_pex_{}, remote_pex_{};
             std::uint8_t local_holepunch_{}, remote_holepunch_{};
+            std::uint8_t local_donthave_{}, remote_donthave_{};
             std::uint16_t listen_port_{};
             std::optional<boost::asio::ip::address> your_ip_;
 

@@ -13,7 +13,7 @@ namespace aria2_next::bt::native
     {
         if (message.id_ != 0)
             return message.id_ == local_metadata_ || message.id_ == local_pex_ ||
-                   message.id_ == local_holepunch_;
+                   message.id_ == local_holepunch_ || message.id_ == local_donthave_;
 
         const auto body = message.body_;
         const std::string_view view(reinterpret_cast<const char*>(body.data()), body.size());
@@ -24,7 +24,7 @@ namespace aria2_next::bt::native
         const auto root = doc->root();
 
         // BEP 10 updates are additive. A missing key leaves its old ID intact.
-        std::optional<std::uint8_t> next, pex, holepunch;
+        std::optional<std::uint8_t> next, pex, holepunch, donthave;
         std::optional<std::uint16_t> port;
         std::optional<std::uint32_t> size;
         std::optional<boost::asio::ip::address> observed_ip;
@@ -82,6 +82,8 @@ namespace aria2_next::bt::native
                     field = &pex;
                 else if (local_holepunch_ && name == "ut_holepunch")
                     field = &holepunch;
+                else if (local_donthave_ && name == "lt_donthave")
+                    field = &donthave;
                 else
                     continue;
                 if (*field)
@@ -96,11 +98,14 @@ namespace aria2_next::bt::native
         const auto new_meta = next.value_or(remote_metadata_);
         const auto new_pex = pex.value_or(remote_pex_);
         const auto new_hp = holepunch.value_or(remote_holepunch_);
+        const auto new_dh = donthave.value_or(remote_donthave_);
         if ((new_pex && new_pex == new_meta) || (new_hp && new_hp == new_meta) ||
-            (new_hp && new_hp == new_pex))
+            (new_hp && new_hp == new_pex) || (new_dh && new_dh == new_meta) ||
+            (new_dh && new_dh == new_pex) || (new_dh && new_dh == new_hp))
             throw ProtocolError("Conflicting extension IDs");
         remote_pex_ = new_pex;
         remote_holepunch_ = new_hp;
+        remote_donthave_ = new_dh;
         if (port)
             listen_port_ = *port;
         if (size)

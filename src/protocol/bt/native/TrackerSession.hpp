@@ -58,6 +58,8 @@ namespace aria2_next::bt::native
             auto announce(AnnounceStats stats, Mode mode = Mode::refresh)
                 -> boost::cobalt::promise<TrackerReply>;
             auto scrape() -> boost::cobalt::promise<ScrapeResult>;
+            auto addTracker(std::string_view url, int tier = 0) -> bool;
+            auto removeTracker(std::string_view url) -> bool;
             void interruptProbe() noexcept;
             auto report(std::string_view event, AnnounceStats stats)
                 -> boost::cobalt::promise<bool>;
@@ -71,12 +73,17 @@ namespace aria2_next::bt::native
             {
                     Target tracker_;
                     int tier_;
+                    std::string url_;
                     Clock::time_point due_{};
                     bool started_{}, tried_{};
             };
             void stopRequest() noexcept;
             auto request(Entry& entry, std::string_view event, AnnounceStats stats,
                          std::chrono::milliseconds timeout) -> boost::cobalt::promise<TrackerReply>;
+            InfoHash hash_{};
+            PeerId id_{};
+            std::uint16_t port_{};
+            TrackerTls tls_{};
             std::vector<Entry> entries_;
             std::unique_ptr<UdpTracker> udp_;
             std::chrono::milliseconds timeout_;

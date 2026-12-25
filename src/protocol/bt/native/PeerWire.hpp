@@ -68,8 +68,8 @@ namespace aria2_next::bt::native
             auto startExtensions(std::uint8_t metadata_id = 0, std::uint32_t metadata_size = 0,
                                  std::uint8_t pex_id = 0, std::uint16_t listen_port = 0,
                                  std::string_view peer_agent = {}, std::uint8_t holepunch_id = 0,
-                                 const boost::asio::ip::address* your_ip = nullptr)
-                -> boost::cobalt::promise<void>;
+                                 const boost::asio::ip::address* your_ip = nullptr,
+                                 std::uint8_t donthave_id = 0) -> boost::cobalt::promise<void>;
             [[nodiscard]] auto yourIp() const noexcept
                 -> const std::optional<boost::asio::ip::address>&
             {
@@ -111,6 +111,16 @@ namespace aria2_next::bt::native
                 return extensions_.remote_holepunch_;
             }
             auto writeHolePunch(std::string_view body) -> boost::cobalt::promise<void>;
+
+            [[nodiscard]] auto isDontHave(ExtensionView view) const noexcept -> bool
+            {
+                return view.id_ && view.id_ == extensions_.local_donthave_;
+            }
+            [[nodiscard]] auto remoteDontHaveId() const noexcept -> std::uint8_t
+            {
+                return extensions_.remote_donthave_;
+            }
+            auto writeDontHave(std::uint32_t piece) -> boost::cobalt::promise<void>;
 
             // Extended messages expose handshake updates (ID zero) or locally enabled extensions.
             // The returned view borrows the receive buffer until the next read.

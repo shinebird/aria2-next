@@ -1,0 +1,309 @@
+#include "protocol/bt/native/TorrentCreator.hpp"
+#include "protocol/bt/native/TorrentInfo.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <fstream>
+#include <stdexcept>
+
+#include <openssl/evp.h>
+
+namespace aria2_next::bt::native
+{
+    namespace fs = std::filesystem;
+
+    namespace
+    {
+        void appendStr(std::string& out, std::string_view s)
+        {
+            out += std::to_string(s.size());
+            out.push_back(':');
+            out.append(s);
+        }
+
+        void appendInt(std::string& out, std::int64_t v)
+        {
+            out.push_back('i');
+            out += std::to_string(v);
+            out.push_back('e');
+        }
+
+        auto toHex(const InfoHash& hash) -> std::string
+        {
+            constexpr char hex[] = "0123456789abcdef";
+            std::string s;
+            s.reserve(40);
+            for (const auto b : hash)
+            {
+                const auto u = std::to_integer<unsigned>(b);
+                s.push_back(hex[u >> 4]);
+                s.push_back(hex[u & 15]);
+            }
+            return s;
+        }
+
+        auto utf8Str(const fs::path& p) -> std::string
+        {
+            const auto u = p.u8string();
+            return std::string(reinterpret_cast<const char*>(u.data()), u.size());
+        }
+
+        struct FileEntry
+        {
+                fs::path abs_path_;
+                std::vector<std::string> rel_parts_;
+                std::uint64_t length_{};
+        };
+
+        auto buildTorrentSync(const CreateTorrentOptions& opts) -> CreateTorrentResult
+        {
+            if (opts.source_.empty())
+                throw std::invalid_argument("Source path is required");
+            if (opts.output_.empty())
+                throw std::invalid_argument("Output path is required");
+
+            std::error_code ec;
+            const auto src = fs::canonical(opts.source_, ec);
+            if (ec)
+                throw std::runtime_error("Source path does not exist");
+
+            std::vector<FileEntry> files;
+            std::uint64_t total_bytes = 0;
+            bool multi = false;
+            const auto name = utf8Str(src.filename());
+            if (name.empty() || name == "." || name == "..")
+                throw std::invalid_argument("Invalid source name");
+
+            if (fs::is_regular_file(src, ec) && !ec)
+            {
+                const auto sz = fs::file_size(src, ec);
+                if (ec)
+                    throw std::runtime_error("Failed to stat source file");
+                files.push_back({src, {}, sz});
+                total_bytes = sz;
+            }
+            else if (fs::is_directory(src, ec) && !ec)
+            {
+                multi = true;
+                for (const auto& entry : fs::recursive_directory_iterator(
+                         src, fs::directory_options::skip_permission_denied))
+                {
+                    if (!entry.is_regular_file(ec) || ec)
+                        continue;
+                    const auto rel = fs::relative(entry.path(), src, ec);
+                    if (ec)
+                        continue;
+                    std::vector<std::string> parts;
+                    for (const auto& comp : rel)
+                    {
+                        const auto part = utf8Str(comp);
+                        if (part.empty() || part == "." || part == "..")
+                            throw std::invalid_argument("Invalid relative path component");
+                        parts.push_back(part);
+                    }
+                    if (parts.empty())
+                        continue;
+                    const auto sz = entry.file_size(ec);
+                    if (ec)
+                        throw std::runtime_error("Failed to stat directory entry");
+                    files.push_back({entry.path(), std::move(parts), sz});
+                    total_bytes += sz;
+                }
+                if (files.empty())
+                    throw std::invalid_argument("Source directory contains no regular files");
+                std::sort(files.begin(), files.end(), [](const FileEntry& a, const FileEntry& b)
+                          { return a.rel_parts_ < b.rel_parts_; });
+            }
+            else
+            {
+                throw std::invalid_argument("Source path must be a regular file or directory");
+            }
+
+            std::uint32_t piece_len = opts.piece_length_;
+            if (!piece_len)
+                piece_len = chooseTorrentPieceLength(total_bytes);
+            if (piece_len < 16384U || piece_len > 16U * 1024U * 1024U ||
+                !std::has_single_bit(piece_len))
+                throw std::invalid_argument(
+                    "Piece length must be a power of 2 between 16 KiB and 16 MiB");
+
+            // Stream SHA-1 hashing across all files without loading the payload into RAM.
+            std::string pieces_blob;
+            const auto expected_pieces =
+                total_bytes ? static_cast<std::size_t>((total_bytes + piece_len - 1U) / piece_len)
+                            : 0U;
+            pieces_blob.reserve(expected_pieces * 20U);
+
+            std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(),
+                                                                        EVP_MD_CTX_free);
+            if (!ctx)
+                throw std::runtime_error("Failed to allocate SHA-1 context");
+            if (EVP_DigestInit_ex(ctx.get(), EVP_sha1(), nullptr) != 1)
+                throw std::runtime_error("Failed to initialize SHA-1");
+
+            std::vector<char> io_buf(std::min<std::size_t>(piece_len, 256U * 1024U));
+            std::size_t in_piece = 0;
+            std::uint32_t piece_count = 0;
+            auto flush_piece = [&]
+            {
+                unsigned char digest[20]{};
+                unsigned dlen = 0;
+                if (EVP_DigestFinal_ex(ctx.get(), digest, &dlen) != 1 || dlen != 20)
+                    throw std::runtime_error("Failed to finalize SHA-1");
+                pieces_blob.append(reinterpret_cast<const char*>(digest), 20);
+                ++piece_count;
+                in_piece = 0;
+                if (EVP_DigestInit_ex(ctx.get(), EVP_sha1(), nullptr) != 1)
+                    throw std::runtime_error("Failed to reinitialize SHA-1");
+            };
+
+            for (const auto& f : files)
+            {
+                if (!f.length_)
+                    continue;
+                std::ifstream in(f.abs_path_, std::ios::binary);
+                if (!in)
+                    throw std::runtime_error("Failed to open file while hashing");
+                std::uint64_t left = f.length_;
+                while (left > 0)
+                {
+                    const auto to_read = static_cast<std::size_t>(
+                        std::min<std::uint64_t>({left, io_buf.size(), piece_len - in_piece}));
+                    in.read(io_buf.data(), static_cast<std::streamsize>(to_read));
+                    if (!in || static_cast<std::size_t>(in.gcount()) != to_read)
+                        throw std::runtime_error("Short read while hashing torrent source");
+                    if (EVP_DigestUpdate(ctx.get(), io_buf.data(), to_read) != 1)
+                        throw std::runtime_error("SHA-1 update failed");
+                    in_piece += to_read;
+                    left -= to_read;
+                    if (in_piece == piece_len)
+                        flush_piece();
+                }
+            }
+            if (in_piece > 0)
+                flush_piece();
+
+            // Build canonical sorted-key bencoded info dictionary.
+            std::string info;
+            info.push_back('d');
+            if (multi)
+            {
+                appendStr(info, "files");
+                info.push_back('l');
+                for (const auto& f : files)
+                {
+                    info.push_back('d');
+                    appendStr(info, "length");
+                    appendInt(info, static_cast<std::int64_t>(f.length_));
+                    appendStr(info, "path");
+                    info.push_back('l');
+                    for (const auto& part : f.rel_parts_)
+                        appendStr(info, part);
+                    info.push_back('e');
+                    info.push_back('e');
+                }
+                info.push_back('e');
+            }
+            else
+            {
+                appendStr(info, "length");
+                appendInt(info, static_cast<std::int64_t>(total_bytes));
+            }
+            appendStr(info, "name");
+            appendStr(info, name);
+            appendStr(info, "piece length");
+            appendInt(info, piece_len);
+            appendStr(info, "pieces");
+            appendStr(info, pieces_blob);
+            if (opts.is_private_)
+            {
+                appendStr(info, "private");
+                appendInt(info, 1);
+            }
+            info.push_back('e');
+
+            const auto info_hash = sha1Digest(std::as_bytes(std::span(info)));
+
+            // Build top-level bencoded torrent dict in strict key order.
+            std::string torrent;
+            torrent.push_back('d');
+            if (!opts.trackers_.empty())
+            {
+                appendStr(torrent, "announce");
+                appendStr(torrent, opts.trackers_.front());
+                if (opts.trackers_.size() > 1)
+                {
+                    appendStr(torrent, "announce-list");
+                    torrent.push_back('l');
+                    for (const auto& tr : opts.trackers_)
+                    {
+                        torrent.push_back('l');
+                        appendStr(torrent, tr);
+                        torrent.push_back('e');
+                    }
+                    torrent.push_back('e');
+                }
+            }
+            if (!opts.comment_.empty())
+            {
+                appendStr(torrent, "comment");
+                appendStr(torrent, opts.comment_);
+            }
+            if (!opts.created_by_.empty())
+            {
+                appendStr(torrent, "created by");
+                appendStr(torrent, opts.created_by_);
+            }
+            appendStr(torrent, "creation date");
+            appendInt(torrent, std::chrono::duration_cast<std::chrono::seconds>(
+                                   std::chrono::system_clock::now().time_since_epoch())
+                                   .count());
+            appendStr(torrent, "info");
+            torrent.append(info);
+            if (!opts.web_seeds_.empty())
+            {
+                appendStr(torrent, "url-list");
+                torrent.push_back('l');
+                for (const auto& ws : opts.web_seeds_)
+                    appendStr(torrent, ws);
+                torrent.push_back('e');
+            }
+            torrent.push_back('e');
+
+            if (const auto parent = opts.output_.parent_path(); !parent.empty())
+                fs::create_directories(parent, ec);
+            std::ofstream out(opts.output_, std::ios::binary | std::ios::trunc);
+            if (!out)
+                throw std::runtime_error("Failed to create output torrent file");
+            out.write(torrent.data(), static_cast<std::streamsize>(torrent.size()));
+            if (!out)
+                throw std::runtime_error("Failed to write output torrent file");
+
+            return CreateTorrentResult{.output_ = opts.output_,
+                                       .info_hash_ = info_hash,
+                                       .info_hash_hex_ = toHex(info_hash),
+                                       .piece_length_ = piece_len,
+                                       .pieces_ = piece_count,
+                                       .total_length_ = total_bytes};
+        }
+    } // namespace
+
+    auto chooseTorrentPieceLength(std::uint64_t total_bytes) noexcept -> std::uint32_t
+    {
+        constexpr std::uint32_t min_pl = 16U * 1024U;
+        constexpr std::uint32_t max_pl = 16U * 1024U * 1024U;
+        std::uint32_t pl = min_pl;
+        while (pl < max_pl && total_bytes / pl > 1500U)
+            pl <<= 1U;
+        return pl;
+    }
+
+    auto asyncCreateTorrent(CreateTorrentOptions opts, core::BlockingPool& pool)
+        -> boost::cobalt::promise<CreateTorrentResult>
+    {
+        CreateTorrentResult result;
+        co_await pool.asyncRun([&] { result = buildTorrentSync(opts); });
+        co_return result;
+    }
+} // namespace aria2_next::bt::native

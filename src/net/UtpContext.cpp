@@ -391,6 +391,13 @@ namespace aria2_next::net
             boost::system::error_code fatal_ec_;
 
             std::size_t max_payload_ = 1200U;
+            bool pmtud_enabled_ = false;
+            std::size_t mtu_floor_ = 1200U;
+            std::size_t mtu_ceiling_ = 1200U;
+            bool mtu_probe_in_flight_ = false;
+            std::uint16_t mtu_probe_seq_ = 0U;
+            std::size_t mtu_probe_size_ = 0U;
+            unsigned mtu_probe_losses_ = 0U;
             std::size_t recv_window_max_ = 1024U * 1024U;
             std::size_t max_send_buf_ = 1024U * 1024U;
             std::uint32_t target_delay_us_ = 100000U;
@@ -442,6 +449,21 @@ namespace aria2_next::net
                 const auto now = nowMicros();
                 last_sent_us_ = now;
                 last_recv_us_ = now;
+                mtu_floor_ = max_payload_;
+                if (ctx->options_.enable_pmtud_ && (ctx->options_.max_payload_size_ >= 1200U ||
+                                                    ctx->options_.pmtud_max_payload_ > 0U))
+                {
+                    const std::size_t default_cap = key_.remote_.address().is_v6() ? 1432U : 1452U;
+                    const std::size_t cap = ctx->options_.pmtud_max_payload_ > 0U
+                                                ? ctx->options_.pmtud_max_payload_
+                                                : default_cap;
+                    mtu_ceiling_ = std::max(mtu_floor_, std::min<std::size_t>(cap, 1900U));
+                    pmtud_enabled_ = (mtu_ceiling_ > mtu_floor_ + 16U);
+                }
+                else
+                {
+                    mtu_ceiling_ = mtu_floor_;
+                }
             }
 
             [[nodiscard]] auto advertisedWindow() const noexcept -> std::uint32_t
@@ -648,13 +670,33 @@ namespace aria2_next::net
                            bytes_in_flight_ < eff_wnd)
                     {
                         const std::size_t avail = eff_wnd - bytes_in_flight_;
-                        const std::size_t chunk = std::min({send_buf_.size(), max_payload_, avail});
+                        std::size_t target_payload = max_payload_;
+                        bool is_mtu_probe = false;
+                        if (pmtud_enabled_ && !mtu_probe_in_flight_ &&
+                            mtu_ceiling_ > mtu_floor_ + 16U)
+                        {
+                            const std::size_t probe =
+                                ((mtu_floor_ + mtu_ceiling_) / 2U) & ~std::size_t{7U};
+                            if (probe > mtu_floor_ && send_buf_.size() >= probe && avail >= probe)
+                            {
+                                target_payload = probe;
+                                is_mtu_probe = true;
+                            }
+                        }
+                        const std::size_t chunk =
+                            std::min({send_buf_.size(), target_payload, avail});
                         if (chunk == 0U)
                         {
                             break;
                         }
                         OutPacket pkt;
                         pkt.seq_ = seq_nr_++;
+                        if (is_mtu_probe && chunk > mtu_floor_)
+                        {
+                            mtu_probe_in_flight_ = true;
+                            mtu_probe_seq_ = pkt.seq_;
+                            mtu_probe_size_ = chunk;
+                        }
                         pkt.payload_.reserve(chunk);
                         for (std::size_t i = 0U; i < chunk; ++i)
                         {
@@ -818,6 +860,18 @@ namespace aria2_next::net
                     if (front.transmissions_ == 1U && now_us >= front.time_sent_us_)
                     {
                         updateRtt(now_us - front.time_sent_us_);
+                    }
+                    if (mtu_probe_in_flight_ && front.seq_ == mtu_probe_seq_)
+                    {
+                        if (front.transmissions_ == 1U && mtu_probe_size_ > mtu_floor_)
+                        {
+                            mtu_floor_ = mtu_probe_size_;
+                            max_payload_ = mtu_floor_;
+                            mtu_probe_losses_ = 0U;
+                        }
+                        mtu_probe_in_flight_ = false;
+                        if (mtu_ceiling_ <= mtu_floor_ + 16U)
+                            pmtud_enabled_ = false;
                     }
                     if (!front.is_syn_ && !front.is_fin_)
                     {
@@ -1084,6 +1138,19 @@ namespace aria2_next::net
                             return now_us + max_tick_sleep_ms * 1000ULL;
                         }
                         rto_ms_ = std::min(max_rto_ms_, rto_ms_ * 2U);
+                        if (mtu_probe_in_flight_ && oldest.seq_ == mtu_probe_seq_)
+                        {
+                            if (++mtu_probe_losses_ >= 2U)
+                            {
+                                mtu_ceiling_ = mtu_probe_size_ > mtu_floor_ + 1U
+                                                   ? mtu_probe_size_ - 1U
+                                                   : mtu_floor_;
+                                mtu_probe_losses_ = 0U;
+                                if (mtu_ceiling_ <= mtu_floor_ + 16U)
+                                    pmtud_enabled_ = false;
+                            }
+                            mtu_probe_in_flight_ = false;
+                        }
                         cwnd_ = std::max<double>(static_cast<double>(min_window_bytes),
                                                  static_cast<double>(max_payload_));
                         oldest.need_resend_ = true;

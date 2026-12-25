@@ -8,6 +8,7 @@
 #include <utility>
 
 #include <boost/asio/error.hpp>
+#include <boost/endian/conversion.hpp>
 #include <boost/system/system_error.hpp>
 
 namespace aria2_next::bt::native
@@ -258,14 +259,16 @@ namespace aria2_next::bt::native
     auto PeerWire::startExtensions(std::uint8_t metadata_id, std::uint32_t metadata_size,
                                    std::uint8_t pex_id, std::uint16_t listen_port,
                                    std::string_view peer_agent, std::uint8_t holepunch_id,
-                                   const boost::asio::ip::address* your_ip)
-        -> boost::cobalt::promise<void>
+                                   const boost::asio::ip::address* your_ip,
+                                   std::uint8_t donthave_id) -> boost::cobalt::promise<void>
     {
         if (!extensionsNegotiated())
             throw ProtocolError("Extensions not negotiated");
 
         if ((pex_id && pex_id == metadata_id) || (holepunch_id && holepunch_id == metadata_id) ||
-            (holepunch_id && holepunch_id == pex_id))
+            (holepunch_id && holepunch_id == pex_id) ||
+            (donthave_id && donthave_id == metadata_id) || (donthave_id && donthave_id == pex_id) ||
+            (donthave_id && donthave_id == holepunch_id))
             throw ProtocolError("Conflicting local extension IDs");
         if (metadata_size && !metadata_id)
             throw ProtocolError("Metadata size without extension ID");
@@ -273,6 +276,12 @@ namespace aria2_next::bt::native
         std::string packet(6, '\0');
         packet += "d1:md";
         // An omitted mapping preserves the previous ID. Withdraw it explicitly.
+        if (donthave_id || extensions_.local_donthave_)
+        {
+            packet += "11:lt_donthavei";
+            packet += std::to_string(donthave_id);
+            packet += 'e';
+        }
         if (holepunch_id || extensions_.local_holepunch_)
         {
             packet += "12:ut_holepunchi";
@@ -342,6 +351,7 @@ namespace aria2_next::bt::native
         extensions_.local_metadata_ = metadata_id;
         extensions_.local_pex_ = pex_id;
         extensions_.local_holepunch_ = holepunch_id;
+        extensions_.local_donthave_ = donthave_id;
         if (!pex_id)
         {
             extensions_.remote_pex_ = 0;
@@ -351,6 +361,21 @@ namespace aria2_next::bt::native
         {
             extensions_.remote_holepunch_ = 0;
         }
+        if (!donthave_id)
+        {
+            extensions_.remote_donthave_ = 0;
+        }
+    }
+
+    auto PeerWire::writeDontHave(std::uint32_t piece) -> boost::cobalt::promise<void>
+    {
+        if (!extensionsNegotiated() || !extensions_.local_donthave_ ||
+            !extensions_.remote_donthave_)
+            throw ProtocolError("lt_donthave extension not enabled");
+        std::array<std::byte, 4> payload{};
+        boost::endian::store_big_u32(reinterpret_cast<unsigned char*>(payload.data()), piece);
+        const auto header = encodeExtensionHeader(extensions_.remote_donthave_, payload.size());
+        co_await writeFrame(header, payload);
     }
 
     auto PeerWire::writePex(std::string_view body) -> boost::cobalt::promise<void>

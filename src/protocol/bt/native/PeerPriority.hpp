@@ -8,6 +8,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include <boost/asio/ip/address.hpp>
@@ -132,5 +133,49 @@ namespace aria2_next::bt::native
             std::vector<std::set<std::uint32_t>> allowed_;
             std::vector<std::optional<std::uint32_t>> waiting_piece_;
             std::size_t remaining_pieces_{};
+    };
+
+    enum class SeedChokingAlgorithm : std::uint8_t
+    {
+        round_robin,
+        fastest_upload,
+        anti_leech
+    };
+
+    [[nodiscard]] auto parseSeedChokingAlgorithm(std::string_view name) noexcept
+        -> SeedChokingAlgorithm;
+
+    // Single-executor seed peer unchoking scheduler supporting libtorrent's three algorithms.
+    class SeedChokeScheduler
+    {
+        public:
+            using Clock = std::chrono::steady_clock;
+
+            struct PeerMetrics
+            {
+                    std::size_t slot_{};
+                    bool interested_{false};
+                    std::uint64_t upload_rate_{};
+                    double progress_{0.0}; // [0.0, 1.0]
+            };
+
+            explicit SeedChokeScheduler(
+                std::size_t max_unchoked = ChokeScheduler::kDefaultUnchoked,
+                SeedChokingAlgorithm algo = SeedChokingAlgorithm::round_robin) noexcept
+                : max_unchoked_(max_unchoked ? max_unchoked : 1U), algo_(algo)
+            {
+            }
+
+            void setAlgorithm(SeedChokingAlgorithm algo) noexcept { algo_ = algo; }
+            [[nodiscard]] auto algorithm() const noexcept -> SeedChokingAlgorithm { return algo_; }
+
+            auto evaluate(std::span<const PeerMetrics> peers, Clock::time_point now)
+                -> std::vector<std::size_t>;
+
+        private:
+            std::size_t max_unchoked_{ChokeScheduler::kDefaultUnchoked};
+            SeedChokingAlgorithm algo_{SeedChokingAlgorithm::round_robin};
+            std::size_t rr_cursor_{};
+            std::map<std::size_t, Clock::time_point> last_unchoked_;
     };
 } // namespace aria2_next::bt::native

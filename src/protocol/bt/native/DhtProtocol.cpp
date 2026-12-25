@@ -3,7 +3,9 @@
 #include "protocol/bt/native/Bencode.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <utility>
@@ -187,6 +189,18 @@ namespace aria2_next::bt::native
         }
     } // namespace
 
+    auto estimateDhtBloomCount(std::span<const std::byte, 256> filter) noexcept -> std::uint32_t
+    {
+        std::size_t zeros = 0;
+        for (const auto b : filter)
+            zeros += static_cast<std::size_t>(8 - std::popcount(static_cast<std::uint8_t>(b)));
+        if (zeros == 0)
+            return 6000U;
+        constexpr double m = 2048.0;
+        const double n = std::log(static_cast<double>(zeros) / m) / (2.0 * std::log(1.0 - 1.0 / m));
+        return static_cast<std::uint32_t>(std::max(0.0, std::round(n)));
+    }
+
     auto encodeDhtQuery(const DhtQuery& query, const NodeId& local, std::string_view transaction,
                         bool readOnly) -> std::string
     {
@@ -204,6 +218,8 @@ namespace aria2_next::bt::native
             const bool find = query.method_ == DhtMethod::find_node;
             packet += find ? "6:target20:" : "9:info_hash20:";
             packet += binary(query.target_);
+            if (!find && query.scrape_)
+                packet += "6:scrapei1e";
             if (query.want_both_)
                 packet += "4:wantl2:n42:n6e";
             packet += find ? "e1:q9:find_node" : "e1:q9:get_peers";
@@ -270,6 +286,18 @@ namespace aria2_next::bt::native
         std::memcpy(reply.id_.data(), id.data(), id.size());
         if (const auto token = result.dictFind("token"))
             reply.token_ = bytes(token, 1, max_token);
+        if (const auto bfsd = result.dictFind("BFsd"); bfsd && bfsd.type() == Field::Type::string)
+        {
+            const auto raw = bfsd.stringValue();
+            if (raw.size() == 256U)
+                reply.seeders_ = estimateDhtBloomCount(std::as_bytes(std::span(raw)).first<256>());
+        }
+        if (const auto bfpe = result.dictFind("BFpe"); bfpe && bfpe.type() == Field::Type::string)
+        {
+            const auto raw = bfpe.stringValue();
+            if (raw.size() == 256U)
+                reply.leechers_ = estimateDhtBloomCount(std::as_bytes(std::span(raw)).first<256>());
+        }
         nodes(reply, result.dictFind("nodes"), 26);
         nodes(reply, result.dictFind("nodes6"), 38);
         if (const auto values = result.dictFind("values"))

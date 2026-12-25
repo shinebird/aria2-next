@@ -250,6 +250,31 @@ export class RpcClient {
   getUpnpStatus(): Promise<UpnpStatus> {
     return this.call('aria2.getUpnpStatus')
   }
+
+  addTracker(gid: string, url: string, tier = 0): Promise<string> {
+    return this.call('aria2next.addTracker', [gid, url, tier])
+  }
+
+  removeTracker(gid: string, url: string): Promise<string> {
+    return this.call('aria2next.removeTracker', [gid, url])
+  }
+
+  createTorrent(params: {
+    path: string
+    output: string
+    pieceLength?: number
+    trackers?: string[]
+    comment?: string
+    private?: boolean
+  }): Promise<{
+    output: string
+    infoHash: string
+    pieceLength: string
+    pieces: string
+    totalLength: string
+  }> {
+    return this.call('aria2next.createTorrent', [params])
+  }
 }
 
 export const rpc = new RpcClient()

@@ -63,7 +63,14 @@ namespace aria2_next::rpc
                                               "aria2.shutdown",
                                               "aria2.forceShutdown",
                                               "aria2next.relocate",
-                                              "aria2next.getSeedPressure"};
+                                              "aria2next.getSeedPressure"
+#if defined(ARIA2_NEXT_ENABLE_BT)
+                                              ,
+                                              "aria2next.addTracker",
+                                              "aria2next.removeTracker",
+                                              "aria2next.createTorrent"
+#endif
+        };
         json::value error(json::value id, int code, std::string_view why)
         {
             return json::object{
@@ -365,6 +372,59 @@ namespace aria2_next::rpc
             co_await engine_.asyncRelocate(gid, std::move(new_dir), std::move(new_out));
             co_return "OK";
         }
+#if defined(ARIA2_NEXT_ENABLE_BT)
+        if (method == "aria2next.addTracker")
+        {
+            auto gid = util::toLowerAscii(stringAt(p, 0));
+            auto url = stringAt(p, 1);
+            int tier = 0;
+            if (p.size() > 2 && p[2].is_int64())
+                tier = static_cast<int>(p[2].as_int64());
+            co_return engine_.addTracker(gid, url, tier) ? "OK" : "EXISTS";
+        }
+        if (method == "aria2next.removeTracker")
+        {
+            auto gid = util::toLowerAscii(stringAt(p, 0));
+            auto url = stringAt(p, 1);
+            co_return engine_.removeTracker(gid, url) ? "OK" : "NOT_FOUND";
+        }
+        if (method == "aria2next.createTorrent")
+        {
+            const auto& obj = p.at(0).as_object();
+            const auto* src = obj.if_contains("path");
+            const auto* out = obj.if_contains("output");
+            if (!src || !src->is_string() || !out || !out->is_string())
+                throw std::invalid_argument("createTorrent requires 'path' and 'output'");
+            bt::native::CreateTorrentOptions opts;
+            opts.source_ = std::filesystem::u8path(std::string_view(src->as_string()));
+            opts.output_ = std::filesystem::u8path(std::string_view(out->as_string()));
+            if (const auto* pl = obj.if_contains("pieceLength");
+                pl && pl->is_int64() && pl->as_int64() > 0)
+                opts.piece_length_ = static_cast<std::uint32_t>(pl->as_int64());
+            if (const auto* c = obj.if_contains("comment"); c && c->is_string())
+                opts.comment_ = std::string(c->as_string());
+            if (const auto* priv = obj.if_contains("private"); priv && priv->is_bool())
+                opts.is_private_ = priv->as_bool();
+            if (const auto* trs = obj.if_contains("trackers"); trs && trs->is_array())
+                for (const auto& item : trs->as_array())
+                    if (item.is_string())
+                        opts.trackers_.emplace_back(item.as_string());
+            if (const auto* wss = obj.if_contains("webSeeds"); wss && wss->is_array())
+                for (const auto& item : wss->as_array())
+                    if (item.is_string())
+                        opts.web_seeds_.emplace_back(item.as_string());
+            const auto res = co_await engine_.asyncCreateTorrent(std::move(opts));
+            const auto out_u8 = res.output_.u8string();
+            co_return json::object{
+                {"output",
+                 std::string(reinterpret_cast<const char*>(out_u8.data()), out_u8.size())},
+                {"infoHash", res.info_hash_hex_},
+                {"pieceLength", std::to_string(res.piece_length_)},
+                {"pieces", std::to_string(res.pieces_)},
+                {"totalLength", std::to_string(res.total_length_)},
+            };
+        }
+#endif
         if (!method.starts_with("aria2."))
             throw std::invalid_argument("Unknown method");
         auto m = method.substr(6);

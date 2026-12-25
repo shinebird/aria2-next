@@ -3,6 +3,7 @@
 #include "protocol/bt/native/VerifiedPieces.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <fstream>
 #include <memory>
 
@@ -194,12 +195,45 @@ namespace aria2_next::bt::native
             throw ProtocolError("Corrupt seed piece " + std::to_string(index));
     }
 
+    void SeedSource::setCacheBudget(std::size_t max_bytes) noexcept
+    {
+        cache_budget_ = max_bytes;
+        if (!cache_budget_)
+        {
+            cache_map_.clear();
+            cache_lru_.clear();
+            cache_bytes_ = 0;
+            return;
+        }
+        while (cache_bytes_ > cache_budget_ && !cache_lru_.empty())
+        {
+            const auto last = std::prev(cache_lru_.end());
+            cache_bytes_ -= last->bytes_.size();
+            cache_map_.erase(last->index_);
+            cache_lru_.pop_back();
+        }
+    }
+
     auto SeedSource::readPiece(std::uint32_t index, std::span<std::byte> buffer,
                                bool strictSize) const -> co::promise<bool>
     {
         bool matches = false;
         if (buffer.size() != pieceLength(index))
             throw ProtocolError("Invalid seed buffer");
+        if (cache_budget_ > 0)
+        {
+            if (const auto it = cache_map_.find(index); it != cache_map_.end())
+            {
+                if (it->second->bytes_.size() == buffer.size())
+                {
+                    std::memcpy(buffer.data(), it->second->bytes_.data(), buffer.size());
+                    cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
+                    ++cache_hits_;
+                    co_return true;
+                }
+            }
+            ++cache_misses_;
+        }
         co_await pool_.asyncRun(
             [&]
             {
@@ -227,6 +261,28 @@ namespace aria2_next::bt::native
                     payload_.pureV2() ? buffer.first(payload_.v2_->piece(index).size_) : buffer;
                 matches = payload_.verifyPiece(index, data);
             });
+        if (matches && cache_budget_ > 0 && buffer.size() <= cache_budget_ / 2U)
+        {
+            if (const auto it = cache_map_.find(index); it != cache_map_.end())
+                cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
+            else
+            {
+                while (cache_bytes_ + buffer.size() > cache_budget_ && !cache_lru_.empty())
+                {
+                    const auto last = std::prev(cache_lru_.end());
+                    cache_bytes_ -= last->bytes_.size();
+                    cache_map_.erase(last->index_);
+                    cache_lru_.pop_back();
+                }
+                if (cache_bytes_ + buffer.size() <= cache_budget_)
+                {
+                    std::vector<std::byte> copy(buffer.begin(), buffer.end());
+                    cache_bytes_ += copy.size();
+                    cache_lru_.push_front(CacheEntry{index, std::move(copy)});
+                    cache_map_[index] = cache_lru_.begin();
+                }
+            }
+        }
         co_return matches;
     }
 } // namespace aria2_next::bt::native

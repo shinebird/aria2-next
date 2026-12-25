@@ -43,8 +43,16 @@ const settingsTitForTat = ref('true')
 const settingsSequential = ref('false')
 const settingsEndgame = ref('true')
 const settingsMaxGlobalUnchoked = ref('16')
+const settingsIpFilter = ref('')
+const settingsSeedCacheSize = ref('16M')
+const settingsSeedChoking = ref('round_robin')
 const settingsHolepunch = ref('true')
 const settingsDhtBep42 = ref('false')
+const createTorrentPath = ref('')
+const createTorrentOutput = ref('')
+const createTorrentTrackers = ref('')
+const createTorrentPrivate = ref(false)
+const createTorrentResult = ref('')
 const settingsSeedGuard = ref('true')
 const settingsMaxTimeWait = ref('12000')
 const settingsMaxNonpaged = ref('0')
@@ -169,6 +177,9 @@ async function loadSettings(): Promise<void> {
       'bt-sequential-download' in opts ||
       'bt-enable-endgame' in opts ||
       'bt-max-global-unchoked' in opts ||
+      'bt-ip-filter' in opts ||
+      'bt-seed-cache-size' in opts ||
+      'bt-seed-choking-algorithm' in opts ||
       'bt-enable-holepunch' in opts ||
       'bt-dht-enforce-bep42' in opts
     if (hasBtSchedOpts.value) {
@@ -180,6 +191,9 @@ async function loadSettings(): Promise<void> {
       settingsSequential.value = opts['bt-sequential-download'] ?? 'false'
       settingsEndgame.value = opts['bt-enable-endgame'] ?? 'true'
       settingsMaxGlobalUnchoked.value = opts['bt-max-global-unchoked'] ?? '16'
+      settingsIpFilter.value = opts['bt-ip-filter'] ?? ''
+      settingsSeedCacheSize.value = opts['bt-seed-cache-size'] ?? '16M'
+      settingsSeedChoking.value = opts['bt-seed-choking-algorithm'] ?? 'round_robin'
       settingsHolepunch.value = opts['bt-enable-holepunch'] ?? 'true'
       settingsDhtBep42.value = opts['bt-dht-enforce-bep42'] ?? 'false'
     }
@@ -235,6 +249,15 @@ async function saveGlobalSettings(): Promise<void> {
       if ('bt-max-global-unchoked' in globalOpts.value) {
         payload['bt-max-global-unchoked'] = settingsMaxGlobalUnchoked.value
       }
+      if ('bt-ip-filter' in globalOpts.value) {
+        payload['bt-ip-filter'] = settingsIpFilter.value
+      }
+      if ('bt-seed-cache-size' in globalOpts.value) {
+        payload['bt-seed-cache-size'] = settingsSeedCacheSize.value
+      }
+      if ('bt-seed-choking-algorithm' in globalOpts.value) {
+        payload['bt-seed-choking-algorithm'] = settingsSeedChoking.value
+      }
       if ('bt-enable-holepunch' in globalOpts.value) {
         payload['bt-enable-holepunch'] = settingsHolepunch.value
       }
@@ -248,6 +271,25 @@ async function saveGlobalSettings(): Promise<void> {
     }
     await rpc.changeGlobalOption(payload)
     showToast('全局设置已生效并写入配置文件（--no-conf 时不落盘）')
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true)
+  }
+}
+
+async function onCreateTorrent(): Promise<void> {
+  try {
+    const trackers = createTorrentTrackers.value
+      .split(/\r?\n|,/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const res = await rpc.createTorrent({
+      path: createTorrentPath.value.trim(),
+      output: createTorrentOutput.value.trim(),
+      trackers,
+      private: createTorrentPrivate.value
+    })
+    createTorrentResult.value = `已生成 ${res.output}（infoHash: ${res.infoHash}，${res.pieces} 块）`
+    showToast('种子创建成功')
   } catch (err) {
     showToast(err instanceof Error ? err.message : String(err), true)
   }
@@ -489,6 +531,22 @@ onBeforeUnmount(() => {
               <label>跨任务全局 Unchoke 上限（bt-max-global-unchoked，0 为不限）</label>
               <input v-model="settingsMaxGlobalUnchoked" />
             </div>
+            <div v-if="'bt-ip-filter' in globalOpts" class="field">
+              <label>IP 过滤（bt-ip-filter：ipfilter.dat 路径或逗号分隔 CIDR）</label>
+              <input v-model="settingsIpFilter" placeholder="例如 192.0.2.0/24,2001:db8::/32" />
+            </div>
+            <div v-if="'bt-seed-cache-size' in globalOpts" class="field">
+              <label>做种共享 LRU 读缓存（bt-seed-cache-size，0 关闭）</label>
+              <input v-model="settingsSeedCacheSize" />
+            </div>
+            <div v-if="'bt-seed-choking-algorithm' in globalOpts" class="field">
+              <label>做种 Choking 策略（bt-seed-choking-algorithm）</label>
+              <select v-model="settingsSeedChoking">
+                <option value="round_robin">round_robin（轮转公平）</option>
+                <option value="fastest_upload">fastest_upload（高速优先）</option>
+                <option value="anti_leech">anti_leech（防吸血）</option>
+              </select>
+            </div>
             <div v-if="'bt-enable-holepunch' in globalOpts" class="field">
               <label>BEP 55 NAT 打洞（bt-enable-holepunch：true / false）</label>
               <input v-model="settingsHolepunch" />
@@ -526,6 +584,28 @@ onBeforeUnmount(() => {
           </div>
 
           <template v-if="upnpStatus !== null">
+            <h4 style="margin: 20px 0 8px">制作种子（createTorrent）</h4>
+            <div class="field">
+              <label>源路径（文件或目录）</label>
+              <input v-model="createTorrentPath" placeholder="例如 D:\data\folder" />
+            </div>
+            <div class="field">
+              <label>输出 .torrent 路径</label>
+              <input v-model="createTorrentOutput" placeholder="例如 D:\out\sample.torrent" />
+            </div>
+            <div class="field">
+              <label>Tracker 列表（逗号或换行分隔，可选）</label>
+              <input v-model="createTorrentTrackers" placeholder="http://tracker.example/announce" />
+            </div>
+            <label class="field" style="display: flex; gap: 6px; align-items: center">
+              <input v-model="createTorrentPrivate" type="checkbox" style="width: auto" />
+              <span>设为私有种子（private=1）</span>
+            </label>
+            <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 8px">
+              <button class="btn" @click="onCreateTorrent">生成 .torrent</button>
+              <span v-if="createTorrentResult" class="task-meta">{{ createTorrentResult }}</span>
+            </div>
+
             <h4 style="margin: 20px 0 8px">端口映射状态（UPnP / PCP / NAT-PMP，只读）</h4>
             <div class="task-meta" style="margin-bottom: 8px">
               <span>状态：{{ upnpStatus.enabled ? '已启用' : '未启用' }}</span>

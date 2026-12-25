@@ -2,6 +2,7 @@
 
 #include "protocol/bt/native/ContentTrackers.hpp"
 #include "protocol/bt/native/PeerCrypto.hpp"
+#include "protocol/bt/native/PeerPriority.hpp"
 #include "protocol/bt/native/PeerProtocol.hpp"
 
 #include <chrono>
@@ -45,6 +46,7 @@ namespace aria2_next::bt::native
             bool holepunch_{false};
             bool fast_ext_{false};
             bool tit_for_tat_{true};
+            SeedChokingAlgorithm choking_algorithm_{SeedChokingAlgorithm::round_robin};
             bool anonymous_mode_{false};
             bool incoming_only_{};
             bool super_seeding_{};

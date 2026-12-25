@@ -470,6 +470,7 @@ namespace aria2_next::core
             swarm.enable_tit_for_tat_ = opts.getBool(PrefId::bt_enable_tit_for_tat);
             swarm.sequential_ = opts.getBool(PrefId::bt_sequential_download);
             swarm.enable_endgame_ = opts.getBool(PrefId::bt_enable_endgame);
+            swarm.enable_donthave_ = !task.status_.metadata_;
             swarm.rarest_first_ = !swarm.sequential_ && !task.status_.metadata_;
             if (!task.status_.metadata_ && task.native_file_ && !task.status_.files_.empty())
             {
@@ -601,6 +602,32 @@ namespace aria2_next::core
                 shared.sam_endpoint_.assign(spec);
             }
             return shared.sam_.get();
+        }
+
+        auto ensureIpFilter(NativeResources& shared, const option::OptionStore& opts)
+            -> const native::IpFilter*
+        {
+            const auto spec = opts.getView(PrefId::bt_ip_filter);
+            if (shared.ip_filter_spec_ != spec)
+            {
+                shared.ip_filter_.clear();
+                shared.ip_filter_spec_.assign(spec);
+                if (!spec.empty())
+                {
+                    try
+                    {
+                        shared.ip_filter_.addSpec(spec);
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        A2_LOG_WARN("Ignoring invalid bt-ip-filter: {}", ex.what());
+                        shared.ip_filter_.clear();
+                    }
+                }
+            }
+            const auto* ptr = shared.ip_filter_.empty() ? nullptr : &shared.ip_filter_;
+            shared.listener_.setIpFilter(ptr);
+            return ptr;
         }
 
         auto peerId(const native::PeerId& id) -> std::string
@@ -798,6 +825,7 @@ namespace aria2_next::core
             std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_max_global_unchoked)));
         auto swarm = swarmOptions(task, opts, tls);
         swarm.sam_ = ensureSharedSam(shared, opts);
+        swarm.ip_filter_ = ensureIpFilter(shared, opts);
         swarm.shared_rate_ = &shared.shared_rate_;
         std::optional<net::UtpContext> local_utp;
         if (!swarm.anonymous_mode_)
@@ -914,6 +942,7 @@ namespace aria2_next::core
             std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_max_global_unchoked)));
         auto swarm = swarmOptions(task, opts, tls);
         swarm.sam_ = ensureSharedSam(shared, opts);
+        swarm.ip_filter_ = ensureIpFilter(shared, opts);
         if (swarm.sam_ && events.listening_ && !shared.listener_.hasSamAcceptor())
             shared.listener_.attachSamAcceptor(*swarm.sam_);
         const SeedPolicy policy(opts);
@@ -921,6 +950,8 @@ namespace aria2_next::core
         const bool continuing = !check_only && policy.limit_ != 0;
         native::TrackerHandoff handoff;
         native::SeedSource source(root, st.files_, *task.native_file_, pool);
+        source.setCacheBudget(static_cast<std::size_t>(
+            std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_seed_cache_size))));
         native::SeedOptions seed;
         seed.tracker_interval_ = swarm.tracker_interval_;
         seed.keep_alive_interval_ = swarm.keep_alive_interval_;
@@ -937,6 +968,8 @@ namespace aria2_next::core
         seed.holepunch_ = swarm.enable_holepunch_ && !check_only;
         seed.fast_ext_ = swarm.enable_fast_ext_ && !check_only;
         seed.tit_for_tat_ = swarm.enable_tit_for_tat_ && !check_only;
+        seed.choking_algorithm_ =
+            native::parseSeedChokingAlgorithm(opts.getView(PrefId::bt_seed_choking_algorithm));
         seed.anonymous_mode_ = swarm.anonymous_mode_;
         seed.super_seeding_ = !check_only && opts.getBool(PrefId::bt_super_seeding);
         if (!check_only && useNativeLpd(st, opts))
@@ -1043,10 +1076,15 @@ namespace aria2_next::core
                 ~ResetCallbacks()
                 {
                     task.sample_peers_ = {};
+                    task.add_tracker_ = {};
+                    task.remove_tracker_ = {};
                     task.wake_ = {};
                 }
         } reset{task};
         task.sample_peers_ = [&](Clock::time_point now) { peers.sample(now); };
+        task.add_tracker_ = [&](std::string_view url, int tier)
+        { return op.addTracker(url, tier); };
+        task.remove_tracker_ = [&](std::string_view url) { return op.removeTracker(url); };
         task.wake_ = [&]
         {
             op.cancel();
@@ -1122,6 +1160,8 @@ namespace aria2_next::core
         // or returning ownership of the reserved path to the engine.
         co_await job;
         task.sample_peers_ = {};
+        task.add_tracker_ = {};
+        task.remove_tracker_ = {};
         task.wake_ = {};
         st.upload_speed_ = 0;
         auto& result = item.result_;

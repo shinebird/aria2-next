@@ -576,6 +576,9 @@ def exercise(root, port, origin, tls, redirect, exit_case):
             "bt-sequential-download": "true",
             "bt-enable-endgame": "false",
             "bt-max-global-unchoked": "8",
+            "bt-ip-filter": "192.0.2.0/24",
+            "bt-seed-cache-size": "8M",
+            "bt-seed-choking-algorithm": "anti_leech",
             "bt-enable-holepunch": "false",
         }) == "OK"
         bt_opts = call("getGlobalOption")
@@ -587,9 +590,28 @@ def exercise(root, port, origin, tls, redirect, exit_case):
         assert bt_opts["bt-sequential-download"] == "true", bt_opts.get("bt-sequential-download")
         assert bt_opts["bt-enable-endgame"] == "false", bt_opts.get("bt-enable-endgame")
         assert bt_opts["bt-max-global-unchoked"] == "8", bt_opts.get("bt-max-global-unchoked")
+        assert bt_opts["bt-ip-filter"] == "192.0.2.0/24", bt_opts.get("bt-ip-filter")
+        assert bt_opts["bt-seed-cache-size"] in ("8M", "8388608"), bt_opts.get("bt-seed-cache-size")
+        assert bt_opts["bt-seed-choking-algorithm"] == "anti_leech", bt_opts.get("bt-seed-choking-algorithm")
         assert bt_opts["bt-enable-holepunch"] == "false", bt_opts.get("bt-enable-holepunch")
         assert "bt-dht-enforce-bep42" in bt_opts
         call("changeGlobalOption", {"bt-dht-enforce-bep42": "true"}, error=True)
+        methods = post(request("system.listMethods"))["result"]
+        for m in ("aria2next.addTracker", "aria2next.removeTracker", "aria2next.createTorrent"):
+            assert m in methods, f"Missing RPC method {m}"
+        with tempfile.TemporaryDirectory() as ct_tmp:
+            ct_dir = Path(ct_tmp)
+            ct_src = ct_dir / "rpc_ct_src.bin"
+            ct_out = ct_dir / "rpc_ct_out.torrent"
+            ct_src.write_bytes(b"A" * 20000)
+            ct_res = post(request("aria2next.createTorrent", "token:test", {
+                "path": str(ct_src),
+                "output": str(ct_out),
+                "trackers": ["http://127.0.0.1:8080/announce"],
+                "private": True,
+            }))["result"]
+            assert ct_out.exists() and len(ct_res["infoHash"]) == 40, ct_res
+            assert ct_res["totalLength"] == "20000", ct_res
         assert call("changeGlobalOption", {
             "bt-super-seeding": "false",
             "bt-enable-peer-priority": "true",
@@ -599,6 +621,9 @@ def exercise(root, port, origin, tls, redirect, exit_case):
             "bt-sequential-download": "false",
             "bt-enable-endgame": "true",
             "bt-max-global-unchoked": "16",
+            "bt-ip-filter": "",
+            "bt-seed-cache-size": "16M",
+            "bt-seed-choking-algorithm": "round_robin",
             "bt-enable-holepunch": "true",
         }) == "OK"
     else:

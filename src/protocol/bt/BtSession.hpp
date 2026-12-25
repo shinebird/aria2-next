@@ -98,6 +98,8 @@ namespace aria2_next::bt
             bool finished_{}, planned_{}, draining_{}, cached_metadata_{};
             std::function<void()> wake_;
             std::function<void(std::chrono::steady_clock::time_point)> sample_peers_;
+            std::function<bool(std::string_view, int)> add_tracker_;
+            std::function<bool(std::string_view)> remove_tracker_;
             std::function<void()> release_;
             ~Task()
             {

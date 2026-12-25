@@ -4,6 +4,7 @@
 #include "core/ExitCode.hpp"
 #include "core/RateLimiter.hpp"
 #include "option/InputFileReader.hpp"
+#include "protocol/bt/native/TorrentCreator.hpp"
 #include "storage/ResumeDatabase.hpp"
 
 #include <atomic>
@@ -115,6 +116,10 @@ namespace aria2_next::core
                 -> boost::cobalt::promise<std::pair<std::size_t, std::size_t>>;
             auto asyncRelocate(std::string_view gid, std::optional<std::string> new_dir,
                                std::optional<std::string> new_out) -> boost::cobalt::promise<void>;
+            auto addTracker(std::string_view gid, std::string_view url, int tier = 0) -> bool;
+            auto removeTracker(std::string_view gid, std::string_view url) -> bool;
+            auto asyncCreateTorrent(bt::native::CreateTorrentOptions opts)
+                -> boost::cobalt::promise<bt::native::CreateTorrentResult>;
             void setOptions(std::string_view gid, option::OptionStore options);
             auto asyncPersistGlobalOptions(std::vector<std::pair<std::string, std::string>> updates)
                 -> boost::cobalt::promise<void>;

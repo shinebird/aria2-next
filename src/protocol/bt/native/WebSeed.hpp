@@ -6,9 +6,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <boost/cobalt/promise.hpp>
 
@@ -21,6 +23,12 @@ namespace aria2_next::bt::native
         public:
             WebSeed(std::string_view url, bool multi, BtHttpTls tls = {});
             [[nodiscard]] auto target(std::string_view originalPath) const -> std::string;
+            // BEP 17 (httpseeds / Hoffman): ?info_hash=<pct>&piece=<idx>[&ranges=<first>-<last>]
+            [[nodiscard]] static auto buildBep17Target(
+                std::string_view base_url, std::span<const std::byte, 20> info_hash,
+                std::uint32_t piece,
+                std::optional<std::pair<std::uint64_t, std::uint64_t>> range = std::nullopt)
+                -> std::string;
 
             // Read consecutive blocks in one GET. Keep the destination alive
             // until completion and discard its contents if the request fails.

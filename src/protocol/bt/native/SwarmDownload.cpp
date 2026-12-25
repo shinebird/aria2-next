@@ -6,6 +6,7 @@
 #include "protocol/bt/native/ContentTrackers.hpp"
 #include "protocol/bt/native/G2Scheduler.hpp"
 #include "protocol/bt/native/HolePunch.hpp"
+#include "protocol/bt/native/IpFilter.hpp"
 #include "protocol/bt/native/LpdSession.hpp"
 #include "protocol/bt/native/NativeDht.hpp"
 #include "protocol/bt/native/PeerExchange.hpp"
@@ -217,6 +218,28 @@ namespace aria2_next::bt::native
                         options.peer_timeout_ > std::chrono::hours(1) ||
                         options.tracker_timeout_ > std::chrono::hours(1))
                         throw std::invalid_argument("Invalid swarm options");
+                }
+
+                auto addTracker(std::string_view url, int tier) -> bool
+                {
+                    if (!tracker_)
+                        return false;
+                    const bool added = tracker_->addTracker(url, tier);
+                    if (added)
+                    {
+                        if (refreshing_)
+                            refresh_timer_.cancel();
+                        else
+                            event_.cancel();
+                    }
+                    return added;
+                }
+
+                auto removeTracker(std::string_view url) -> bool
+                {
+                    if (!tracker_)
+                        return false;
+                    return tracker_->removeTracker(url);
                 }
 
                 void cancel() noexcept
@@ -460,6 +483,9 @@ namespace aria2_next::bt::native
                     if (options_.tracker_tls_.network_ &&
                         options_.tracker_tls_.network_->disable_ipv6_)
                         std::erase_if(fresh, [](const auto& ep) { return ep.address().is_v6(); });
+                    if (options_.ip_filter_ && !options_.ip_filter_->empty())
+                        std::erase_if(fresh, [&](const auto& ep)
+                                      { return options_.ip_filter_->isBlocked(ep.address()); });
                     if (fresh.empty())
                         return;
                     if (exchange_)
@@ -1501,6 +1527,37 @@ namespace aria2_next::bt::native
                     switch (*message.id_)
                     {
                     case MessageId::extended:
+                        if (peer.wire_->isDontHave(message.extension()))
+                        {
+                            const auto body = message.extension().body_;
+                            if (body.size() == 4)
+                            {
+                                const auto idx = boost::endian::load_big_u32(
+                                    reinterpret_cast<const unsigned char*>(body.data()));
+                                if (idx < count)
+                                {
+                                    const auto byte_idx = idx / 8U;
+                                    const auto mask = std::byte(0x80U >> (idx % 8U));
+                                    if ((peer.bits_[byte_idx] & mask) != std::byte{})
+                                    {
+                                        peer.bits_[byte_idx] &= ~mask;
+                                        if (peer.available_ > 0)
+                                            --peer.available_;
+                                        if (!piece_availability_.empty() &&
+                                            idx < piece_availability_.size() &&
+                                            piece_availability_[idx] > 0)
+                                        {
+                                            --piece_availability_[idx];
+                                            flushAvailability();
+                                        }
+                                        state.seed_ = peer.available_ == count;
+                                        if (options_.peer_changed_ && seed != state.seed_)
+                                            options_.peer_changed_(peer.slot_, &peer.state_);
+                                    }
+                                }
+                            }
+                            return;
+                        }
                         if (holepunch_ && peer.wire_->isHolePunch(message.extension()))
                         {
                             if (!settling_ && !finishing_)
@@ -1799,6 +1856,8 @@ namespace aria2_next::bt::native
                                                    : std::string_view(options_.peer_agent_);
                             const auto hp_id =
                                 holepunch_ ? HolePunchState::local_id : std::uint8_t{};
+                            const auto dh_id =
+                                options_.enable_donthave_ ? std::uint8_t{4} : std::uint8_t{};
                             const auto peer_addr = peer.endpoint_.address();
                             const auto* your_ip =
                                 (options_.anonymous_mode_ || is_i2p || peer_addr.is_loopback())
@@ -1806,7 +1865,7 @@ namespace aria2_next::bt::native
                                     : &peer_addr;
                             co_await wire.startExtensions(size ? 1 : 0, size,
                                                           exchange_ ? PeerExchange::local_id : 0,
-                                                          pex_port, agent, hp_id, your_ip);
+                                                          pex_port, agent, hp_id, your_ip, dh_id);
                             if (const auto& obs = wire.yourIp(); obs && !obs->is_unspecified())
                             {
                                 if (obs->is_v6())
@@ -1948,17 +2007,26 @@ namespace aria2_next::bt::native
                             continue;
                         if (incoming_.empty())
                         {
-                            while (options_.enable_smart_ban_ && cursor_ < candidates_.size() &&
-                                   candidates_[cursor_].i2p_host_.empty() &&
-                                   smart_ban_.isBanned(candidates_[cursor_].endpoint_.address()))
+                            while (
+                                cursor_ < candidates_.size() &&
+                                candidates_[cursor_].i2p_host_.empty() &&
+                                ((options_.enable_smart_ban_ &&
+                                  smart_ban_.isBanned(candidates_[cursor_].endpoint_.address())) ||
+                                 (options_.ip_filter_ &&
+                                  options_.ip_filter_->isBlocked(
+                                      candidates_[cursor_].endpoint_.address()))))
                                 ++cursor_;
                             if (cursor_ == candidates_.size())
                                 break;
                         }
                         else
                         {
-                            while (options_.enable_smart_ban_ && !incoming_.empty() &&
-                                   smart_ban_.isBanned(incoming_.front().endpoint_.address()))
+                            while (!incoming_.empty() &&
+                                   ((options_.enable_smart_ban_ &&
+                                     smart_ban_.isBanned(incoming_.front().endpoint_.address())) ||
+                                    (options_.ip_filter_ &&
+                                     options_.ip_filter_->isBlocked(
+                                         incoming_.front().endpoint_.address()))))
                                 incoming_.pop_front();
                             if (incoming_.empty() && cursor_ == candidates_.size())
                                 break;
@@ -2616,6 +2684,14 @@ namespace aria2_next::bt::native
         impl_->cancelled_ = true;
         if (impl_->active_)
             impl_->active_->cancel();
+    }
+    auto SwarmDownload::addTracker(std::string_view url, int tier) -> bool
+    {
+        return impl_->active_ && impl_->active_->addTracker(url, tier);
+    }
+    auto SwarmDownload::removeTracker(std::string_view url) -> bool
+    {
+        return impl_->active_ && impl_->active_->removeTracker(url);
     }
     auto SwarmDownload::run(V1Payload file, SwarmOptions options, Disk disk)
         -> co::promise<SwarmResult>

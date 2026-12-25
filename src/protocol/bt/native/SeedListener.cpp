@@ -3,6 +3,7 @@
 #include "net/SamClient.hpp"
 #include "net/UtpContext.hpp"
 #include "pal/Platform.hpp"
+#include "protocol/bt/native/IpFilter.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 
 #include <algorithm>
@@ -310,6 +311,7 @@ namespace aria2_next::bt::native
                 v6_{co::this_thread::get_executor()};
             std::unique_ptr<net::UtpContext> utp_;
             net::SamClient* sam_{};
+            const IpFilter* ip_filter_{};
             std::optional<co::promise<void>> accept4_, accept6_, accept_utp_, accept_sam_;
             std::array<Pending, 8> pending_;
             std::map<InfoHash, Route> routes_;
@@ -424,8 +426,11 @@ namespace aria2_next::bt::native
 
             auto dispatchAccepted(net::AnyStream raw, tcp::endpoint remote) -> co::promise<void>
             {
-                if (closing_ || std::ranges::none_of(routes_, [](const auto& entry)
-                                                     { return entry.second.available_(); }))
+                if (closing_ ||
+                    (ip_filter_ && remote != tcp::endpoint{} &&
+                     ip_filter_->isBlocked(remote.address())) ||
+                    std::ranges::none_of(routes_, [](const auto& entry)
+                                         { return entry.second.available_(); }))
                 {
                     raw.close();
                     co_return;
@@ -603,6 +608,7 @@ namespace aria2_next::bt::native
         {
             auto state = std::make_unique<Impl>();
             state->uploads_ = &uploads_;
+            state->ip_filter_ = ip_filter_;
             state->bind(options);
             state->observer_ = observer_;
             if (observer_)
@@ -723,6 +729,13 @@ namespace aria2_next::bt::native
     auto SeedListener::hasSamAcceptor() const noexcept -> bool
     {
         return impl_ && impl_->accept_sam_.has_value();
+    }
+
+    void SeedListener::setIpFilter(const IpFilter* filter) noexcept
+    {
+        ip_filter_ = filter;
+        if (impl_)
+            impl_->ip_filter_ = filter;
     }
 
     void SeedListener::attachSamAcceptor(net::SamClient& sam)
