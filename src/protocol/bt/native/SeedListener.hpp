@@ -43,7 +43,7 @@ namespace aria2_next::bt::native
     {
             std::uint64_t max_time_wait_{12000};
             std::uint64_t max_nonpaged_mib_{0};
-            std::uint64_t max_tcp_fail_rate_{64};
+            std::uint64_t max_tcp_fail_rate_{0};
             std::uint64_t min_avail_mem_mib_{0};
     };
 

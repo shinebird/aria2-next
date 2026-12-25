@@ -4,6 +4,7 @@
 #include "protocol/bt/BtSession.hpp"
 #include "protocol/bt/native/Bencode.hpp"
 #include "protocol/bt/native/TorrentInfo.hpp"
+#include "protocol/bt/native/V1Payload.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -17,7 +18,7 @@
 
 namespace aria2_next::bt::detail
 {
-    inline constexpr std::size_t max_torrent_bytes = 10'000'000;
+    inline constexpr std::size_t max_torrent_bytes = native::V1Payload::max_torrent_bytes;
     inline constexpr std::size_t max_path_bytes = 64UZ * 1024 * 1024;
 
     [[nodiscard]] auto hexEncode(std::span<const std::byte> bytes) -> std::string;

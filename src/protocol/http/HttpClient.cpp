@@ -719,7 +719,8 @@ namespace aria2_next::protocol::http
 
     auto getExactRange(net::AnyStream& stream, std::string_view authority, std::string_view target,
                        std::uint64_t size, std::uint64_t first, std::span<std::byte> out,
-                       std::string_view proxy_auth) -> boost::cobalt::promise<bool>
+                       std::string_view proxy_auth, std::string_view authorization)
+        -> boost::cobalt::promise<bool>
     {
         namespace bh = boost::beast::http;
         if (out.empty() || first >= size || out.size() > size - first)
@@ -730,6 +731,8 @@ namespace aria2_next::protocol::http
         request.set(bh::field::host, authority);
         if (!proxy_auth.empty())
             request.set(bh::field::proxy_authorization, proxy_auth);
+        if (!authorization.empty())
+            request.set(bh::field::authorization, authorization);
         request.set(bh::field::accept_encoding, "identity");
         request.set(bh::field::range, "bytes=" + bounds);
         PrivateBeastStreamBridge bridge{stream};

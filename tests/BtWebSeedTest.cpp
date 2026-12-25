@@ -130,10 +130,19 @@ BOOST_AUTO_TEST_CASE(addresses)
                       "/original%20%23%20100%25.bin");
     WebSeed multi("https://example.org/files?key=A%2Fb", true);
     BOOST_CHECK_EQUAL(multi.target("a #/sub/%.bin"), "/files/a%20%23/sub/%25.bin?key=A%2Fb");
+    WebSeed with_fragment("http://host/x#part", false);
+    BOOST_CHECK_EQUAL(with_fragment.target(name), "/x");
+    BtHttpConnection with_auth("http://user:pass@host/a#frag", BtHttpConnection::Role::web_seed,
+                               {});
+    BOOST_CHECK_EQUAL(with_auth.authority(), "host");
+    BOOST_CHECK_EQUAL(with_auth.path(), "/a");
+    BOOST_CHECK_EQUAL(with_auth.basicAuth(), "Basic dXNlcjpwYXNz");
     for (auto url : {"ftp://host/a", "http://", "//host/file", "http://host:0/x",
-                     "https://host:65536/x", "http://user:pass@host/a", "http://host/x#part",
-                     "http://host/%xx", "http://host%00other/a"})
+                     "https://host:65536/x", "http://host/%xx", "http://host%00other/a"})
         BOOST_CHECK_THROW(WebSeed(url, false), ProtocolError);
+    for (auto url : {"http://user:pass@host/announce", "http://host/announce#part"})
+        BOOST_CHECK_THROW(BtHttpConnection(url, BtHttpConnection::Role::tracker, {}),
+                          ProtocolError);
     for (auto path : {"", ".", "..", "a/b", "a\\b"})
         BOOST_CHECK_THROW(static_cast<void>(folder.target(path)), ProtocolError);
     for (auto path : {"single", "a/..", "b/./c", "a//b", "x/", "/x", "a/b\\c"})

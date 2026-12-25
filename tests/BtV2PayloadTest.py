@@ -166,11 +166,11 @@ def invalid(folder):
         verify(folder, meta, files, rows, invalid=(0,))
         reference(folder, meta, files, code=17)
 
-    for piece in (0, BLOCK // 2, 3 * BLOCK, 2048 * BLOCK):
+    for piece in (0, BLOCK // 2, 3 * BLOCK, 8192 * BLOCK):
         meta, _ = torrent([b"x"], BLOCK, False)
         meta[b"info"][b"piece length"] = piece
         run(folder, encode(meta), "reject")
-    run(folder, encode({b"extra": bytes(10000000), **torrent([b"x"], BLOCK, False)[0]}), "reject")
+    run(folder, encode({b"extra": bytes(64000000), **torrent([b"x"], BLOCK, False)[0]}), "reject")
     print("invalid layers, hybrid disagreement, corrupt pieces and limits passed")
 
 

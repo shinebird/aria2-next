@@ -107,6 +107,10 @@ namespace aria2_next::bt::native
             {
                 return proxy_auth_;
             }
+            [[nodiscard]] auto basicAuth() const noexcept -> std::string_view
+            {
+                return basic_auth_;
+            }
 
             // One deadline covers connect, request, body and any tracker peer DNS.
             // Always await finish before reusing or destroying the connection.
@@ -119,7 +123,7 @@ namespace aria2_next::bt::native
 
         private:
             struct State;
-            std::string host_, service_, authority_, path_, query_, proxy_auth_;
+            std::string host_, service_, authority_, path_, query_, proxy_auth_, basic_auth_;
             net::ProxyConfig proxy_;
             BtHttpTls tls_;
             Role role_;

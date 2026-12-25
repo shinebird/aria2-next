@@ -102,8 +102,9 @@ namespace aria2_next::bt::native
             }
 
             // Bound both the assembled piece and the owned hash table for one transfer.
-            static constexpr std::uint32_t max_piece_size = 16U * 1024 * 1024;
-            static constexpr std::size_t max_pieces = 1024U * 1024;
+            static constexpr std::uint32_t max_piece_size = 64U * 1024 * 1024;
+            static constexpr std::size_t max_pieces = 4U * 1024 * 1024;
+            static constexpr std::size_t max_torrent_bytes = 64U * 1000 * 1000;
 
             [[nodiscard]] auto valid() const noexcept -> bool
             {

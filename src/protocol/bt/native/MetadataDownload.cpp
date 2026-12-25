@@ -35,7 +35,7 @@ namespace aria2_next::bt::native
         using Clock = std::chrono::steady_clock;
         constexpr std::string_view prefix = "d4:info";
         constexpr auto overhead = prefix.size() + 1;
-        constexpr std::uint32_t max_torrent = 10000000;
+        constexpr std::size_t max_torrent = V1Payload::max_torrent_bytes;
 
         auto verify(std::string_view torrent, const InfoHash& hash) -> std::optional<V2Hash>
         {

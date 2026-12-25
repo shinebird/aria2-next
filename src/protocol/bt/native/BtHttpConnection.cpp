@@ -206,8 +206,10 @@ namespace aria2_next::bt::native
     {
         const auto parsed = boost::urls::parse_uri(url);
         https_ = parsed && parsed->scheme_id() == boost::urls::scheme::https;
+        const bool is_web_seed = role == Role::web_seed;
         if (!parsed || (!https_ && parsed->scheme_id() != boost::urls::scheme::http) ||
-            !parsed->has_authority() || parsed->has_userinfo() || parsed->has_fragment() ||
+            !parsed->has_authority() || (!is_web_seed && parsed->has_userinfo()) ||
+            (!is_web_seed && parsed->has_fragment()) ||
             (parsed->has_port() && !parsed->port_number()))
             throw ProtocolError("Expected an HTTP or HTTPS URL");
         host_ = parsed->host_address();
@@ -215,7 +217,9 @@ namespace aria2_next::bt::native
             throw ProtocolError("Invalid BT HTTP host");
         port_ = parsed->has_port() ? parsed->port_number() : (https_ ? 443U : 80U);
         service_ = std::to_string(port_);
-        authority_ = std::string(parsed->encoded_authority());
+        authority_ = std::string(parsed->encoded_host_and_port());
+        if (is_web_seed && parsed->has_userinfo())
+            basic_auth_ = net::formatBasicProxyAuth(parsed->user(), parsed->password());
         path_ = std::string(parsed->encoded_path());
         if (path_.empty())
             path_ = "/";

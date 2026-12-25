@@ -271,21 +271,24 @@ namespace aria2_next::core
             (st.total_ <= 0 ||
              st.piece_length_ > static_cast<int>(native::V1Payload::max_piece_size) ||
              st.pieces_ > static_cast<int>(native::V1Payload::max_pieces) ||
-             task.torrent_.size() > 10000000 || (st.trackers_.empty() && !useNativeDht(st, opts))))
+             task.torrent_.size() > native::V1Payload::max_torrent_bytes ||
+             (st.trackers_.empty() && !useNativeDht(st, opts))))
             return false;
         const bool discovery = !st.trackers_.empty() || !task.explicit_peers_.empty() ||
                                useNativeDht(st, opts) || useNativeLpd(st, opts);
         const bool v2Parent = task.repair_layers_ || (st.metadata_ && !st.hash_v2_.empty());
         const bool check_only = opts.getBool(PrefId::hash_check_only);
         // ws= is a content source, never a source of info or hash proofs.
-        if (!check_only &&
-            (v2Parent
-                 ? (st.trackers_.empty() && task.explicit_peers_.empty() && !useNativeDht(st, opts))
-                 : (task.has_web_seeds_ ? task.native_web_seeds_.empty() : !discovery)))
+        // Content tasks without any discovery source can still accept incoming peers
+        // once listen_port is validated below.
+        if (!check_only && (v2Parent ? (st.trackers_.empty() && task.explicit_peers_.empty() &&
+                                        !useNativeDht(st, opts))
+                                     : (task.has_web_seeds_ && task.native_web_seeds_.empty())))
             return false;
         if (opts.getView(PrefId::bt_backend) != "native" ||
-            (!st.metadata_ && !v2Parent && opts.getBool(PrefId::bt_metadata_only)) ||
-            opts.getView(PrefId::peer_id_prefix).size() > 20)
+            (!st.metadata_ && !v2Parent && opts.getBool(PrefId::bt_metadata_only)))
+            return false;
+        if (!discovery && !task.has_web_seeds_ && !check_only && st.metadata_)
             return false;
         if (!parseNetworkOptions(opts))
             return false;
@@ -463,8 +466,10 @@ namespace aria2_next::core
                 }
                 swarm.trackers_.push_back({task.status_.trackers_[i], task.tracker_tiers_[i]});
             }
-            auto id =
-                std::string(opts.getView(PrefId::peer_id_prefix)) + generateGid() + generateGid();
+            const auto prefix = opts.getView(PrefId::peer_id_prefix);
+            if (prefix.size() > swarm.peer_id_.size())
+                A2_LOG_WARN("peer-id-prefix exceeds 20 bytes; truncating to BEP 20 limit");
+            auto id = std::string(prefix) + generateGid() + generateGid();
             std::ranges::copy(std::as_bytes(std::span(id)).first(swarm.peer_id_.size()),
                               swarm.peer_id_.begin());
             auto ports = util::parseIntSegments(opts.getView(PrefId::listen_port), {1, 65535});
@@ -813,8 +818,6 @@ namespace aria2_next::core
         TokenBucket upload_rate(opts.getInt64(PrefId::max_upload_limit));
         seed.task_upload_ = &upload_rate;
         seed.status_ = &st;
-        seed.incoming_only_ =
-            !swarm.web_seeds_.empty() && swarm.trackers_.empty() && swarm.initial_peers_.empty();
         // The magnet parent has no authenticated privacy flag. Only a parsed
         // public content task can enable exchange, including during seeding.
         seed.pex_ = !check_only && opts.getBool(PrefId::enable_peer_exchange) && !st.metadata_ &&
@@ -842,6 +845,8 @@ namespace aria2_next::core
             announce.emplace(shared.dht_, task.dht_nodes_, *task.native_file_);
             seed.dht_ = &*announce;
         }
+        seed.incoming_only_ = events.listening_ && swarm.trackers_.empty() &&
+                              swarm.initial_peers_.empty() && !seed.dht_ && !seed.lpd_;
         // An exchanging downloader serves proofs even with zero seed time.
         if (!check_only && task.native_file_->v2_ &&
             (continuing || !swarm.trackers_.empty() || seed.dht_ || seed.lpd_))

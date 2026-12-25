@@ -1641,7 +1641,7 @@ namespace aria2_next::option
              .id_ = PrefId::bt_seed_max_tcp_fail_rate,
              .name_ = "bt-seed-max-tcp-fail-rate",
              .validator_ = ValidatorKind::integer,
-             .default_value_ = "64",
+             .default_value_ = "0",
              .min_int_ = 0,
              .max_int_ = max_i32,
              .help_tags_ = tag::bittorrent | tag::advanced,

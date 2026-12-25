@@ -48,7 +48,8 @@ def negotiate(sock, info, outbound=False, initial=frame(5, b"\x80")):
     peer = read(sock, 68)
     assert peer[:20] == greeting[:20] and peer[25] & 16 and peer[28:48] == greeting[28:48]
     sock.sendall((bytes(greeting) if outbound else b"") + mapping(REMOTE))
-    expect(sock, extension(0, {b"m": {b"ut_metadata": 1}, b"metadata_size": len(info)}))
+    expect(sock, extension(0, {b"m": {b"ut_metadata": 1}, b"metadata_size": len(info),
+                               b"v": b"aria2-next/0.1.0"}))
     expect(sock, initial)
 
 

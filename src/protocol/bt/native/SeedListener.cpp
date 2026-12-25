@@ -230,7 +230,7 @@ namespace aria2_next::bt::native
     auto UploadBudget::reservePiece(std::size_t size) -> bool
     {
         assert(bytes_ + size <= capacity_);
-        if (bytes_ + size > 64U * 1024 * 1024)
+        if (bytes_ + size > 128U * 1024 * 1024)
             return false;
         bytes_ += size;
         return true;

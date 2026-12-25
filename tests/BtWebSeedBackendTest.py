@@ -60,8 +60,8 @@ def admission(root):
                 ("valid", "native"), ("duplicate", "native"), ("private", "libtorrent"),
                 ("multi", "native"), ("httpseeds", "libtorrent"),
                 ("invalid", "libtorrent"), ("ftp", "libtorrent"), ("two", "native"),
-                ("credentials", "libtorrent"), ("fragment", "libtorrent"),
-                ("escaped", "native"), ("mixed-invalid", "libtorrent")]):
+                ("credentials", "native"), ("fragment", "native"),
+                ("escaped", "native"), ("mixed-invalid", "native")]):
             meta = {b"info": info(name=f"case{i}"), b"url-list": url}
             links = []
             if kind == "duplicate":

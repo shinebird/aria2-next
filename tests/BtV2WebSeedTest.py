@@ -37,11 +37,14 @@ def admission(root):
     tree = ambiguous[b"info"][b"file tree"]
     tree[b"sub/file"] = tree.pop(b"a")
     with engine(folder, *NATIVE) as (call, _):
-        for t, link in ((missing, url), (private, url), (ambiguous, url), (meta, url + "#frag"),
+        for t, link in ((missing, url), (private, url), (ambiguous, url),
                         ({**meta, b"httpseeds": [url.encode()]}, url)):
             gid = add(call, t, [link], pause="true")
             assert status(call, gid, "paused")["btBackend"] == "libtorrent"
             remove(call, gid)
+        gid = add(call, meta, [url + "#frag"], pause="true")
+        assert status(call, gid, "paused")["btBackend"] == "native"
+        remove(call, gid)
 
         cache = folder / (digest(meta).hex() + ".torrent")
         opts = {"bt-load-saved-metadata": "true", "pause": "true"}

@@ -71,7 +71,7 @@ namespace aria2_next::bt
             const auto count = static_cast<std::size_t>(info.num_pieces());
             // Keep the original bytes rather than serializing a renamed or selected layout.
             const auto raw = info.info_section();
-            if (raw.empty() || raw.size() > 10000000 - 8)
+            if (raw.empty() || raw.size() > V1Payload::max_torrent_bytes - 8)
                 throw ProtocolError("Invalid info section");
             if (hashes.has_v2())
             {
@@ -318,13 +318,25 @@ namespace aria2_next::bt
                     return true;
                 if (index >= params.url_seeds.size())
                     return false;
-                // libtorrent can append a slash even after a query. Reject other
-                // changes, including an escaped fragment delimiter.
+                // libtorrent runs maybe_url_encode() (turning '#' into '%23') and may
+                // append a slash even after a query. Keep the original URL for native
+                // WebSeed so client-side fragments are stripped instead of escaped.
+                std::string_view raw_cmp = url;
                 std::string_view parsed = params.url_seeds[index++];
-                if (params.ti->num_files() > 1 && !url.ends_with('/') && parsed.ends_with('/'))
+                if (params.ti->num_files() > 1 && !raw_cmp.ends_with('/') && parsed.ends_with('/'))
                     parsed.remove_suffix(1);
-                if (url != parsed)
-                    return false;
+                if (raw_cmp != parsed)
+                {
+                    if (const auto hash = raw_cmp.find('#'); hash != std::string_view::npos)
+                    {
+                        const std::string encoded = std::string(raw_cmp.substr(0, hash)) + "%23" +
+                                                    std::string(raw_cmp.substr(hash + 1));
+                        if (encoded != parsed && raw_cmp.substr(0, hash) != parsed)
+                            return false;
+                    }
+                    else
+                        return false;
+                }
                 urls.emplace_back(url);
                 return true;
             };

@@ -94,7 +94,7 @@ namespace aria2_next::bt
                 return {};
             const auto& info = src.parsed_torrent_->info_;
 
-            const auto doc = native::bdecode(task.torrent_, {100, 1'000'000, false});
+            const auto doc = native::bdecode(task.torrent_, {100, 4'000'000, false});
             if (!doc || doc->root().dictFind("httpseeds"))
                 return {};
 

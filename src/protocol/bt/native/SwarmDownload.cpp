@@ -160,8 +160,15 @@ namespace aria2_next::bt::native
                                                       !options.upload_->options_.lpd_))
                         {
                             if (!mirrors_.available() && options.initial_peers_.empty())
-                                throw ProtocolError("No peer discovery source");
-                            web_only_ = options.initial_peers_.empty();
+                            {
+                                // Allow passive incoming-only mode when a listening port is open.
+                                if (!options.upload_ || !options.upload_->listening_)
+                                    throw ProtocolError("No peer discovery source");
+                            }
+                            else
+                            {
+                                web_only_ = options.initial_peers_.empty();
+                            }
                         }
                     }
                     if (!web_only_ && options.upload_ && options.upload_->options_.pex_)
@@ -1345,8 +1352,10 @@ namespace aria2_next::bt::native
                         {
                             auto& budget = *uploads_->budget_;
                             // Under socket buffer pressure, keep downloading normally and
-                            // only defer opening new opportunistic upload slots.
-                            if (budget.seedPressure() != SeedPressure::normal)
+                            // only defer opening new opportunistic upload slots for piece data.
+                            if (budget.seedPressure() != SeedPressure::normal &&
+                                (message.id_ == MessageId::request ||
+                                 message.id_ == MessageId::interested))
                                 return;
                             if (!budget.acquire(file_.piece_size_))
                             {
