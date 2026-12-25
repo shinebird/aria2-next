@@ -859,7 +859,8 @@ namespace aria2_next::core
         // The magnet parent has no authenticated privacy flag. Only a parsed
         // public content task can enable exchange, including during seeding.
         seed.pex_ = !check_only && opts.getBool(PrefId::enable_peer_exchange) && !st.metadata_ &&
-                    !st.private_;
+                    !st.private_ && !swarm.anonymous_mode_;
+        seed.holepunch_ = swarm.enable_holepunch_ && !check_only;
         seed.super_seeding_ = !check_only && opts.getBool(PrefId::bt_super_seeding);
         if (!check_only && useNativeLpd(st, opts))
         {

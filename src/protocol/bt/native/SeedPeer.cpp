@@ -19,7 +19,7 @@ namespace aria2_next::bt::native
 
     SeedPeer::SeedPeer(SeedSwarm& swarm, std::unique_ptr<PeerWire> wire, const Handshake& hello,
                        const asio::ip::tcp::endpoint& endpoint, std::size_t slot)
-        : swarm_(swarm), wire_(std::move(wire)), hello_(hello),
+        : swarm_(swarm), wire_(std::move(wire)), hello_(hello), endpoint_(endpoint),
           wake_(co::this_thread::get_executor()), timeout_(co::this_thread::get_executor()),
           deadline_(Clock::now() + swarm.options_.peer_timeout_), upload_(swarm), slot_(slot)
     {
@@ -153,18 +153,28 @@ namespace aria2_next::bt::native
     {
         if (message.keepAlive())
             return;
-        if (swarm_.exchange_ && message.id_ == MessageId::extended)
+        if (message.id_ == MessageId::extended)
         {
-            auto& exchange = *swarm_.exchange_;
             const auto view = message.extension();
-            if (wire_->isPex(view))
+            if (swarm_.holepunch_ && wire_->isHolePunch(view))
             {
-                // A seed never dials a referral or forwards an unverified address.
-                (void)exchange.receive(slot_, view.body_, Clock::now());
+                if (swarm_.relay_holepunch_)
+                    swarm_.relay_holepunch_(slot_, view.body_);
                 return;
             }
-            if (!view.id_ && exchange.negotiate(slot_, wire_->remotePexId(), wire_->remotePort()))
-                swarm_.notify_pex_();
+            if (swarm_.exchange_)
+            {
+                auto& exchange = *swarm_.exchange_;
+                if (wire_->isPex(view))
+                {
+                    // A seed never dials a referral or forwards an unverified address.
+                    (void)exchange.receive(slot_, view.body_, Clock::now());
+                    return;
+                }
+                if (!view.id_ &&
+                    exchange.negotiate(slot_, wire_->remotePexId(), wire_->remotePort()))
+                    swarm_.notify_pex_();
+            }
         }
         switch (*message.id_)
         {
@@ -509,6 +519,14 @@ namespace aria2_next::bt::native
                 last_sent_ = Clock::now();
                 continue;
             }
+            if (!holepunch_out_.empty() && wire_->remoteHolePunchId())
+            {
+                auto packet = std::move(holepunch_out_.front());
+                holepunch_out_.pop_front();
+                co_await wire_->writeHolePunch(packet);
+                last_sent_ = Clock::now();
+                continue;
+            }
             auto* exchange = swarm_.exchange_;
             if (exchange && exchange->next(slot_) != Clock::time_point::max())
             {
@@ -585,9 +603,10 @@ namespace aria2_next::bt::native
             {
                 const auto size = swarm_.source_.payload().info_size_;
                 const auto* exchange = swarm_.exchange_;
+                const auto hp_id = swarm_.holepunch_ ? HolePunchState::local_id : std::uint8_t{};
                 co_await wire_->startExtensions(
                     size ? 1 : 0, size, exchange ? PeerExchange::local_id : 0,
-                    exchange ? exchange->port() : 0, swarm_.options_.peer_agent_);
+                    exchange ? exchange->port() : 0, swarm_.options_.peer_agent_, hp_id);
             }
             if (swarm_.super_seeder_)
             {

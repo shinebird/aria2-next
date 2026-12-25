@@ -42,6 +42,7 @@ namespace aria2_next::bt::native
     {
             std::string tracker_;
             bool pex_{};
+            bool holepunch_{false};
             bool incoming_only_{};
             bool super_seeding_{};
             DhtAnnounce* dht_{};

@@ -36,6 +36,7 @@ namespace aria2_next::bt::native
             SeedOptions options_;
             SeedSwarm swarm_;
             std::unique_ptr<PeerExchange> exchange_;
+            std::unique_ptr<HolePunchState> holepunch_;
             std::unique_ptr<SuperSeeder> super_seeder_;
             std::vector<Slot> slots_;
             asio::steady_timer update_{co::this_thread::get_executor()};
@@ -221,6 +222,51 @@ namespace aria2_next::bt::native
                         for (auto& slot : slots_)
                             if (slot.peer_ && slot.peer_->active())
                                 slot.peer_->notifyPex();
+                    };
+                }
+                if (options_.holepunch_)
+                {
+                    holepunch_ = std::make_unique<HolePunchState>();
+                    swarm_.holepunch_ = holepunch_.get();
+                    swarm_.relay_holepunch_ =
+                        [this](std::size_t from_slot, std::span<const std::byte> body)
+                    {
+                        if (from_slot >= slots_.size() || !slots_[from_slot].peer_ ||
+                            !slots_[from_slot].peer_->active() || !holepunch_)
+                            return;
+                        const auto msg = decodeHolePunch(body);
+                        if (msg.type_ != HolePunchMsgType::rendezvous)
+                            return;
+                        if (!holepunch_->allowRelay(static_cast<std::uint8_t>(from_slot),
+                                                    Clock::now()))
+                            return;
+                        auto& requester = *slots_[from_slot].peer_;
+                        SeedPeer* target = nullptr;
+                        for (auto& slot : slots_)
+                        {
+                            if (slot.peer_ && slot.peer_->active() &&
+                                slot.peer_->endpoint() == msg.endpoint_)
+                            {
+                                target = &*slot.peer_;
+                                break;
+                            }
+                        }
+                        const bool supports = target && target->supportsHolePunch();
+                        const auto decision = HolePunchState::decideRelay(
+                            requester.endpoint(), msg.endpoint_, target != nullptr, supports);
+                        if (decision.relay_)
+                        {
+                            target->queueHolePunch(encodeHolePunch(
+                                {HolePunchMsgType::connect, requester.endpoint(), 0U}));
+                            requester.queueHolePunch(
+                                encodeHolePunch({HolePunchMsgType::connect, msg.endpoint_, 0U}));
+                        }
+                        else
+                        {
+                            requester.queueHolePunch(
+                                encodeHolePunch({HolePunchMsgType::error, msg.endpoint_,
+                                                 static_cast<std::uint32_t>(decision.error_)}));
+                        }
                     };
                 }
                 if (options_.super_seeding_)

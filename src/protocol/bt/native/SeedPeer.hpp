@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/RateLimiter.hpp"
+#include "protocol/bt/native/HolePunch.hpp"
 #include "protocol/bt/native/PeerExchange.hpp"
 #include "protocol/bt/native/PeerPriority.hpp"
 #include "protocol/bt/native/SeedListener.hpp"
@@ -38,6 +39,8 @@ namespace aria2_next::bt::native
             std::optional<InfoHash> alias_{};
             PeerExchange* exchange_{};
             std::function<void()> notify_pex_{};
+            HolePunchState* holepunch_{};
+            std::function<void(std::size_t, std::span<const std::byte>)> relay_holepunch_{};
             SuperSeeder* super_seeder_{};
             std::function<void(std::size_t)> notify_super_{};
     };
@@ -117,6 +120,22 @@ namespace aria2_next::bt::native
             auto run() -> boost::cobalt::promise<void>;
             void stop() noexcept;
             void notifyPex() { wake_.cancel(); }
+            [[nodiscard]] auto endpoint() const noexcept -> const boost::asio::ip::tcp::endpoint&
+            {
+                return endpoint_;
+            }
+            [[nodiscard]] auto supportsHolePunch() const noexcept -> bool
+            {
+                return wire_ && wire_->remoteHolePunchId() != 0U;
+            }
+            void queueHolePunch(std::string packet)
+            {
+                if (!stopped_ && holepunch_out_.size() < HolePunchState::max_outbound_queue)
+                {
+                    holepunch_out_.push_back(std::move(packet));
+                    wake_.cancel();
+                }
+            }
             void queueSuperHave(std::uint32_t piece)
             {
                 pending_haves_.push_back(piece);
@@ -133,12 +152,14 @@ namespace aria2_next::bt::native
             SeedSwarm& swarm_;
             std::unique_ptr<PeerWire> wire_;
             Handshake hello_;
+            boost::asio::ip::tcp::endpoint endpoint_;
             std::uint64_t sent_{};
             Clock::time_point since_{Clock::now()};
             Clock::time_point last_sent_{Clock::now()};
             boost::asio::steady_timer wake_, timeout_;
             Clock::time_point deadline_;
             UploadQueue upload_;
+            std::deque<std::string> holepunch_out_;
             std::deque<std::uint32_t> pending_haves_;
             std::size_t slot_;
             bool stopped_{};
