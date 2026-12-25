@@ -1,6 +1,7 @@
 #include "protocol/bt/TorrentMetadata.hpp"
 
 #include "protocol/bt/native/TorrentInfo.hpp"
+#include "util/PathUtil.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -42,7 +43,7 @@ namespace aria2_next::bt
     auto inspect(const std::string& path) -> Inspection
     {
         constexpr std::size_t max_torrent_bytes = 10'000'000;
-        const auto file = std::filesystem::u8path(path);
+        const auto file = util::pathFromUtf8(path);
         std::error_code io_error;
         const auto length = std::filesystem::file_size(file, io_error);
         if (io_error)

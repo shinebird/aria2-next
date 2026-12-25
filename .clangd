@@ -10,6 +10,7 @@ CompileFlags:                     # Tweak the parse settings
     '-clang:-Wextra',
     '-clang:-Wno-c++98-compat',
     '-clang:-Wno-c++98-compat-pedantic',
+    '-clang:-Wno-missing-designated-field-initializers',
     '-clang:-std=c++26'
   ]
   Remove: [-Q*, -fuse-complex-intrinsics, -W*, -w, /W*, /w]

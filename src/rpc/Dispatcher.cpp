@@ -2,6 +2,7 @@
 #include "option/OptionValidator.hpp"
 #include "protocol/bt/BtSession.hpp"
 #include "rpc/Rpc.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #if defined(ARIA2_NEXT_ENABLE_BT)
@@ -135,9 +136,9 @@ namespace aria2_next::rpc
             json::array files;
             for (auto& f : task.status_.files_)
             {
-                auto path = (std::filesystem::u8path(opts.getView(PrefId::dir)) /
-                             std::filesystem::u8path(f.path_))
-                                .generic_u8string();
+                auto path =
+                    (util::pathFromUtf8(opts.getView(PrefId::dir)) / util::pathFromUtf8(f.path_))
+                        .generic_u8string();
                 files.emplace_back(json::object{
                     {"index", std::to_string(files.size() + 1)},
                     {"path", std::string(path.begin(), path.end())},
@@ -261,8 +262,8 @@ namespace aria2_next::rpc
                 auto& opts = e.options(s.gid_);
                 if (path.empty() && !opts.isBlank(PrefId::metalink_integrity))
                 {
-                    auto joined = std::filesystem::u8path(opts.getView(PrefId::dir)) /
-                                  std::filesystem::u8path(opts.getView(PrefId::out));
+                    auto joined = util::pathFromUtf8(opts.getView(PrefId::dir)) /
+                                  util::pathFromUtf8(opts.getView(PrefId::out));
                     auto utf8 = joined.generic_u8string();
                     path.assign(utf8.begin(), utf8.end());
                 }
@@ -396,8 +397,8 @@ namespace aria2_next::rpc
             if (!src || !src->is_string() || !out || !out->is_string())
                 throw std::invalid_argument("createTorrent requires 'path' and 'output'");
             bt::native::CreateTorrentOptions opts;
-            opts.source_ = std::filesystem::u8path(std::string_view(src->as_string()));
-            opts.output_ = std::filesystem::u8path(std::string_view(out->as_string()));
+            opts.source_ = util::pathFromUtf8(std::string_view(src->as_string()));
+            opts.output_ = util::pathFromUtf8(std::string_view(out->as_string()));
             if (const auto* pl = obj.if_contains("pieceLength");
                 pl && pl->is_int64() && pl->as_int64() > 0)
                 opts.piece_length_ = static_cast<std::uint32_t>(pl->as_int64());

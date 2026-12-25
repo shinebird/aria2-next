@@ -1,5 +1,6 @@
 #include "protocol/bt/BtSessionCommon.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
@@ -47,7 +48,7 @@ namespace aria2_next::bt
         auto directory(const OptionStore& opts) -> fs::path
         {
             auto dir = opts.getView(PrefId::dir);
-            return fs::absolute(fs::u8path(dir.empty() ? "." : dir)).lexically_normal();
+            return fs::absolute(util::pathFromUtf8(dir.empty() ? "." : dir)).lexically_normal();
         }
 
         auto readTorrent(const fs::path& path) -> std::string

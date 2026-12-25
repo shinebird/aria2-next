@@ -4,6 +4,7 @@
 #include "protocol/bt/native/PeerWire.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
 #include "protocol/bt/native/V2Payload.hpp"
+#include "util/PathUtil.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -195,7 +196,7 @@ namespace aria2_next::bt::native
             else if (layer.length_ != f.length_)
                 throw ProtocolError("Ambiguous v2 file root");
             if (file.selected_)
-                layer.selected_.push_back({f.first_, root / fs::u8path(file.path_)});
+                layer.selected_.push_back({f.first_, root / util::pathFromUtf8(file.path_)});
             ++member;
         }
         if (member != payload.files().size())

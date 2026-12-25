@@ -1,6 +1,7 @@
 #include "core/SessionFile.hpp"
 #include "option/OptionSpec.hpp"
 #include "util/AsyncFile.hpp"
+#include "util/PathUtil.hpp"
 
 namespace aria2_next::core
 {
@@ -83,7 +84,7 @@ namespace aria2_next::core
         for (const auto* item : order)
             appendSessionItem(text, *item);
         auto bytes = std::as_bytes(std::span(text));
-        co_await util::asyncWriteFileAtomic(pool, std::filesystem::u8path(path),
+        co_await util::asyncWriteFileAtomic(pool, util::pathFromUtf8(path),
                                             {bytes.begin(), bytes.end()});
     }
 } // namespace aria2_next::core

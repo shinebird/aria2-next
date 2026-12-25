@@ -2,6 +2,7 @@
 #include "core/DownloadItem.hpp"
 #include "core/NativeBt.hpp"
 #include "protocol/bt/native/VerifiedPieces.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
@@ -48,7 +49,7 @@ namespace aria2_next::core
         auto base(const option::OptionStore& opts) -> fs::path
         {
             auto dir = opts.getView(PrefId::dir);
-            return fs::weakly_canonical(fs::absolute(fs::u8path(dir.empty() ? "." : dir)));
+            return fs::weakly_canonical(fs::absolute(util::pathFromUtf8(dir.empty() ? "." : dir)));
         }
         auto stamp(const fs::path& file, std::uint64_t& size) -> std::int64_t
         {
@@ -220,7 +221,7 @@ namespace aria2_next::core
             clean = sparse->restore(bits) && sparse->completedBytes() == r.downloaded_bytes_ &&
                     (mapped || sparse->prefixBytes() == prefix);
         }
-        auto root = fs::u8path(r.base_dir_);
+        auto root = util::pathFromUtf8(r.base_dir_);
         // All files must use the same collision suffix from the original reservation.
         int attempt = 0;
         if (st.restored_ && !st.files_.empty())
@@ -233,7 +234,7 @@ namespace aria2_next::core
         {
             auto& file = st.files_[i];
             auto& saved = r.files_[i];
-            const auto path = root / fs::u8path(saved.rel_path_);
+            const auto path = root / util::pathFromUtf8(saved.rel_path_);
             requireMatch(
                 saved.file_index_ == static_cast<std::uint32_t>(file.slot_) &&
                 saved.length_ == static_cast<std::uint64_t>(file.length_) &&
@@ -369,7 +370,7 @@ namespace aria2_next::core
                 r.files_.reserve(st.files_.size());
                 for (auto& file : st.files_)
                 {
-                    auto path = root / fs::u8path(file.path_);
+                    auto path = root / util::pathFromUtf8(file.path_);
                     auto& f = r.files_.emplace_back();
                     f.file_index_ = file.slot_;
                     f.rel_path_ = file.path_;

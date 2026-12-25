@@ -1,4 +1,5 @@
 #include "core/DownloadItem.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
@@ -96,7 +97,7 @@ namespace aria2_next::core
 
     auto torrentPath(const bt::Status& status, const bt::File& file, int attempt) -> fs::path
     {
-        auto name = fs::u8path(file.path_);
+        auto name = util::pathFromUtf8(file.path_);
         if (!attempt)
             return name;
         auto suffix = "." + status.hash_.substr(0, 10);
@@ -118,7 +119,7 @@ namespace aria2_next::core
     {
         using option::PrefId;
         auto dir = options.getView(PrefId::dir);
-        auto base = fs::absolute(fs::u8path(dir.empty() ? "." : dir)).lexically_normal();
+        auto base = fs::absolute(util::pathFromUtf8(dir.empty() ? "." : dir)).lexically_normal();
         auto gid = std::string(options.getView(PrefId::gid));
         std::vector<std::string> hashes{status.hash_};
         if (!status.hash_v2_.empty() && status.hash_ != status.hash_v2_)

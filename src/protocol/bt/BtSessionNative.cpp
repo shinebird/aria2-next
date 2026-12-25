@@ -5,6 +5,7 @@
 #include "protocol/bt/native/TorrentInfo.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
 #include "protocol/bt/native/V2Payload.hpp"
+#include "util/PathUtil.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -295,7 +296,7 @@ namespace aria2_next::bt
         else
         {
             if (bytes.empty() && !task->location_.empty() && !task->location_.contains("://"))
-                task->torrent_ = detail::readTorrent(fs::u8path(task->location_));
+                task->torrent_ = detail::readTorrent(util::pathFromUtf8(task->location_));
             else
                 task->torrent_ = bytes;
             auto owner = std::make_shared<std::string>(task->torrent_);

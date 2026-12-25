@@ -1,5 +1,6 @@
 #include "metalink/Metalink.hpp"
 #include "checksum/DigestEngine.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
@@ -37,7 +38,7 @@ namespace aria2_next::metalink
             if (name.empty() || name.find_first_of("\\:\r\n\t") != name.npos ||
                 name.starts_with('/') || name.ends_with('/') || name.find("//") != name.npos)
                 throw std::invalid_argument("Invalid Metalink output path");
-            for (const auto& part : std::filesystem::u8path(name))
+            for (const auto& part : util::pathFromUtf8(name))
             {
                 auto utf8 = part.u8string();
                 std::string path(utf8.begin(), utf8.end());
@@ -253,7 +254,7 @@ namespace aria2_next::metalink
                     return std::tuple(!a.preferred_region, !a.preferred_protocol, a.priority) <
                            std::tuple(!b.preferred_region, !b.preferred_protocol, b.priority);
                 });
-            option::DownloadRequest req{{}, options};
+            option::DownloadRequest req{{}, options, {}};
             req.options_.put(PrefId::out, name);
             req.options_.put(PrefId::follow_metalink, "false");
             if (!result.empty())

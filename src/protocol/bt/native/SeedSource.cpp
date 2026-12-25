@@ -1,6 +1,7 @@
 #include "protocol/bt/native/SeedSource.hpp"
 
 #include "protocol/bt/native/VerifiedPieces.hpp"
+#include "util/PathUtil.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -44,7 +45,7 @@ namespace aria2_next::bt::native
             if (payload.selection_ && !file.selected_)
                 paths_.emplace_back();
             else
-                paths_.push_back(root / fs::u8path(file.path_));
+                paths_.push_back(root / util::pathFromUtf8(file.path_));
     }
 
     auto SeedSource::prepareHashes(const fs::path& root, std::span<const File> files)

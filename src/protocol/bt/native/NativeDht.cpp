@@ -6,6 +6,7 @@
 #include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
 #include "util/Log.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
@@ -60,7 +61,7 @@ namespace aria2_next::bt::native
         {
             const bool v6 = ep.address().is_v6();
             const auto key = v6 ? PrefId::dht_file_path6 : PrefId::dht_file_path;
-            auto path = std::filesystem::u8path(opts.getView(key));
+            auto path = util::pathFromUtf8(opts.getView(key));
             // The platform fallback can be the original aria2 user's .aria2 directory.
             // Keep explicit CLI paths, including an explicit choice of the legacy name.
             const auto* layer = &opts;

@@ -3,6 +3,7 @@
 #include "protocol/bt/native/MagnetUri.hpp"
 #include "protocol/bt/native/TorrentInfo.hpp"
 #include "protocol/bt/native/V1Payload.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
@@ -71,7 +72,8 @@ namespace aria2_next::bt
             const auto count = static_cast<std::size_t>(info.num_pieces());
             // Keep the original bytes rather than serializing a renamed or selected layout.
             const auto raw = info.info_section();
-            if (raw.empty() || raw.size() > V1Payload::max_torrent_bytes - 8)
+            if (raw.empty() ||
+                static_cast<std::size_t>(raw.size()) > V1Payload::max_torrent_bytes - 8)
                 throw ProtocolError("Invalid info section");
             if (hashes.has_v2())
             {
@@ -296,9 +298,16 @@ namespace aria2_next::bt
         {
             const auto& params = task.source_->params;
             const auto& st = task.status_;
+#if defined(__clang__)
+    #pragma clang diagnostic push
+    #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
             if (!params.ti || st.private_ || params.url_seeds.empty() ||
                 !params.http_seeds.empty() || !params.ti->web_seeds().empty())
                 return {};
+#if defined(__clang__)
+    #pragma clang diagnostic pop
+#endif
 
             lt::error_code ec;
             const auto root = lt::bdecode(lt::span<char const>(task.torrent_), ec);
@@ -524,7 +533,7 @@ namespace aria2_next::bt
         else
         {
             if (bytes.empty() && !task->location_.empty() && !task->location_.contains("://"))
-                task->torrent_ = detail::readTorrent(fs::u8path(task->location_));
+                task->torrent_ = detail::readTorrent(util::pathFromUtf8(task->location_));
             else
                 task->torrent_ = bytes;
             p = decode(task->torrent_);
@@ -551,8 +560,15 @@ namespace aria2_next::bt
         detail::copyDhtNodes(*task, dht_nodes, st.metadata_, st.private_, opts);
         task->web_seeds_ = web_seeds;
         p.url_seeds.insert(p.url_seeds.end(), web_seeds.begin(), web_seeds.end());
+#if defined(__clang__)
+    #pragma clang diagnostic push
+    #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
         task->has_web_seeds_ =
             !p.url_seeds.empty() || !p.http_seeds.empty() || (p.ti && !p.ti->web_seeds().empty());
+#if defined(__clang__)
+    #pragma clang diagnostic pop
+#endif
         if (task->has_web_seeds_ && opts.getView(PrefId::bt_backend) == "native")
             task->native_web_seeds_ = webSeeds(*task);
         if (!opts.getBool(PrefId::enable_peer_exchange))
@@ -1042,8 +1058,9 @@ namespace aria2_next::bt
             s.peers_.clear();
             for (auto& p : peers->peer_info)
             {
-                s.peers_.push_back({p.ip.address().to_string(),
-                                    (std::ostringstream{} << p.pid).str(), p.ip.port(),
+                const auto remote = p.remote_endpoint();
+                s.peers_.push_back({remote.address().to_string(),
+                                    (std::ostringstream{} << p.pid).str(), remote.port(),
                                     p.down_speed, p.up_speed, bool(p.flags & lt::peer_info::seed),
                                     bool(p.flags & lt::peer_info::choked),
                                     bool(p.flags & lt::peer_info::remote_choked),

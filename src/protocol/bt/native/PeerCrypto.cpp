@@ -410,7 +410,7 @@ namespace aria2_next::bt::native
         const auto ya = computePublicKey(priv.get());
         co_await stream.writeAll(toBytes(ya));
 
-        Reader reader{stream};
+        Reader reader{stream, {}};
         std::array<std::byte, dh_size> yb{};
         co_await reader.readExact(yb);
 
@@ -483,7 +483,7 @@ namespace aria2_next::bt::native
     auto acceptMseHandshake(net::AnyStream stream, std::span<const std::byte, 20> first_bytes,
                             const MseRouteMatcher& matcher) -> co::promise<MseInboundResult>
     {
-        Reader reader{stream};
+        Reader reader{stream, {}};
         std::array<std::byte, dh_size> ya{};
         std::memcpy(ya.data(), first_bytes.data(), 20);
         co_await reader.readExact(std::span(ya).subspan(20));

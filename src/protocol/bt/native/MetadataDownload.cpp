@@ -61,7 +61,7 @@ namespace aria2_next::bt::native
             net::UtpContext* utp_{};
             std::size_t bind_index_{};
             net::CobaltTcpSocket socket_{co::this_thread::get_executor()};
-            net::UtpConnectCancel utp_cancel_;
+            net::UtpConnectCancel utp_cancel_{};
             std::optional<PeerWire> wire_{};
             asio::steady_timer timer_{co::this_thread::get_executor()};
             Clock::time_point deadline_{Clock::now() + timeout_};

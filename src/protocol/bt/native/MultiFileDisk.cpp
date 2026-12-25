@@ -1,4 +1,5 @@
 #include "protocol/bt/native/MultiFileDisk.hpp"
+#include "util/PathUtil.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -93,7 +94,7 @@ namespace aria2_next::bt::native
         if (cancelled_())
             throw boost::system::system_error(boost::asio::error::operation_aborted);
         const auto& file = files_[index];
-        storage::SingleFileDiskAdaptor next(root_ / std::filesystem::u8path(file.path_), pool_);
+        storage::SingleFileDiskAdaptor next(root_ / util::pathFromUtf8(file.path_), pool_);
         co_await next.openOrCreate(file.length_, truncate_[index]);
         truncate_[index] = false;
         disk_.emplace(std::move(next));

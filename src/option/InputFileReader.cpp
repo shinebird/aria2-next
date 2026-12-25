@@ -2,6 +2,7 @@
 #include "option/OptionParser.hpp"
 #include "option/OptionSpec.hpp"
 #include "protocol/http/GzipDecoder.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <array>
@@ -55,7 +56,7 @@ namespace aria2_next::option
             void open()
             {
 #ifdef _WIN32
-                auto path = std::filesystem::u8path(path_);
+                auto path = util::pathFromUtf8(path_);
                 file_ = gzopen_w(path.c_str(), "rb");
 #else
                 file_ = gzopen(path_.c_str(), "rb");
@@ -161,7 +162,7 @@ namespace aria2_next::option
             {
                 if (!file_ && path_ != "-")
                     open();
-                DownloadRequest req{{}, OptionStore(defaults_)};
+                DownloadRequest req{{}, OptionStore(defaults_), {}};
                 while (auto raw = lookahead_ ? std::exchange(lookahead_, {}) : line())
                 {
                     if (std::exchange(first_line_, false) && raw->starts_with("\xef\xbb\xbf"))

@@ -15,6 +15,7 @@
 #include "protocol/bt/native/WebSeed.hpp"
 #include "storage/SingleFileDiskAdaptor.hpp"
 #include "util/Log.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
@@ -936,7 +937,7 @@ namespace aria2_next::core
         NativeProgress progress(st, task.native_file_->offsets());
         auto cancelled = [&] { return item.pending_.has_value() || stop.load(); };
         const auto dir = opts.getView(PrefId::dir);
-        const auto root = fs::u8path(dir.empty() ? "." : dir);
+        const auto root = util::pathFromUtf8(dir.empty() ? "." : dir);
         net::ClientTlsContext tls(pool, trackerTlsOptions(opts));
         shared.listener_.uploads_.max_global_unchoked_ = static_cast<std::size_t>(
             std::max<std::int64_t>(0, opts.getInt64(PrefId::bt_max_global_unchoked)));
@@ -1100,7 +1101,7 @@ namespace aria2_next::core
                 auto disk =
                     st.files_.size() == 1 && task.native_file_->offsets().empty()
                         ? storage::SingleFileDiskAdaptor::makeProxy(
-                              root / fs::u8path(st.files_.front().path_), pool)
+                              root / util::pathFromUtf8(st.files_.front().path_), pool)
                         : pro::make_proxy<storage::DiskAdaptorFacade, native::MultiFileDisk>(
                               root, st.files_, pool, cancelled, task.native_file_->offsets());
                 const auto result =
@@ -1177,7 +1178,7 @@ namespace aria2_next::core
                 {
                     if (!f.selected_ && !f.path_.empty())
                     {
-                        to_remove.push_back(root / fs::u8path(f.path_));
+                        to_remove.push_back(root / util::pathFromUtf8(f.path_));
                     }
                 }
                 if (!to_remove.empty())

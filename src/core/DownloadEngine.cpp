@@ -15,6 +15,7 @@
 #include "protocol/http/HttpClient.hpp"
 #include "util/AsyncFile.hpp"
 #include "util/Log.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #if defined(ARIA2_NEXT_ENABLE_BT)
@@ -1337,7 +1338,7 @@ namespace aria2_next::core
         if (!opts.isBlank(PrefId::server_stat_if))
         {
             auto data = co_await util::asyncReadFile(
-                pool, std::filesystem::u8path(opts.getView(PrefId::server_stat_if)));
+                pool, util::pathFromUtf8(opts.getView(PrefId::server_stat_if)));
             if (data && !data->empty())
                 stats.load({reinterpret_cast<const char*>(data->data()), data->size()},
                            opts.getInt64(PrefId::server_stat_timeout));
@@ -1373,7 +1374,7 @@ namespace aria2_next::core
         }
         else if (!local.empty())
         {
-            auto bytes = co_await util::asyncReadFile(pool, std::filesystem::u8path(local));
+            auto bytes = co_await util::asyncReadFile(pool, util::pathFromUtf8(local));
             if (!bytes)
                 throw std::invalid_argument("Cannot read Metalink file");
             co_await addMetalink(
@@ -1827,7 +1828,7 @@ namespace aria2_next::core
                                                         : PrefId::follow_metalink) != "mem")
                         {
                             auto bytes = co_await util::asyncReadFile(
-                                pool, std::filesystem::u8path(item.result_.output_path_));
+                                pool, util::pathFromUtf8(item.result_.output_path_));
                             if (!bytes)
                                 throw std::runtime_error("Cannot read downloaded metadata");
                             doc.assign(bytes->begin() == bytes->end()
@@ -2222,7 +2223,7 @@ namespace aria2_next::core
             auto text = stats.serialize();
             auto data = std::as_bytes(std::span(text));
             co_await util::asyncWriteFileAtomic(
-                pool, std::filesystem::u8path(opts.getView(PrefId::server_stat_of)),
+                pool, util::pathFromUtf8(opts.getView(PrefId::server_stat_of)),
                 {data.begin(), data.end()});
         }
         if (!opts.isBlank(PrefId::save_cookies))

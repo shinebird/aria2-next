@@ -1,4 +1,5 @@
 #include "pal/HookProcess.hpp"
+#include "util/PathUtil.hpp"
 
 #include <filesystem>
 #include <system_error>
@@ -39,9 +40,9 @@ namespace aria2_next::pal
     void launchHook(const std::string& executable, const std::string& gid, const std::string& path)
     {
 #ifdef _WIN32
-        auto exe = std::filesystem::u8path(executable).wstring();
+        auto exe = util::pathFromUtf8(executable).wstring();
         auto cmd = quote(exe) + L" " + std::wstring(gid.begin(), gid.end()) + L" 1 " +
-                   quote(std::filesystem::u8path(path).wstring());
+                   quote(util::pathFromUtf8(path).wstring());
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
         PROCESS_INFORMATION process{};
