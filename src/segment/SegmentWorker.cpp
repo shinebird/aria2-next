@@ -24,7 +24,7 @@ namespace aria2_next::segment
 {
     namespace
     {
-        constexpr std::size_t io_buffer_size = 65536U;
+        constexpr std::size_t io_buffer_size = 256U * 1024U;
         constexpr std::chrono::seconds lowest_speed_window{5};
     } // namespace
 

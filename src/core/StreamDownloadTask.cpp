@@ -1508,7 +1508,7 @@ namespace aria2_next::core
                 runtime_, probe.total_length_, nullptr, &preopened_http_stream);
             (void)co_await source->openRange(0U, std::nullopt);
 
-            std::vector<std::byte> buf(65536U);
+            std::vector<std::byte> buf(256U * 1024U);
             std::uint64_t offset = 0U;
             std::exception_ptr read_error;
             try

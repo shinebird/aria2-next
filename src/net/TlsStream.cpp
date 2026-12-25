@@ -20,6 +20,7 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/context.hpp>
+#include <boost/asio/ssl/error.hpp>
 #include <boost/asio/ssl/host_name_verification.hpp>
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/ssl/stream_base.hpp>
@@ -29,6 +30,8 @@
 #include <boost/cobalt/task.hpp>
 #include <boost/system/error_code.hpp>
 
+#include <openssl/bio.h>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 
 #include <proxy/proxy.h>
@@ -126,6 +129,11 @@ namespace aria2_next::net
 
                 auto finishHandshake() noexcept -> void { splitting_active_ = false; }
 
+                [[nodiscard]] auto takeSocket() noexcept -> CobaltTcpSocket
+                {
+                    return std::move(socket_);
+                }
+
                 template <typename MutableBufferSequence, typename CompletionToken>
                 auto async_read_some( // NOLINT(readability-identifier-naming)
                     const MutableBufferSequence& buffers, CompletionToken&& token)
@@ -180,7 +188,7 @@ namespace aria2_next::net
                         std::move(handler));
                 }
 
-                CobaltTcpSocket socket_;
+                mutable CobaltTcpSocket socket_;
                 std::size_t split_size_ = 0U;
                 TlsSplitMode split_mode_ = TlsSplitMode::record;
                 bool splitting_active_ = false;
@@ -286,6 +294,348 @@ namespace aria2_next::net
                 std::unique_ptr<CobaltSslStream> stream_;
                 std::shared_ptr<TlsSessionState> bound_session_state_;
         };
+
+        // Bulk outbound TLS stream using a custom BIO pair driven directly by Boost.Cobalt.
+        // Unlike boost::asio::ssl::stream, this reads ciphertext straight into ext_bio_ via
+        // BIO_nwrite0/BIO_nwrite, drains all complete TLS records in RAM with SSL_read_ex (up to
+        // the caller's buffer size, e.g. 256 KiB), and never issues zero-byte WSARecv(0) calls.
+        class BulkTlsStreamImpl
+        {
+            public:
+                BulkTlsStreamImpl(CobaltTcpSocket socket, SSL* ssl, BIO* ext_bio,
+                                  std::shared_ptr<TlsSessionState> bound_session_state) noexcept
+                    : socket_(std::move(socket)), ssl_(ssl), ext_bio_(ext_bio),
+                      bound_session_state_(std::move(bound_session_state))
+                {
+                    if (bound_session_state_ != nullptr && ssl_ != nullptr)
+                    {
+                        bound_session_state_->live_control_ssl_ = ssl_;
+                        bound_session_state_->refreshFromControl();
+                    }
+                }
+
+                ~BulkTlsStreamImpl()
+                {
+                    if (bound_session_state_ != nullptr && ssl_ != nullptr &&
+                        bound_session_state_->live_control_ssl_ == ssl_)
+                    {
+                        bound_session_state_->refreshFromControl();
+                        bound_session_state_->live_control_ssl_ = nullptr;
+                    }
+                    if (ext_bio_ != nullptr)
+                    {
+                        ::BIO_free(ext_bio_);
+                        ext_bio_ = nullptr;
+                    }
+                    if (ssl_ != nullptr)
+                    {
+                        ::SSL_free(ssl_);
+                        ssl_ = nullptr;
+                    }
+                }
+
+                BulkTlsStreamImpl(BulkTlsStreamImpl&& other) noexcept
+                    : socket_(std::move(other.socket_)), ssl_(std::exchange(other.ssl_, nullptr)),
+                      ext_bio_(std::exchange(other.ext_bio_, nullptr)),
+                      bound_session_state_(std::move(other.bound_session_state_)), eof_(other.eof_),
+                      pending_error_(other.pending_error_)
+                {
+                }
+
+                auto operator=(BulkTlsStreamImpl&& other) noexcept -> BulkTlsStreamImpl&
+                {
+                    if (this != &other)
+                    {
+                        this->~BulkTlsStreamImpl();
+                        new (this) BulkTlsStreamImpl(std::move(other));
+                    }
+                    return *this;
+                }
+
+                BulkTlsStreamImpl(const BulkTlsStreamImpl&) = delete;
+                auto operator=(const BulkTlsStreamImpl&) -> BulkTlsStreamImpl& = delete;
+
+                auto asyncReadSome(boost::asio::mutable_buffer buffer, IoCompletionHandler handler)
+                    -> void
+                {
+                    spawnIoTask(boost::asio::any_io_executor(socket_.get_executor()),
+                                readCoro(buffer), std::move(handler));
+                }
+
+                auto asyncWriteSome(boost::asio::const_buffer buffer, IoCompletionHandler handler)
+                    -> void
+                {
+                    spawnIoTask(boost::asio::any_io_executor(socket_.get_executor()),
+                                writeCoro(buffer), std::move(handler));
+                }
+
+                [[nodiscard]] auto getExecutor() const -> boost::asio::any_io_executor
+                {
+                    return socket_.get_executor();
+                }
+
+                auto cancel() noexcept -> void
+                {
+                    boost::system::error_code ignored;
+                    socket_.cancel(ignored);
+                }
+
+                auto close() noexcept -> void
+                {
+                    boost::system::error_code ignored;
+                    socket_.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ignored);
+                    socket_.close(ignored);
+                }
+
+            private:
+                auto flushOutput() -> boost::cobalt::task<boost::system::error_code>
+                {
+                    while (::BIO_ctrl_pending(ext_bio_) > 0U)
+                    {
+                        char* src = nullptr;
+                        const int avail = ::BIO_nread0(ext_bio_, &src);
+                        if (avail <= 0 || src == nullptr)
+                        {
+                            break;
+                        }
+                        auto [ec, n] = co_await boost::cobalt::as_tuple(boost::asio::async_write(
+                            socket_, boost::asio::buffer(src, static_cast<std::size_t>(avail)),
+                            boost::cobalt::use_op));
+                        if (n > 0U)
+                        {
+                            ::BIO_nread(ext_bio_, &src, static_cast<int>(n));
+                        }
+                        if (ec)
+                        {
+                            co_return ec;
+                        }
+                    }
+                    co_return boost::system::error_code{};
+                }
+
+                auto readCoro(boost::asio::mutable_buffer out) -> boost::cobalt::task<IoOutcome>
+                {
+                    if (out.size() == 0U)
+                    {
+                        co_return IoOutcome{{}, 0U};
+                    }
+                    if (pending_error_)
+                    {
+                        co_return IoOutcome{std::exchange(pending_error_, {}), 0U};
+                    }
+                    if (eof_)
+                    {
+                        co_return IoOutcome{boost::asio::error::eof, 0U};
+                    }
+
+                    auto* dst = static_cast<std::byte*>(out.data());
+                    const std::size_t cap = out.size();
+                    std::size_t total = 0U;
+
+                    while (total < cap)
+                    {
+                        ::ERR_clear_error();
+                        std::size_t got = 0U;
+                        const int rc = ::SSL_read_ex(
+                            ssl_,
+                            dst + total, // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                            cap - total, &got);
+                        const int ssl_err = ::SSL_get_error(ssl_, rc);
+                        const auto sys_err = static_cast<int>(::ERR_get_error());
+
+                        if (rc == 1 && got > 0U)
+                        {
+                            total += got;
+                        }
+
+                        if (::BIO_ctrl_pending(ext_bio_) > 0U)
+                        {
+                            const auto flush_ec = co_await flushOutput();
+                            if (flush_ec)
+                            {
+                                if (total > 0U)
+                                {
+                                    pending_error_ = flush_ec;
+                                    co_return IoOutcome{{}, total};
+                                }
+                                co_return IoOutcome{flush_ec, 0U};
+                            }
+                            if (ssl_err == SSL_ERROR_WANT_WRITE)
+                            {
+                                continue;
+                            }
+                        }
+
+                        if (rc == 1)
+                        {
+                            continue;
+                        }
+
+                        if (ssl_err == SSL_ERROR_WANT_WRITE)
+                        {
+                            continue;
+                        }
+
+                        if (ssl_err == SSL_ERROR_WANT_READ)
+                        {
+                            // Never wait on the socket once decrypted bytes are ready to return.
+                            if (total > 0U)
+                            {
+                                co_return IoOutcome{{}, total};
+                            }
+
+                            char* bio_dst = nullptr;
+                            const int space = ::BIO_nwrite0(ext_bio_, &bio_dst);
+                            if (space <= 0 || bio_dst == nullptr)
+                            {
+                                co_return IoOutcome{boost::asio::error::no_buffer_space, 0U};
+                            }
+
+                            auto [read_ec, n] =
+                                co_await boost::cobalt::as_tuple(socket_.async_read_some(
+                                    boost::asio::buffer(bio_dst, static_cast<std::size_t>(space)),
+                                    boost::cobalt::use_op));
+                            if (n > 0U)
+                            {
+                                ::BIO_nwrite(ext_bio_, &bio_dst, static_cast<int>(n));
+                            }
+                            if (read_ec)
+                            {
+                                if (read_ec == boost::asio::error::eof)
+                                {
+                                    if (::BIO_ctrl_wpending(ext_bio_) > 0U ||
+                                        (::SSL_get_shutdown(ssl_) & SSL_RECEIVED_SHUTDOWN) == 0)
+                                    {
+                                        co_return IoOutcome{
+                                            boost::asio::ssl::error::stream_truncated, 0U};
+                                    }
+                                    eof_ = true;
+                                }
+                                co_return IoOutcome{read_ec, 0U};
+                            }
+                            continue;
+                        }
+
+                        if (ssl_err == SSL_ERROR_ZERO_RETURN)
+                        {
+                            eof_ = true;
+                            co_return IoOutcome{total > 0U ? boost::system::error_code{}
+                                                           : boost::asio::error::eof,
+                                                total};
+                        }
+
+                        boost::system::error_code err_code;
+                        if (ssl_err == SSL_ERROR_SSL)
+                        {
+                            err_code = boost::system::error_code(
+                                sys_err, boost::asio::error::get_ssl_category());
+                        }
+                        else if (ssl_err == SSL_ERROR_SYSCALL)
+                        {
+                            err_code = sys_err == 0
+                                           ? boost::asio::ssl::error::unspecified_system_error
+                                           : boost::system::error_code(
+                                                 sys_err, boost::asio::error::get_ssl_category());
+                        }
+                        else
+                        {
+                            err_code = boost::asio::ssl::error::unexpected_result;
+                        }
+
+                        if (total > 0U)
+                        {
+                            pending_error_ = err_code;
+                            co_return IoOutcome{{}, total};
+                        }
+                        co_return IoOutcome{err_code, 0U};
+                    }
+
+                    co_return IoOutcome{{}, total};
+                }
+
+                auto writeCoro(boost::asio::const_buffer in) -> boost::cobalt::task<IoOutcome>
+                {
+                    if (in.size() == 0U)
+                    {
+                        co_return IoOutcome{{}, 0U};
+                    }
+
+                    for (;;)
+                    {
+                        ::ERR_clear_error();
+                        std::size_t written = 0U;
+                        const int rc = ::SSL_write_ex(ssl_, in.data(), in.size(), &written);
+                        const int ssl_err = ::SSL_get_error(ssl_, rc);
+                        const auto sys_err = static_cast<int>(::ERR_get_error());
+
+                        if (::BIO_ctrl_pending(ext_bio_) > 0U)
+                        {
+                            const auto flush_ec = co_await flushOutput();
+                            if (flush_ec)
+                            {
+                                co_return IoOutcome{flush_ec, 0U};
+                            }
+                        }
+
+                        if (rc == 1 && written > 0U)
+                        {
+                            co_return IoOutcome{{}, written};
+                        }
+
+                        if (ssl_err == SSL_ERROR_WANT_WRITE)
+                        {
+                            continue;
+                        }
+
+                        if (ssl_err == SSL_ERROR_WANT_READ)
+                        {
+                            char* bio_dst = nullptr;
+                            const int space = ::BIO_nwrite0(ext_bio_, &bio_dst);
+                            if (space <= 0 || bio_dst == nullptr)
+                            {
+                                co_return IoOutcome{boost::asio::error::no_buffer_space, 0U};
+                            }
+                            auto [read_ec, n] =
+                                co_await boost::cobalt::as_tuple(socket_.async_read_some(
+                                    boost::asio::buffer(bio_dst, static_cast<std::size_t>(space)),
+                                    boost::cobalt::use_op));
+                            if (n > 0U)
+                            {
+                                ::BIO_nwrite(ext_bio_, &bio_dst, static_cast<int>(n));
+                            }
+                            if (read_ec)
+                            {
+                                co_return IoOutcome{read_ec, 0U};
+                            }
+                            continue;
+                        }
+
+                        if (ssl_err == SSL_ERROR_SSL)
+                        {
+                            co_return IoOutcome{
+                                boost::system::error_code(sys_err,
+                                                          boost::asio::error::get_ssl_category()),
+                                0U};
+                        }
+                        if (ssl_err == SSL_ERROR_SYSCALL)
+                        {
+                            co_return IoOutcome{
+                                sys_err == 0 ? boost::asio::ssl::error::unspecified_system_error
+                                             : boost::system::error_code(
+                                                   sys_err, boost::asio::error::get_ssl_category()),
+                                0U};
+                        }
+                        co_return IoOutcome{boost::asio::ssl::error::unexpected_result, 0U};
+                    }
+                }
+
+                mutable CobaltTcpSocket socket_;
+                SSL* ssl_ = nullptr;
+                BIO* ext_bio_ = nullptr;
+                std::shared_ptr<TlsSessionState> bound_session_state_;
+                bool eof_ = false;
+                boost::system::error_code pending_error_;
+        };
     } // namespace
 
     struct TlsSessionSlot::Impl
@@ -301,10 +651,12 @@ namespace aria2_next::net
     auto upgradeToTlsStream(CobaltTcpSocket socket, boost::asio::ssl::context& ssl_ctx,
                             TlsHandshakeOptions options) -> boost::cobalt::promise<AnyStream>
     {
+        const bool use_bulk_tls = options.input_buffer_size_ >= 65536U;
         auto ssl_stream = std::make_unique<CobaltSslStream>(
             HandshakeSplitLayer(std::move(socket), options.split_client_hello_size_,
                                 options.split_mode_),
-            ssl_ctx);
+            ssl_ctx, use_bulk_tls ? 0U : options.input_buffer_size_,
+            use_bulk_tls ? 0U : options.output_buffer_size_);
 
         if (options.reuse_control_session_ && options.session_slot_ != nullptr &&
             options.session_slot_->impl_ != nullptr)
@@ -346,6 +698,38 @@ namespace aria2_next::net
             options.session_slot_->impl_ != nullptr)
         {
             bound_state = options.session_slot_->impl_->state_;
+        }
+
+        if (options.input_buffer_size_ >= 65536U)
+        {
+            SSL* ssl = ssl_stream->native_handle();
+            if (ssl != nullptr && ::SSL_pending(ssl) == 0 &&
+                ::BIO_ctrl_pending(::SSL_get_rbio(ssl)) == 0 &&
+                ::BIO_ctrl_pending(::SSL_get_wbio(ssl)) == 0)
+            {
+                BIO* int_bio = nullptr;
+                BIO* ext_bio = nullptr;
+                const std::size_t out_buf_size =
+                    options.output_buffer_size_ > 0U ? options.output_buffer_size_ : 17U * 1024U;
+                if (::BIO_new_bio_pair(&int_bio, out_buf_size, &ext_bio,
+                                       options.input_buffer_size_) == 1)
+                {
+                    // Keep the SSL handle alive across ssl_stream destruction. Handshake
+                    // verification is complete, so drop Asio's private verify callback cleanly.
+                    ::SSL_set_verify(ssl, SSL_VERIFY_NONE, nullptr);
+                    ::SSL_up_ref(ssl);
+                    auto raw_socket = ssl_stream->next_layer().takeSocket();
+                    ssl_stream.reset();
+                    ::SSL_set_bio(ssl, int_bio, int_bio);
+                    if (options.output_buffer_size_ == 0U)
+                    {
+                        ::SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
+                    }
+                    ::SSL_set_mode(ssl, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+                    co_return AnyStream(pro::make_proxy<StreamFacade, BulkTlsStreamImpl>(
+                        std::move(raw_socket), ssl, ext_bio, std::move(bound_state)));
+                }
+            }
         }
 
         co_return AnyStream(pro::make_proxy<StreamFacade, TlsStreamImpl>(std::move(ssl_stream),

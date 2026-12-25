@@ -44,6 +44,8 @@ namespace aria2_next::net
             TlsSessionSlot* session_slot_ = nullptr;
             bool bind_control_session_ = false;
             bool reuse_control_session_ = false;
+            std::size_t input_buffer_size_ = 0U;
+            std::size_t output_buffer_size_ = 0U;
     };
 
     [[nodiscard]] auto upgradeToTlsStream(CobaltTcpSocket socket,

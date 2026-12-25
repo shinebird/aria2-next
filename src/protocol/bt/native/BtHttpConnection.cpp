@@ -387,6 +387,8 @@ namespace aria2_next::bt::native
             hs.verify_peer_ = tls_.verify_;
             hs.split_client_hello_size_ = tls_.split_size_;
             hs.split_mode_ = tls_.split_mode_;
+            if (role_ == Role::web_seed)
+                hs.input_buffer_size_ = 65536U;
             s.handshake_.emplace(
                 net::upgradeToTlsStream(std::move(s.socket_), *context, std::move(hs)));
             s.stream_ = co_await *s.handshake_;

@@ -444,6 +444,7 @@ namespace aria2_next::protocol::http
             hs_opts.verify_peer_ = cfg.check_certificate_;
             hs_opts.split_client_hello_size_ = cfg.tls_split_size_;
             hs_opts.split_mode_ = cfg.tls_split_mode_;
+            hs_opts.input_buffer_size_ = 65536U;
             co_return co_await net::upgradeToTlsStream(std::move(tcp_sock), *ssl_ctx, hs_opts);
         }
 
@@ -1500,10 +1501,24 @@ namespace aria2_next::protocol::http
                 impl->gzip_decoder_ = std::make_unique<GzipDecoder>();
             }
 
-            constexpr std::uint64_t plain_read_size = 64ULL * 1024ULL;
+            if (hop == 0 && !parsed.is_ftp_ && proxy.kind_ == net::ProxyKind::none &&
+                !impl->parser_->chunked() && !impl->parser_->need_eof() &&
+                impl->content_length_.has_value() &&
+                impl->parser_->content_length_remaining() == impl->content_length_ &&
+                (ce.empty() || ce == "identity") &&
+                ((status == 200U && impl->start_offset_ == 0U) ||
+                 (status == 206U && impl->range_total_.has_value() &&
+                  *impl->range_total_ >= impl->start_offset_ &&
+                  *impl->content_length_ == *impl->range_total_ - impl->start_offset_)))
+            {
+                impl->direct_remaining_ = impl->content_length_;
+                result.stream_.emplace(HttpRangeStream(std::move(impl)));
+                co_return result;
+            }
+
+            constexpr std::uint64_t bulk_read_size = 64ULL * 1024ULL;
             constexpr std::uint64_t record_read_size = 16ULL * 1024ULL;
-            const auto capacity =
-                parsed.is_https_ || impl->gzip_encoded_ ? record_read_size : plain_read_size;
+            const auto capacity = impl->gzip_encoded_ ? record_read_size : bulk_read_size;
             impl->read_buf_.reserve(static_cast<std::size_t>(
                 std::min(capacity, impl->content_length_.value_or(capacity))));
 
@@ -1687,7 +1702,7 @@ namespace aria2_next::protocol::http
 
             // Only a validated, unencoded 206 has an exact body boundary here.
             // Keep Beast in charge of redirects, chunk framing and all other responses.
-            if (allow_direct_read && hop == 0 && !parsed.is_https_ && !parsed.is_ftp_ &&
+            if (allow_direct_read && hop == 0 && !parsed.is_ftp_ &&
                 proxy.kind_ == net::ProxyKind::none && status == 206U && range_end_inclusive &&
                 *range_end_inclusive >= range_start && impl->content_length_ &&
                 *impl->content_length_ == *range_end_inclusive - range_start + 1 &&
@@ -1700,11 +1715,11 @@ namespace aria2_next::protocol::http
             }
 
             // Beast sizes reads from flat_buffer capacity. Short headers otherwise
-            // leave the body on 512-byte reads. TLS and the inflater consume 16 KiB.
-            constexpr std::uint64_t plain_read_size = 64ULL * 1024ULL;
+            // leave the body on 512-byte reads. Match the 64 KiB TLS input buffer;
+            // keep gzip inflation on 16 KiB chunks.
+            constexpr std::uint64_t bulk_read_size = 64ULL * 1024ULL;
             constexpr std::uint64_t record_read_size = 16ULL * 1024ULL;
-            const auto capacity =
-                parsed.is_https_ || impl->gzip_encoded_ ? record_read_size : plain_read_size;
+            const auto capacity = impl->gzip_encoded_ ? record_read_size : bulk_read_size;
             impl->read_buf_.reserve(static_cast<std::size_t>(
                 std::min(capacity, impl->content_length_.value_or(capacity))));
             co_return HttpRangeStream(std::move(impl));

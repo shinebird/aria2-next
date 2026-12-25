@@ -899,6 +899,7 @@ namespace aria2_next::protocol::ftp
             data_hs.split_mode_ = impl_->config_.tls_split_mode_;
             data_hs.session_slot_ = &sess->tls_session_slot_;
             data_hs.reuse_control_session_ = true;
+            data_hs.input_buffer_size_ = 65536U;
             auto* ssl_ctx = co_await impl_->tls_context_->asyncGet();
             data_stream = co_await net::upgradeToTlsStream(std::move(data_tcp), *ssl_ctx, data_hs);
         }
