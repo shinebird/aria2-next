@@ -442,6 +442,8 @@ namespace aria2_next::core
                 opts.getBool(PrefId::bt_force_encryption),
                 opts.getView(PrefId::bt_min_crypto_level) == "arc4",
             };
+            swarm.enable_peer_priority_ = opts.getBool(PrefId::bt_enable_peer_priority);
+            swarm.enable_smart_ban_ = opts.getBool(PrefId::bt_enable_smart_ban);
             if (!task.native_web_seeds_.empty())
             {
                 swarm.web_seeds_ = task.native_web_seeds_;

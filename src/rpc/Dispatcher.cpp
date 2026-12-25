@@ -501,7 +501,8 @@ namespace aria2_next::rpc
             if (!global && gid.empty())
                 throw std::invalid_argument("Expected GID");
             auto opts = global ? engine_.options() : engine_.options(gid);
-            apply(opts, p.at(global ? 0 : 1).as_object(),
+            auto& obj = p.at(global ? 0 : 1).as_object();
+            apply(opts, obj,
                   global
                       ? option::perm::change_global
                       : ([&]
@@ -511,7 +512,16 @@ namespace aria2_next::rpc
                                      return option::perm::change_active;
                              return option::perm::change_reserved;
                          })());
+            std::vector<std::pair<std::string, std::string>> updates;
+            if (global)
+            {
+                updates.reserve(obj.size());
+                for (const auto& [key, val] : obj)
+                    updates.emplace_back(std::string(key), std::string(val.as_string()));
+            }
             engine_.setOptions(gid, std::move(opts));
+            if (global)
+                co_await engine_.asyncPersistGlobalOptions(std::move(updates));
             co_return "OK";
         }
         if (m == "changePosition")

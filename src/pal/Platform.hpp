@@ -20,6 +20,7 @@ namespace aria2_next::pal
     [[nodiscard]] auto currentWorkingDir() -> std::string;
     [[nodiscard]] auto userHomeDir() -> std::string;
     [[nodiscard]] auto defaultConfigFilePath() -> std::string;
+    [[nodiscard]] auto modernConfigFilePath() -> std::string;
     [[nodiscard]] auto defaultResumeDbPath() -> std::string;
     [[nodiscard]] auto defaultNetrcPath() -> std::string;
     [[nodiscard]] auto defaultDhtFilePath(bool ipv6) -> std::string;

@@ -289,6 +289,17 @@ namespace aria2_next::pal
         return pathToUtf8(legacy_conf);
     }
 
+    auto modernConfigFilePath() -> std::string
+    {
+        if (const auto appdata = getEnvUtf8("APPDATA"); appdata.has_value() && !appdata->empty())
+        {
+            return pathToUtf8(std::filesystem::path(utf8ToWide(*appdata)) / L"aria2-next" /
+                              L"aria2-next.conf");
+        }
+        return pathToUtf8(std::filesystem::path(utf8ToWide(userHomeDir())) / L".aria2-next" /
+                          L"aria2-next.conf");
+    }
+
     auto defaultResumeDbPath() -> std::string
     {
         if (const auto local_appdata = getEnvUtf8("LOCALAPPDATA");

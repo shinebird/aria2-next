@@ -467,7 +467,7 @@ namespace aria2_next::bt::native
                     for (const auto& ep : std::span(fresh).first(count))
                         candidates_.push_back(
                             {.endpoint_ = ep, .mode_ = mode, .pex_ = source.has_value()});
-                    if (count && cursor_ < candidates_.size())
+                    if (options_.enable_peer_priority_ && count && cursor_ < candidates_.size())
                     {
                         // BEP 40: sort undialed tail candidates by canonical priority within
                         // each address family so dual-stack order is preserved without starving
@@ -939,7 +939,8 @@ namespace aria2_next::bt::native
                         [this](std::unique_ptr<PeerWire> wire, const Handshake& hello,
                                const Endpoint& endpoint)
                         {
-                            if (!available() || smart_ban_.isBanned(endpoint.address()))
+                            if (!available() || (options_.enable_smart_ban_ &&
+                                                 smart_ban_.isBanned(endpoint.address())))
                                 return;
                             const auto& expected =
                                 uploads_->alias_ && hello.info_hash_ == *uploads_->alias_
@@ -1636,7 +1637,7 @@ namespace aria2_next::bt::native
                             continue;
                         if (incoming_.empty())
                         {
-                            while (cursor_ < candidates_.size() &&
+                            while (options_.enable_smart_ban_ && cursor_ < candidates_.size() &&
                                    smart_ban_.isBanned(candidates_[cursor_].endpoint_.address()))
                                 ++cursor_;
                             if (cursor_ == candidates_.size())
@@ -1644,7 +1645,7 @@ namespace aria2_next::bt::native
                         }
                         else
                         {
-                            while (!incoming_.empty() &&
+                            while (options_.enable_smart_ban_ && !incoming_.empty() &&
                                    smart_ban_.isBanned(incoming_.front().endpoint_.address()))
                                 incoming_.pop_front();
                             if (incoming_.empty() && cursor_ == candidates_.size())
@@ -1931,7 +1932,7 @@ namespace aria2_next::bt::native
                             const auto index = pieces_.index();
                             if (!(co_await matches(index, bytes)))
                             {
-                                if (!fromWeb)
+                                if (!fromWeb && options_.enable_smart_ban_)
                                 {
                                     const auto tags = pieces_.frontContributors();
                                     std::vector<boost::asio::ip::address> ips;
@@ -1965,12 +1966,15 @@ namespace aria2_next::bt::native
                             }
                             else
                             {
-                                for (const auto& bad_ip :
-                                     smart_ban_.recordGoodPiece(index, bytes, block_size))
+                                if (options_.enable_smart_ban_)
                                 {
-                                    for (auto& p : peers_)
-                                        if (p && p->alive_ && p->endpoint_.address() == bad_ip)
-                                            drop(*p, true);
+                                    for (const auto& bad_ip :
+                                         smart_ban_.recordGoodPiece(index, bytes, block_size))
+                                    {
+                                        for (auto& p : peers_)
+                                            if (p && p->alive_ && p->endpoint_.address() == bad_ip)
+                                                drop(*p, true);
+                                    }
                                 }
                                 if (uploads_ && !file_.partial() &&
                                     verified_->bytes() + file_.slotLength(index) == file_.length_)

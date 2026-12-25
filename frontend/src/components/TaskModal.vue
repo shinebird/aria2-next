@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { hasDesktopShell, requestPickDir } from '../utils/desktop'
 
 export type ModalMode = 'new' | 'changeUri' | 'relocate' | 'rpc'
@@ -30,12 +30,18 @@ const dir = ref('')
 const out = ref('')
 const split = ref('')
 const speedLimit = ref('')
+const uploadLimit = ref('')
+const superSeeding = ref('false')
 const torrentBase64 = ref('')
 const torrentName = ref('')
 const oldUris = ref<string[]>([])
 const newUri = ref('')
 const endpoint = ref('')
 const token = ref('')
+
+const isBtNewTask = computed(
+  () => Boolean(torrentBase64.value) || /(^|\n)\s*magnet:/i.test(uriText.value)
+)
 
 watch(
   () => props.pickedDir,
@@ -53,6 +59,8 @@ watch(
     torrentName.value = ''
     split.value = ''
     speedLimit.value = ''
+    uploadLimit.value = ''
+    superSeeding.value = 'false'
     dir.value = props.initialDir ?? ''
     out.value = props.initialOut ?? ''
     oldUris.value = [...(props.initialUris ?? [])]
@@ -83,6 +91,10 @@ function submit(): void {
     if (out.value.trim()) options.out = out.value.trim()
     if (split.value.trim()) options.split = split.value.trim()
     if (speedLimit.value.trim()) options['max-download-limit'] = speedLimit.value.trim()
+    if (uploadLimit.value.trim()) options['max-upload-limit'] = uploadLimit.value.trim()
+    if (isBtNewTask.value && superSeeding.value === 'true') {
+      options['bt-super-seeding'] = 'true'
+    }
     const uris = uriText.value
       .split(/\r?\n/)
       .map((s) => s.trim())
@@ -140,9 +152,20 @@ function submit(): void {
             <input v-model="split" placeholder="默认" />
           </div>
           <div class="field" style="flex: 1">
-            <label>限速（如 2M）</label>
+            <label>下载限速（如 2M）</label>
             <input v-model="speedLimit" placeholder="0 = 不限速" />
           </div>
+          <div class="field" style="flex: 1">
+            <label>上传限速（如 512K）</label>
+            <input v-model="uploadLimit" placeholder="0 = 不限速" />
+          </div>
+        </div>
+        <div v-if="isBtNewTask" class="field">
+          <label>超级做种（bt-super-seeding，BEP 16 仅原生 BT）</label>
+          <select v-model="superSeeding">
+            <option value="false">关闭（默认）</option>
+            <option value="true">开启</option>
+          </select>
         </div>
       </template>
 

@@ -1671,6 +1671,26 @@ namespace aria2_next::option
              .flags_ = task_rw,
              .description_ = "Enable BEP 16 super-seeding (initial seeding) mode on the "
                                 "native BitTorrent backend.", },
+            {
+             .id_ = PrefId::bt_enable_peer_priority,
+             .name_ = "bt-enable-peer-priority",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "true",
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = task_rw,
+             .description_ = "Enable BEP 40 canonical peer priority ordering on the "
+                                "native BitTorrent backend.", },
+            {
+             .id_ = PrefId::bt_enable_smart_ban,
+             .name_ = "bt-enable-smart-ban",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "true",
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = task_rw,
+             .description_ = "Enable block-level Smart Ban on hash failure in the "
+                                "native BitTorrent backend.", },
 #endif
             {
              .id_ = PrefId::bt_enable_lpd,

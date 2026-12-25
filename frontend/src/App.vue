@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import TaskModal, { type ModalMode } from './components/TaskModal.vue'
 import { rpc } from './rpc/client'
-import type { GlobalStat, SeedPressureStatus, TaskStatus, VersionInfo } from './types'
+import type { GlobalStat, SeedPressureStatus, TaskStatus, UpnpStatus, VersionInfo } from './types'
 import { formatBytes, formatEta, formatSpeed, progressPercent, taskDisplayName } from './utils/format'
 import {
   hasDesktopShell,
@@ -33,14 +33,20 @@ const globalOpts = ref<Record<string, string>>({})
 const settingsDir = ref('')
 const settingsMaxConcurrent = ref('')
 const settingsDownLimit = ref('')
+const settingsUpLimit = ref('')
 const settingsEtaSplit = ref('true')
+const settingsSuperSeeding = ref('false')
+const settingsPeerPriority = ref('true')
+const settingsSmartBan = ref('true')
 const settingsSeedGuard = ref('true')
 const settingsMaxTimeWait = ref('12000')
 const settingsMaxNonpaged = ref('0')
-const settingsMaxTcpFail = ref('64')
+const settingsMaxTcpFail = ref('0')
 const settingsMinAvailMem = ref('0')
 const seedPressure = ref<SeedPressureStatus | null>(null)
 const hasSeedGuardOpts = ref(false)
+const hasBtSchedOpts = ref(false)
+const upnpStatus = ref<UpnpStatus | null>(null)
 
 const modalMode = ref<ModalMode | null>(null)
 const modalGid = ref('')
@@ -136,18 +142,32 @@ async function refresh(): Promise<void> {
 
 async function loadSettings(): Promise<void> {
   try {
-    const opts = await rpc.getGlobalOption()
+    const [opts, upnp] = await Promise.all([
+      rpc.getGlobalOption(),
+      rpc.getUpnpStatus().catch(() => null)
+    ])
     globalOpts.value = opts
+    upnpStatus.value = upnp
     settingsDir.value = opts.dir ?? ''
     settingsMaxConcurrent.value = opts['max-concurrent-downloads'] ?? ''
     settingsDownLimit.value = opts['max-overall-download-limit'] ?? ''
+    settingsUpLimit.value = opts['max-overall-upload-limit'] ?? ''
     settingsEtaSplit.value = opts['enable-eta-tail-split'] ?? 'true'
+    hasBtSchedOpts.value =
+      'bt-super-seeding' in opts ||
+      'bt-enable-peer-priority' in opts ||
+      'bt-enable-smart-ban' in opts
+    if (hasBtSchedOpts.value) {
+      settingsSuperSeeding.value = opts['bt-super-seeding'] ?? 'false'
+      settingsPeerPriority.value = opts['bt-enable-peer-priority'] ?? 'true'
+      settingsSmartBan.value = opts['bt-enable-smart-ban'] ?? 'true'
+    }
     hasSeedGuardOpts.value = 'bt-seed-buffer-guard' in opts
     if (hasSeedGuardOpts.value) {
       settingsSeedGuard.value = opts['bt-seed-buffer-guard'] ?? 'true'
       settingsMaxTimeWait.value = opts['bt-seed-max-time-wait'] ?? '12000'
       settingsMaxNonpaged.value = opts['bt-seed-max-nonpaged-mib'] ?? '0'
-      settingsMaxTcpFail.value = opts['bt-seed-max-tcp-fail-rate'] ?? '64'
+      settingsMaxTcpFail.value = opts['bt-seed-max-tcp-fail-rate'] ?? '0'
       settingsMinAvailMem.value = opts['bt-seed-min-avail-mem-mib'] ?? '0'
     }
   } catch (err) {
@@ -166,7 +186,19 @@ async function saveGlobalSettings(): Promise<void> {
       dir: settingsDir.value,
       'max-concurrent-downloads': settingsMaxConcurrent.value,
       'max-overall-download-limit': settingsDownLimit.value,
+      'max-overall-upload-limit': settingsUpLimit.value,
       'enable-eta-tail-split': settingsEtaSplit.value
+    }
+    if (hasBtSchedOpts.value) {
+      if ('bt-super-seeding' in globalOpts.value) {
+        payload['bt-super-seeding'] = settingsSuperSeeding.value
+      }
+      if ('bt-enable-peer-priority' in globalOpts.value) {
+        payload['bt-enable-peer-priority'] = settingsPeerPriority.value
+      }
+      if ('bt-enable-smart-ban' in globalOpts.value) {
+        payload['bt-enable-smart-ban'] = settingsSmartBan.value
+      }
     }
     if (hasSeedGuardOpts.value) {
       payload['bt-seed-buffer-guard'] = settingsSeedGuard.value
@@ -176,7 +208,7 @@ async function saveGlobalSettings(): Promise<void> {
       payload['bt-seed-min-avail-mem-mib'] = settingsMinAvailMem.value
     }
     await rpc.changeGlobalOption(payload)
-    showToast('全局设置已保存')
+    showToast('全局设置已生效并写入配置文件（--no-conf 时不落盘）')
   } catch (err) {
     showToast(err instanceof Error ? err.message : String(err), true)
   }
@@ -361,6 +393,9 @@ onBeforeUnmount(() => {
       <main class="content">
         <div v-if="tab === 'settings'" class="settings-card">
           <h3 style="margin-top: 0">全局下载设置</h3>
+          <div class="task-meta" style="margin-bottom: 12px">
+            修改后立即生效，并写回 <code>aria2-next.conf</code> 或启动时指定的 <code>--conf-path</code>（<code>--no-conf</code> 时跳过写入）。
+          </div>
           <div class="field">
             <label>默认保存目录（dir）</label>
             <input v-model="settingsDir" />
@@ -374,9 +409,28 @@ onBeforeUnmount(() => {
             <input v-model="settingsDownLimit" />
           </div>
           <div class="field">
+            <label>全局上传限速（max-overall-upload-limit，0 为不限速）</label>
+            <input v-model="settingsUpLimit" />
+          </div>
+          <div class="field">
             <label>ETA 动态尾段切分（enable-eta-tail-split：true / false）</label>
             <input v-model="settingsEtaSplit" />
           </div>
+          <template v-if="hasBtSchedOpts">
+            <h4 style="margin: 16px 0 10px">BT 高级调度策略（仅原生后端）</h4>
+            <div v-if="'bt-super-seeding' in globalOpts" class="field">
+              <label>超级做种（bt-super-seeding，BEP 16：true / false）</label>
+              <input v-model="settingsSuperSeeding" />
+            </div>
+            <div v-if="'bt-enable-peer-priority' in globalOpts" class="field">
+              <label>BEP 40 节点优先级排序（bt-enable-peer-priority：true / false）</label>
+              <input v-model="settingsPeerPriority" />
+            </div>
+            <div v-if="'bt-enable-smart-ban' in globalOpts" class="field">
+              <label>块级 Smart Ban（bt-enable-smart-ban：true / false）</label>
+              <input v-model="settingsSmartBan" />
+            </div>
+          </template>
           <template v-if="hasSeedGuardOpts">
             <h4 style="margin: 16px 0 10px">做种缓冲保护</h4>
             <div class="field">
@@ -400,7 +454,32 @@ onBeforeUnmount(() => {
               <input v-model="settingsMinAvailMem" />
             </div>
           </template>
-          <button class="btn btn-primary" @click="saveGlobalSettings">保存设置</button>
+          <div style="display: flex; gap: 8px; align-items: center; margin-top: 12px">
+            <button class="btn btn-primary" @click="saveGlobalSettings">保存设置</button>
+          </div>
+
+          <template v-if="upnpStatus !== null">
+            <h4 style="margin: 20px 0 8px">端口映射状态（UPnP / PCP / NAT-PMP，只读）</h4>
+            <div class="task-meta" style="margin-bottom: 8px">
+              <span>状态：{{ upnpStatus.enabled ? '已启用' : '未启用' }}</span>
+              <span>（<code>--bt-enable-upnp</code> 仅支持启动时配置）</span>
+            </div>
+            <div v-if="upnpStatus.enabled && upnpStatus.mappings.length === 0" class="task-meta">
+              当前暂无活跃端口映射记录。
+            </div>
+            <div
+              v-for="(m, idx) in upnpStatus.mappings"
+              :key="idx"
+              class="task-meta"
+              style="padding: 4px 0; border-top: 1px solid var(--border)"
+            >
+              <span class="tag">{{ m.method || 'upnp' }}</span>
+              <span>{{ m.protocol }} {{ m.internalPort }} → {{ m.externalPort }}</span>
+              <span>{{ m.state }}</span>
+              <span v-if="Number(m.leaseRemaining) > 0">剩余 {{ m.leaseRemaining }}s</span>
+              <span v-if="m.error" style="color: var(--danger)">{{ m.error }}</span>
+            </div>
+          </template>
         </div>
 
         <template v-else>

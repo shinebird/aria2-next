@@ -61,3 +61,18 @@ export interface SeedPressureStatus {
   availPhysBytes: string
   totalPhysBytes: string
 }
+
+export interface UpnpMapping {
+  protocol: string
+  internalPort: string
+  externalPort: string
+  leaseRemaining: string
+  method: string
+  state: string
+  error: string
+}
+
+export interface UpnpStatus {
+  enabled: boolean
+  mappings: UpnpMapping[]
+}

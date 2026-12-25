@@ -17,10 +17,12 @@
 #include <format>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -685,5 +687,109 @@ namespace aria2_next::option
         }
 
         return outcome;
+    }
+
+    auto mergeConfigFileUpdates(std::string_view existing,
+                                std::span<const std::pair<std::string, std::string>> updates)
+        -> std::string
+    {
+        std::map<std::string, std::string> dedup;
+        std::vector<std::string> update_order;
+        update_order.reserve(updates.size());
+        for (const auto& [key, val] : updates)
+        {
+            if (key.empty() || key.find_first_of("\r\n=") != std::string::npos ||
+                val.find_first_of("\r\n") != std::string::npos)
+            {
+                throw std::invalid_argument("Invalid config key or value for persistence");
+            }
+            if (dedup.try_emplace(key, val).second)
+            {
+                update_order.push_back(key);
+            }
+            else
+            {
+                dedup[key] = val;
+            }
+        }
+
+        constexpr std::string_view utf8_bom = "\xEF\xBB\xBF";
+        const bool has_bom = existing.starts_with(utf8_bom);
+        if (has_bom)
+        {
+            existing.remove_prefix(utf8_bom.size());
+        }
+        const bool use_crlf = existing.find("\r\n") != std::string_view::npos;
+        const std::string_view eol = use_crlf ? "\r\n" : "\n";
+
+        std::vector<std::string> lines;
+        std::size_t pos = 0;
+        while (pos < existing.size())
+        {
+            const std::size_t nl = existing.find('\n', pos);
+            std::string_view line = (nl == std::string_view::npos) ? existing.substr(pos)
+                                                                   : existing.substr(pos, nl - pos);
+            if (!line.empty() && line.back() == '\r')
+            {
+                line.remove_suffix(1);
+            }
+            lines.emplace_back(line);
+            if (nl == std::string_view::npos)
+            {
+                break;
+            }
+            pos = nl + 1;
+        }
+
+        std::map<std::string, std::size_t> last_index;
+        for (std::size_t i = 0; i < lines.size(); ++i)
+        {
+            std::string_view trimmed = util::trim(lines[i]);
+            if (trimmed.empty() || trimmed.starts_with('#'))
+            {
+                continue;
+            }
+            const std::size_t eq = trimmed.find('=');
+            if (eq == std::string_view::npos)
+            {
+                continue;
+            }
+            const std::string_view key = util::trim(trimmed.substr(0, eq));
+            if (!key.empty())
+            {
+                last_index[std::string(key)] = i;
+            }
+        }
+
+        for (const auto& key : update_order)
+        {
+            const auto& val = dedup.at(key);
+            std::string entry;
+            entry.reserve(key.size() + 1 + val.size());
+            entry.append(key);
+            entry.push_back('=');
+            entry.append(val);
+            if (const auto it = last_index.find(key); it != last_index.end())
+            {
+                lines[it->second] = std::move(entry);
+            }
+            else
+            {
+                last_index[key] = lines.size();
+                lines.push_back(std::move(entry));
+            }
+        }
+
+        std::string out;
+        if (has_bom)
+        {
+            out.append(utf8_bom);
+        }
+        for (const auto& line : lines)
+        {
+            out.append(line);
+            out.append(eol);
+        }
+        return out;
     }
 } // namespace aria2_next::option

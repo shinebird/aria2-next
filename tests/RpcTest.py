@@ -567,6 +567,20 @@ def exercise(root, port, origin, tls, redirect, exit_case):
     if bt:
         assert "error" in post(request("aria2.getUpnpStatus"))
         assert call("getUpnpStatus") == {"enabled": False, "mappings": []}
+        assert call("changeGlobalOption", {
+            "bt-super-seeding": "true",
+            "bt-enable-peer-priority": "false",
+            "bt-enable-smart-ban": "false",
+        }) == "OK"
+        bt_opts = call("getGlobalOption")
+        assert bt_opts["bt-super-seeding"] == "true", bt_opts.get("bt-super-seeding")
+        assert bt_opts["bt-enable-peer-priority"] == "false", bt_opts.get("bt-enable-peer-priority")
+        assert bt_opts["bt-enable-smart-ban"] == "false", bt_opts.get("bt-enable-smart-ban")
+        assert call("changeGlobalOption", {
+            "bt-super-seeding": "false",
+            "bt-enable-peer-priority": "true",
+            "bt-enable-smart-ban": "true",
+        }) == "OK"
     else:
         call("getUpnpStatus", error=True)
     call("changeGlobalOption", {"bt-enable-upnp": "true"}, error=True)
@@ -698,7 +712,84 @@ def run(root, origin, tls=None, extra=(), redirect=None, exit_case=None, expecte
             proc.wait()
 
 
+def test_conf_persistence(root):
+    conf_dir = Path(root) / "conf-persist"
+    conf_dir.mkdir()
+    conf_file = conf_dir / "custom.conf"
+    conf_file.write_text("# keep this comment\n\nmax-overall-download-limit=1M\n", encoding="utf-8")
+
+    def launch_and_call(extra_args, calls):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        proc = subprocess.Popen(
+            [str(EXE), "--enable-rpc", "--rpc-secret=test", f"--rpc-listen-port={port}",
+             "--resume-db=resume.db", "--dir=.", "--quiet", *extra_args],
+            cwd=conf_dir,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                        break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("RPC server did not start")
+                    time.sleep(0.05)
+
+            def rpc_call(method, *params):
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": f"aria2.{method}",
+                                   "params": ["token:test", *params]}).encode()
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("POST", "/jsonrpc", body, {"Content-Type": "application/json"})
+                    resp = json.loads(conn.getresponse().read())
+                finally:
+                    conn.close()
+                assert "error" not in resp, resp
+                return resp["result"]
+
+            results = [fn(rpc_call) for fn in calls]
+            assert rpc_call("shutdown") == "OK"
+            assert proc.wait(8) == 0
+            return results
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    # Persist updates to explicit --conf-path while preserving comments.
+    launch_and_call(
+        [f"--conf-path={conf_file}"],
+        [
+            lambda c: c("changeGlobalOption", {
+                "max-overall-download-limit": "3M",
+                "max-overall-upload-limit": "512K",
+            })
+        ],
+    )
+    saved_text = conf_file.read_text(encoding="utf-8")
+    assert "# keep this comment" in saved_text, saved_text
+    assert "max-overall-download-limit=3M" in saved_text, saved_text
+    assert "max-overall-upload-limit=512K" in saved_text, saved_text
+
+    # Restart and confirm values were loaded back from custom.conf.
+    [reloaded] = launch_and_call([f"--conf-path={conf_file}"], [lambda c: c("getGlobalOption")])
+    assert reloaded["max-overall-download-limit"] == str(3 * 1024 * 1024), reloaded["max-overall-download-limit"]
+    assert reloaded["max-overall-upload-limit"] == str(512 * 1024), reloaded["max-overall-upload-limit"]
+
+    # --no-conf must skip writing to config file.
+    before = saved_text
+    launch_and_call(
+        ["--no-conf", f"--conf-path={conf_file}"],
+        [lambda c: c("changeGlobalOption", {"max-overall-upload-limit": "256K"})],
+    )
+    assert conf_file.read_text(encoding="utf-8") == before
+
+
 with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), CancelOrigin) as server:
+    test_conf_persistence(tmp)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         run(Path(tmp), f"http://127.0.0.1:{server.server_port}", exit_case="cancel",

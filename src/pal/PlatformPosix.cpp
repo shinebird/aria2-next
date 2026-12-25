@@ -119,6 +119,16 @@ namespace aria2_next::pal
         return (std::filesystem::path(userHomeDir()) / ".aria2" / "aria2.conf").string();
     }
 
+    auto modernConfigFilePath() -> std::string
+    {
+        if (const auto xdg = getEnvUtf8("XDG_CONFIG_HOME"); xdg.has_value() && !xdg->empty())
+        {
+            return (std::filesystem::path(*xdg) / "aria2-next" / "aria2-next.conf").string();
+        }
+        return (std::filesystem::path(userHomeDir()) / ".config" / "aria2-next" / "aria2-next.conf")
+            .string();
+    }
+
     auto defaultResumeDbPath() -> std::string
     {
         if (const auto xdg_state = getEnvUtf8("XDG_STATE_HOME");

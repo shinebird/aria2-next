@@ -6,6 +6,7 @@
 #include "core/StreamDownloadTask.hpp"
 #include "metalink/Metalink.hpp"
 #include "option/InputFileReader.hpp"
+#include "option/OptionParser.hpp"
 #include "option/OptionSpec.hpp"
 #include "option/UriExpander.hpp"
 #include "pal/HookProcess.hpp"
@@ -226,6 +227,8 @@ namespace aria2_next::core
             }
             std::vector<std::int64_t> deleted;
             std::set<std::string> adding;
+            std::map<std::string, std::string> pending_conf_updates_;
+            bool conf_write_in_flight_{false};
             struct Demand
             {
                     std::size_t direct{}, torrents{};
@@ -900,6 +903,50 @@ namespace aria2_next::core
         }
         impl_->wake.cancel();
     }
+    auto DownloadEngine::asyncPersistGlobalOptions(
+        std::vector<std::pair<std::string, std::string>> updates) -> boost::cobalt::promise<void>
+    {
+        if (updates.empty() || impl_->opts.getBool(PrefId::no_conf))
+            co_return;
+        for (auto& [key, val] : updates)
+            impl_->pending_conf_updates_[std::move(key)] = std::move(val);
+        if (impl_->conf_write_in_flight_)
+            co_return;
+        impl_->conf_write_in_flight_ = true;
+        struct Guard
+        {
+                bool& flag_;
+                ~Guard() noexcept { flag_ = false; }
+        } guard{impl_->conf_write_in_flight_};
+
+        const std::string target_utf8 = impl_->opts.isDefinedLocal(PrefId::conf_path)
+                                            ? std::string(impl_->opts.getView(PrefId::conf_path))
+                                            : pal::modernConfigFilePath();
+        const std::filesystem::path target_path(std::u8string_view(
+            reinterpret_cast<const char8_t*>(target_utf8.data()), target_utf8.size()));
+        constexpr std::uint64_t max_conf_bytes = 4ULL * 1024U * 1024U;
+
+        while (!impl_->pending_conf_updates_.empty())
+        {
+            std::vector<std::pair<std::string, std::string>> batch;
+            batch.reserve(impl_->pending_conf_updates_.size());
+            for (auto& [key, val] : impl_->pending_conf_updates_)
+                batch.emplace_back(std::move(key), std::move(val));
+            impl_->pending_conf_updates_.clear();
+
+            const auto existing_bytes =
+                co_await util::asyncReadFile(impl_->pool, target_path, max_conf_bytes);
+            std::string_view existing;
+            if (existing_bytes.has_value())
+            {
+                existing = {reinterpret_cast<const char*>(existing_bytes->data()),
+                            existing_bytes->size()};
+            }
+            const std::string merged = option::mergeConfigFileUpdates(existing, batch);
+            const auto raw = std::as_bytes(std::span(merged));
+            co_await util::asyncWriteFileAtomic(impl_->pool, target_path, {raw.begin(), raw.end()});
+        }
+    }
     std::size_t DownloadEngine::move(std::string_view gid, std::int64_t pos, std::string_view how)
     {
         auto& item = impl_->find(gid);
@@ -1002,7 +1049,8 @@ namespace aria2_next::core
     auto DownloadEngine::enqueue(option::DownloadRequest req) -> std::string
     {
         auto& [opts, pool, db, limiter, stop, items, waiting, gids, active_paths, stats, cookies,
-               wake, listener, results, deleted, adding, demand] = *impl_;
+               wake, listener, results, deleted, adding, pending_conf_updates, conf_write_in_flight,
+               demand] = *impl_;
         std::string first_gid;
         auto add = [&](std::vector<std::string> sources)
         {
@@ -1216,7 +1264,8 @@ namespace aria2_next::core
     auto DownloadEngine::asyncRun(std::vector<std::string> uris) -> boost::cobalt::promise<ExitCode>
     {
         auto& [opts, pool, db, limiter, stop, items, waiting, gids, active_paths, stats, cookies,
-               wake, listener, results, deleted, adding, demand] = *impl_;
+               wake, listener, results, deleted, adding, pending_conf_updates, conf_write_in_flight,
+               demand] = *impl_;
         if (!opts.isBlank(PrefId::server_stat_if))
         {
             auto data = co_await util::asyncReadFile(

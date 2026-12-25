@@ -116,6 +116,8 @@ namespace aria2_next::core
             auto asyncRelocate(std::string_view gid, std::optional<std::string> new_dir,
                                std::optional<std::string> new_out) -> boost::cobalt::promise<void>;
             void setOptions(std::string_view gid, option::OptionStore options);
+            auto asyncPersistGlobalOptions(std::vector<std::pair<std::string, std::string>> updates)
+                -> boost::cobalt::promise<void>;
             std::size_t move(std::string_view gid, std::int64_t position, std::string_view how);
             void clearResults(std::string_view gid = {});
             boost::cobalt::promise<void> persist();

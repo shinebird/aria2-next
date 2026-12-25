@@ -334,3 +334,60 @@ BOOST_AUTO_TEST_CASE(legacyCompatibilityOptionsAcceptedTest)
     BOOST_CHECK_EQUAL(outcome.options_.getInt64(PrefId::bt_request_peer_speed_limit), 100LL * 1024);
     BOOST_CHECK_EQUAL(outcome.options_.getView(PrefId::peer_agent), "aria2-next-test/1.0");
 }
+
+BOOST_AUTO_TEST_CASE(mergeConfigFileUpdatesPreservesFormattingAndRejectsInjection)
+{
+    using aria2_next::option::mergeConfigFileUpdates;
+    using Pair = std::pair<std::string, std::string>;
+    const std::string original = "\xEF\xBB\xBF"
+                                 "# user header comment\r\n"
+                                 "\r\n"
+                                 "dir=D:/Old\r\n"
+                                 "max-concurrent-downloads=2\r\n"
+                                 "max-concurrent-downloads=4\r\n"
+                                 "continue=true\r\n";
+    const std::vector<Pair> updates{
+        {                     "dir", "D:/New"},
+        {"max-concurrent-downloads",      "8"},
+        {"max-overall-upload-limit",   "512K"},
+        {"max-overall-upload-limit",     "1M"},
+    };
+    const std::string merged = mergeConfigFileUpdates(original, updates);
+    const std::string expected = "\xEF\xBB\xBF"
+                                 "# user header comment\r\n"
+                                 "\r\n"
+                                 "dir=D:/New\r\n"
+                                 "max-concurrent-downloads=2\r\n"
+                                 "max-concurrent-downloads=8\r\n"
+                                 "continue=true\r\n"
+                                 "max-overall-upload-limit=1M\r\n";
+    BOOST_CHECK_EQUAL(merged, expected);
+
+    // Empty existing file creates a clean LF file
+    const std::vector<Pair> fresh_updates{
+        {"max-overall-download-limit", "2M"}
+    };
+    BOOST_CHECK_EQUAL(mergeConfigFileUpdates("", fresh_updates), "max-overall-download-limit=2M\n");
+
+    // Reject CR/LF or '=' in key/value
+    BOOST_CHECK_THROW(static_cast<void>(mergeConfigFileUpdates("",
+                                                               std::vector<Pair>{
+                                                                   {"a\nb", "1"}
+    })),
+                      std::invalid_argument);
+    BOOST_CHECK_THROW(static_cast<void>(mergeConfigFileUpdates("",
+                                                               std::vector<Pair>{
+                                                                   {"a", "1\r\n2"}
+    })),
+                      std::invalid_argument);
+    BOOST_CHECK_THROW(static_cast<void>(mergeConfigFileUpdates("",
+                                                               std::vector<Pair>{
+                                                                   {"a=b", "1"}
+    })),
+                      std::invalid_argument);
+    BOOST_CHECK_THROW(static_cast<void>(mergeConfigFileUpdates("",
+                                                               std::vector<Pair>{
+                                                                   {"", "1"}
+    })),
+                      std::invalid_argument);
+}
