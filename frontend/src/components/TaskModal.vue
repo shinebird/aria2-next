@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
+import { hasDesktopShell, requestPickDir } from '../utils/desktop'
 
 export type ModalMode = 'new' | 'changeUri' | 'relocate' | 'rpc'
 
@@ -11,7 +12,10 @@ const props = defineProps<{
   initialUris?: string[]
   initialEndpoint?: string
   initialToken?: string
+  pickedDir?: string
 }>()
+
+const desktop = hasDesktopShell()
 
 const emit = defineEmits<{
   close: []
@@ -32,6 +36,13 @@ const oldUris = ref<string[]>([])
 const newUri = ref('')
 const endpoint = ref('')
 const token = ref('')
+
+watch(
+  () => props.pickedDir,
+  (val) => {
+    if (val) dir.value = val
+  }
+)
 
 watch(
   () => props.mode,
@@ -114,7 +125,10 @@ function submit(): void {
         </div>
         <div class="field">
           <label>保存目录（dir，可选）</label>
-          <input v-model="dir" placeholder="留空使用全局默认目录" />
+          <div style="display: flex; gap: 6px">
+            <input v-model="dir" placeholder="留空使用全局默认目录" />
+            <button v-if="desktop" class="btn" type="button" @click="requestPickDir()">浏览</button>
+          </div>
         </div>
         <div class="field">
           <label>文件名（out，可选）</label>
@@ -146,7 +160,10 @@ function submit(): void {
       <template v-else-if="mode === 'relocate'">
         <div class="field">
           <label>新目录（dir）</label>
-          <input v-model="dir" placeholder="例如 D:/Downloads/Archive" />
+          <div style="display: flex; gap: 6px">
+            <input v-model="dir" placeholder="例如 D:/Downloads/Archive" />
+            <button v-if="desktop" class="btn" type="button" @click="requestPickDir()">浏览</button>
+          </div>
         </div>
         <div class="field">
           <label>新文件名（out，BT 任务请留空）</label>

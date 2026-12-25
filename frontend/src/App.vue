@@ -4,8 +4,17 @@ import TaskModal, { type ModalMode } from './components/TaskModal.vue'
 import { rpc } from './rpc/client'
 import type { GlobalStat, TaskStatus, VersionInfo } from './types'
 import { formatBytes, formatEta, formatSpeed, progressPercent, taskDisplayName } from './utils/format'
+import {
+  hasDesktopShell,
+  notifyDesktop,
+  onDesktopMessage,
+  openLocalPath,
+  revealInExplorer
+} from './utils/desktop'
 
 type Tab = 'active' | 'waiting' | 'paused' | 'stopped' | 'settings'
+
+const desktop = hasDesktopShell()
 
 const tab = ref<Tab>('active')
 const connected = ref(false)
@@ -31,6 +40,9 @@ const modalGid = ref('')
 const modalDir = ref('')
 const modalOut = ref('')
 const modalUris = ref<string[]>([])
+const pickedDir = ref('')
+let prevActiveGids = new Map<string, string>()
+let stopDesktopListener: (() => void) | null = null
 
 const toast = ref<{ msg: string; error: boolean } | null>(null)
 let toastTimer: number | null = null
@@ -64,6 +76,16 @@ async function refresh(): Promise<void> {
       rpc.tellStopped(0, 200)
     ])
     stat.value = gs
+    if (desktop) {
+      for (const t of stop) {
+        if (t.status === 'complete' && prevActiveGids.has(t.gid)) {
+          notifyDesktop('下载完成', prevActiveGids.get(t.gid) ?? taskDisplayName(t))
+        }
+      }
+      const nextActive = new Map<string, string>()
+      for (const t of act) nextActive.set(t.gid, taskDisplayName(t))
+      prevActiveGids = nextActive
+    }
     activeTasks.value = act
     waitingTasks.value = wait
     stoppedTasks.value = stop
@@ -205,6 +227,13 @@ onMounted(() => {
     connected.value = ok
     if (ok) void refresh()
   }
+  stopDesktopListener = onDesktopMessage((msg) => {
+    if (msg.type === 'pickedDir' && msg.path) {
+      pickedDir.value = msg.path
+    } else if (msg.type === 'torrentDrop' && msg.data) {
+      void runAction(() => rpc.addTorrent(msg.data!), `已拖入种子：${msg.name ?? 'torrent'}`)
+    }
+  })
   rpc.connect()
   void refresh()
   pollTimer = window.setInterval(() => {
@@ -215,6 +244,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (pollTimer !== null) window.clearInterval(pollTimer)
   if (toastTimer !== null) window.clearTimeout(toastTimer)
+  stopDesktopListener?.()
   rpc.disconnect()
 })
 </script>
@@ -330,6 +360,20 @@ onBeforeUnmount(() => {
                   移文件
                 </button>
                 <button
+                  v-if="desktop && task.files?.[0]?.path"
+                  class="btn btn-sm"
+                  @click="revealInExplorer(task.files[0].path)"
+                >
+                  定位
+                </button>
+                <button
+                  v-if="desktop && task.status === 'complete' && task.files?.[0]?.path"
+                  class="btn btn-sm"
+                  @click="openLocalPath(task.files[0].path)"
+                >
+                  打开
+                </button>
+                <button
                   v-if="task.status === 'complete' || task.status === 'error' || task.status === 'removed'"
                   class="btn btn-sm btn-danger"
                   @click="runAction(() => rpc.removeDownloadResult(task.gid), '已移除记录')"
@@ -381,6 +425,7 @@ onBeforeUnmount(() => {
       :initial-uris="modalUris"
       :initial-endpoint="rpc.endpoint"
       :initial-token="rpc.token"
+      :picked-dir="pickedDir"
       @close="modalMode = null"
       @submit-new="onSubmitNew"
       @submit-change-uri="onSubmitChangeUri"

@@ -21,6 +21,8 @@ option(ARIA2_NEXT_ENABLE_BT_LIBTORRENT "Enable legacy libtorrent backend fallbac
 option(ARIA2_NEXT_RELEASE_BUILD "Build release configuration without developer-only options" OFF)
 option(ARIA2_NEXT_ENABLE_WEBUI "Embed built Vue WebUI from data/ui" ON)
 option(ARIA2_NEXT_ENABLE_WEBUI_DIR "Enable developer-only --webui-dir option" ON)
+option(ARIA2_NEXT_ENABLE_DESKTOP_GUI "Build Windows WebView2 desktop shell (aria2-next-gui)" OFF)
+set(ARIA2_NEXT_WEBVIEW2_ROOT "" CACHE PATH "Path to extracted Microsoft.Web.WebView2 SDK root")
 
 find_package(
     Boost 1.93 CONFIG REQUIRED
@@ -265,6 +267,23 @@ if(ARIA2_NEXT_ENABLE_WEBUI)
         endif()
     else()
         message(WARNING "ARIA2_NEXT_ENABLE_WEBUI is ON but data/ui/index.html is missing; WebUI disabled.")
+    endif()
+endif()
+
+if(WIN32 AND ARIA2_NEXT_ENABLE_DESKTOP_GUI)
+    find_path(WEBVIEW2_INCLUDE_DIR WebView2.h
+              HINTS "${ARIA2_NEXT_WEBVIEW2_ROOT}/build/native/include")
+    find_library(WEBVIEW2_LOADER_STATIC WebView2LoaderStatic
+                 HINTS "${ARIA2_NEXT_WEBVIEW2_ROOT}/build/native/x64")
+    if(WEBVIEW2_INCLUDE_DIR AND WEBVIEW2_LOADER_STATIC)
+        add_executable(aria2-next-gui WIN32 tools/desktop-win/Main.cpp)
+        target_include_directories(aria2-next-gui PRIVATE "${WEBVIEW2_INCLUDE_DIR}")
+        target_link_libraries(aria2-next-gui PRIVATE
+            "${WEBVIEW2_LOADER_STATIC}"
+            user32 shell32 ole32 oleaut32 advapi32 dwmapi shlwapi version bcrypt winhttp ws2_32)
+        install(TARGETS aria2-next-gui RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT Runtime)
+    else()
+        message(WARNING "WebView2 SDK not found; set ARIA2_NEXT_WEBVIEW2_ROOT to build aria2-next-gui.")
     endif()
 endif()
 
