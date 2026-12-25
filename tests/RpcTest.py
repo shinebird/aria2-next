@@ -574,6 +574,7 @@ def exercise(root, port, origin, tls, redirect, exit_case):
             "bt-enable-fast-ext": "false",
             "bt-enable-tit-for-tat": "false",
             "bt-sequential-download": "true",
+            "bt-enable-endgame": "false",
             "bt-enable-holepunch": "false",
         }) == "OK"
         bt_opts = call("getGlobalOption")
@@ -583,6 +584,7 @@ def exercise(root, port, origin, tls, redirect, exit_case):
         assert bt_opts["bt-enable-fast-ext"] == "false", bt_opts.get("bt-enable-fast-ext")
         assert bt_opts["bt-enable-tit-for-tat"] == "false", bt_opts.get("bt-enable-tit-for-tat")
         assert bt_opts["bt-sequential-download"] == "true", bt_opts.get("bt-sequential-download")
+        assert bt_opts["bt-enable-endgame"] == "false", bt_opts.get("bt-enable-endgame")
         assert bt_opts["bt-enable-holepunch"] == "false", bt_opts.get("bt-enable-holepunch")
         assert "bt-dht-enforce-bep42" in bt_opts
         call("changeGlobalOption", {"bt-dht-enforce-bep42": "true"}, error=True)
@@ -593,6 +595,7 @@ def exercise(root, port, origin, tls, redirect, exit_case):
             "bt-enable-fast-ext": "true",
             "bt-enable-tit-for-tat": "true",
             "bt-sequential-download": "false",
+            "bt-enable-endgame": "true",
             "bt-enable-holepunch": "true",
         }) == "OK"
     else:

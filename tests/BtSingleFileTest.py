@@ -61,9 +61,12 @@ def frame(mid, body=b""):
 
 
 def request(sock):
-    size, mid, index, offset, length = struct.unpack("!IBIII", read(sock, 17))
-    assert (size, mid) == (13, 6)
-    return index, offset, length
+    while True:
+        size, mid, index, offset, length = struct.unpack("!IBIII", read(sock, 17))
+        if (size, mid) == (13, 8):
+            continue
+        assert (size, mid) == (13, 6), (size, mid)
+        return index, offset, length
 
 
 def send_piece(sock, index, offset, payload):

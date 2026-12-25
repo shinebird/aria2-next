@@ -3,6 +3,7 @@
 #include "protocol/bt/native/VerifiedPieces.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 #include <boost/endian/conversion.hpp>
@@ -48,22 +49,64 @@ namespace aria2_next::bt::native
                 in_priority_.clear();
         }
         slots_.resize(count_);
+        const auto empty_index = static_cast<std::uint32_t>(file_.pieceCount());
+        for (auto& slot : slots_)
+            slot.index_ = empty_index;
         for (auto& slot : slots_)
             fill(slot);
     }
+
+    void PieceWindow::updateAvailability(std::span<const std::uint16_t> counts)
+    {
+        availability_.assign(counts.begin(), counts.end());
+    }
+
+    auto PieceWindow::activePiece(std::uint32_t piece) const noexcept -> bool
+    {
+        for (const auto& s : slots_)
+            if (s.index_ == piece)
+                return true;
+        return false;
+    }
+
     void PieceWindow::fill(Piece& slot)
     {
         while (priority_pos_ < priority_.size())
         {
             const auto candidate = priority_[priority_pos_++];
-            if (verified_->has(candidate) ||
+            if (verified_->has(candidate) || activePiece(candidate) ||
                 (file_.selection_ && !file_.selection_->wanted_[candidate]))
                 continue;
             reset(slot, candidate);
             return;
         }
+        if (rarest_first_ && !availability_.empty())
+        {
+            std::optional<std::uint32_t> best;
+            std::uint16_t best_count = std::numeric_limits<std::uint16_t>::max();
+            const auto total = static_cast<std::uint32_t>(file_.pieceCount());
+            const auto limit = std::min<std::size_t>(total, availability_.size());
+            for (std::uint32_t i = 0; i < limit; ++i)
+            {
+                const auto c = availability_[i];
+                if (!c || c >= best_count || verified_->has(i) || activePiece(i) ||
+                    (file_.selection_ && !file_.selection_->wanted_[i]) ||
+                    (!in_priority_.empty() && in_priority_[i]))
+                    continue;
+                best = i;
+                best_count = c;
+                if (best_count == 1)
+                    break;
+            }
+            if (best)
+            {
+                reset(slot, *best);
+                return;
+            }
+        }
         while (next_ < file_.pieceCount() &&
-               (verified_->has(next_) || (file_.selection_ && !file_.selection_->wanted_[next_]) ||
+               (verified_->has(next_) || activePiece(next_) ||
+                (file_.selection_ && !file_.selection_->wanted_[next_]) ||
                 (!in_priority_.empty() && in_priority_[next_])))
             ++next_;
         if (next_ == file_.pieceCount())
@@ -121,17 +164,25 @@ namespace aria2_next::bt::native
         return false;
     }
 
-    auto PieceWindow::pick(std::uint8_t peer, std::span<const std::byte> available)
+    auto PieceWindow::pick(std::uint8_t peer, std::span<const std::byte> available,
+                           std::span<const std::uint32_t> allowed_pieces,
+                           std::span<const std::uint32_t> suggested_pieces)
         -> std::optional<BlockRequest>
     {
-        for (std::uint32_t n = 0; n < count_; ++n)
+        const bool filter_allowed = !allowed_pieces.empty();
+        auto piece_allowed = [&](std::uint32_t piece) -> bool
         {
-            auto& slot = slots_[(head_ + n) % count_];
+            return !filter_allowed ||
+                   std::ranges::find(allowed_pieces, piece) != allowed_pieces.end();
+        };
+
+        auto try_slot = [&](Piece& slot) -> std::optional<BlockRequest>
+        {
             const auto i = slot.index_;
-            if (i >= file_.pieceCount())
-                break;
+            if (i >= file_.pieceCount() || !piece_allowed(i))
+                return std::nullopt;
             if ((available[i / 8] & std::byte(0x80U >> (i % 8))) == std::byte{})
-                continue;
+                return std::nullopt;
             while (slot.next_ < slot.owners_.size())
             {
                 const auto b = slot.next_++;
@@ -140,18 +191,106 @@ namespace aria2_next::bt::native
                 slot.owners_[b] = peer;
                 return slot.request(i, b);
             }
+            return std::nullopt;
+        };
+
+        // Honor BEP 6 suggest_piece hints first when they fall inside the active window.
+        if (!suggested_pieces.empty())
+        {
+            for (const auto hint : suggested_pieces)
+            {
+                for (std::uint32_t n = 0; n < count_; ++n)
+                {
+                    auto& slot = slots_[(head_ + n) % count_];
+                    if (slot.index_ != hint)
+                        continue;
+                    if (auto req = try_slot(slot))
+                        return req;
+                }
+            }
+        }
+
+        for (std::uint32_t n = 0; n < count_; ++n)
+        {
+            auto& slot = slots_[(head_ + n) % count_];
+            if (slot.index_ >= file_.pieceCount())
+                continue;
+            if (auto req = try_slot(slot))
+                return req;
         }
         return std::nullopt;
     }
-    auto PieceWindow::accept(std::uint8_t peer, const MessageView& message,
-                             const BlockRequest* unsent, std::uint64_t contributor) -> std::size_t
+
+    auto PieceWindow::isEndgame() const noexcept -> bool
     {
+        if (!verified_)
+            return false;
+        // Every remaining unverified, wanted piece must already be in slots_ with zero missing
+        // blocks and at least one in-flight block.
+        const auto total = static_cast<std::uint32_t>(file_.pieceCount());
+        bool has_inflight = false;
+        for (const auto& slot : slots_)
+        {
+            if (slot.index_ >= total)
+                continue;
+            for (const auto owner : slot.owners_)
+            {
+                if (owner == missing)
+                    return false;
+                if (owner != complete)
+                    has_inflight = true;
+            }
+        }
+        if (!has_inflight)
+            return false;
+        for (std::uint32_t i = 0; i < total; ++i)
+        {
+            if (verified_->has(i) || (file_.selection_ && !file_.selection_->wanted_[i]))
+                continue;
+            if (!activePiece(i))
+                return false;
+        }
+        return true;
+    }
+
+    auto PieceWindow::pickEndgame(std::uint8_t peer, std::span<const std::byte> available,
+                                  std::span<const BlockRequest> already_sent)
+        -> std::optional<BlockRequest>
+    {
+        for (std::uint32_t n = 0; n < count_; ++n)
+        {
+            const auto& slot = slots_[(head_ + n) % count_];
+            const auto i = slot.index_;
+            if (i >= file_.pieceCount() || !slot.remaining_)
+                continue;
+            if ((available[i / 8] & std::byte(0x80U >> (i % 8))) == std::byte{})
+                continue;
+            for (std::uint32_t b = 0; b < slot.owners_.size(); ++b)
+            {
+                const auto owner = slot.owners_[b];
+                if (owner == missing || owner == complete || owner == peer)
+                    continue;
+                const auto req = slot.request(i, b);
+                if (std::ranges::find(already_sent, req) != already_sent.end())
+                    continue;
+                return req;
+            }
+        }
+        return std::nullopt;
+    }
+
+    auto PieceWindow::accept(std::uint8_t peer, const MessageView& message,
+                             const BlockRequest* unsent, std::uint64_t contributor,
+                             bool allow_endgame, std::uint8_t* prev_owner) -> std::size_t
+    {
+        if (prev_owner)
+            *prev_owner = missing;
         if (message.id_ != MessageId::piece || message.payload_.size() < 9)
             throw ProtocolError("Expected piece data");
         const auto* p = reinterpret_cast<const unsigned char*>(message.payload_.data());
         const auto i = boost::endian::load_big_u32(p);
         // A late duplicate can land in a gap between two active slots.
-        if (!in_priority_.empty())
+        if (!in_priority_.empty() || rarest_first_)
         {
             if (verified_->has(i))
                 return 0;
@@ -176,14 +315,31 @@ namespace aria2_next::bt::native
             throw ProtocolError("Unsent block request");
         const auto bytes = message.pieceData(request);
         auto& owner = slot.owners_[b];
-        // Duplicate or late block after a choke. Never charge another peer's request.
-        if (owner != peer)
+        if (owner == complete || (owner != peer && (!allow_endgame || owner == missing)))
             return 0;
+        if (prev_owner)
+            *prev_owner = owner;
         std::ranges::copy(bytes, slot.data_.begin() + offset);
         slot.contributors_[b] = contributor;
         owner = complete;
         --slot.remaining_;
         return bytes.size();
+    }
+
+    auto PieceWindow::promoteReady() noexcept -> bool
+    {
+        if (index() < file_.pieceCount() && !slots_[head_].remaining_)
+            return true;
+        for (std::uint32_t n = 1; n < count_; ++n)
+        {
+            const auto pos = (head_ + n) % count_;
+            if (slots_[pos].index_ < file_.pieceCount() && !slots_[pos].remaining_)
+            {
+                std::swap(slots_[head_], slots_[pos]);
+                return true;
+            }
+        }
+        return false;
     }
     auto PieceWindow::release(std::uint8_t peer, BlockRequest request,
                               std::optional<std::uint8_t> next) -> bool

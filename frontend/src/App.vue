@@ -41,6 +41,7 @@ const settingsSmartBan = ref('true')
 const settingsFastExt = ref('true')
 const settingsTitForTat = ref('true')
 const settingsSequential = ref('false')
+const settingsEndgame = ref('true')
 const settingsHolepunch = ref('true')
 const settingsDhtBep42 = ref('false')
 const settingsSeedGuard = ref('true')
@@ -165,6 +166,7 @@ async function loadSettings(): Promise<void> {
       'bt-enable-fast-ext' in opts ||
       'bt-enable-tit-for-tat' in opts ||
       'bt-sequential-download' in opts ||
+      'bt-enable-endgame' in opts ||
       'bt-enable-holepunch' in opts ||
       'bt-dht-enforce-bep42' in opts
     if (hasBtSchedOpts.value) {
@@ -174,6 +176,7 @@ async function loadSettings(): Promise<void> {
       settingsFastExt.value = opts['bt-enable-fast-ext'] ?? 'true'
       settingsTitForTat.value = opts['bt-enable-tit-for-tat'] ?? 'true'
       settingsSequential.value = opts['bt-sequential-download'] ?? 'false'
+      settingsEndgame.value = opts['bt-enable-endgame'] ?? 'true'
       settingsHolepunch.value = opts['bt-enable-holepunch'] ?? 'true'
       settingsDhtBep42.value = opts['bt-dht-enforce-bep42'] ?? 'false'
     }
@@ -222,6 +225,9 @@ async function saveGlobalSettings(): Promise<void> {
       }
       if ('bt-sequential-download' in globalOpts.value) {
         payload['bt-sequential-download'] = settingsSequential.value
+      }
+      if ('bt-enable-endgame' in globalOpts.value) {
+        payload['bt-enable-endgame'] = settingsEndgame.value
       }
       if ('bt-enable-holepunch' in globalOpts.value) {
         payload['bt-enable-holepunch'] = settingsHolepunch.value
@@ -468,6 +474,10 @@ onBeforeUnmount(() => {
             <div v-if="'bt-sequential-download' in globalOpts" class="field">
               <label>顺序下载模式（bt-sequential-download：true / false）</label>
               <input v-model="settingsSequential" />
+            </div>
+            <div v-if="'bt-enable-endgame' in globalOpts" class="field">
+              <label>Endgame 尾段抢块（bt-enable-endgame：true / false）</label>
+              <input v-model="settingsEndgame" />
             </div>
             <div v-if="'bt-enable-holepunch' in globalOpts" class="field">
               <label>BEP 55 NAT 打洞（bt-enable-holepunch：true / false）</label>

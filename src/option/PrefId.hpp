@@ -276,6 +276,7 @@ namespace aria2_next::option
         bt_enable_fast_ext,
         bt_enable_tit_for_tat,
         bt_sequential_download,
+        bt_enable_endgame,
         bt_dht_enforce_bep42,
         count
     };

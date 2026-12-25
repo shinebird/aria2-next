@@ -20,12 +20,23 @@ namespace aria2_next::bt::native
             [[nodiscard]] auto bytes() const -> std::uint64_t;
             void allocate(const VerifiedPieces& verified,
                           std::span<const std::uint32_t> priority = {});
+            void setRarestFirst(bool enabled) noexcept { rarest_first_ = enabled; }
+            void updateAvailability(std::span<const std::uint16_t> counts);
             [[nodiscard]] auto canSupply(std::span<const std::byte> available) const -> bool;
-            auto pick(std::uint8_t peer, std::span<const std::byte> available)
+            auto pick(std::uint8_t peer, std::span<const std::byte> available,
+                      std::span<const std::uint32_t> allowed_pieces = {},
+                      std::span<const std::uint32_t> suggested_pieces = {})
+                -> std::optional<BlockRequest>;
+            [[nodiscard]] auto isEndgame() const noexcept -> bool;
+            auto pickEndgame(std::uint8_t peer, std::span<const std::byte> available,
+                             std::span<const BlockRequest> already_sent)
                 -> std::optional<BlockRequest>;
             auto accept(std::uint8_t peer, const MessageView& message,
-                        const BlockRequest* unsent = nullptr, std::uint64_t contributor = 0)
+                        const BlockRequest* unsent = nullptr, std::uint64_t contributor = 0,
+                        bool allow_endgame = false, std::uint8_t* prev_owner = nullptr)
                 -> std::size_t;
+            // Rotates a completed slot into head_ when out-of-order rarest-first is active.
+            auto promoteReady() noexcept -> bool;
             // Only the exact owner may release or hand off one outstanding block.
             [[nodiscard]] auto release(std::uint8_t peer, BlockRequest request,
                                        std::optional<std::uint8_t> next = {}) -> bool;
@@ -61,6 +72,9 @@ namespace aria2_next::bt::native
             std::size_t priority_pos_{};
             std::vector<std::uint32_t> priority_;
             std::vector<std::uint8_t> in_priority_;
+            std::vector<std::uint16_t> availability_;
             std::vector<Piece> slots_;
+            bool rarest_first_{false};
+            [[nodiscard]] auto activePiece(std::uint32_t piece) const noexcept -> bool;
     };
 } // namespace aria2_next::bt::native

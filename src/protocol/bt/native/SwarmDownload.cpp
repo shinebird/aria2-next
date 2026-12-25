@@ -35,6 +35,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/this_thread.hpp>
+#include <boost/endian/conversion.hpp>
 #include <boost/scope/scope_exit.hpp>
 #include <boost/system/system_error.hpp>
 
@@ -102,7 +103,10 @@ namespace aria2_next::bt::native
                 net::UtpConnectCancel utp_cancel_;
                 std::unique_ptr<PeerWire> wire_;
                 std::deque<std::string> holepunch_out_;
+                std::deque<BlockRequest> pending_cancels_;
+                std::vector<BlockRequest> endgame_sent_;
                 std::vector<std::uint32_t> allowed_fast_;
+                std::vector<std::uint32_t> suggested_pieces_;
                 std::optional<UploadQueue> upload_;
                 UploadBudget* budget_{};
                 std::size_t reserved_{};
@@ -118,7 +122,8 @@ namespace aria2_next::bt::native
                 Clock::time_point progress_ = Clock::now();
                 Clock::time_point last_sent_ = Clock::now();
                 Clock::time_point last_piece_at_ = Clock::now();
-                std::uint32_t pending_{}, rejected_{}, choked_rejections_{};
+                std::uint64_t recent_received_{};
+                std::uint32_t pending_{}, endgame_pending_{}, rejected_{}, choked_rejections_{};
                 Endpoint endpoint_;
                 SwarmPeer state_;
                 std::size_t available_{};
@@ -189,6 +194,13 @@ namespace aria2_next::bt::native
                     }
                     if (!web_only_ && options.enable_holepunch_ && !options.anonymous_mode_)
                         holepunch_ = std::make_unique<HolePunchState>();
+                    if (options.rarest_first_)
+                    {
+                        pieces_.setRarestFirst(true);
+                        piece_availability_.assign(file_.pieceCount(), 0U);
+                    }
+                    if (options.enable_tit_for_tat_)
+                        choke_scheduler_.emplace(ChokeScheduler::kDefaultUnchoked);
                     if (!disk || !options.max_peers_ || !options.max_discoveries_ ||
                         options.max_discoveries_ > 16 || options.peer_timeout_.count() <= 0 ||
                         options.tracker_timeout_.count() <= 0 || options.retry_delay_.count() < 0 ||
@@ -995,22 +1007,53 @@ namespace aria2_next::bt::native
 
                 void abandon(Peer& peer)
                 {
-                    if (!peer.pending_)
+                    if (!peer.pending_ && !peer.endgame_pending_)
                         return;
                     peer.request_.reset();
                     if (std::exchange(peer.pacing_, false))
                         peer.wake_.cancel();
                     const auto count = pieces_.reclaim(peer.slot_);
                     assert(count == peer.pending_);
+                    const auto total = count + peer.endgame_pending_;
                     result_.reclaimed_ += count;
-                    slot_.release(count);
+                    slot_.release(total);
                     peer.pending_ = 0;
+                    peer.endgame_pending_ = 0;
+                    peer.endgame_sent_.clear();
+                }
+
+                void decrementAvailability(const std::vector<std::byte>& bits)
+                {
+                    if (piece_availability_.empty())
+                        return;
+                    const auto total = piece_availability_.size();
+                    for (std::size_t i = 0; i < total; ++i)
+                    {
+                        if ((bits[i / 8] & std::byte(0x80U >> (i % 8))) != std::byte{} &&
+                            piece_availability_[i] > 0)
+                            --piece_availability_[i];
+                    }
+                    pieces_.updateAvailability(piece_availability_);
+                }
+
+                void incrementAvailability(std::size_t piece)
+                {
+                    if (piece < piece_availability_.size() &&
+                        piece_availability_[piece] < std::numeric_limits<std::uint16_t>::max())
+                        ++piece_availability_[piece];
+                }
+
+                void flushAvailability()
+                {
+                    if (!piece_availability_.empty())
+                        pieces_.updateAvailability(piece_availability_);
                 }
 
                 void drop(Peer& peer, bool failed)
                 {
                     if (!std::exchange(peer.alive_, false))
                         return;
+                    decrementAvailability(peer.bits_);
                     if (failed)
                         ++result_.dropped_;
                     if (failed && !peer.handshaken_ && !peer.state_.incoming_ && file_.v2_ &&
@@ -1207,13 +1250,50 @@ namespace aria2_next::bt::native
                 {
                     if (!peer.request_)
                     {
-                        if (peer.choked_ || peer.pending_ >= quota(peer) ||
-                            slot_.pending() >= slot_.limits().requests_)
+                        const auto inflight = peer.pending_ + peer.endgame_pending_;
+                        if (inflight >= quota(peer) || slot_.pending() >= slot_.limits().requests_)
                             return {};
-                        const auto block = pieces_.pick(peer.slot_, peer.bits_);
-                        if (!block)
-                            return {};
-                        reserve(peer, *block);
+                        std::optional<BlockRequest> block;
+                        bool is_endgame = false;
+                        if (peer.choked_)
+                        {
+                            // BEP 6: allow requesting pieces from remote's allowed_fast set while
+                            // choked.
+                            if (peer.wire_ && peer.wire_->fastNegotiated() &&
+                                !peer.allowed_fast_.empty())
+                                block = pieces_.pick(peer.slot_, peer.bits_, peer.allowed_fast_);
+                            if (!block)
+                                return {};
+                        }
+                        else
+                        {
+                            const std::span<const std::uint32_t> hints =
+                                options_.sequential_
+                                    ? std::span<const std::uint32_t>{}
+                                    : std::span<const std::uint32_t>(peer.suggested_pieces_);
+                            block = pieces_.pick(peer.slot_, peer.bits_, {}, hints);
+                            if (!block && options_.enable_endgame_ && pieces_.isEndgame())
+                            {
+                                block =
+                                    pieces_.pickEndgame(peer.slot_, peer.bits_, peer.endgame_sent_);
+                                is_endgame = block.has_value();
+                            }
+                            if (!block)
+                                return {};
+                        }
+                        if (is_endgame)
+                        {
+                            peer.request_ = *block;
+                            peer.endgame_sent_.push_back(*block);
+                            ++peer.endgame_pending_;
+                            slot_.request();
+                            result_.peak_requests_ =
+                                std::max(result_.peak_requests_, slot_.pending());
+                        }
+                        else
+                        {
+                            reserve(peer, *block);
+                        }
                     }
                     if (auto wait = reserveDownload(peer.request_->length_); wait.count() > 0)
                     {
@@ -1223,7 +1303,7 @@ namespace aria2_next::bt::native
                     }
                     if (std::exchange(peer.pacing_, false))
                     {
-                        if (peer.pending_ == 1)
+                        if (peer.pending_ + peer.endgame_pending_ == 1)
                             peer.progress_ = Clock::now();
                         event_.cancel();
                     }
@@ -1279,6 +1359,14 @@ namespace aria2_next::bt::native
                             }
                             if (!peer.alive_)
                                 break;
+                            if (!peer.pending_cancels_.empty())
+                            {
+                                const auto req = peer.pending_cancels_.front();
+                                peer.pending_cancels_.pop_front();
+                                co_await wire.writeCancel(req);
+                                peer.last_sent_ = Clock::now();
+                                continue;
+                            }
                             if (!peer.holepunch_out_.empty() && peer.wire_ &&
                                 peer.wire_->remoteHolePunchId())
                             {
@@ -1451,8 +1539,17 @@ namespace aria2_next::bt::native
                         for (std::size_t i = 0; i < peer.bits_.size(); ++i)
                         {
                             const auto used = std::min<std::size_t>(8, count - 8 * i);
-                            peer.bits_[i] = std::byte(0xffU << (8 - used));
+                            const auto full = std::byte(0xffU << (8 - used));
+                            const auto added = full & ~peer.bits_[i];
+                            if (added != std::byte{})
+                            {
+                                for (std::size_t b = 0; b < used; ++b)
+                                    if ((added & std::byte(0x80U >> b)) != std::byte{})
+                                        incrementAvailability(i * 8 + b);
+                            }
+                            peer.bits_[i] = full;
                         }
+                        flushAvailability();
                         peer.available_ = count;
                         peer.announced_ = true;
                         break;
@@ -1465,6 +1562,10 @@ namespace aria2_next::bt::native
                         const auto idx = message.haveIndex();
                         if (idx >= count)
                             throw ProtocolError("Invalid suggested piece");
+                        if (!verified_->has(idx) && peer.suggested_pieces_.size() < 16 &&
+                            std::ranges::find(peer.suggested_pieces_, idx) ==
+                                peer.suggested_pieces_.end())
+                            peer.suggested_pieces_.push_back(idx);
                         return;
                     }
                     case MessageId::allowed_fast:
@@ -1492,7 +1593,15 @@ namespace aria2_next::bt::native
                             const auto old = peer.bits_[i];
                             if ((bits & old) != old)
                                 throw ProtocolError("Peer withdrew an advertised piece");
-                            peer.available_ += std::popcount(std::to_integer<unsigned>(bits ^ old));
+                            const auto added = bits ^ old;
+                            if (added != std::byte{})
+                            {
+                                peer.available_ += std::popcount(std::to_integer<unsigned>(added));
+                                if (!piece_availability_.empty())
+                                    for (std::size_t b = 0; b < 8 && i * 8 + b < count; ++b)
+                                        if ((added & std::byte(0x80U >> b)) != std::byte{})
+                                            incrementAvailability(i * 8 + b);
+                            }
                             peer.bits_[i] = bits;
                             if (covered)
                             {
@@ -1510,6 +1619,7 @@ namespace aria2_next::bt::native
                                 peer.complement_ -=
                                     count * std::uint64_t(file_.piece_size_) - file_.length_;
                         }
+                        flushAvailability();
                         peer.announced_ = true;
                         break;
                     }
@@ -1520,7 +1630,11 @@ namespace aria2_next::bt::native
                             throw ProtocolError("Invalid peer piece");
                         const auto mask = std::byte(0x80U >> (index % 8));
                         if ((peer.bits_[index / 8] & mask) == std::byte{})
+                        {
                             ++peer.available_;
+                            incrementAvailability(index);
+                            flushAvailability();
+                        }
                         peer.bits_[index / 8] |= mask;
                         peer.announced_ = true;
                         break;
@@ -1664,34 +1778,82 @@ namespace aria2_next::bt::native
                                 control(peer, message);
                                 continue;
                             }
+                            std::uint8_t prev_owner = 255;
+                            const bool allow_eg =
+                                options_.enable_endgame_ && !peer.endgame_sent_.empty();
                             const auto bytes = pieces_.accept(
                                 peer.slot_, message,
-                                wire.isV2() && peer.request_ ? &*peer.request_ : nullptr,
-                                peer.tag_);
+                                wire.isV2() && peer.request_ ? &*peer.request_ : nullptr, peer.tag_,
+                                allow_eg, &prev_owner);
                             if (!bytes)
                             {
                                 if (wire.isV2())
                                     throw ProtocolError("Unexpected v2 piece");
                                 continue;
                             }
+                            const auto* pp =
+                                reinterpret_cast<const unsigned char*>(message.payload_.data());
+                            const BlockRequest received_req{boost::endian::load_big_u32(pp),
+                                                            boost::endian::load_big_u32(pp + 4),
+                                                            static_cast<std::uint32_t>(bytes)};
+                            if (prev_owner == peer.slot_)
+                            {
+                                slot_.release(1);
+                                --peer.pending_;
+                            }
+                            else if (prev_owner < peers_.size() && peers_[prev_owner] &&
+                                     peers_[prev_owner]->alive_)
+                            {
+                                auto& old_p = *peers_[prev_owner];
+                                if (old_p.pending_)
+                                {
+                                    --old_p.pending_;
+                                    slot_.release(1);
+                                }
+                                if (old_p.pending_cancels_.size() < UploadQueue::capacity)
+                                    old_p.pending_cancels_.push_back(received_req);
+                                old_p.notify();
+                            }
+                            // Clear matching endgame duplicate entries and send CANCEL to losers.
+                            for (auto& p : peers_)
+                            {
+                                if (!p || p->endgame_sent_.empty())
+                                    continue;
+                                auto it = std::ranges::find(p->endgame_sent_, received_req);
+                                if (it == p->endgame_sent_.end())
+                                    continue;
+                                p->endgame_sent_.erase(it);
+                                if (p->endgame_pending_)
+                                {
+                                    --p->endgame_pending_;
+                                    slot_.release(1);
+                                }
+                                if (p.get() != &peer && p->alive_ &&
+                                    p->pending_cancels_.size() < UploadQueue::capacity)
+                                {
+                                    p->pending_cancels_.push_back(received_req);
+                                    p->notify();
+                                }
+                            }
                             peer.rejected_ = peer.choked_rejections_ = 0;
-                            slot_.release(1);
-                            --peer.pending_;
                             peer.state_.received_ += bytes;
+                            peer.recent_received_ += bytes;
                             result_.received_ += bytes;
                             progress();
                             ++result_.blocks_by_slot_[peer.slot_];
                             last_data_ = peer.progress_ = peer.last_piece_at_ = Clock::now();
                             peer.snubbed_ = false;
                             scheduler_.delivered(peer.slot_, last_data_);
-                            if (peer.pending_ <= quota(peer) / 2)
+                            if (peer.pending_ + peer.endgame_pending_ <= quota(peer) / 2)
                                 wakeSenders();
+                            if (waiting_ && options_.rarest_first_)
+                                pieces_.promoteReady();
                             if (waiting_ && !pieces_.front().empty())
                             {
                                 waiting_ = false;
                                 event_.cancel();
                             }
-                            else if (!peer.pending_ && !slot_.pending())
+                            else if (!peer.pending_ && !peer.endgame_pending_ && !slot_.pending())
                                 updateProbe();
                         }
                     }
@@ -2010,6 +2172,8 @@ namespace aria2_next::bt::native
                     while (!stale_ && result_.written_ < file_.targetLength())
                     {
                         check();
+                        if (options_.rarest_first_)
+                            pieces_.promoteReady();
                         const auto bytes = pieces_.front();
                         if (!bytes.empty())
                         {
@@ -2086,6 +2250,38 @@ namespace aria2_next::bt::native
                         if (canStartPeer())
                             startPeers();
                         const auto now = Clock::now();
+                        if (choke_scheduler_ &&
+                            (last_rechoke_ == Clock::time_point{} ||
+                             now - last_rechoke_ >= ChokeScheduler::kRechokeInterval))
+                        {
+                            last_rechoke_ = now;
+                            std::vector<ChokeScheduler::PeerMetrics> metrics;
+                            metrics.reserve(peers_.size());
+                            for (auto& p : peers_)
+                            {
+                                if (!p || !p->alive_ || !p->upload_)
+                                    continue;
+                                p->snubbed_ =
+                                    (now - p->last_piece_at_ >= ChokeScheduler::kSnubTimeout);
+                                metrics.push_back({.slot_ = p->slot_,
+                                                   .interested_ = p->upload_->interested(),
+                                                   .snubbed_ = p->snubbed_,
+                                                   .recent_bytes_ = p->recent_received_});
+                                p->recent_received_ = 0;
+                            }
+                            const auto unchoked = choke_scheduler_->evaluate(metrics, now);
+                            for (auto& p : peers_)
+                            {
+                                if (!p || !p->alive_ || !p->upload_)
+                                    continue;
+                                const bool allow =
+                                    std::ranges::find(unchoked, p->slot_) != unchoked.end();
+                                const bool before = p->upload_->controlPending();
+                                p->upload_->setAllowUnchoke(allow);
+                                if (!before && p->upload_->controlPending())
+                                    p->notify();
+                            }
+                        }
                         // Only time out owners of outstanding work or incomplete handshakes.
                         // Other peers may simply be waiting for those blocks to be reclaimed.
                         auto deadline = Clock::time_point::max();
@@ -2142,12 +2338,18 @@ namespace aria2_next::bt::native
                                 continue;
                             }
                         }
+                        if (choke_scheduler_)
+                            deadline = std::min(deadline,
+                                                last_rechoke_ + ChokeScheduler::kRechokeInterval);
                         co_await waitUntil(deadline);
                     }
                     if (uploads_ && !stale_)
                         co_await finishFrames();
                 }
 
+                std::vector<std::uint16_t> piece_availability_;
+                std::optional<ChokeScheduler> choke_scheduler_;
+                Clock::time_point last_rechoke_{};
                 std::unique_ptr<PeerExchange> exchange_;
                 std::unique_ptr<HolePunchState> holepunch_;
 

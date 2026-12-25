@@ -468,6 +468,8 @@ namespace aria2_next::core
             swarm.enable_fast_ext_ = opts.getBool(PrefId::bt_enable_fast_ext);
             swarm.enable_tit_for_tat_ = opts.getBool(PrefId::bt_enable_tit_for_tat);
             swarm.sequential_ = opts.getBool(PrefId::bt_sequential_download);
+            swarm.enable_endgame_ = opts.getBool(PrefId::bt_enable_endgame);
+            swarm.rarest_first_ = !swarm.sequential_ && !task.status_.metadata_;
             swarm.anonymous_mode_ = opts.getBool(PrefId::bt_anonymous_mode);
             const bool peer_proxied =
                 swarm.tracker_tls_.network_ &&

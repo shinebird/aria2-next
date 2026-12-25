@@ -358,8 +358,12 @@ def verify(job, output, tight):
     if case == "recover":
         first = job.seeds[0].requests[0]
         assert first not in job.seeds[1].requests and job.events[1][1] == BLOCK, (first, job.events)
-    if case in ("stall", "recover"):
+    if case == "recover":
         assert drops >= 1 and reclaimed > 0, row
+    if case == "stall":
+        # With endgame enabled, backup rescues the stalled block with zero drops;
+        # without endgame, the stalled peer times out and is reclaimed.
+        assert (drops == 0 and reclaimed == 0) or (drops >= 1 and reclaimed > 0), row
     if case in ("mixed", "swap"):
         before, after = job.delivery[:job.half], job.delivery[job.half:]
         assert before.count("a") > before.count("b") > 0

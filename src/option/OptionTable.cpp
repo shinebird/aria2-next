@@ -1751,6 +1751,16 @@ namespace aria2_next::option
              .description_ = "Download BitTorrent pieces strictly in ascending sequential order "
                                 "(useful for media streaming).", },
             {
+             .id_ = PrefId::bt_enable_endgame,
+             .name_ = "bt-enable-endgame",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "true",
+             .help_tags_ = tag::bittorrent | tag::advanced,
+             .flags_ = task_rw,
+             .description_ = "Enable endgame duplicate block requests for the last remaining "
+                                "pieces on the native BitTorrent backend.", },
+            {
              .id_ = PrefId::bt_dht_enforce_bep42,
              .name_ = "bt-dht-enforce-bep42",
              .arg_kind_ = ArgKind::opt_arg,
