@@ -342,10 +342,6 @@ namespace aria2_next::bt::native
                 return (wire.isV2() || wire.fastNegotiated()) && enqueue({r, Kind::reject});
             if (!swarm_.verified_->has(r.piece_))
                 return (wire.isV2() || wire.fastNegotiated()) && enqueue({r, Kind::reject});
-            const auto in_flight = static_cast<std::uint32_t>(queue_.size() + current_.has_value());
-            if ((wire.isV2() || wire.fastNegotiated()) && in_flight >= effectiveCapacity() &&
-                in_flight < hard_capacity)
-                return enqueue({r, Kind::reject});
             return enqueue({r, Kind::piece});
         }
         default:
