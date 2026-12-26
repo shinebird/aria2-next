@@ -1377,8 +1377,14 @@ namespace aria2_next::core
                 scheduler.setEtaTailSplitFlag(&runtime_->eta_tail_split_);
             }
 
-            persisted_task_id = co_await resume_db_->asyncUpsertTask(buildResumeRecord(
-                storage::PersistedTaskState::active, completed_ranges, total_len));
+            const bool eager_persist = resumed || existing.has_value() ||
+                                       imported_legacy_ctrl.has_value() ||
+                                       opts.getBool(PrefId::force_save);
+            if (eager_persist)
+            {
+                persisted_task_id = co_await resume_db_->asyncUpsertTask(buildResumeRecord(
+                    storage::PersistedTaskState::active, completed_ranges, total_len));
+            }
             if (imported_legacy_ctrl.has_value() && opts.getBool(PrefId::remove_control_file))
             {
                 co_await blocking_pool_->asyncRun(
