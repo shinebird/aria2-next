@@ -51,6 +51,7 @@ namespace aria2_next::bt::native
     {
         public:
             static constexpr std::uint32_t capacity = 64;
+            static constexpr std::uint32_t hard_capacity = 256;
             explicit UploadQueue(SeedSwarm& swarm);
             auto controlPending() const -> bool
             {

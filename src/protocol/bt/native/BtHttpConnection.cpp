@@ -9,6 +9,7 @@
 #include "net/UtpContext.hpp"
 #include "protocol/bt/native/PeerProtocol.hpp"
 
+#include <chrono>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -137,15 +138,130 @@ namespace aria2_next::bt::native
             !anonymous && utp != nullptr && (!v6 || utp->localPortV6() != 0U);
         if (utp_family_ready && !proxied)
         {
-            try
+            const asio::ip::udp::endpoint udp_ep(endpoint.address(), endpoint.port());
+            const auto fallback_delay = endpoint.address().is_loopback()
+                                            ? std::chrono::milliseconds(20)
+                                            : std::chrono::milliseconds(200);
+            auto exec = co::this_thread::get_executor();
+            asio::steady_timer delay_timer(exec);
+            asio::steady_timer wake(exec);
+            net::AnyStream utp_stream;
+            bool decided = false;
+            bool utp_won = false;
+            bool utp_done = false;
+            bool utp_aborted = false;
+            bool tcp_started = false;
+            bool tcp_done = false;
+            bool tcp_won = false;
+            boost::system::error_code tcp_err;
+
+            auto run_utp = [&]() -> co::promise<void>
             {
-                const asio::ip::udp::endpoint udp_ep(endpoint.address(), endpoint.port());
-                auto stream = co_await utp->asyncConnect(udp_ep, utp_cancel);
-                if (!alive)
+                try
                 {
-                    stream.close();
-                    co_return BtPeerConnection{};
+                    auto stream = co_await utp->asyncConnect(udp_ep, utp_cancel);
+                    if (!decided && alive)
+                    {
+                        decided = true;
+                        utp_won = true;
+                        utp_stream = std::move(stream);
+                    }
+                    else
+                    {
+                        stream.close();
+                    }
                 }
+                catch (const boost::system::system_error& ex)
+                {
+                    if (!alive || ex.code() == asio::error::operation_aborted)
+                    {
+                        utp_aborted = true;
+                    }
+                }
+                utp_done = true;
+                delay_timer.cancel();
+                wake.cancel();
+            };
+
+            auto run_tcp = [&]() -> co::promise<void>
+            {
+                try
+                {
+                    co_await connectBtPeer(socket, endpoint, net, bind_index);
+                    if (!decided && alive)
+                    {
+                        decided = true;
+                        tcp_won = true;
+                    }
+                    else
+                    {
+                        boost::system::error_code ignored;
+                        socket.close(ignored);
+                    }
+                }
+                catch (const boost::system::system_error& ex)
+                {
+                    tcp_err = ex.code();
+                }
+                catch (...)
+                {
+                    tcp_err = asio::error::connection_aborted;
+                }
+                tcp_done = true;
+                wake.cancel();
+            };
+
+            std::optional<co::promise<void>> utp_task;
+            std::optional<co::promise<void>> tcp_task;
+            utp_task.emplace(run_utp());
+
+            if (!utp_done)
+            {
+                delay_timer.expires_after(fallback_delay);
+                static_cast<void>(co_await co::as_tuple(delay_timer.async_wait(co::use_op)));
+            }
+
+            if (!decided && alive && !(utp_done && utp_aborted))
+            {
+                tcp_started = true;
+                tcp_task.emplace(run_tcp());
+                while (!decided && alive && (!utp_done || !tcp_done))
+                {
+                    wake.expires_at(asio::steady_timer::time_point::max());
+                    static_cast<void>(co_await co::as_tuple(wake.async_wait(co::use_op)));
+                }
+            }
+
+            if (utp_won && tcp_started && !tcp_done)
+            {
+                boost::system::error_code ignored;
+                socket.close(ignored);
+            }
+            if ((tcp_won || !alive) && utp_cancel && !utp_done)
+            {
+                utp_cancel->cancel();
+            }
+            if (!alive && tcp_started && !tcp_done)
+            {
+                boost::system::error_code ignored;
+                socket.close(ignored);
+            }
+            if (utp_task)
+            {
+                co_await *utp_task;
+            }
+            if (tcp_task)
+            {
+                co_await *tcp_task;
+            }
+
+            if (!alive || (!utp_won && !tcp_won && utp_aborted))
+            {
+                utp_stream.close();
+                throw boost::system::system_error(asio::error::operation_aborted);
+            }
+            if (utp_won)
+            {
                 asio::ip::tcp::endpoint local;
                 if (query_local_endpoint)
                 {
@@ -153,14 +269,18 @@ namespace aria2_next::bt::native
                     local = v6 ? asio::ip::tcp::endpoint(asio::ip::address_v6::any(), port)
                                : asio::ip::tcp::endpoint(asio::ip::address_v4::any(), port);
                 }
-                co_return BtPeerConnection{std::move(stream), true, local};
+                co_return BtPeerConnection{std::move(utp_stream), true, local};
             }
-            catch (const boost::system::system_error& ex)
+            if (tcp_won)
             {
-                if (!alive || ex.code() == asio::error::operation_aborted)
-                    throw;
-                // Fall back to TCP when the remote peer does not speak uTP or UDP fails.
+                boost::system::error_code ignored;
+                socket.set_option(asio::ip::tcp::no_delay(true), ignored);
+                asio::ip::tcp::endpoint local;
+                if (query_local_endpoint)
+                    local = socket.local_endpoint(ignored);
+                co_return BtPeerConnection{net::wrapTcpSocket(std::move(socket)), false, local};
             }
+            throw boost::system::system_error(tcp_err ? tcp_err : asio::error::host_unreachable);
         }
         co_await connectBtPeer(socket, endpoint, net, bind_index);
         if (!alive)

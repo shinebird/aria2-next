@@ -3,6 +3,7 @@
 #include "protocol/bt/native/Bencode.hpp"
 #include "protocol/bt/native/MetadataProtocol.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <optional>
@@ -27,6 +28,7 @@ namespace aria2_next::bt::native
         std::optional<std::uint8_t> next, pex, holepunch, donthave;
         std::optional<std::uint16_t> port;
         std::optional<std::uint32_t> size;
+        std::optional<std::uint32_t> reqq;
         std::optional<boost::asio::ip::address> observed_ip;
         bool mapped = false;
         for (std::size_t i = 0; i < root.dictSize(); ++i)
@@ -59,6 +61,14 @@ namespace aria2_next::bt::native
                 if (size || !bytes || (remote_metadata_size_ && remote_metadata_size_ != bytes))
                     throw ProtocolError("Invalid metadata size");
                 size = bytes;
+            }
+            if (key == "reqq")
+            {
+                if (reqq)
+                    throw ProtocolError("Duplicate reqq field");
+                const auto value = metadataInteger(mapping.raw());
+                reqq = std::clamp<std::uint32_t>(value, 1U, 4096U);
+                continue;
             }
             if (local_pex_ && key == "p")
             {
@@ -110,6 +120,8 @@ namespace aria2_next::bt::native
             listen_port_ = *port;
         if (size)
             remote_metadata_size_ = *size;
+        if (reqq)
+            remote_reqq_ = *reqq;
         if (next)
             remote_metadata_ = *next;
         if (observed_ip)

@@ -20,6 +20,7 @@ namespace aria2_next::bt::native
             std::uint8_t local_holepunch_{}, remote_holepunch_{};
             std::uint8_t local_donthave_{}, remote_donthave_{};
             std::uint16_t listen_port_{};
+            std::uint32_t remote_reqq_{};
             std::optional<boost::asio::ip::address> your_ip_;
 
             // Deliver mapping changes and locally enabled messages only.

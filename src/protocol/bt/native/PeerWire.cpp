@@ -122,15 +122,32 @@ namespace aria2_next::bt::native
         Operation write(writing_, closed_);
         try
         {
-            co_await stream_.writeAll(header);
-            if (!body.empty())
-                co_await stream_.writeAll(body);
+            if (body.empty())
+            {
+                co_await stream_.writeAll(header);
+            }
+            else
+            {
+                const std::size_t total = header.size() + body.size();
+                if (write_buf_.size() < total)
+                    write_buf_.resize(total);
+                std::memcpy(write_buf_.data(), header.data(), header.size());
+                std::memcpy(write_buf_.data() + header.size(), body.data(), body.size());
+                co_await stream_.writeAll(std::span(write_buf_).first(total));
+            }
         }
         catch (...)
         {
             close();
             throw;
         }
+    }
+
+    auto PeerWire::writeRaw(std::span<const std::byte> frames) -> boost::cobalt::promise<void>
+    {
+        if (frames.empty())
+            co_return;
+        co_await writeFrame(frames);
     }
 
     auto PeerWire::writeHandshake(Handshake hello) -> boost::cobalt::promise<void>
@@ -260,7 +277,8 @@ namespace aria2_next::bt::native
                                    std::uint8_t pex_id, std::uint16_t listen_port,
                                    std::string_view peer_agent, std::uint8_t holepunch_id,
                                    const boost::asio::ip::address* your_ip,
-                                   std::uint8_t donthave_id) -> boost::cobalt::promise<void>
+                                   std::uint8_t donthave_id, std::uint16_t reqq)
+        -> boost::cobalt::promise<void>
     {
         if (!extensionsNegotiated())
             throw ProtocolError("Extensions not negotiated");
@@ -311,6 +329,12 @@ namespace aria2_next::bt::native
         {
             packet += "1:pi";
             packet += std::to_string(listen_port);
+            packet += 'e';
+        }
+        if (reqq)
+        {
+            packet += "4:reqqi";
+            packet += std::to_string(reqq);
             packet += 'e';
         }
         if (!peer_agent.empty())

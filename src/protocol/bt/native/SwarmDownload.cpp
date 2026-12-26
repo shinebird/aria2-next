@@ -110,6 +110,7 @@ namespace aria2_next::bt::native
                 std::unique_ptr<PeerWire> wire_;
                 std::deque<std::string> holepunch_out_;
                 std::deque<BlockRequest> pending_cancels_;
+                std::vector<std::byte> out_batch_;
                 std::vector<BlockRequest> endgame_sent_;
                 std::vector<std::uint32_t> allowed_fast_;
                 std::vector<std::uint32_t> suggested_pieces_;
@@ -1242,7 +1243,9 @@ namespace aria2_next::bt::native
 
                 auto quota(const Peer& peer) const -> std::uint32_t
                 {
-                    const auto target = scheduler_.quota(peer.slot_);
+                    auto target = scheduler_.quota(peer.slot_);
+                    if (peer.wire_ && peer.wire_->remoteReqq() > 0U)
+                        target = std::min(target, peer.wire_->remoteReqq());
                     return uploads_ ? std::min(UploadQueue::capacity, target) : target;
                 }
 
@@ -1436,11 +1439,20 @@ namespace aria2_next::bt::native
                             }
                             if (!peer.alive_)
                                 break;
+                            constexpr std::size_t max_batch_frames = 64U;
                             if (!peer.pending_cancels_.empty())
                             {
-                                const auto req = peer.pending_cancels_.front();
-                                peer.pending_cancels_.pop_front();
-                                co_await wire.writeCancel(req);
+                                peer.out_batch_.clear();
+                                for (std::size_t n = 0U;
+                                     n < max_batch_frames && !peer.pending_cancels_.empty(); ++n)
+                                {
+                                    const auto req = peer.pending_cancels_.front();
+                                    peer.pending_cancels_.pop_front();
+                                    const auto frame = encodeRequest(MessageId::cancel, req);
+                                    peer.out_batch_.insert(peer.out_batch_.end(), frame.begin(),
+                                                           frame.end());
+                                }
+                                co_await wire.writeRaw(peer.out_batch_);
                                 peer.last_sent_ = Clock::now();
                                 continue;
                             }
@@ -1466,8 +1478,21 @@ namespace aria2_next::bt::native
                             }
                             if (auto index = takeHave(peer))
                             {
+                                peer.out_batch_.clear();
+                                const auto first = encodeHave(*index);
+                                peer.out_batch_.insert(peer.out_batch_.end(), first.begin(),
+                                                       first.end());
+                                for (std::size_t n = 1U; n < max_batch_frames; ++n)
+                                {
+                                    const auto more = takeHave(peer);
+                                    if (!more)
+                                        break;
+                                    const auto frame = encodeHave(*more);
+                                    peer.out_batch_.insert(peer.out_batch_.end(), frame.begin(),
+                                                           frame.end());
+                                }
                                 peer.sending_have_ = true;
-                                co_await wire.writeHave(*index);
+                                co_await wire.writeRaw(peer.out_batch_);
                                 peer.last_sent_ = Clock::now();
                                 peer.sending_have_ = false;
                                 if (finishing_ || settling_)
@@ -1478,7 +1503,20 @@ namespace aria2_next::bt::native
                             {
                                 if (auto block = nextRequest(peer))
                                 {
-                                    co_await wire.writeRequest(*block);
+                                    peer.out_batch_.clear();
+                                    const auto first = encodeRequest(MessageId::request, *block);
+                                    peer.out_batch_.insert(peer.out_batch_.end(), first.begin(),
+                                                           first.end());
+                                    for (std::size_t n = 1U; n < max_batch_frames; ++n)
+                                    {
+                                        const auto more = nextRequest(peer);
+                                        if (!more)
+                                            break;
+                                        const auto frame = encodeRequest(MessageId::request, *more);
+                                        peer.out_batch_.insert(peer.out_batch_.end(), frame.begin(),
+                                                               frame.end());
+                                    }
+                                    co_await wire.writeRaw(peer.out_batch_);
                                     peer.last_sent_ = Clock::now();
                                     continue;
                                 }
@@ -1864,9 +1902,11 @@ namespace aria2_next::bt::native
                                 (options_.anonymous_mode_ || is_i2p || peer_addr.is_loopback())
                                     ? nullptr
                                     : &peer_addr;
-                            co_await wire.startExtensions(size ? 1 : 0, size,
-                                                          exchange_ ? PeerExchange::local_id : 0,
-                                                          pex_port, agent, hp_id, your_ip, dh_id);
+                            co_await wire.startExtensions(
+                                size ? 1 : 0, size, exchange_ ? PeerExchange::local_id : 0,
+                                pex_port, agent, hp_id, your_ip, dh_id,
+                                uploads_ ? static_cast<std::uint16_t>(UploadQueue::capacity)
+                                         : std::uint16_t{0});
                             if (const auto& obs = wire.yourIp(); obs && !obs->is_unspecified())
                             {
                                 if (obs->is_v6())

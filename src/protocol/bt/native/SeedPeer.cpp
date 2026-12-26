@@ -242,7 +242,7 @@ namespace aria2_next::bt::native
 
     auto UploadQueue::enqueue(Request request) -> bool
     {
-        if (queue_.size() + current_.has_value() >= capacity)
+        if (queue_.size() + current_.has_value() >= hard_capacity)
             throw ProtocolError("Too many seed requests");
         const bool idle = !pending();
         if (idle)
@@ -344,7 +344,7 @@ namespace aria2_next::bt::native
                 return (wire.isV2() || wire.fastNegotiated()) && enqueue({r, Kind::reject});
             const auto in_flight = static_cast<std::uint32_t>(queue_.size() + current_.has_value());
             if ((wire.isV2() || wire.fastNegotiated()) && in_flight >= effectiveCapacity() &&
-                in_flight < capacity)
+                in_flight < hard_capacity)
                 return enqueue({r, Kind::reject});
             return enqueue({r, Kind::piece});
         }
@@ -678,7 +678,8 @@ namespace aria2_next::bt::native
                                           : &peer_addr;
                 co_await wire_->startExtensions(
                     size ? 1 : 0, size, exchange ? PeerExchange::local_id : 0,
-                    exchange ? exchange->port() : 0, swarm_.options_.peer_agent_, hp_id, your_ip);
+                    exchange ? exchange->port() : 0, swarm_.options_.peer_agent_, hp_id, your_ip, 0,
+                    static_cast<std::uint16_t>(UploadQueue::capacity));
             }
             if (swarm_.super_seeder_)
             {

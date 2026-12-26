@@ -217,7 +217,7 @@ def extensions():
             mapping = frame(20, b"\0" + encode({b"m": {b"ut_metadata": 7}}))
             sock.sendall(greeting(b"E") + mapping)
             assert read(sock, 68) == greeting(b"S")
-            offer = {b"m": {b"ut_metadata": 1}, b"metadata_size": len(s.info)}
+            offer = {b"m": {b"ut_metadata": 1}, b"metadata_size": len(s.info), b"reqq": 64}
             expected = frame(20, b"\0" + encode(offer)) + frame(5, b"\xe0")
             assert read(sock, len(expected)) == expected
             # Metadata is independent of file interest and does not count towards seed bytes.
@@ -258,7 +258,7 @@ def cancel_and_rate():
     with seed(rate=1) as s, peer(s) as a:
         a.sendall(req(0))
         receive(s, a, 0)
-        a.sendall(req(1) * 65)
+        a.sendall(req(1) * 257)
         closed(a)
 
     # Keep a socket open across session shutdown during a very long token wait.

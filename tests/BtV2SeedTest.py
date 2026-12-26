@@ -289,14 +289,14 @@ def shared_budget(root):
         b = add(call, second, **{"index-out": "1=other.bin"})
         serving(call, b, len(DATA))
         with ExitStack() as stack, peer(port, second) as reader:
-            # Four 16 MiB reservations exhaust the shared data budget.
-            for _ in range(4):
+            # Eight 16 MiB reservations exhaust the 128 MiB shared data budget.
+            for _ in range(8):
                 holder = stack.enter_context(peer(port, first, bits=b"\x80"))
                 unchoke(holder)
             proof(reader, tree, (0, 0, 2, 3), reject=True)
             proof(reader, tree, (2, 0, 2, 1))  # Metadata needs no data buffer.
             holder.close()
-            wait(lambda: int(status(call, a)["connections"]) == 3, 5)
+            wait(lambda: int(status(call, a)["connections"]) == 7, 5)
             proof(reader, tree, (0, 0, 2, 3))
             call("pause", a)
             wait(lambda: status(call, a, "paused"), 6)

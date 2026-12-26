@@ -463,6 +463,8 @@ namespace aria2_next::bt::native
                         net::CobaltTcpSocket socket(co::this_thread::get_executor());
                         tcp::endpoint remote;
                         co_await listener.async_accept(socket, remote, co::use_op);
+                        boost::system::error_code ignored;
+                        socket.set_option(tcp::no_delay(true), ignored);
                         net::applySocketRecvBufferSize(socket, recv_buffer_size_);
                         co_await dispatchAccepted(net::wrapTcpSocket(std::move(socket)), remote);
                     }

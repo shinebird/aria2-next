@@ -69,7 +69,12 @@ namespace aria2_next::bt::native
                                  std::uint8_t pex_id = 0, std::uint16_t listen_port = 0,
                                  std::string_view peer_agent = {}, std::uint8_t holepunch_id = 0,
                                  const boost::asio::ip::address* your_ip = nullptr,
-                                 std::uint8_t donthave_id = 0) -> boost::cobalt::promise<void>;
+                                 std::uint8_t donthave_id = 0, std::uint16_t reqq = 0)
+                -> boost::cobalt::promise<void>;
+            [[nodiscard]] auto remoteReqq() const noexcept -> std::uint32_t
+            {
+                return extensions_.remote_reqq_;
+            }
             [[nodiscard]] auto yourIp() const noexcept
                 -> const std::optional<boost::asio::ip::address>&
             {
@@ -135,6 +140,7 @@ namespace aria2_next::bt::native
             auto writeCancel(BlockRequest request) -> boost::cobalt::promise<void>;
             auto writePiece(BlockRequest request, std::span<const std::byte> data)
                 -> boost::cobalt::promise<void>;
+            auto writeRaw(std::span<const std::byte> frames) -> boost::cobalt::promise<void>;
 
             // A cancelled frame may have been partially transferred. Do not reuse the connection.
             void cancel() noexcept;
@@ -161,6 +167,7 @@ namespace aria2_next::bt::native
             std::unique_ptr<V2State> v2_;
             net::AnyStream stream_;
             std::vector<std::byte> input_;
+            std::vector<std::byte> write_buf_;
             std::size_t begin_{};
             std::size_t end_{};
             PeerExtensions extensions_;
