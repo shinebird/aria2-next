@@ -444,7 +444,7 @@ namespace aria2_next::protocol::http
             hs_opts.verify_peer_ = cfg.check_certificate_;
             hs_opts.split_client_hello_size_ = cfg.tls_split_size_;
             hs_opts.split_mode_ = cfg.tls_split_mode_;
-            hs_opts.input_buffer_size_ = 65536U;
+            hs_opts.input_buffer_size_ = 256U * 1024U;
             co_return co_await net::upgradeToTlsStream(std::move(tcp_sock), *ssl_ctx, hs_opts);
         }
 
@@ -860,6 +860,84 @@ namespace aria2_next::protocol::http
             bool body_eof_ = false;
             bool pool_returned_ = false;
 
+            struct TimeoutState : std::enable_shared_from_this<TimeoutState>
+            {
+                    net::AnyStream* stream_ = nullptr;
+                    boost::asio::steady_timer timer_;
+                    std::chrono::steady_clock::time_point last_activity_{};
+                    std::chrono::seconds timeout_{};
+                    bool timed_out_ = false;
+                    bool active_ = false;
+
+                    TimeoutState(const boost::asio::any_io_executor& ex, net::AnyStream& stream,
+                                 std::chrono::seconds timeout)
+                        : stream_(&stream), timer_(ex),
+                          last_activity_(std::chrono::steady_clock::now()), timeout_(timeout),
+                          active_(true)
+                    {
+                    }
+
+                    auto arm() -> void
+                    {
+                        if (!active_ || stream_ == nullptr)
+                        {
+                            return;
+                        }
+                        const auto elapsed = std::chrono::steady_clock::now() - last_activity_;
+                        if (elapsed >= timeout_)
+                        {
+                            timed_out_ = true;
+                            active_ = false;
+                            stream_->close();
+                            return;
+                        }
+                        timer_.expires_after(timeout_ - elapsed);
+                        timer_.async_wait(
+                            [self =
+                                 shared_from_this()](const boost::system::error_code& ec) noexcept
+                            {
+                                if (!ec && self->active_ && self->stream_ != nullptr)
+                                {
+                                    self->arm();
+                                }
+                            });
+                    }
+
+                    auto stop() noexcept -> void
+                    {
+                        if (active_)
+                        {
+                            active_ = false;
+                            stream_ = nullptr;
+                            timer_.cancel();
+                        }
+                    }
+            };
+
+            std::shared_ptr<TimeoutState> timeout_state_;
+
+            auto touchReadDeadline() -> void
+            {
+                if (io_timeout_sec_ == 0U)
+                {
+                    return;
+                }
+                if (!timeout_state_ || !timeout_state_->active_)
+                {
+                    timeout_state_ = std::make_shared<TimeoutState>(
+                        boost::cobalt::this_thread::get_executor(), stream_,
+                        std::chrono::seconds(io_timeout_sec_));
+                    timeout_state_->arm();
+                    return;
+                }
+                timeout_state_->last_activity_ = std::chrono::steady_clock::now();
+            }
+
+            [[nodiscard]] auto readTimedOut() const noexcept -> bool
+            {
+                return timeout_state_ && timeout_state_->timed_out_;
+            }
+
             auto releaseStream() noexcept -> void
             {
                 if (pool_returned_)
@@ -867,6 +945,10 @@ namespace aria2_next::protocol::http
                     return;
                 }
                 pool_returned_ = true;
+                if (timeout_state_)
+                {
+                    timeout_state_->stop();
+                }
                 if (body_eof_ && keep_alive_eligible_ && pool_ && stream_.valid())
                 {
                     pool_->put(pool_key_, std::move(stream_));
@@ -952,16 +1034,15 @@ namespace aria2_next::protocol::http
             }
             else
             {
-                PrivateBeastStreamBridge bridge{impl_->stream_};
-                StreamDeadline deadline{impl_->stream_, impl_->io_timeout_sec_};
+                impl_->touchReadDeadline();
                 std::exception_ptr err_ptr;
                 try
                 {
-                    got = co_await bridge.async_read_some(buffer, boost::cobalt::use_op);
+                    got = co_await impl_->stream_.readSome(out.first(n));
                 }
                 catch (const boost::system::system_error& err)
                 {
-                    if (deadline.timedOut())
+                    if (impl_->readTimedOut())
                         err_ptr =
                             std::make_exception_ptr(std::runtime_error("HTTP read timed out"));
                     else if (err.code() == boost::asio::error::eof)
@@ -970,7 +1051,6 @@ namespace aria2_next::protocol::http
                     else
                         err_ptr = std::current_exception();
                 }
-                deadline.finish();
                 if (err_ptr)
                     std::rethrow_exception(err_ptr);
             }
@@ -1001,7 +1081,7 @@ namespace aria2_next::protocol::http
                 body.size = raw_buf.size();
 
                 PrivateBeastStreamBridge bridge{impl_->stream_};
-                StreamDeadline deadline{impl_->stream_, impl_->io_timeout_sec_};
+                impl_->touchReadDeadline();
                 boost::system::error_code ec;
                 std::exception_ptr err_ptr;
                 try
@@ -1011,7 +1091,7 @@ namespace aria2_next::protocol::http
                 }
                 catch (const boost::system::system_error& se)
                 {
-                    if (deadline.timedOut())
+                    if (impl_->readTimedOut())
                     {
                         err_ptr =
                             std::make_exception_ptr(std::runtime_error("HTTP read timed out"));
@@ -1026,7 +1106,6 @@ namespace aria2_next::protocol::http
                         }
                     }
                 }
-                deadline.finish();
                 if (err_ptr)
                 {
                     std::rethrow_exception(err_ptr);
@@ -1071,7 +1150,7 @@ namespace aria2_next::protocol::http
         {
             body.data = out.data();
             body.size = out.size();
-            StreamDeadline deadline{impl_->stream_, impl_->io_timeout_sec_};
+            impl_->touchReadDeadline();
             std::exception_ptr err_ptr;
             try
             {
@@ -1080,7 +1159,7 @@ namespace aria2_next::protocol::http
             }
             catch (const boost::system::system_error& se)
             {
-                if (deadline.timedOut())
+                if (impl_->readTimedOut())
                 {
                     err_ptr = std::make_exception_ptr(std::runtime_error("HTTP read timed out"));
                 }
@@ -1090,7 +1169,6 @@ namespace aria2_next::protocol::http
                     err_ptr = std::current_exception();
                 }
             }
-            deadline.finish();
             if (err_ptr)
             {
                 std::rethrow_exception(err_ptr);
