@@ -19,6 +19,7 @@
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/error.hpp>
 #include <boost/asio/ssl/host_name_verification.hpp>
@@ -358,8 +359,14 @@ namespace aria2_next::net
                 auto asyncReadSome(boost::asio::mutable_buffer buffer, IoCompletionHandler handler)
                     -> void
                 {
-                    spawnIoTask(boost::asio::any_io_executor(socket_.get_executor()),
-                                readCoro(buffer), std::move(handler));
+                    if (eof_ || pending_error_ || buffer.size() == 0U ||
+                        ::BIO_ctrl_pending(ext_bio_) > 0U)
+                    {
+                        spawnIoTask(boost::asio::any_io_executor(socket_.get_executor()),
+                                    readCoro(buffer), std::move(handler));
+                        return;
+                    }
+                    startFastRead(buffer, std::move(handler));
                 }
 
                 auto asyncWriteSome(boost::asio::const_buffer buffer, IoCompletionHandler handler)
@@ -388,6 +395,210 @@ namespace aria2_next::net
                 }
 
             private:
+                auto mapSslError(int ssl_err, int sys_err) noexcept -> boost::system::error_code
+                {
+                    if (ssl_err == SSL_ERROR_SSL)
+                    {
+                        return {sys_err, boost::asio::error::get_ssl_category()};
+                    }
+                    if (ssl_err == SSL_ERROR_SYSCALL)
+                    {
+                        return sys_err == 0 ? boost::system::error_code(
+                                                  boost::asio::ssl::error::unspecified_system_error)
+                                            : boost::system::error_code(
+                                                  sys_err, boost::asio::error::get_ssl_category());
+                    }
+                    return boost::asio::ssl::error::unexpected_result;
+                }
+
+                // Returns true when no more immediate progress can be made (either done,
+                // need socket read, or need flush).
+                auto drainBuffered(std::byte* dst, std::size_t cap, std::size_t& total,
+                                   boost::system::error_code& out_ec, bool& need_flush) noexcept
+                    -> void
+                {
+                    need_flush = false;
+                    out_ec = {};
+                    while (total < cap)
+                    {
+                        ::ERR_clear_error();
+                        std::size_t got = 0U;
+                        const int rc = ::SSL_read_ex(
+                            ssl_,
+                            dst + total, // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                            cap - total, &got);
+                        const int ssl_err = ::SSL_get_error(ssl_, rc);
+                        const auto sys_err = static_cast<int>(::ERR_get_error());
+
+                        if (rc == 1 && got > 0U)
+                        {
+                            total += got;
+                        }
+                        if (::BIO_ctrl_pending(ext_bio_) > 0U)
+                        {
+                            need_flush = true;
+                            return;
+                        }
+                        if (rc == 1)
+                        {
+                            continue;
+                        }
+                        if (ssl_err == SSL_ERROR_WANT_WRITE)
+                        {
+                            need_flush = true;
+                            return;
+                        }
+                        if (ssl_err == SSL_ERROR_WANT_READ)
+                        {
+                            return;
+                        }
+                        if (ssl_err == SSL_ERROR_ZERO_RETURN)
+                        {
+                            eof_ = true;
+                            if (total == 0U)
+                            {
+                                out_ec = boost::asio::error::eof;
+                            }
+                            return;
+                        }
+                        const auto err_code = mapSslError(ssl_err, sys_err);
+                        if (total > 0U)
+                        {
+                            pending_error_ = err_code;
+                        }
+                        else
+                        {
+                            out_ec = err_code;
+                        }
+                        return;
+                    }
+                }
+
+                auto flushThenContinueCoro(std::byte* dst, std::size_t cap, std::size_t total)
+                    -> boost::cobalt::task<IoOutcome>
+                {
+                    const auto flush_ec = co_await flushOutput();
+                    if (flush_ec)
+                    {
+                        if (total > 0U)
+                        {
+                            pending_error_ = flush_ec;
+                            co_return IoOutcome{{}, total};
+                        }
+                        co_return IoOutcome{flush_ec, 0U};
+                    }
+                    if (total >= cap)
+                    {
+                        co_return IoOutcome{{}, total};
+                    }
+                    auto rest = co_await readCoro(boost::asio::mutable_buffer(
+                        dst + total, // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                        cap - total));
+                    if (rest.bytes_transferred_ > 0U)
+                    {
+                        if (rest.ec_)
+                        {
+                            pending_error_ = rest.ec_;
+                        }
+                        co_return IoOutcome{{}, total + rest.bytes_transferred_};
+                    }
+                    if (total > 0U)
+                    {
+                        if (rest.ec_)
+                        {
+                            pending_error_ = rest.ec_;
+                        }
+                        co_return IoOutcome{{}, total};
+                    }
+                    co_return rest;
+                }
+
+                auto startFastRead(boost::asio::mutable_buffer buffer, IoCompletionHandler handler)
+                    -> void
+                {
+                    auto* dst = static_cast<std::byte*>(buffer.data());
+                    const std::size_t cap = buffer.size();
+                    std::size_t total = 0U;
+                    boost::system::error_code ec;
+                    bool need_flush = false;
+                    drainBuffered(dst, cap, total, ec, need_flush);
+                    if (need_flush)
+                    {
+                        spawnIoTask(boost::asio::any_io_executor(socket_.get_executor()),
+                                    flushThenContinueCoro(dst, cap, total), std::move(handler));
+                        return;
+                    }
+                    if (total > 0U || ec)
+                    {
+                        boost::asio::post(
+                            socket_.get_executor(),
+                            [handler = std::move(handler), ec, total]() mutable -> void
+                            { std::move(handler)(ec, total); });
+                        return;
+                    }
+                    issueSocketRead(dst, cap, std::move(handler));
+                }
+
+                auto issueSocketRead(std::byte* dst, std::size_t cap, IoCompletionHandler handler)
+                    -> void
+                {
+                    char* bio_dst = nullptr;
+                    const int space = ::BIO_nwrite0(ext_bio_, &bio_dst);
+                    if (space <= 0 || bio_dst == nullptr)
+                    {
+                        boost::asio::post(
+                            socket_.get_executor(), [handler = std::move(handler)]() mutable -> void
+                            { std::move(handler)(boost::asio::error::no_buffer_space, 0U); });
+                        return;
+                    }
+                    socket_.async_read_some(
+                        boost::asio::buffer(bio_dst, static_cast<std::size_t>(space)),
+                        [this, dst, cap, bio_dst, handler = std::move(handler)](
+                            const boost::system::error_code& read_ec, std::size_t n) mutable -> void
+                        {
+                            if (n > 0U)
+                            {
+                                char* cur = bio_dst;
+                                ::BIO_nwrite(ext_bio_, &cur, static_cast<int>(n));
+                            }
+                            if (read_ec)
+                            {
+                                auto mapped = read_ec;
+                                if (read_ec == boost::asio::error::eof)
+                                {
+                                    if (::BIO_ctrl_wpending(ext_bio_) > 0U ||
+                                        (::SSL_get_shutdown(ssl_) & SSL_RECEIVED_SHUTDOWN) == 0)
+                                    {
+                                        mapped = boost::asio::ssl::error::stream_truncated;
+                                    }
+                                    else
+                                    {
+                                        eof_ = true;
+                                    }
+                                }
+                                std::move(handler)(mapped, 0U);
+                                return;
+                            }
+                            std::size_t total = 0U;
+                            boost::system::error_code out_ec;
+                            bool need_flush = false;
+                            drainBuffered(dst, cap, total, out_ec, need_flush);
+                            if (need_flush)
+                            {
+                                spawnIoTask(boost::asio::any_io_executor(socket_.get_executor()),
+                                            flushThenContinueCoro(dst, cap, total),
+                                            std::move(handler));
+                                return;
+                            }
+                            if (total == 0U && !out_ec)
+                            {
+                                issueSocketRead(dst, cap, std::move(handler));
+                                return;
+                            }
+                            std::move(handler)(out_ec, total);
+                        });
+                }
+
                 auto flushOutput() -> boost::cobalt::task<boost::system::error_code>
                 {
                     while (::BIO_ctrl_pending(ext_bio_) > 0U)

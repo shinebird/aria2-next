@@ -361,6 +361,46 @@ namespace aria2_next::core
                     }
                 }
 
+                [[nodiscard]] auto clampDirectRead(std::size_t max_bytes) const noexcept
+                    -> std::size_t
+                {
+                    if (const auto* hs =
+                            std::get_if<protocol::http::HttpRangeStream>(&active_stream_))
+                    {
+                        return hs->clampDirectRead(max_bytes);
+                    }
+                    return 0U;
+                }
+
+                auto startDirectRead(std::span<std::byte> out, net::IoCompletionHandler handler)
+                    -> void
+                {
+                    std::get<protocol::http::HttpRangeStream>(active_stream_)
+                        .startDirectRead(out, std::move(handler));
+                }
+
+                auto finishDirectRead(boost::system::error_code ec, std::size_t got,
+                                      std::size_t requested) -> std::size_t
+                {
+                    try
+                    {
+                        const auto n = std::get<protocol::http::HttpRangeStream>(active_stream_)
+                                           .finishDirectRead(ec, got, requested);
+                        bytes_ += n;
+                        if (active_server_ && n)
+                            active_server_->bytes_.fetch_add(n, std::memory_order_relaxed);
+                        if (runtime_)
+                            runtime_->received_ += n;
+                        return n;
+                    }
+                    catch (...)
+                    {
+                        failed_ = !(runtime_ && (*runtime_->stopping_ ||
+                                                 (runtime_->stop_ && runtime_->stop_->load())));
+                        throw;
+                    }
+                }
+
                 auto readChunk(std::span<std::byte> out) -> boost::cobalt::promise<std::size_t>
                 {
                     try
@@ -1371,6 +1411,7 @@ namespace aria2_next::core
             std::array<bool, segment::HttpSegmentGate::max_workers> direct_reads{};
             segment::WorkerContext worker_ctx;
             worker_ctx.gate_ = gate ? &*gate : nullptr;
+            worker_ctx.allow_large_direct_read_ = (worker_count > 1U);
             worker_ctx.scheduler_ = &scheduler;
             worker_ctx.disk_cache_ = &disk_cache;
             worker_ctx.rate_limiter_ = rate_limiter_;

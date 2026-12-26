@@ -57,6 +57,11 @@ namespace aria2_next::core
             [[nodiscard]] auto createTaskUploadBucket(std::uint64_t bytes_per_sec)
                 -> std::shared_ptr<TokenBucket>;
 
+            [[nodiscard]] auto
+            isDownloadUnlimited(ProtocolBucket proto,
+                                const std::shared_ptr<TokenBucket>& task_bucket) const noexcept
+                -> bool;
+
             auto acquireDownload(ProtocolBucket proto,
                                  const std::shared_ptr<TokenBucket>& task_bucket, std::size_t bytes)
                 -> boost::cobalt::promise<void>;

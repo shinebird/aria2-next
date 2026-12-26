@@ -55,6 +55,18 @@ namespace aria2_next::storage
         auto dest = std::span(pending_.mapped()).subspan(used_);
         return dest.first(std::min(want, dest.size()));
     }
+    auto WriteDiskCache::Lane::tryCommit(std::uint64_t offset, std::size_t n) -> bool
+    {
+        auto& c = *owner_;
+        if (offset != pending_.key() + used_ || n > c.block_limit_ - used_)
+            throw std::logic_error("Noncontiguous cache write");
+        if (used_ + n == c.block_limit_)
+            return false;
+        used_ += n;
+        c.cached_bytes_ += n;
+        return true;
+    }
+
     auto WriteDiskCache::Lane::commit(std::uint64_t offset, std::size_t n)
         -> boost::cobalt::promise<void>
     {

@@ -40,6 +40,7 @@ namespace aria2_next::segment
             std::size_t slot_ = 0;
             // Set by openRange for this worker, including on retries.
             const bool* direct_read_ = nullptr;
+            bool allow_large_direct_read_ = false;
     };
 
     // Shared non-template coroutine worker loop driven by any Proxy RangeSourceFacade.

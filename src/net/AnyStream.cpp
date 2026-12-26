@@ -111,6 +111,16 @@ namespace aria2_next::net
         co_return co_await ErasedReadOp{impl_, boost::asio::buffer(buffer.data(), buffer.size())};
     }
 
+    auto AnyStream::asyncReadDirect(std::span<std::byte> buffer, IoCompletionHandler handler)
+        -> void
+    {
+        if (!impl_.has_value())
+        {
+            throw boost::system::system_error(boost::asio::error::bad_descriptor);
+        }
+        impl_->asyncReadSome(boost::asio::buffer(buffer.data(), buffer.size()), std::move(handler));
+    }
+
     auto AnyStream::readSomeOrEof(std::span<std::byte> buffer)
         -> boost::cobalt::promise<std::size_t>
     {

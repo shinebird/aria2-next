@@ -135,6 +135,16 @@ namespace aria2_next::core
         return std::make_shared<TokenBucket>(bytes_per_sec);
     }
 
+    auto
+    RateLimiter::isDownloadUnlimited(ProtocolBucket proto,
+                                     const std::shared_ptr<TokenBucket>& task_bucket) const noexcept
+        -> bool
+    {
+        const auto& proto_bucket = const_cast<RateLimiter*>(this)->protocolDownloadBucket(proto);
+        return global_download_.unlimited() && proto_bucket.unlimited() &&
+               (!task_bucket || task_bucket->unlimited());
+    }
+
     auto RateLimiter::acquireDownload(ProtocolBucket proto,
                                       const std::shared_ptr<TokenBucket>& task_bucket,
                                       std::size_t bytes) -> boost::cobalt::promise<void>

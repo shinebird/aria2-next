@@ -1,6 +1,7 @@
 #pragma once
 
 #include "net/AnyStream.hpp"
+#include "net/CoroIoBridge.hpp"
 #include "net/DnsResolver.hpp"
 #include "net/HandshakeSplit.hpp"
 #include "net/ProxyTunnel.hpp"
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include <boost/cobalt/promise.hpp>
+#include <boost/system/error_code.hpp>
 
 namespace aria2_next::protocol::http
 {
@@ -111,6 +113,11 @@ namespace aria2_next::protocol::http
 
             [[nodiscard]] auto usesDirectRead() const noexcept -> bool;
             [[nodiscard]] auto startOffset() const noexcept -> std::uint64_t;
+            [[nodiscard]] auto clampDirectRead(std::size_t max_bytes) const noexcept -> std::size_t;
+            auto startDirectRead(std::span<std::byte> out, net::IoCompletionHandler handler)
+                -> void;
+            auto finishDirectRead(boost::system::error_code ec, std::size_t got,
+                                  std::size_t requested) -> std::size_t;
 
             // Returns 0 on clean EOF.
             [[nodiscard]] auto asyncReadChunk(std::span<std::byte> out)

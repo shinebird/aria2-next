@@ -1009,6 +1009,52 @@ namespace aria2_next::protocol::http
         return impl_ ? impl_->start_offset_ : 0U;
     }
 
+    auto HttpRangeStream::clampDirectRead(std::size_t max_bytes) const noexcept -> std::size_t
+    {
+        if (!impl_ || !impl_->direct_remaining_ || *impl_->direct_remaining_ == 0U ||
+            impl_->read_buf_.size() != 0U || max_bytes == 0U)
+        {
+            return 0U;
+        }
+        return static_cast<std::size_t>(
+            std::min<std::uint64_t>(*impl_->direct_remaining_, max_bytes));
+    }
+
+    auto HttpRangeStream::startDirectRead(std::span<std::byte> out,
+                                          net::IoCompletionHandler handler) -> void
+    {
+        impl_->touchReadDeadline();
+        impl_->stream_.asyncReadDirect(out, std::move(handler));
+    }
+
+    auto HttpRangeStream::finishDirectRead(boost::system::error_code ec, std::size_t got,
+                                           std::size_t requested) -> std::size_t
+    {
+        if (ec)
+        {
+            if (impl_->readTimedOut())
+            {
+                throw std::runtime_error("HTTP read timed out");
+            }
+            if (ec == boost::asio::error::eof)
+            {
+                throw boost::system::system_error(boost::beast::http::error::partial_message);
+            }
+            throw boost::system::system_error(ec);
+        }
+        if (got == 0U || got > requested)
+        {
+            throw boost::system::system_error(boost::beast::http::error::partial_message);
+        }
+        auto& left = *impl_->direct_remaining_;
+        left -= got;
+        if (left == 0U && impl_->read_buf_.size() == 0U)
+        {
+            impl_->body_eof_ = true;
+        }
+        return got;
+    }
+
     auto HttpRangeStream::asyncReadChunk(std::span<std::byte> out)
         -> boost::cobalt::promise<std::size_t>
     {

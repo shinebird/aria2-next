@@ -27,6 +27,7 @@ namespace aria2_next::net
 
             [[nodiscard]] auto readSome(std::span<std::byte> buffer)
                 -> boost::cobalt::promise<std::size_t>;
+            auto asyncReadDirect(std::span<std::byte> buffer, IoCompletionHandler handler) -> void;
             [[nodiscard]] auto readSomeOrEof(std::span<std::byte> buffer)
                 -> boost::cobalt::promise<std::size_t>;
             [[nodiscard]] auto writeSome(std::span<const std::byte> buffer)

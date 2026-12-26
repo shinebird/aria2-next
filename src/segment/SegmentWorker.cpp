@@ -19,6 +19,7 @@
 #include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/this_thread.hpp>
 #include <boost/scope/scope_exit.hpp>
+#include <boost/system/error_code.hpp>
 
 namespace aria2_next::segment
 {
@@ -26,6 +27,26 @@ namespace aria2_next::segment
     {
         constexpr std::size_t io_buffer_size = 256U * 1024U;
         constexpr std::chrono::seconds lowest_speed_window{5};
+
+        struct DirectReadOp final : boost::cobalt::op<boost::system::error_code, std::size_t>
+        {
+                pro::proxy<RangeSourceFacade>* source_ = nullptr;
+                std::span<std::byte> dest_;
+
+                DirectReadOp(pro::proxy<RangeSourceFacade>& source,
+                             std::span<std::byte> dest) noexcept
+                    : source_(&source), dest_(dest)
+                {
+                }
+
+                auto
+                initiate(boost::cobalt::completion_handler<boost::system::error_code, std::size_t>
+                             complete) -> void override
+                {
+                    (*source_)->startDirectRead(dest_,
+                                                net::IoCompletionHandler(std::move(complete)));
+                }
+        };
     } // namespace
 
     auto runSegmentWorker(pro::proxy<RangeSourceFacade> source, WorkerContext ctx)
@@ -83,19 +104,37 @@ namespace aria2_next::segment
                 const bool borrowed = direct && lane.borrow(*ctx.disk_cache_, cursor);
                 if (!borrowed && io_buf.empty())
                     io_buf.resize(io_buffer_size);
-                const auto cap = borrowed ? 256UZ * 1024 : io_buffer_size;
+                const auto protocol_bucket = source->protocolBucket();
                 auto speed_window_start = std::chrono::steady_clock::now();
                 std::uint64_t speed_window_bytes = 0U;
 
                 while (cursor < seg_end && !stopping())
                 {
+                    const bool measure = gate && gate->measuring();
+                    const bool unlimited = ctx.rate_limiter_ == nullptr ||
+                                           ctx.rate_limiter_->isDownloadUnlimited(
+                                               protocol_bucket, ctx.task_download_bucket_);
+                    const bool fast_bulk = borrowed && ctx.allow_large_direct_read_ && unlimited &&
+                                           ctx.options_.lowest_speed_limit_ == 0U && !measure;
+                    const auto cap =
+                        fast_bulk ? 1024UZ * 1024UZ : (borrowed ? 256UZ * 1024UZ : io_buffer_size);
                     const std::size_t want =
                         static_cast<std::size_t>(std::min<std::uint64_t>(cap, seg_end - cursor));
                     auto dest = borrowed ? lane.writable(want) : std::span(io_buf).first(want);
-                    const bool measure = gate && gate->measuring();
                     const auto before = measure ? HttpSegmentGate::Clock::now()
                                                 : HttpSegmentGate::Clock::time_point{};
-                    const std::size_t got = co_await source->readChunk(dest);
+                    std::size_t got = 0U;
+                    const std::size_t direct_n = source->clampDirectRead(dest.size());
+                    if (direct_n > 0U)
+                    {
+                        const auto [ec, n] = co_await boost::cobalt::as_tuple(
+                            DirectReadOp{source, dest.first(direct_n)});
+                        got = source->finishDirectRead(ec, n, direct_n);
+                    }
+                    else
+                    {
+                        got = co_await source->readChunk(dest);
+                    }
                     if (measure && got)
                         gate->recordRead(ctx.slot_, HttpSegmentGate::Clock::now() - before, got);
                     if (got == 0U)
@@ -107,16 +146,21 @@ namespace aria2_next::segment
                         static_cast<std::size_t>(std::min<std::uint64_t>(got, seg_end - cursor));
                     if (write_len > 0U)
                     {
-                        if (ctx.rate_limiter_ != nullptr)
+                        if (!unlimited)
                         {
                             co_await ctx.rate_limiter_->acquireDownload(
-                                source->protocolBucket(), ctx.task_download_bucket_, write_len);
+                                protocol_bucket, ctx.task_download_bucket_, write_len);
                         }
 
                         if (borrowed)
-                            co_await lane.commit(cursor, write_len);
+                        {
+                            if (!lane.tryCommit(cursor, write_len))
+                                co_await lane.commit(cursor, write_len);
+                        }
                         else
+                        {
                             co_await ctx.disk_cache_->write(cursor, dest.first(write_len));
+                        }
 
                         cursor += write_len;
                         seg_end = ctx.scheduler_->reportProgress(seg_id, write_len);

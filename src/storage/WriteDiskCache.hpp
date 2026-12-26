@@ -31,6 +31,7 @@ namespace aria2_next::storage
                     ~Lane();
                     [[nodiscard]] auto borrow(WriteDiskCache& cache, std::uint64_t offset) -> bool;
                     [[nodiscard]] auto writable(std::size_t want) noexcept -> std::span<std::byte>;
+                    [[nodiscard]] auto tryCommit(std::uint64_t offset, std::size_t n) -> bool;
                     auto commit(std::uint64_t offset, std::size_t n)
                         -> boost::cobalt::promise<void>;
                     auto release() noexcept -> void;
