@@ -5,6 +5,7 @@
 #include "core/SessionFile.hpp"
 #include "core/StreamDownloadTask.hpp"
 #include "metalink/Metalink.hpp"
+#include "net/TlsContextFactory.hpp"
 #include "option/InputFileReader.hpp"
 #include "option/OptionParser.hpp"
 #include "option/OptionSpec.hpp"
@@ -1464,6 +1465,7 @@ namespace aria2_next::core
             std::max<std::int64_t>(1, opts.getInt64(PrefId::max_concurrent_downloads)));
         DownloadIoPool io_pool(static_cast<std::size_t>(opts.getInt64(PrefId::io_threads)), limit);
         std::vector<std::shared_ptr<protocol::http::HttpConnectionPool>> http_pools;
+        auto tls_sessions = std::make_shared<net::TlsSessionCacheRegistry>();
         auto target = limit;
 
 #if defined(ARIA2_NEXT_ENABLE_BT)
@@ -1908,6 +1910,7 @@ namespace aria2_next::core
                 if (!item.request_.torrent_)
                 {
                     item.runtime_.http_pool_.reset();
+                    item.runtime_.tls_sessions_.reset();
                     io_pool.release(thread_index);
                 }
                 --active;
@@ -1951,6 +1954,7 @@ namespace aria2_next::core
             if (!item.request_.torrent_)
             {
                 item.runtime_.http_pool_.reset();
+                item.runtime_.tls_sessions_.reset();
                 io_pool.release(thread_index);
             }
             --active;
@@ -2046,6 +2050,7 @@ namespace aria2_next::core
                         if (!http_pools[thread_index])
                             http_pools[thread_index] = protocol::http::createHttpConnectionPool();
                         item->runtime_.http_pool_ = http_pools[thread_index];
+                        item->runtime_.tls_sessions_ = tls_sessions;
                     }
                     item->runtime_.stopping_ = std::make_shared<bool>(false);
                     item->runtime_.eta_tail_split_.store(

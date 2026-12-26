@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <format>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,6 +22,7 @@
 #include <boost/asio/read.hpp>
 #include <boost/asio/read_until.hpp>
 #include <boost/asio/socket_base.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
@@ -517,12 +520,256 @@ namespace aria2_next::net
         return "Basic " + encodeBase64(std::format("{}:{}", username, password));
     }
 
+    // RFC 8305 §4: Interleave IPv6 and IPv4 endpoints while preserving DNS order per family.
+    namespace
+    {
+        auto interleaveEndpoints(const std::vector<boost::asio::ip::tcp::endpoint>& endpoints)
+            -> std::vector<boost::asio::ip::tcp::endpoint>
+        {
+            std::vector<boost::asio::ip::tcp::endpoint> v6;
+            std::vector<boost::asio::ip::tcp::endpoint> v4;
+            v6.reserve(endpoints.size());
+            v4.reserve(endpoints.size());
+            for (const auto& ep : endpoints)
+            {
+                if (ep.address().is_v6())
+                {
+                    v6.push_back(ep);
+                }
+                else
+                {
+                    v4.push_back(ep);
+                }
+            }
+            if (v6.empty() || v4.empty())
+            {
+                return endpoints;
+            }
+            std::vector<boost::asio::ip::tcp::endpoint> out;
+            out.reserve(endpoints.size());
+            const std::size_t n = std::max(v6.size(), v4.size());
+            for (std::size_t i = 0U; i < n; ++i)
+            {
+                if (i < v6.size())
+                {
+                    out.push_back(v6[i]);
+                }
+                if (i < v4.size())
+                {
+                    out.push_back(v4[i]);
+                }
+            }
+            return out;
+        }
+
+        auto attemptDelay(const boost::asio::ip::tcp::endpoint& prev,
+                          const boost::asio::ip::tcp::endpoint& next) noexcept
+            -> std::chrono::milliseconds
+        {
+            // Keep RFC 8305 250ms delay on remote hosts, but avoid the Windows [::1] 2s stall
+            // when racing loopback IPv6 and IPv4 addresses.
+            if (prev.address().is_loopback() && next.address().is_loopback())
+            {
+                return std::chrono::milliseconds(10);
+            }
+            return std::chrono::milliseconds(250);
+        }
+
+        auto raceConnect(CobaltTcpSocket& out_socket,
+                         const std::vector<boost::asio::ip::tcp::endpoint>& targets,
+                         const boost::asio::ip::address* bind_local, std::size_t recv_buffer_size)
+            -> boost::cobalt::promise<void>
+        {
+            const bool has_bind = bind_local != nullptr && !bind_local->is_unspecified();
+            if (targets.size() == 1U)
+            {
+                const auto& ep = targets.front();
+                boost::system::error_code op_ec;
+                out_socket.close(op_ec);
+                out_socket.open(ep.protocol(), op_ec);
+                if (op_ec)
+                {
+                    throw boost::system::system_error(op_ec);
+                }
+                applySocketRecvBufferSize(out_socket, recv_buffer_size);
+                if (has_bind)
+                {
+                    out_socket.bind({*bind_local, 0}, op_ec);
+                    if (op_ec)
+                    {
+                        throw boost::system::system_error(op_ec);
+                    }
+                }
+                co_await out_socket.async_connect(ep, boost::cobalt::use_op);
+                co_return;
+            }
+
+            struct Attempt
+            {
+                    CobaltTcpSocket socket_;
+                    bool done_ = false;
+                    explicit Attempt(const boost::cobalt::executor& ex) : socket_(ex) {}
+            };
+            struct RaceState
+            {
+                    boost::cobalt::executor ex_;
+                    boost::asio::steady_timer wake_;
+                    boost::asio::steady_timer delay_;
+                    std::vector<std::shared_ptr<Attempt>> attempts_;
+                    std::size_t winner_ = std::numeric_limits<std::size_t>::max();
+                    std::size_t active_ = 0U;
+                    boost::system::error_code last_ec_ = boost::asio::error::host_not_found;
+                    bool cancelled_ = false;
+
+                    explicit RaceState(const boost::cobalt::executor& ex)
+                        : ex_(ex), wake_(ex), delay_(ex)
+                    {
+                    }
+            };
+
+            auto ex = boost::cobalt::this_thread::get_executor();
+            auto state = std::make_shared<RaceState>(ex);
+            state->attempts_.reserve(targets.size());
+            std::size_t next_idx = 0U;
+            auto delay_deadline = std::chrono::steady_clock::time_point::min();
+
+            auto cancelLosers = [&](std::size_t keep_idx) noexcept
+            {
+                for (std::size_t i = 0U; i < state->attempts_.size(); ++i)
+                {
+                    if (i != keep_idx && !state->attempts_[i]->done_)
+                    {
+                        boost::system::error_code ignored;
+                        state->attempts_[i]->socket_.cancel(ignored);
+                        state->attempts_[i]->socket_.close(ignored);
+                    }
+                }
+            };
+
+            auto startNext = [&]() -> void
+            {
+                const auto idx = state->attempts_.size();
+                const auto& ep = targets[next_idx++];
+                auto attempt = std::make_shared<Attempt>(ex);
+                boost::system::error_code op_ec;
+                attempt->socket_.open(ep.protocol(), op_ec);
+                if (op_ec)
+                {
+                    state->last_ec_ = op_ec;
+                    return;
+                }
+                applySocketRecvBufferSize(attempt->socket_, recv_buffer_size);
+                if (has_bind)
+                {
+                    attempt->socket_.bind({*bind_local, 0}, op_ec);
+                    if (op_ec)
+                    {
+                        boost::system::error_code ignored;
+                        attempt->socket_.close(ignored);
+                        state->last_ec_ = op_ec;
+                        return;
+                    }
+                }
+                state->attempts_.push_back(attempt);
+                ++state->active_;
+                attempt->socket_.async_connect(
+                    ep,
+                    [state, attempt, idx](const boost::system::error_code& ec) noexcept -> void
+                    {
+                        attempt->done_ = true;
+                        if (state->active_ > 0U)
+                        {
+                            --state->active_;
+                        }
+                        if (!ec && state->winner_ == std::numeric_limits<std::size_t>::max() &&
+                            !state->cancelled_)
+                        {
+                            state->winner_ = idx;
+                            state->delay_.cancel();
+                            for (std::size_t i = 0U; i < state->attempts_.size(); ++i)
+                            {
+                                if (i != idx && !state->attempts_[i]->done_)
+                                {
+                                    boost::system::error_code ignored;
+                                    state->attempts_[i]->socket_.cancel(ignored);
+                                    state->attempts_[i]->socket_.close(ignored);
+                                }
+                            }
+                        }
+                        else if (ec && ec != boost::asio::error::operation_aborted)
+                        {
+                            state->last_ec_ = ec;
+                        }
+                        state->wake_.cancel();
+                    });
+            };
+
+            while (state->winner_ == std::numeric_limits<std::size_t>::max())
+            {
+                const auto now = std::chrono::steady_clock::now();
+                const bool can_launch =
+                    next_idx < targets.size() && (state->active_ == 0U || now >= delay_deadline);
+                if (can_launch)
+                {
+                    startNext();
+                    if (state->winner_ != std::numeric_limits<std::size_t>::max())
+                    {
+                        break;
+                    }
+                    if (next_idx < targets.size() && state->active_ > 0U)
+                    {
+                        const auto d = attemptDelay(targets[next_idx - 1U], targets[next_idx]);
+                        delay_deadline = std::chrono::steady_clock::now() + d;
+                        state->delay_.expires_at(delay_deadline);
+                        state->delay_.async_wait(
+                            [state](const boost::system::error_code& ec) noexcept
+                            {
+                                if (!ec &&
+                                    state->winner_ == std::numeric_limits<std::size_t>::max() &&
+                                    !state->cancelled_)
+                                {
+                                    state->wake_.cancel();
+                                }
+                            });
+                    }
+                    else
+                    {
+                        delay_deadline = std::chrono::steady_clock::time_point::min();
+                        state->delay_.cancel();
+                    }
+                    continue;
+                }
+                if (state->active_ == 0U && next_idx >= targets.size())
+                {
+                    break;
+                }
+                state->wake_.expires_at(boost::asio::steady_timer::time_point::max());
+                static_cast<void>(co_await boost::cobalt::as_tuple(
+                    state->wake_.async_wait(boost::cobalt::use_op)));
+                if (!!(co_await boost::cobalt::this_coro::cancelled))
+                {
+                    state->cancelled_ = true;
+                    state->delay_.cancel();
+                    cancelLosers(std::numeric_limits<std::size_t>::max());
+                    throw boost::system::system_error(boost::asio::error::operation_aborted);
+                }
+            }
+
+            state->delay_.cancel();
+            if (state->winner_ == std::numeric_limits<std::size_t>::max())
+            {
+                throw boost::system::system_error(state->last_ec_);
+            }
+            out_socket = std::move(state->attempts_[state->winner_]->socket_);
+        }
+    } // namespace
+
     auto connectTcpDirect(DnsResolver& resolver, std::string_view host, std::uint16_t port)
         -> boost::cobalt::promise<CobaltTcpSocket>
     {
         const auto endpoints = co_await resolver.asyncResolve(host, port);
         CobaltTcpSocket socket(boost::cobalt::this_thread::get_executor());
-        co_await boost::asio::async_connect(socket, endpoints, boost::cobalt::use_op);
+        co_await raceConnect(socket, interleaveEndpoints(endpoints), nullptr, 0U);
         co_return socket;
     }
 
@@ -549,72 +796,37 @@ namespace aria2_next::net
         const auto endpoints = co_await resolver.asyncResolve(direct ? target_host : proxy.host_,
                                                               direct ? target_port : proxy.port_);
         const bool has_bind = bind_local && !bind_local->is_unspecified();
-        if (has_bind || recv_buffer_size > 0U)
+        std::vector<boost::asio::ip::tcp::endpoint> filtered;
+        const auto& targets = [&]() -> const std::vector<boost::asio::ip::tcp::endpoint>&
         {
-            std::vector<boost::asio::ip::tcp::endpoint> filtered;
-            const auto& targets = [&]() -> const std::vector<boost::asio::ip::tcp::endpoint>&
+            if (!has_bind)
             {
-                if (!has_bind)
-                {
-                    return endpoints;
-                }
-                filtered.reserve(endpoints.size());
-                for (const auto& ep : endpoints)
-                {
-                    if (ep.address().is_v6() == bind_local->is_v6())
-                    {
-                        filtered.push_back(ep);
-                    }
-                }
-                if (filtered.empty())
-                {
-                    throw std::runtime_error("No resolved address matches local bind family");
-                }
-                return filtered;
-            }();
-            // Boost.Asio's range async_connect closes and re-opens the socket per attempt,
-            // which discards SO_RCVBUF (and bind state). Connect per-endpoint instead.
-            boost::system::error_code last_ec = boost::asio::error::host_not_found;
-            for (const auto& ep : targets)
-            {
-                boost::system::error_code op_ec;
-                socket.close(op_ec);
-                socket.open(ep.protocol(), op_ec);
-                if (op_ec)
-                {
-                    last_ec = op_ec;
-                    continue;
-                }
-                applySocketRecvBufferSize(socket, recv_buffer_size);
-                if (has_bind)
-                {
-                    socket.bind({*bind_local, 0}, op_ec);
-                    if (op_ec)
-                    {
-                        last_ec = op_ec;
-                        continue;
-                    }
-                }
-                auto [conn_ec] = co_await boost::cobalt::as_tuple(
-                    socket.async_connect(ep, boost::cobalt::use_op));
-                if (!conn_ec)
-                {
-                    last_ec.clear();
-                    break;
-                }
-                last_ec = conn_ec;
+                return endpoints;
             }
-            if (last_ec)
+            filtered.reserve(endpoints.size());
+            for (const auto& ep : endpoints)
             {
-                throw boost::system::system_error(last_ec);
+                if (ep.address().is_v6() == bind_local->is_v6())
+                {
+                    filtered.push_back(ep);
+                }
             }
-        }
-        else
-        {
-            co_await boost::asio::async_connect(socket, endpoints, boost::cobalt::use_op);
-        }
+            if (filtered.empty())
+            {
+                throw std::runtime_error("No resolved address matches local bind family");
+            }
+            return filtered;
+        }();
+        co_await raceConnect(socket, interleaveEndpoints(targets), has_bind ? bind_local : nullptr,
+                             recv_buffer_size);
         if (direct)
             co_return;
+        {
+            // Avoid Nagle/Delayed-ACK stalls on interactive proxy CONNECT / SOCKS5 handshakes,
+            // without imposing extra kernel CPU on direct bulk HTTP downloads.
+            boost::system::error_code nodelay_ec;
+            socket.set_option(boost::asio::ip::tcp::no_delay(true), nodelay_ec);
+        }
         if (proxy.kind_ == ProxyKind::http)
         {
             if (proxy.use_connect_tunnel_)

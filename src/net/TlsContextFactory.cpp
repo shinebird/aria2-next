@@ -11,11 +11,13 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/verify_mode.hpp>
 
+#include <openssl/crypto.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
@@ -28,6 +30,95 @@
 
 namespace aria2_next::net
 {
+    struct TlsSessionCache
+    {
+            static constexpr std::size_t max_entries = 128U;
+
+            std::mutex mutex_;
+            std::unordered_map<std::string, SSL_SESSION*> by_key_;
+            std::unordered_map<SSL_SESSION*, std::string> by_ptr_;
+
+            ~TlsSessionCache()
+            {
+                std::lock_guard lock(mutex_);
+                for (auto& [k, s] : by_key_)
+                {
+                    ::SSL_SESSION_free(s);
+                }
+                by_key_.clear();
+                by_ptr_.clear();
+            }
+
+            auto store(const std::string& key, SSL_SESSION* session) noexcept -> bool
+            {
+                if (session == nullptr || key.empty())
+                {
+                    return false;
+                }
+                std::lock_guard lock(mutex_);
+                if (auto it = by_key_.find(key); it != by_key_.end())
+                {
+                    by_ptr_.erase(it->second);
+                    ::SSL_SESSION_free(it->second);
+                    it->second = session;
+                }
+                else
+                {
+                    if (by_key_.size() >= max_entries)
+                    {
+                        auto victim = by_key_.begin();
+                        by_ptr_.erase(victim->second);
+                        ::SSL_SESSION_free(victim->second);
+                        by_key_.erase(victim);
+                    }
+                    by_key_.emplace(key, session);
+                }
+                by_ptr_.insert_or_assign(session, key);
+                return true;
+            }
+
+            auto remove(SSL_SESSION* session) noexcept -> void
+            {
+                if (session == nullptr)
+                {
+                    return;
+                }
+                std::lock_guard lock(mutex_);
+                const auto ptr_it = by_ptr_.find(session);
+                if (ptr_it == by_ptr_.end())
+                {
+                    return;
+                }
+                if (const auto key_it = by_key_.find(ptr_it->second);
+                    key_it != by_key_.end() && key_it->second == session)
+                {
+                    by_key_.erase(key_it);
+                }
+                by_ptr_.erase(ptr_it);
+                ::SSL_SESSION_free(session);
+            }
+
+            [[nodiscard]] auto acquire(std::string_view key) noexcept -> SSL_SESSION*
+            {
+                if (key.empty())
+                {
+                    return nullptr;
+                }
+                std::lock_guard lock(mutex_);
+                const auto it = by_key_.find(std::string(key));
+                if (it == by_key_.end() || it->second == nullptr)
+                {
+                    return nullptr;
+                }
+                if (::SSL_SESSION_is_resumable(it->second) != 1)
+                {
+                    return nullptr;
+                }
+                ::SSL_SESSION_up_ref(it->second);
+                return it->second;
+            }
+    };
+
     namespace
     {
 #ifdef _WIN32
@@ -99,6 +190,76 @@ namespace aria2_next::net
 #endif
         }
 
+        auto freeSessionCacheHolder(void* /*parent*/, void* ptr, CRYPTO_EX_DATA* /*ad*/,
+                                    int /*idx*/, long /*argl*/, void* /*argp*/) -> void
+        {
+            delete static_cast<std::shared_ptr<TlsSessionCache>*>(ptr);
+        }
+
+        auto freeSessionKeyHolder(void* /*parent*/, void* ptr, CRYPTO_EX_DATA* /*ad*/, int /*idx*/,
+                                  long /*argl*/, void* /*argp*/) -> void
+        {
+            delete static_cast<std::string*>(ptr);
+        }
+
+        auto sessionCacheExIndex() noexcept -> int
+        {
+            static const int idx = CRYPTO_get_ex_new_index(
+                CRYPTO_EX_INDEX_SSL_CTX, 0, nullptr, nullptr, nullptr, &freeSessionCacheHolder);
+            return idx;
+        }
+
+        auto sessionKeyExIndex() noexcept -> int
+        {
+            static const int idx = CRYPTO_get_ex_new_index(CRYPTO_EX_INDEX_SSL, 0, nullptr, nullptr,
+                                                           nullptr, &freeSessionKeyHolder);
+            return idx;
+        }
+
+        auto getCtxSessionCache(SSL_CTX* ctx) noexcept -> TlsSessionCache*
+        {
+            if (ctx == nullptr)
+            {
+                return nullptr;
+            }
+            const int idx = sessionCacheExIndex();
+            if (idx < 0)
+            {
+                return nullptr;
+            }
+            auto* holder =
+                static_cast<std::shared_ptr<TlsSessionCache>*>(::SSL_CTX_get_ex_data(ctx, idx));
+            return holder ? holder->get() : nullptr;
+        }
+
+        auto onNewClientSession(SSL* ssl, SSL_SESSION* session) -> int
+        {
+            if (ssl == nullptr || session == nullptr)
+            {
+                return 0;
+            }
+            auto* cache = getCtxSessionCache(::SSL_get_SSL_CTX(ssl));
+            const int kidx = sessionKeyExIndex();
+            if (cache == nullptr || kidx < 0)
+            {
+                return 0;
+            }
+            auto* key = static_cast<std::string*>(::SSL_get_ex_data(ssl, kidx));
+            if (key == nullptr || key->empty())
+            {
+                return 0;
+            }
+            return cache->store(*key, session) ? 1 : 0;
+        }
+
+        auto onRemoveClientSession(SSL_CTX* ctx, SSL_SESSION* session) -> void
+        {
+            if (auto* cache = getCtxSessionCache(ctx); cache != nullptr)
+            {
+                cache->remove(session);
+            }
+        }
+
         auto parseMinTlsVersion(const std::string& version_str) -> int
         {
             const auto lower = util::toLowerAscii(version_str);
@@ -123,8 +284,62 @@ namespace aria2_next::net
         }
     } // namespace
 
-    ClientTlsContext::ClientTlsContext(core::BlockingPool& pool, TlsContextOptions options)
-        : pool_(&pool), state_(std::make_shared<State>(std::move(options)))
+    struct TlsSessionCacheRegistry::Impl
+    {
+            struct ConfigKey
+            {
+                    bool check_certificate_ = true;
+                    std::string min_tls_version_;
+                    std::string ca_certificate_path_;
+                    std::string client_certificate_path_;
+                    std::string client_private_key_path_;
+
+                    auto operator==(const ConfigKey&) const -> bool = default;
+            };
+
+            struct ConfigKeyHash
+            {
+                    auto operator()(const ConfigKey& k) const noexcept -> std::size_t
+                    {
+                        std::size_t seed = std::hash<bool>{}(k.check_certificate_);
+                        auto combine = [&](const std::string& s)
+                        {
+                            seed ^= std::hash<std::string>{}(s) + 0x9e3779b97f4a7c15ULL +
+                                    (seed << 6U) + (seed >> 2U);
+                        };
+                        combine(k.min_tls_version_);
+                        combine(k.ca_certificate_path_);
+                        combine(k.client_certificate_path_);
+                        combine(k.client_private_key_path_);
+                        return seed;
+                    }
+            };
+
+            std::mutex mutex_;
+            std::unordered_map<ConfigKey, std::shared_ptr<TlsSessionCache>, ConfigKeyHash> caches_;
+    };
+
+    TlsSessionCacheRegistry::TlsSessionCacheRegistry() : impl_(std::make_unique<Impl>()) {}
+    TlsSessionCacheRegistry::~TlsSessionCacheRegistry() = default;
+
+    auto TlsSessionCacheRegistry::getOrCreate(const TlsContextOptions& options)
+        -> std::shared_ptr<TlsSessionCache>
+    {
+        Impl::ConfigKey key{options.check_certificate_, options.min_tls_version_,
+                            options.ca_certificate_path_, options.client_certificate_path_,
+                            options.client_private_key_path_};
+        std::lock_guard lock(impl_->mutex_);
+        auto& slot = impl_->caches_[std::move(key)];
+        if (!slot)
+        {
+            slot = std::make_shared<TlsSessionCache>();
+        }
+        return slot;
+    }
+
+    ClientTlsContext::ClientTlsContext(core::BlockingPool& pool, TlsContextOptions options,
+                                       std::shared_ptr<TlsSessionCache> shared_cache)
+        : pool_(&pool), state_(std::make_shared<State>(std::move(options), std::move(shared_cache)))
     {
     }
 
@@ -138,20 +353,58 @@ namespace aria2_next::net
             co_await pool_->asyncRun(
                 [state = std::move(state)]
                 {
-                    std::call_once(
-                        state->once_, [&state]
-                        { state->context_.emplace(createClientTlsContext(state->options_)); });
+                    std::call_once(state->once_,
+                                   [&state]
+                                   {
+                                       state->context_.emplace(createClientTlsContext(
+                                           state->options_, state->shared_cache_));
+                                   });
                 });
             ready_ = true;
         }
         co_return &state_->context_.value();
     }
 
-    auto createClientTlsContext(const TlsContextOptions& options) -> boost::asio::ssl::context
+    auto setTlsSessionCacheKey(SSL* ssl, std::string key) -> void
+    {
+        if (ssl == nullptr || key.empty())
+        {
+            return;
+        }
+        const int idx = sessionKeyExIndex();
+        if (idx < 0)
+        {
+            return;
+        }
+        auto* prev = static_cast<std::string*>(::SSL_get_ex_data(ssl, idx));
+        delete prev;
+        ::SSL_set_ex_data(ssl, idx, new std::string(std::move(key)));
+    }
+
+    auto acquireCachedTlsSession(SSL_CTX* ctx, std::string_view key) noexcept -> SSL_SESSION*
+    {
+        auto* cache = getCtxSessionCache(ctx);
+        return cache ? cache->acquire(key) : nullptr;
+    }
+
+    auto createClientTlsContext(const TlsContextOptions& options,
+                                std::shared_ptr<TlsSessionCache> shared_cache)
+        -> boost::asio::ssl::context
     {
         boost::asio::ssl::context ctx(boost::asio::ssl::context::tls_client);
         ctx.set_options(boost::asio::ssl::context::default_workarounds |
                         boost::asio::ssl::context::no_sslv2 | boost::asio::ssl::context::no_sslv3);
+
+        if (const int cidx = sessionCacheExIndex(); cidx >= 0)
+        {
+            auto* holder = new std::shared_ptr<TlsSessionCache>(
+                shared_cache ? std::move(shared_cache) : std::make_shared<TlsSessionCache>());
+            ::SSL_CTX_set_ex_data(ctx.native_handle(), cidx, holder);
+            ::SSL_CTX_set_session_cache_mode(
+                ctx.native_handle(), SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
+            ::SSL_CTX_sess_set_new_cb(ctx.native_handle(), &onNewClientSession);
+            ::SSL_CTX_sess_set_remove_cb(ctx.native_handle(), &onRemoveClientSession);
+        }
 
         const int min_ver = parseMinTlsVersion(options.min_tls_version_);
         if (SSL_CTX_set_min_proto_version(ctx.native_handle(), min_ver) != 1)

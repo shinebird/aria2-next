@@ -2,6 +2,7 @@
 #include "net/CoroIoBridge.hpp"
 #include "net/HandshakeSplit.hpp"
 #include "net/StreamFacade.hpp"
+#include "net/TlsContextFactory.hpp"
 #include "util/Compiler.hpp"
 
 #include <algorithm>
@@ -876,6 +877,17 @@ namespace aria2_next::net
             if (sess != nullptr)
             {
                 SSL_set_session(ssl_stream->native_handle(), sess);
+            }
+        }
+        else if (!options.session_cache_key_.empty())
+        {
+            setTlsSessionCacheKey(ssl_stream->native_handle(), options.session_cache_key_);
+            if (SSL_SESSION* cached =
+                    acquireCachedTlsSession(ssl_ctx.native_handle(), options.session_cache_key_);
+                cached != nullptr)
+            {
+                ::SSL_set_session(ssl_stream->native_handle(), cached);
+                ::SSL_SESSION_free(cached);
             }
         }
 

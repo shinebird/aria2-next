@@ -1,16 +1,21 @@
 #include "net/DnsResolver.hpp"
 #include "util/Compiler.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <format>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -247,6 +252,86 @@ namespace aria2_next::net
             DnsConfig config_;
             ares_channel_t* channel_ = nullptr;
 
+            struct CacheKey
+            {
+                    std::string host_;
+                    std::uint16_t port_ = 0U;
+
+                    auto operator==(const CacheKey&) const -> bool = default;
+            };
+
+            struct CacheKeyHash
+            {
+                    auto operator()(const CacheKey& k) const noexcept -> std::size_t
+                    {
+                        const std::size_t h1 = std::hash<std::string>{}(k.host_);
+                        const std::size_t h2 = std::hash<std::uint16_t>{}(k.port_);
+                        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
+                    }
+            };
+
+            struct CacheEntry
+            {
+                    std::vector<boost::asio::ip::tcp::endpoint> endpoints_;
+                    std::chrono::steady_clock::time_point expires_at_{};
+            };
+
+            static constexpr auto dns_cache_ttl = std::chrono::seconds(60);
+            static constexpr std::size_t dns_cache_max_entries = 512U;
+
+            std::mutex cache_mutex_;
+            std::unordered_map<CacheKey, CacheEntry, CacheKeyHash> cache_;
+
+            [[nodiscard]] auto lookupCache(const CacheKey& key)
+                -> std::optional<std::vector<boost::asio::ip::tcp::endpoint>>
+            {
+                const auto now = std::chrono::steady_clock::now();
+                std::lock_guard lock(cache_mutex_);
+                const auto it = cache_.find(key);
+                if (it == cache_.end())
+                {
+                    return std::nullopt;
+                }
+                if (it->second.expires_at_ <= now)
+                {
+                    cache_.erase(it);
+                    return std::nullopt;
+                }
+                return it->second.endpoints_;
+            }
+
+            auto storeCache(CacheKey key,
+                            const std::vector<boost::asio::ip::tcp::endpoint>& endpoints) -> void
+            {
+                if (endpoints.empty())
+                {
+                    return;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                std::lock_guard lock(cache_mutex_);
+                if (cache_.size() >= dns_cache_max_entries && !cache_.contains(key))
+                {
+                    std::erase_if(cache_, [now](const auto& item)
+                                  { return item.second.expires_at_ <= now; });
+                    if (cache_.size() >= dns_cache_max_entries)
+                    {
+                        auto oldest = cache_.begin();
+                        for (auto it = cache_.begin(); it != cache_.end(); ++it)
+                        {
+                            if (it->second.expires_at_ < oldest->second.expires_at_)
+                            {
+                                oldest = it;
+                            }
+                        }
+                        if (oldest != cache_.end())
+                        {
+                            cache_.erase(oldest);
+                        }
+                    }
+                }
+                cache_.insert_or_assign(std::move(key), CacheEntry{endpoints, now + dns_cache_ttl});
+            }
+
             explicit Impl(DnsConfig config) : config_(std::move(config))
             {
                 if (!config_.async_dns_)
@@ -311,6 +396,12 @@ namespace aria2_next::net
                 boost::asio::ip::tcp::endpoint(literal_addr, port)};
         }
 
+        const Impl::CacheKey cache_key{util::toLowerAscii(clean_host), port};
+        if (auto cached = impl_->lookupCache(cache_key); cached.has_value())
+        {
+            co_return std::move(*cached);
+        }
+
         if (impl_->channel_ != nullptr)
         {
             auto res = co_await AresResolveOp{impl_->channel_, std::string(clean_host), port,
@@ -326,6 +417,7 @@ namespace aria2_next::net
             }
             if (res.status_ == ARES_SUCCESS && !res.endpoints_.empty())
             {
+                impl_->storeCache(cache_key, res.endpoints_);
                 co_return std::move(res.endpoints_);
             }
             // Fall through to system resolver for localhost / hosts-file edge cases.
@@ -342,6 +434,7 @@ namespace aria2_next::net
             { return std::format("Failed to resolve host '{}'", clean_host); }();
             throw std::runtime_error(msg);
         }
+        impl_->storeCache(cache_key, out);
         co_return out;
     }
 } // namespace aria2_next::net

@@ -445,6 +445,8 @@ namespace aria2_next::protocol::http
             hs_opts.split_client_hello_size_ = cfg.tls_split_size_;
             hs_opts.split_mode_ = cfg.tls_split_mode_;
             hs_opts.input_buffer_size_ = 256U * 1024U;
+            hs_opts.session_cache_key_ =
+                util::toLowerAscii(parsed.host_) + ':' + std::to_string(parsed.port_);
             co_return co_await net::upgradeToTlsStream(std::move(tcp_sock), *ssl_ctx, hs_opts);
         }
 
