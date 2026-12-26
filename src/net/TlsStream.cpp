@@ -373,8 +373,13 @@ namespace aria2_next::net
                 auto asyncWriteSome(boost::asio::const_buffer buffer, IoCompletionHandler handler)
                     -> void
                 {
-                    spawnIoTask(boost::asio::any_io_executor(socket_.get_executor()),
-                                writeCoro(buffer), std::move(handler));
+                    if (buffer.size() == 0U || ::BIO_ctrl_pending(ext_bio_) > 0U)
+                    {
+                        spawnIoTask(boost::asio::any_io_executor(socket_.get_executor()),
+                                    writeCoro(buffer), std::move(handler));
+                        return;
+                    }
+                    startFastWrite(buffer, std::move(handler));
                 }
 
                 [[nodiscard]] auto getExecutor() const -> boost::asio::any_io_executor
@@ -598,6 +603,86 @@ namespace aria2_next::net
                             }
                             std::move(handler)(out_ec, total);
                         });
+                }
+
+                auto flushOutputThenReturn(std::size_t written) -> boost::cobalt::task<IoOutcome>
+                {
+                    const auto flush_ec = co_await flushOutput();
+                    if (flush_ec)
+                    {
+                        co_return IoOutcome{flush_ec, 0U};
+                    }
+                    co_return IoOutcome{{}, written};
+                }
+
+                auto startFastWrite(boost::asio::const_buffer in, IoCompletionHandler handler)
+                    -> void
+                {
+                    ::ERR_clear_error();
+                    std::size_t written = 0U;
+                    const int rc = ::SSL_write_ex(ssl_, in.data(), in.size(), &written);
+                    const int ssl_err = ::SSL_get_error(ssl_, rc);
+                    const auto sys_err = static_cast<int>(::ERR_get_error());
+
+                    if (rc == 1 && written > 0U)
+                    {
+                        char* src = nullptr;
+                        const int avail = ::BIO_nread0(ext_bio_, &src);
+                        const std::size_t pending = ::BIO_ctrl_pending(ext_bio_);
+                        if (avail > 0 && src != nullptr &&
+                            static_cast<std::size_t>(avail) == pending)
+                        {
+                            socket_.async_write_some(
+                                boost::asio::buffer(src, static_cast<std::size_t>(avail)),
+                                [this, src, pending, written,
+                                 handler = std::move(handler)](const boost::system::error_code& ec,
+                                                               std::size_t n) mutable -> void
+                                {
+                                    if (n > 0U)
+                                    {
+                                        char* cur = src;
+                                        ::BIO_nread(ext_bio_, &cur, static_cast<int>(n));
+                                    }
+                                    if (ec)
+                                    {
+                                        std::move(handler)(ec, 0U);
+                                        return;
+                                    }
+                                    if (n < pending)
+                                    {
+                                        spawnIoTask(
+                                            boost::asio::any_io_executor(socket_.get_executor()),
+                                            flushOutputThenReturn(written), std::move(handler));
+                                        return;
+                                    }
+                                    std::move(handler)(boost::system::error_code{}, written);
+                                });
+                            return;
+                        }
+                        if (pending > 0U)
+                        {
+                            spawnIoTask(boost::asio::any_io_executor(socket_.get_executor()),
+                                        flushOutputThenReturn(written), std::move(handler));
+                            return;
+                        }
+                        boost::asio::post(
+                            socket_.get_executor(),
+                            [handler = std::move(handler), written]() mutable -> void
+                            { std::move(handler)(boost::system::error_code{}, written); });
+                        return;
+                    }
+
+                    if (ssl_err == SSL_ERROR_WANT_WRITE || ssl_err == SSL_ERROR_WANT_READ)
+                    {
+                        spawnIoTask(boost::asio::any_io_executor(socket_.get_executor()),
+                                    writeCoro(in), std::move(handler));
+                        return;
+                    }
+
+                    const auto err_code = mapSslError(ssl_err, sys_err);
+                    boost::asio::post(socket_.get_executor(),
+                                      [handler = std::move(handler), err_code]() mutable -> void
+                                      { std::move(handler)(err_code, 0U); });
                 }
 
                 auto flushOutput() -> boost::cobalt::task<boost::system::error_code>

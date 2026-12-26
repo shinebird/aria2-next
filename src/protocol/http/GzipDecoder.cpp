@@ -51,7 +51,7 @@ namespace aria2_next::protocol::http
             compressed.data())); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
         impl_->zs_.avail_in = static_cast<uInt>(compressed.size());
 
-        constexpr std::size_t chunk_size = 32768U;
+        constexpr std::size_t chunk_size = 65536U;
         while (impl_->zs_.avail_in > 0U)
         {
             const std::size_t prev_size = out.size();

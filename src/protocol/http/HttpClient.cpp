@@ -523,8 +523,8 @@ namespace aria2_next::protocol::http
 
     struct HttpConnectionPool
     {
-            static constexpr std::size_t max_per_key = 4U;
-            static constexpr std::size_t max_total = 16U;
+            static constexpr std::size_t max_per_key = 16U;
+            static constexpr std::size_t max_total = 64U;
             static constexpr auto idle_ttl = std::chrono::seconds(60);
 
             struct Entry
@@ -854,6 +854,7 @@ namespace aria2_next::protocol::http
             std::uint32_t io_timeout_sec_ = 60U;
             bool gzip_encoded_ = false;
             std::unique_ptr<GzipDecoder> gzip_decoder_;
+            std::vector<std::byte> gzip_raw_buf_;
             std::vector<std::byte> decoded_buf_;
             std::size_t decoded_offset_ = 0U;
             std::shared_ptr<HttpConnectionPool> pool_;
@@ -1123,10 +1124,13 @@ namespace aria2_next::protocol::http
                     }
                     co_return 0U;
                 }
-                std::array<std::byte, 16384> raw_buf{};
+                if (impl_->gzip_raw_buf_.empty())
+                {
+                    impl_->gzip_raw_buf_.resize(65536U);
+                }
                 auto& body = impl_->parser_->get().body();
-                body.data = raw_buf.data();
-                body.size = raw_buf.size();
+                body.data = impl_->gzip_raw_buf_.data();
+                body.size = impl_->gzip_raw_buf_.size();
 
                 PrivateBeastStreamBridge bridge{impl_->stream_};
                 impl_->touchReadDeadline();
@@ -1159,13 +1163,14 @@ namespace aria2_next::protocol::http
                     std::rethrow_exception(err_ptr);
                 }
 
-                const std::size_t raw_got = raw_buf.size() - body.size;
+                const std::size_t raw_got = impl_->gzip_raw_buf_.size() - body.size;
                 impl_->decoded_buf_.clear();
                 impl_->decoded_offset_ = 0U;
                 if (raw_got > 0U)
                 {
-                    impl_->gzip_decoder_->feed(std::span<const std::byte>(raw_buf.data(), raw_got),
-                                               impl_->decoded_buf_);
+                    impl_->gzip_decoder_->feed(
+                        std::span<const std::byte>(impl_->gzip_raw_buf_.data(), raw_got),
+                        impl_->decoded_buf_);
                 }
                 if (raw_got == 0U &&
                     (impl_->parser_->is_done() || ec == boost::beast::http::error::end_of_stream))
@@ -1643,10 +1648,8 @@ namespace aria2_next::protocol::http
             }
 
             constexpr std::uint64_t bulk_read_size = 64ULL * 1024ULL;
-            constexpr std::uint64_t record_read_size = 16ULL * 1024ULL;
-            const auto capacity = impl->gzip_encoded_ ? record_read_size : bulk_read_size;
             impl->read_buf_.reserve(static_cast<std::size_t>(
-                std::min(capacity, impl->content_length_.value_or(capacity))));
+                std::min(bulk_read_size, impl->content_length_.value_or(bulk_read_size))));
 
             result.stream_.emplace(HttpRangeStream(std::move(impl)));
             co_return result;
@@ -1841,13 +1844,10 @@ namespace aria2_next::protocol::http
             }
 
             // Beast sizes reads from flat_buffer capacity. Short headers otherwise
-            // leave the body on 512-byte reads. Match the 64 KiB TLS input buffer;
-            // keep gzip inflation on 16 KiB chunks.
+            // leave the body on 512-byte reads. Match the 64 KiB read/gzip buffers.
             constexpr std::uint64_t bulk_read_size = 64ULL * 1024ULL;
-            constexpr std::uint64_t record_read_size = 16ULL * 1024ULL;
-            const auto capacity = impl->gzip_encoded_ ? record_read_size : bulk_read_size;
             impl->read_buf_.reserve(static_cast<std::size_t>(
-                std::min(capacity, impl->content_length_.value_or(capacity))));
+                std::min(bulk_read_size, impl->content_length_.value_or(bulk_read_size))));
             co_return HttpRangeStream(std::move(impl));
         }
 
