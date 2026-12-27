@@ -1213,7 +1213,19 @@ namespace aria2_next::option
              .help_tags_ = tag::http,
              .flags_ = task_rw,
              .description_ =
-                    "Send Accept-Encoding: deflate, gzip and transparently decompress responses.", },
+#if defined(ARIA2_NEXT_HAVE_BROTLI) && defined(ARIA2_NEXT_HAVE_ZSTD)
+                    "Send Accept-Encoding: gzip, deflate, br, zstd and transparently decompress "
+                    "responses.",
+#elif defined(ARIA2_NEXT_HAVE_BROTLI)
+                    "Send Accept-Encoding: gzip, deflate, br and transparently decompress "
+                    "responses.",
+#elif defined(ARIA2_NEXT_HAVE_ZSTD)
+                    "Send Accept-Encoding: gzip, deflate, zstd and transparently decompress "
+                    "responses.",
+#else
+                    "Send Accept-Encoding: gzip, deflate and transparently decompress responses.",
+#endif
+             },
             {
              .id_ = PrefId::http_auth_challenge,
              .name_ = "http-auth-challenge",

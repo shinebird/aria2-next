@@ -9,6 +9,7 @@
 #include "net/TlsContextFactory.hpp"
 #include "option/OptionStore.hpp"
 #include "option/PrefId.hpp"
+#include "protocol/http/ContentDecoder.hpp"
 #include "protocol/http/ContentDisposition.hpp"
 #include "protocol/http/CookieStore.hpp"
 #include "protocol/http/GzipDecoder.hpp"
@@ -52,6 +53,14 @@
 #include <boost/test/unit_test.hpp>
 
 #include <zlib.h>
+
+#ifdef ARIA2_NEXT_HAVE_BROTLI_ENC
+    #include <brotli/encode.h>
+#endif
+
+#ifdef ARIA2_NEXT_HAVE_ZSTD
+    #include <zstd.h>
+#endif
 
 namespace
 {
@@ -1646,3 +1655,233 @@ BOOST_AUTO_TEST_CASE(httpContentDispositionUtf8AndReuseUriIntegrationTest)
     };
     boost::cobalt::run(run());
 }
+
+#if defined(ARIA2_NEXT_HAVE_BROTLI) || defined(ARIA2_NEXT_HAVE_ZSTD)
+BOOST_AUTO_TEST_CASE(httpBrotliAndZstdContentEncodingTest)
+{
+    using aria2_next::protocol::http::ContentDecoder;
+    using aria2_next::protocol::http::ContentEncoding;
+    using aria2_next::protocol::http::isCompressedEncoding;
+    using aria2_next::protocol::http::parseContentEncoding;
+    using aria2_next::protocol::http::supportedAcceptEncoding;
+
+    const auto ae = supportedAcceptEncoding();
+    BOOST_CHECK(ae.find("gzip") != std::string_view::npos);
+    BOOST_CHECK(ae.find("deflate") != std::string_view::npos);
+    BOOST_CHECK(parseContentEncoding("  BR  ") == ContentEncoding::br);
+    BOOST_CHECK(parseContentEncoding("Zstd") == ContentEncoding::zstd);
+    BOOST_CHECK(isCompressedEncoding(ContentEncoding::br));
+    BOOST_CHECK(isCompressedEncoding(ContentEncoding::zstd));
+    BOOST_CHECK(!isCompressedEncoding(ContentEncoding::none));
+
+    auto drainWithTinyOut = [](ContentEncoding enc, std::string_view compressed,
+                               std::size_t in_step, std::size_t out_step) -> std::string
+    {
+        ContentDecoder dec(enc);
+        std::string result;
+        std::vector<std::byte> out_buf(out_step);
+        std::size_t offset = 0U;
+        while (offset < compressed.size() || dec.hasPendingOutput())
+        {
+            const std::size_t take = std::min(in_step, compressed.size() - offset);
+            const auto in_span =
+                std::as_bytes(std::span<const char>(compressed.data() + offset, take));
+            const auto res = dec.feedTo(in_span, out_buf);
+            offset += res.consumed_;
+            if (res.produced_ > 0U)
+            {
+                result.append(reinterpret_cast<const char*>(out_buf.data()), res.produced_);
+            }
+            if (res.consumed_ == 0U && res.produced_ == 0U && !dec.hasPendingOutput())
+            {
+                break;
+            }
+        }
+        BOOST_CHECK(dec.complete());
+        return result;
+    };
+
+    const std::string plain = [&]() -> std::string
+    {
+        std::string s;
+        s.reserve(256U * 1024U);
+        for (std::size_t i = 0U; i < 2048U; ++i)
+        {
+            s += "aria2-next modern HTTP Content-Encoding streaming decode check #" +
+                 std::to_string(i) + " payload-0123456789abcdef\n";
+        }
+        return s;
+    }();
+    const std::string expected_sha = computeSha256Hex(plain);
+
+    std::string br_data;
+    #if defined(ARIA2_NEXT_HAVE_BROTLI) && defined(ARIA2_NEXT_HAVE_BROTLI_ENC)
+    BOOST_CHECK(ae.find("br") != std::string_view::npos);
+    {
+        std::size_t max_len = BrotliEncoderMaxCompressedSize(plain.size());
+        br_data.resize(max_len);
+        const int ok = BrotliEncoderCompress(
+            BROTLI_DEFAULT_QUALITY, BROTLI_DEFAULT_WINDOW, BROTLI_MODE_GENERIC, plain.size(),
+            reinterpret_cast<const std::uint8_t*>(plain.data()), &max_len,
+            reinterpret_cast<std::uint8_t*>(br_data.data()));
+        BOOST_REQUIRE_EQUAL(ok, BROTLI_TRUE);
+        br_data.resize(max_len);
+        BOOST_REQUIRE(!br_data.empty());
+        const auto decoded = drainWithTinyOut(ContentEncoding::br, br_data, 137U, 17U);
+        BOOST_CHECK_EQUAL(decoded, plain);
+    }
+    #endif
+
+    std::string zstd_data;
+    #ifdef ARIA2_NEXT_HAVE_ZSTD
+    BOOST_CHECK(ae.find("zstd") != std::string_view::npos);
+    {
+        const std::size_t half = plain.size() / 2U;
+        auto compressFrame = [](std::string_view part) -> std::string
+        {
+            std::string frame(ZSTD_compressBound(part.size()), '\0');
+            const std::size_t n =
+                ZSTD_compress(frame.data(), frame.size(), part.data(), part.size(), 3);
+            BOOST_REQUIRE(!ZSTD_isError(n));
+            frame.resize(n);
+            return frame;
+        };
+        // Concatenate two independent zstd frames to verify RFC 8878 multi-frame support.
+        zstd_data = compressFrame(std::string_view(plain).substr(0U, half)) +
+                    compressFrame(std::string_view(plain).substr(half));
+        const auto decoded = drainWithTinyOut(ContentEncoding::zstd, zstd_data, 137U, 17U);
+        BOOST_CHECK_EQUAL(decoded, plain);
+
+        // Truncated frame must stay incomplete.
+        const std::string truncated = zstd_data.substr(0U, zstd_data.size() / 2U);
+        ContentDecoder dec(ContentEncoding::zstd);
+        std::vector<std::byte> out_buf(plain.size() + 64U);
+        (void)dec.feedTo(std::as_bytes(std::span<const char>(truncated)), out_buf);
+        BOOST_CHECK(!dec.complete());
+    }
+    #endif
+
+    auto run = [&]() -> boost::cobalt::task<void>
+    {
+        using tcp = boost::asio::ip::tcp;
+        tcp::acceptor acceptor(boost::cobalt::this_thread::get_executor(),
+                               tcp::endpoint(boost::asio::ip::make_address_v4("127.0.0.1"), 0U));
+        const std::uint16_t port = acceptor.local_endpoint().port();
+        std::atomic<bool> stop_server{false};
+        std::string seen_accept_encoding;
+
+        auto serve = [&]() -> boost::cobalt::task<void>
+        {
+            while (!stop_server.load(std::memory_order_relaxed))
+            {
+                tcp::socket sock(boost::cobalt::this_thread::get_executor());
+                try
+                {
+                    co_await acceptor.async_accept(sock, boost::cobalt::use_op);
+                }
+                catch (...)
+                {
+                    break;
+                }
+                try
+                {
+                    boost::beast::flat_buffer buf;
+                    boost::beast::http::request<boost::beast::http::string_body> req;
+                    co_await boost::beast::http::async_read(sock, buf, req, boost::cobalt::use_op);
+                    if (req.count(boost::beast::http::field::accept_encoding) > 0U)
+                    {
+                        seen_accept_encoding =
+                            std::string(req[boost::beast::http::field::accept_encoding]);
+                    }
+                    boost::beast::http::response<boost::beast::http::string_body> res;
+                    res.version(11);
+                    res.keep_alive(false);
+                    res.result(boost::beast::http::status::ok);
+                    const std::string_view target = req.target();
+                    std::string body_data;
+                    if (target == "/file.br")
+                    {
+                        res.set(boost::beast::http::field::content_encoding, "br");
+                        body_data = br_data;
+                    }
+                    else if (target == "/file.zstd")
+                    {
+                        res.set(boost::beast::http::field::content_encoding, "zstd");
+                        body_data = zstd_data;
+                    }
+                    else
+                    {
+                        res.set(boost::beast::http::field::content_encoding, "identity");
+                        body_data = plain;
+                    }
+                    res.set(boost::beast::http::field::accept_ranges, "bytes");
+                    res.set(boost::beast::http::field::content_length,
+                            std::to_string(body_data.size()));
+                    if (req.method() != boost::beast::http::verb::head)
+                    {
+                        res.body() = std::move(body_data);
+                    }
+                    co_await boost::beast::http::async_write(sock, res, boost::cobalt::use_op);
+                }
+                catch (...)
+                {
+                }
+            }
+        };
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), serve(),
+                             [](std::exception_ptr) -> void {});
+
+        const auto tmp_dir =
+            std::filesystem::temp_directory_path() / "aria2_next_http_br_zstd_test";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+
+        BlockingPool pool(2U);
+        ResumeDatabase db(pool);
+        co_await db.asyncOpen((tmp_dir / "resume.db").string());
+        RateLimiter limiter;
+        std::atomic<bool> stop_flag{false};
+        const std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+        auto downloadAndVerify = [&](std::string_view path,
+                                     std::string_view out_name) -> boost::cobalt::task<void>
+        {
+            seen_accept_encoding.clear();
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, std::string(out_name));
+            opts.put(PrefId::http_accept_gzip, "true");
+            opts.put(PrefId::async_dns, "false");
+            opts.put(PrefId::no_proxy, "127.0.0.1");
+            opts.put(PrefId::file_allocation, "none");
+            opts.put(PrefId::split, "4");
+            HttpDownloadTask task({base + std::string(path)}, opts, pool, db, limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            BOOST_REQUIRE(res.exit_code_ == ExitCode::finished);
+
+            std::ifstream in(tmp_dir / out_name, std::ios::binary);
+            std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            BOOST_CHECK_EQUAL(got.size(), plain.size());
+            BOOST_CHECK_EQUAL(computeSha256Hex(got), expected_sha);
+        };
+
+    #if defined(ARIA2_NEXT_HAVE_BROTLI) && defined(ARIA2_NEXT_HAVE_BROTLI_ENC)
+        co_await downloadAndVerify("/file.br", "out_br.bin");
+        BOOST_CHECK(seen_accept_encoding.find("br") != std::string::npos);
+    #endif
+    #ifdef ARIA2_NEXT_HAVE_ZSTD
+        co_await downloadAndVerify("/file.zstd", "out_zstd.bin");
+        BOOST_CHECK(seen_accept_encoding.find("zstd") != std::string::npos);
+    #endif
+        co_await downloadAndVerify("/file.raw", "out_raw.bin");
+
+        co_await db.asyncClose();
+        stop_server.store(true, std::memory_order_relaxed);
+        boost::system::error_code ec;
+        acceptor.close(ec);
+        std::filesystem::remove_all(tmp_dir);
+    };
+    boost::cobalt::run(run());
+}
+#endif

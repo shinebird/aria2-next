@@ -10,6 +10,7 @@
 #include "option/PrefId.hpp"
 #include "protocol/ftp/FtpClient.hpp"
 #include "protocol/ftp/FtpReply.hpp"
+#include "protocol/http/ContentDecoder.hpp"
 #include "protocol/http/CookieStore.hpp"
 #include "protocol/http/HttpClient.hpp"
 #include "protocol/sftp/SftpClient.hpp"
@@ -948,7 +949,8 @@ namespace aria2_next::core
                     probe.suggested_filename_ = hp.suggested_filename_;
                     const auto lower_ce = util::toLowerAscii(util::trim(hp.content_encoding_));
                     identity_encoding = lower_ce.empty() || lower_ce == "identity";
-                    probe.is_compressed_transfer_ = (lower_ce == "gzip" || lower_ce == "deflate");
+                    probe.is_compressed_transfer_ = protocol::http::isCompressedEncoding(
+                        protocol::http::parseContentEncoding(lower_ce));
                 }
                 else if (probe.protocol_ == UriProtocol::ftp ||
                          probe.protocol_ == UriProtocol::ftps)

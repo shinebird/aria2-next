@@ -3,8 +3,8 @@
 #include "net/ProxyTunnel.hpp"
 #include "net/StreamFacade.hpp"
 #include "net/TlsStream.hpp"
+#include "protocol/http/ContentDecoder.hpp"
 #include "protocol/http/ContentDisposition.hpp"
-#include "protocol/http/GzipDecoder.hpp"
 #include "protocol/http/HttpAuth.hpp"
 #include "util/Compiler.hpp"
 #include "util/StringUtil.hpp"
@@ -354,7 +354,7 @@ namespace aria2_next::protocol::http
             }
             if (allow_gzip && cfg.accept_gzip_)
             {
-                req.set(boost::beast::http::field::accept_encoding, "gzip, deflate");
+                req.set(boost::beast::http::field::accept_encoding, supportedAcceptEncoding());
             }
             if (range.has_value())
             {
@@ -852,11 +852,10 @@ namespace aria2_next::protocol::http
             std::string etag_;
             std::string last_modified_;
             std::uint32_t io_timeout_sec_ = 60U;
-            bool gzip_encoded_ = false;
-            std::unique_ptr<GzipDecoder> gzip_decoder_;
-            std::vector<std::byte> gzip_raw_buf_;
-            std::size_t gzip_raw_offset_ = 0U;
-            std::size_t gzip_raw_len_ = 0U;
+            std::unique_ptr<ContentDecoder> content_decoder_;
+            std::vector<std::byte> encoded_raw_buf_;
+            std::size_t encoded_raw_offset_ = 0U;
+            std::size_t encoded_raw_len_ = 0U;
             std::shared_ptr<HttpConnectionPool> pool_;
             PoolKey pool_key_;
             bool keep_alive_eligible_ = false;
@@ -1112,29 +1111,34 @@ namespace aria2_next::protocol::http
             }
             co_return got;
         }
-        if (impl_->gzip_encoded_)
+        if (impl_->content_decoder_)
         {
             for (;;)
             {
-                if (impl_->gzip_raw_offset_ < impl_->gzip_raw_len_ &&
-                    !impl_->gzip_decoder_->finished())
+                if ((impl_->encoded_raw_offset_ < impl_->encoded_raw_len_ ||
+                     impl_->content_decoder_->hasPendingOutput()) &&
+                    !impl_->content_decoder_->finished())
                 {
-                    const auto rem = std::span<const std::byte>(impl_->gzip_raw_buf_)
-                                         .subspan(impl_->gzip_raw_offset_,
-                                                  impl_->gzip_raw_len_ - impl_->gzip_raw_offset_);
-                    const auto res = impl_->gzip_decoder_->feedTo(rem, out);
-                    impl_->gzip_raw_offset_ += res.consumed_;
+                    const auto rem =
+                        (impl_->encoded_raw_offset_ < impl_->encoded_raw_len_)
+                            ? std::span<const std::byte>(impl_->encoded_raw_buf_)
+                                  .subspan(impl_->encoded_raw_offset_,
+                                           impl_->encoded_raw_len_ - impl_->encoded_raw_offset_)
+                            : std::span<const std::byte>{};
+                    const auto res = impl_->content_decoder_->feedTo(rem, out);
+                    impl_->encoded_raw_offset_ += res.consumed_;
                     if (res.produced_ > 0U)
                     {
                         if (impl_->parser_->is_done() &&
-                            impl_->gzip_raw_offset_ >= impl_->gzip_raw_len_ &&
-                            impl_->gzip_decoder_->finished() && impl_->read_buf_.size() == 0U)
+                            impl_->encoded_raw_offset_ >= impl_->encoded_raw_len_ &&
+                            !impl_->content_decoder_->hasPendingOutput() &&
+                            impl_->content_decoder_->complete() && impl_->read_buf_.size() == 0U)
                         {
                             impl_->body_eof_ = true;
                         }
                         co_return res.produced_;
                     }
-                    if (impl_->gzip_decoder_->finished())
+                    if (impl_->content_decoder_->finished())
                     {
                         if (impl_->parser_->is_done() && impl_->read_buf_.size() == 0U)
                         {
@@ -1143,21 +1147,23 @@ namespace aria2_next::protocol::http
                         co_return 0U;
                     }
                 }
-                if (impl_->parser_->is_done() || impl_->gzip_decoder_->finished())
+                if (impl_->parser_->is_done() || impl_->content_decoder_->finished())
                 {
-                    if (impl_->parser_->is_done() && impl_->read_buf_.size() == 0U)
+                    if (impl_->parser_->is_done() && impl_->read_buf_.size() == 0U &&
+                        impl_->content_decoder_->complete())
                     {
                         impl_->body_eof_ = true;
                     }
                     co_return 0U;
                 }
-                if (impl_->gzip_raw_buf_.empty())
+                if (impl_->encoded_raw_buf_.empty())
                 {
-                    impl_->gzip_raw_buf_.resize(65536U);
+                    impl_->encoded_raw_buf_.resize(
+                        impl_->content_decoder_->preferredInputBufferSize());
                 }
                 auto& body = impl_->parser_->get().body();
-                body.data = impl_->gzip_raw_buf_.data();
-                body.size = impl_->gzip_raw_buf_.size();
+                body.data = impl_->encoded_raw_buf_.data();
+                body.size = impl_->encoded_raw_buf_.size();
 
                 PrivateBeastStreamBridge bridge{impl_->stream_};
                 impl_->touchReadDeadline();
@@ -1190,12 +1196,13 @@ namespace aria2_next::protocol::http
                     std::rethrow_exception(err_ptr);
                 }
 
-                impl_->gzip_raw_offset_ = 0U;
-                impl_->gzip_raw_len_ = impl_->gzip_raw_buf_.size() - body.size;
-                if (impl_->gzip_raw_len_ == 0U &&
+                impl_->encoded_raw_offset_ = 0U;
+                impl_->encoded_raw_len_ = impl_->encoded_raw_buf_.size() - body.size;
+                if (impl_->encoded_raw_len_ == 0U && !impl_->content_decoder_->hasPendingOutput() &&
                     (impl_->parser_->is_done() || ec == boost::beast::http::error::end_of_stream))
                 {
-                    if (impl_->parser_->is_done() && impl_->read_buf_.size() == 0U)
+                    if (impl_->parser_->is_done() && impl_->read_buf_.size() == 0U &&
+                        impl_->content_decoder_->complete())
                     {
                         impl_->body_eof_ = true;
                     }
@@ -1633,10 +1640,9 @@ namespace aria2_next::protocol::http
 
             const auto ce =
                 util::toLowerAscii(util::trim(msg[boost::beast::http::field::content_encoding]));
-            if (ce == "gzip" || ce == "deflate")
+            if (const auto enc = parseContentEncoding(ce); enc != ContentEncoding::none)
             {
-                impl->gzip_encoded_ = true;
-                impl->gzip_decoder_ = std::make_unique<GzipDecoder>();
+                impl->content_decoder_ = std::make_unique<ContentDecoder>(enc);
             }
 
             if (hop == 0 && !parsed.is_ftp_ && proxy.kind_ == net::ProxyKind::none &&
@@ -1830,10 +1836,9 @@ namespace aria2_next::protocol::http
 
             const auto ce =
                 util::toLowerAscii(util::trim(msg[boost::beast::http::field::content_encoding]));
-            if (ce == "gzip" || ce == "deflate")
+            if (const auto enc = parseContentEncoding(ce); enc != ContentEncoding::none)
             {
-                impl->gzip_encoded_ = true;
-                impl->gzip_decoder_ = std::make_unique<GzipDecoder>();
+                impl->content_decoder_ = std::make_unique<ContentDecoder>(enc);
             }
 
             // Only a validated, unencoded 206 has an exact body boundary here.

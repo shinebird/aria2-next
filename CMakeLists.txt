@@ -18,6 +18,10 @@ include(GNUInstallDirs)
 
 option(ARIA2_NEXT_ENABLE_BT "Enable BitTorrent metadata, transfers and seeding" ON)
 option(ARIA2_NEXT_ENABLE_BT_LIBTORRENT "Enable legacy libtorrent backend fallback" ON)
+option(ARIA2_NEXT_ENABLE_BROTLI "Enable Brotli HTTP Content-Encoding decompression" ON)
+set(ARIA2_NEXT_BROTLI_ROOT "" CACHE PATH "Path to Brotli install prefix")
+option(ARIA2_NEXT_ENABLE_ZSTD "Enable Zstd HTTP Content-Encoding decompression" ON)
+set(ARIA2_NEXT_ZSTD_ROOT "" CACHE PATH "Path to Zstd install prefix")
 option(ARIA2_NEXT_RELEASE_BUILD "Build release configuration without developer-only options" OFF)
 option(ARIA2_NEXT_ENABLE_WEBUI "Embed built Vue WebUI from data/ui" ON)
 option(ARIA2_NEXT_ENABLE_WEBUI_DIR "Enable developer-only --webui-dir option" ON)
@@ -48,6 +52,51 @@ if(TARGET ZLIB::ZLIBSTATIC)
     set(ARIA2_NEXT_ZLIB_TARGET ZLIB::ZLIBSTATIC)
 else()
     set(ARIA2_NEXT_ZLIB_TARGET ZLIB::ZLIB)
+endif()
+
+if(ARIA2_NEXT_ENABLE_BROTLI)
+    if(ARIA2_NEXT_BROTLI_ROOT)
+        find_path(ARIA2_NEXT_BROTLI_INCLUDE_DIR brotli/decode.h
+                  HINTS "${ARIA2_NEXT_BROTLI_ROOT}/include" NO_DEFAULT_PATH)
+        find_library(ARIA2_NEXT_BROTLIDEC_LIBRARY NAMES brotlidec brotlidec-static
+                     HINTS "${ARIA2_NEXT_BROTLI_ROOT}/lib" NO_DEFAULT_PATH)
+        find_library(ARIA2_NEXT_BROTLICOMMON_LIBRARY NAMES brotlicommon brotlicommon-static
+                     HINTS "${ARIA2_NEXT_BROTLI_ROOT}/lib" NO_DEFAULT_PATH)
+        find_library(ARIA2_NEXT_BROTLIENC_LIBRARY NAMES brotlienc brotlienc-static
+                     HINTS "${ARIA2_NEXT_BROTLI_ROOT}/lib" NO_DEFAULT_PATH)
+    else()
+        find_path(ARIA2_NEXT_BROTLI_INCLUDE_DIR brotli/decode.h)
+        find_library(ARIA2_NEXT_BROTLIDEC_LIBRARY NAMES brotlidec brotlidec-static)
+        find_library(ARIA2_NEXT_BROTLICOMMON_LIBRARY NAMES brotlicommon brotlicommon-static)
+        find_library(ARIA2_NEXT_BROTLIENC_LIBRARY NAMES brotlienc brotlienc-static)
+    endif()
+    if(NOT ARIA2_NEXT_BROTLI_INCLUDE_DIR OR NOT ARIA2_NEXT_BROTLIDEC_LIBRARY OR
+       NOT ARIA2_NEXT_BROTLICOMMON_LIBRARY)
+        message(FATAL_ERROR
+            "ARIA2_NEXT_ENABLE_BROTLI is ON but Brotli decoder libraries/headers were not found. "
+            "Set ARIA2_NEXT_BROTLI_ROOT or pass -DARIA2_NEXT_ENABLE_BROTLI=OFF.")
+    endif()
+endif()
+
+set(ARIA2_NEXT_ZSTD_TARGET "")
+if(ARIA2_NEXT_ENABLE_ZSTD)
+    if(ARIA2_NEXT_ZSTD_ROOT)
+        find_package(zstd CONFIG QUIET
+                     HINTS "${ARIA2_NEXT_ZSTD_ROOT}/lib/cmake/zstd" NO_DEFAULT_PATH)
+    else()
+        find_package(zstd CONFIG QUIET)
+    endif()
+    if(TARGET zstd::libzstd_static)
+        set(ARIA2_NEXT_ZSTD_TARGET zstd::libzstd_static)
+    elseif(TARGET zstd::libzstd_shared)
+        set(ARIA2_NEXT_ZSTD_TARGET zstd::libzstd_shared)
+    elseif(TARGET zstd::libzstd)
+        set(ARIA2_NEXT_ZSTD_TARGET zstd::libzstd)
+    else()
+        message(FATAL_ERROR
+            "ARIA2_NEXT_ENABLE_ZSTD is ON but Zstd CMake package was not found. "
+            "Set ARIA2_NEXT_ZSTD_ROOT or pass -DARIA2_NEXT_ENABLE_ZSTD=OFF.")
+    endif()
 endif()
 
 add_library(
@@ -95,6 +144,7 @@ add_library(
     src/protocol/http/CookieStore.cpp
     src/protocol/http/HttpAuth.cpp
     src/protocol/http/ContentDisposition.cpp
+    src/protocol/http/ContentDecoder.cpp
     src/protocol/http/GzipDecoder.cpp
     src/protocol/http/HttpClient.cpp
     src/protocol/ftp/FtpReply.cpp
@@ -122,6 +172,19 @@ target_compile_definitions(
         BOOST_ASIO_NO_DEPRECATED
         BOOST_SYSTEM_USE_UTF8
 )
+
+if(ARIA2_NEXT_ENABLE_BROTLI)
+    target_include_directories(aria2next_core PRIVATE "${ARIA2_NEXT_BROTLI_INCLUDE_DIR}")
+    target_link_libraries(aria2next_core PRIVATE
+        "${ARIA2_NEXT_BROTLIDEC_LIBRARY}"
+        "${ARIA2_NEXT_BROTLICOMMON_LIBRARY}")
+    target_compile_definitions(aria2next_core PUBLIC ARIA2_NEXT_HAVE_BROTLI=1)
+endif()
+
+if(ARIA2_NEXT_ENABLE_ZSTD)
+    target_link_libraries(aria2next_core PRIVATE ${ARIA2_NEXT_ZSTD_TARGET})
+    target_compile_definitions(aria2next_core PUBLIC ARIA2_NEXT_HAVE_ZSTD=1)
+endif()
 
 if(ARIA2_NEXT_ENABLE_BT)
     # Native bencode, torrent, and magnet parsers have zero libtorrent dependency.
@@ -661,6 +724,16 @@ if(BUILD_TESTING)
     aria2_next_add_test(aria2_next_net_tests tests/NetAndTlsSplitTest.cpp)
     aria2_next_add_test(aria2_next_utp_tests tests/UtpTest.cpp)
     aria2_next_add_test(aria2_next_http_tests tests/HttpDownloadTest.cpp)
+    if(ARIA2_NEXT_ENABLE_BROTLI AND ARIA2_NEXT_BROTLIENC_LIBRARY)
+        target_include_directories(aria2_next_http_tests PRIVATE "${ARIA2_NEXT_BROTLI_INCLUDE_DIR}")
+        target_link_libraries(aria2_next_http_tests PRIVATE
+            "${ARIA2_NEXT_BROTLIENC_LIBRARY}"
+            "${ARIA2_NEXT_BROTLICOMMON_LIBRARY}")
+        target_compile_definitions(aria2_next_http_tests PRIVATE ARIA2_NEXT_HAVE_BROTLI_ENC=1)
+    endif()
+    if(ARIA2_NEXT_ENABLE_ZSTD)
+        target_link_libraries(aria2_next_http_tests PRIVATE ${ARIA2_NEXT_ZSTD_TARGET})
+    endif()
     aria2_next_add_test(aria2_next_async_io_tests tests/AsyncFileIoTest.cpp)
     aria2_next_add_test(aria2_next_ftp_sftp_tests tests/FtpAndSftpTest.cpp)
 endif()
