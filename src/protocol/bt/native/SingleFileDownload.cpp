@@ -4,8 +4,10 @@
 #include "protocol/bt/BtSession.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -14,6 +16,8 @@
 #include <boost/asio/error.hpp>
 #include <boost/endian/conversion.hpp>
 #include <boost/system/system_error.hpp>
+
+#include <openssl/evp.h>
 
 namespace aria2_next::bt::native
 {
@@ -148,11 +152,20 @@ namespace aria2_next::bt::native
         }
         if (index >= piece_hashes_.size())
             return false;
-        auto digest = checksum::DigestEngine::create("sha-1");
-        if (!digest)
+        thread_local std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(),
+                                                                                 EVP_MD_CTX_free);
+        if (!ctx)
             throw std::runtime_error("Missing v1 piece digest");
-        digest->update(data);
-        return std::ranges::equal(digest->finalizeBytes(), piece_hashes_[index]);
+        if (EVP_DigestInit_ex(ctx.get(), EVP_sha1(), nullptr) != 1 ||
+            EVP_DigestUpdate(ctx.get(), data.data(), data.size()) != 1)
+            throw std::runtime_error("v1 piece SHA-1 failed");
+        std::array<std::byte, 20> out{};
+        unsigned out_len = 0;
+        if (EVP_DigestFinal_ex(ctx.get(), reinterpret_cast<unsigned char*>(out.data()), &out_len) !=
+                1 ||
+            out_len != out.size())
+            throw std::runtime_error("v1 piece SHA-1 finalize failed");
+        return out == piece_hashes_[index];
     }
 
     void SingleFileDownload::cancel() noexcept

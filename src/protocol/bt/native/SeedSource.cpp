@@ -4,6 +4,7 @@
 #include "util/PathUtil.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -136,9 +137,54 @@ namespace aria2_next::bt::native
                             fs::file_size(paths_[i]) != layout_.end(i) - layout_.begin(i))
                             throw ProtocolError("Missing or wrong-sized seed file");
                 });
+#if defined(BOOST_ASIO_HAS_FILE)
+        const auto total_pieces = payload_.pieceCount();
+        if (total_pieces == 0U || stopping)
+            co_return;
+        std::array<std::unique_ptr<std::byte[]>, 2> bufs{
+            std::make_unique_for_overwrite<std::byte[]>(payload_.piece_size_),
+            std::make_unique_for_overwrite<std::byte[]>(payload_.piece_size_)};
+        std::uint32_t idx = 0U;
+        std::size_t buf_i = 0U;
+        co_await readPieceRaw(idx, {bufs[buf_i].get(), pieceLength(idx)}, true);
+        while (idx < total_pieces && !stopping)
+        {
+            const std::uint32_t cur_idx = idx;
+            const std::size_t cur_buf = buf_i;
+            const auto cur_len = pieceLength(cur_idx);
+            const std::span<const std::byte> full_span(bufs[cur_buf].get(), cur_len);
+            const auto data =
+                payload_.pureV2() ? full_span.first(payload_.v2_->piece(cur_idx).size_) : full_span;
+            bool ok = false;
+            auto verify_job = pool_.asyncRunEager([&, cur_idx, data]
+                                                  { ok = payload_.verifyPiece(cur_idx, data); });
+            std::exception_ptr read_err;
+            const std::uint32_t next_idx = idx + 1U;
+            if (next_idx < total_pieces && !stopping)
+            {
+                buf_i = 1U - buf_i;
+                try
+                {
+                    co_await readPieceRaw(next_idx, {bufs[buf_i].get(), pieceLength(next_idx)},
+                                          true);
+                }
+                catch (...)
+                {
+                    read_err = std::current_exception();
+                }
+            }
+            co_await std::move(verify_job);
+            if (!ok)
+                throw ProtocolError("Corrupt seed piece " + std::to_string(cur_idx));
+            if (read_err)
+                std::rethrow_exception(read_err);
+            idx = next_idx;
+        }
+#else
         auto bytes = std::make_unique_for_overwrite<std::byte[]>(payload_.piece_size_);
         for (std::uint32_t i = 0; i < payload_.pieceCount() && !stopping; ++i)
             co_await readVerified(i, {bytes.get(), pieceLength(i)});
+#endif
     }
 
     auto SeedSource::scan(VerifiedPieces& verified, const bool& stopping) const -> co::promise<bool>
@@ -274,26 +320,11 @@ namespace aria2_next::bt::native
         }
     }
 
-    auto SeedSource::readPiece(std::uint32_t index, std::span<std::byte> buffer,
-                               bool strictSize) const -> co::promise<bool>
+    auto SeedSource::readPieceRaw(std::uint32_t index, std::span<std::byte> buffer,
+                                  bool strictSize) const -> co::promise<void>
     {
-        bool matches = false;
         if (buffer.size() != pieceLength(index))
             throw ProtocolError("Invalid seed buffer");
-        if (cache_budget_ > 0)
-        {
-            if (const auto it = cache_map_.find(index); it != cache_map_.end())
-            {
-                if (it->second->bytes_.size() == buffer.size())
-                {
-                    std::memcpy(buffer.data(), it->second->bytes_.data(), buffer.size());
-                    cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
-                    ++cache_hits_;
-                    co_return true;
-                }
-            }
-            ++cache_misses_;
-        }
 #if defined(BOOST_ASIO_HAS_FILE)
         auto offset = static_cast<std::uint64_t>(index) * payload_.piece_size_;
         auto remaining = buffer;
@@ -350,9 +381,6 @@ namespace aria2_next::bt::native
             remaining = remaining.subspan(count);
             offset += count;
         }
-        const auto data =
-            payload_.pureV2() ? buffer.first(payload_.v2_->piece(index).size_) : buffer;
-        co_await pool_.asyncRun([&] { matches = payload_.verifyPiece(index, data); });
 #else
         co_await pool_.asyncRun(
             [&]
@@ -376,12 +404,34 @@ namespace aria2_next::bt::native
                     remaining = remaining.subspan(count);
                     offset += count;
                 }
-                // Serve aligned requests with zeros, but only real bytes belong to a v2 file.
-                const auto data =
-                    payload_.pureV2() ? buffer.first(payload_.v2_->piece(index).size_) : buffer;
-                matches = payload_.verifyPiece(index, data);
             });
 #endif
+    }
+
+    auto SeedSource::readPiece(std::uint32_t index, std::span<std::byte> buffer,
+                               bool strictSize) const -> co::promise<bool>
+    {
+        bool matches = false;
+        if (buffer.size() != pieceLength(index))
+            throw ProtocolError("Invalid seed buffer");
+        if (cache_budget_ > 0)
+        {
+            if (const auto it = cache_map_.find(index); it != cache_map_.end())
+            {
+                if (it->second->bytes_.size() == buffer.size())
+                {
+                    std::memcpy(buffer.data(), it->second->bytes_.data(), buffer.size());
+                    cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
+                    ++cache_hits_;
+                    co_return true;
+                }
+            }
+            ++cache_misses_;
+        }
+        co_await readPieceRaw(index, buffer, strictSize);
+        const auto data =
+            payload_.pureV2() ? buffer.first(payload_.v2_->piece(index).size_) : buffer;
+        co_await pool_.asyncRun([&] { matches = payload_.verifyPiece(index, data); });
         if (matches && cache_budget_ > 0 && buffer.size() <= cache_budget_ / 2U)
         {
             if (const auto it = cache_map_.find(index); it != cache_map_.end())

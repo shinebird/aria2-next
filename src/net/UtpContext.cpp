@@ -675,7 +675,7 @@ namespace aria2_next::net
             auto scheduleDelayedAck(std::uint64_t now_us) -> void
             {
                 ++unacked_recv_packets_;
-                if (unacked_recv_packets_ >= 8U || !reorder_buf_.empty())
+                if (unacked_recv_packets_ >= 16U || !reorder_buf_.empty())
                 {
                     sendAck();
                     return;
@@ -1563,7 +1563,7 @@ namespace aria2_next::net
                 continue;
             }
             handleDatagram(remote, std::span(buf).first(n));
-            for (std::size_t drained = 1U; drained < 64U && !shutting_down_ && sock.is_open();
+            for (std::size_t drained = 1U; drained < 128U && !shutting_down_ && sock.is_open();
                  ++drained)
             {
                 boost::system::error_code rec;
@@ -1648,12 +1648,12 @@ namespace aria2_next::net
             impl_->sock_v4_.non_blocking(true, ec);
             const std::size_t rcv_bytes = impl_->options_.recv_buffer_size_ > 0U
                                               ? impl_->options_.recv_buffer_size_
-                                              : 1024U * 1024U;
+                                              : 2U * 1024U * 1024U;
             impl_->sock_v4_.set_option(
                 asio::socket_base::receive_buffer_size(static_cast<int>(
                     std::min<std::size_t>(rcv_bytes, std::numeric_limits<int>::max()))),
                 ec);
-            impl_->sock_v4_.set_option(asio::socket_base::send_buffer_size(1024 * 1024), ec);
+            impl_->sock_v4_.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), ec);
         }
         impl_->sock_v4_.bind({impl_->options_.bind_address_v4_, impl_->options_.listen_port_});
         if (impl_->options_.enable_ipv6_)
@@ -1665,12 +1665,13 @@ namespace aria2_next::net
                 impl_->sock_v6_.non_blocking(true, ec);
                 const std::size_t rcv_bytes = impl_->options_.recv_buffer_size_ > 0U
                                                   ? impl_->options_.recv_buffer_size_
-                                                  : 1024U * 1024U;
+                                                  : 2U * 1024U * 1024U;
                 impl_->sock_v6_.set_option(
                     asio::socket_base::receive_buffer_size(static_cast<int>(
                         std::min<std::size_t>(rcv_bytes, std::numeric_limits<int>::max()))),
                     ec);
-                impl_->sock_v6_.set_option(asio::socket_base::send_buffer_size(1024 * 1024), ec);
+                impl_->sock_v6_.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024),
+                                           ec);
             }
             const auto port = impl_->options_.listen_port_
                                   ? impl_->options_.listen_port_

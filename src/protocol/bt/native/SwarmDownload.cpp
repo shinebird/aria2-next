@@ -1095,6 +1095,8 @@ namespace aria2_next::bt::native
                     const auto total = count + peer.endgame_pending_;
                     result_.reclaimed_ += count;
                     slot_.release(total);
+                    if (peer.endgame_pending_ > 0U && endgame_active_ > 0U)
+                        --endgame_active_;
                     peer.pending_ = 0;
                     peer.endgame_pending_ = 0;
                     peer.endgame_sent_.clear();
@@ -1246,7 +1248,7 @@ namespace aria2_next::bt::native
                     auto target = scheduler_.quota(peer.slot_);
                     if (peer.wire_ && peer.wire_->remoteReqq() > 0U)
                         target = std::min(target, peer.wire_->remoteReqq());
-                    return uploads_ ? std::min(UploadQueue::capacity, target) : target;
+                    return target;
                 }
 
                 auto limited() const -> bool
@@ -1364,6 +1366,8 @@ namespace aria2_next::bt::native
                         if (is_endgame)
                         {
                             peer.request_ = *block;
+                            if (peer.endgame_sent_.empty())
+                                ++endgame_active_;
                             peer.endgame_sent_.push_back(*block);
                             ++peer.endgame_pending_;
                             slot_.request();
@@ -1980,24 +1984,29 @@ namespace aria2_next::bt::native
                                 old_p.notify();
                             }
                             // Clear matching endgame duplicate entries and send CANCEL to losers.
-                            for (auto& p : peers_)
+                            if (endgame_active_ > 0U)
                             {
-                                if (!p || p->endgame_sent_.empty())
-                                    continue;
-                                auto it = std::ranges::find(p->endgame_sent_, received_req);
-                                if (it == p->endgame_sent_.end())
-                                    continue;
-                                p->endgame_sent_.erase(it);
-                                if (p->endgame_pending_)
+                                for (auto& p : peers_)
                                 {
-                                    --p->endgame_pending_;
-                                    slot_.release(1);
-                                }
-                                if (p.get() != &peer && p->alive_ &&
-                                    p->pending_cancels_.size() < UploadQueue::capacity)
-                                {
-                                    p->pending_cancels_.push_back(received_req);
-                                    p->notify();
+                                    if (!p || p->endgame_sent_.empty())
+                                        continue;
+                                    auto it = std::ranges::find(p->endgame_sent_, received_req);
+                                    if (it == p->endgame_sent_.end())
+                                        continue;
+                                    p->endgame_sent_.erase(it);
+                                    if (p->endgame_sent_.empty() && endgame_active_ > 0U)
+                                        --endgame_active_;
+                                    if (p->endgame_pending_)
+                                    {
+                                        --p->endgame_pending_;
+                                        slot_.release(1);
+                                    }
+                                    if (p.get() != &peer && p->alive_ &&
+                                        p->pending_cancels_.size() < UploadQueue::capacity)
+                                    {
+                                        p->pending_cancels_.push_back(received_req);
+                                        p->notify();
+                                    }
                                 }
                             }
                             peer.rejected_ = peer.choked_rejections_ = 0;
@@ -2706,7 +2715,7 @@ namespace aria2_next::bt::native
                 asio::steady_timer event_{co::this_thread::get_executor()};
                 std::vector<std::unique_ptr<Peer>> peers_;
                 std::vector<Candidate> candidates_, previous_batch_;
-                std::size_t cursor_{}, live_{}, connect_seq_{};
+                std::size_t cursor_{}, live_{}, connect_seq_{}, endgame_active_{};
                 Clock::time_point last_data_{};
                 SwarmResult result_;
                 bool cancelled_{}, committed_{}, waiting_{};

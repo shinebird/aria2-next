@@ -70,6 +70,8 @@ namespace aria2_next::bt::native
                     std::vector<std::byte> bytes_;
             };
             struct OpenFileCache;
+            auto readPieceRaw(std::uint32_t index, std::span<std::byte> buffer,
+                              bool strictSize) const -> boost::cobalt::promise<void>;
             auto readPiece(std::uint32_t index, std::span<std::byte> buffer, bool strictSize) const
                 -> boost::cobalt::promise<bool>;
             FileLayout layout_;

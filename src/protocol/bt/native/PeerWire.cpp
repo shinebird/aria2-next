@@ -30,7 +30,7 @@ namespace aria2_next::bt::native
         };
     } // namespace
 
-    PeerWire::PeerWire(net::AnyStream stream) : stream_(std::move(stream)), input_(64 * 1024) {}
+    PeerWire::PeerWire(net::AnyStream stream) : stream_(std::move(stream)), input_(256 * 1024) {}
 
     auto PeerWire::fillInput(std::size_t required) -> boost::cobalt::promise<void>
     {
