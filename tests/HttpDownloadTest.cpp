@@ -1885,3 +1885,263 @@ BOOST_AUTO_TEST_CASE(httpBrotliAndZstdContentEncodingTest)
     boost::cobalt::run(run());
 }
 #endif
+
+#if defined(ARIA2_NEXT_HAVE_BROTLI) && defined(ARIA2_NEXT_HAVE_BROTLI_ENC) &&                      \
+    defined(ARIA2_NEXT_HAVE_ZSTD)
+BOOST_AUTO_TEST_CASE(httpStackedContentEncodingTest)
+{
+    using aria2_next::protocol::http::ContentDecoder;
+    using aria2_next::protocol::http::ContentEncoding;
+    using aria2_next::protocol::http::hasCompressedEncoding;
+    using aria2_next::protocol::http::parseContentEncodingList;
+
+    // 1. Header list parsing & validation.
+    {
+        const auto two = parseContentEncodingList("gzip, br");
+        BOOST_REQUIRE_EQUAL(two.size(), 2U);
+        BOOST_CHECK(two[0] == ContentEncoding::gzip);
+        BOOST_CHECK(two[1] == ContentEncoding::br);
+
+        const auto mixed = parseContentEncodingList("  identity , x-gzip , , ZSTD , identity  ");
+        BOOST_REQUIRE_EQUAL(mixed.size(), 2U);
+        BOOST_CHECK(mixed[0] == ContentEncoding::gzip);
+        BOOST_CHECK(mixed[1] == ContentEncoding::zstd);
+
+        BOOST_CHECK(!hasCompressedEncoding(""));
+        BOOST_CHECK(!hasCompressedEncoding("identity"));
+        BOOST_CHECK(!hasCompressedEncoding("identity, identity"));
+        BOOST_CHECK(hasCompressedEncoding("gzip, br"));
+        BOOST_CHECK(hasCompressedEncoding("identity, zstd"));
+        BOOST_CHECK(hasCompressedEncoding("unknown"));
+
+        BOOST_CHECK_THROW((void)parseContentEncodingList("gzip, unknown"), std::runtime_error);
+        BOOST_CHECK_THROW(
+            (void)parseContentEncodingList("gzip,gzip,gzip,gzip,gzip,gzip,gzip,gzip,gzip"),
+            std::runtime_error);
+    }
+
+    auto brCompress = [](std::string_view input) -> std::string
+    {
+        std::size_t max_len = BrotliEncoderMaxCompressedSize(input.size());
+        std::string out(max_len, '\0');
+        const int ok = BrotliEncoderCompress(BROTLI_DEFAULT_QUALITY, BROTLI_DEFAULT_WINDOW,
+                                             BROTLI_MODE_GENERIC, input.size(),
+                                             reinterpret_cast<const std::uint8_t*>(input.data()),
+                                             &max_len, reinterpret_cast<std::uint8_t*>(out.data()));
+        BOOST_REQUIRE_EQUAL(ok, BROTLI_TRUE);
+        out.resize(max_len);
+        return out;
+    };
+
+    auto zstdCompressMultiFrame = [](std::string_view input) -> std::string
+    {
+        auto one = [](std::string_view part) -> std::string
+        {
+            std::string frame(ZSTD_compressBound(part.size()), '\0');
+            const std::size_t n =
+                ZSTD_compress(frame.data(), frame.size(), part.data(), part.size(), 3);
+            BOOST_REQUIRE(!ZSTD_isError(n));
+            frame.resize(n);
+            return frame;
+        };
+        const std::size_t half = input.size() / 2U;
+        return one(input.substr(0U, half)) + one(input.substr(half));
+    };
+
+    auto drainWithTinyOut = [](std::span<const ContentEncoding> list, std::string_view compressed,
+                               std::size_t in_step, std::size_t out_step) -> std::string
+    {
+        ContentDecoder dec(list);
+        std::string result;
+        std::vector<std::byte> out_buf(out_step);
+        std::size_t offset = 0U;
+        while (offset < compressed.size() || dec.hasPendingOutput())
+        {
+            const std::size_t take = std::min(in_step, compressed.size() - offset);
+            const auto in_span =
+                std::as_bytes(std::span<const char>(compressed.data() + offset, take));
+            const auto res = dec.feedTo(in_span, out_buf);
+            offset += res.consumed_;
+            if (res.produced_ > 0U)
+            {
+                result.append(reinterpret_cast<const char*>(out_buf.data()), res.produced_);
+            }
+            if (res.consumed_ == 0U && res.produced_ == 0U && !dec.hasPendingOutput())
+            {
+                break;
+            }
+        }
+        BOOST_CHECK(dec.complete());
+        return result;
+    };
+
+    const std::string plain = [&]() -> std::string
+    {
+        std::string s;
+        s.reserve(256U * 1024U);
+        for (std::size_t i = 0U; i < 2048U; ++i)
+        {
+            s += "aria2-next stacked Content-Encoding check #" + std::to_string(i) +
+                 " abcdefghijklmnopqrstuvwxyz0123456789\n";
+        }
+        return s;
+    }();
+    const std::string expected_sha = computeSha256Hex(plain);
+
+    // Build stacked encodings in header order (first applied -> last applied).
+    const std::string gz_then_br = brCompress(gzipCompress(plain));
+    const std::string br_then_zstd = zstdCompressMultiFrame(brCompress(plain));
+    const std::string zstd_then_gz = gzipCompress(zstdCompressMultiFrame(plain));
+    const std::string gz_br_zstd = zstdCompressMultiFrame(gz_then_br);
+
+    // 2. Streaming unit tests with tiny 17 B output buffer & 137 B input chunks.
+    {
+        const auto list1 = parseContentEncodingList("gzip, br");
+        BOOST_CHECK_EQUAL(drainWithTinyOut(list1, gz_then_br, 137U, 17U), plain);
+
+        const auto list2 = parseContentEncodingList("zstd, gzip");
+        BOOST_CHECK_EQUAL(drainWithTinyOut(list2, zstd_then_gz, 137U, 17U), plain);
+
+        const auto list3 = parseContentEncodingList("gzip, br, zstd");
+        BOOST_CHECK_EQUAL(drainWithTinyOut(list3, gz_br_zstd, 137U, 17U), plain);
+    }
+
+    // 3. End-to-end HttpDownloadTask loopback tests (comma list, multiple header lines, errors).
+    auto run = [&]() -> boost::cobalt::task<void>
+    {
+        using tcp = boost::asio::ip::tcp;
+        tcp::acceptor acceptor(boost::cobalt::this_thread::get_executor(),
+                               tcp::endpoint(boost::asio::ip::make_address_v4("127.0.0.1"), 0U));
+        const std::uint16_t port = acceptor.local_endpoint().port();
+        std::atomic<bool> stop_server{false};
+
+        auto serve = [&]() -> boost::cobalt::task<void>
+        {
+            while (!stop_server.load(std::memory_order_relaxed))
+            {
+                tcp::socket sock(boost::cobalt::this_thread::get_executor());
+                try
+                {
+                    co_await acceptor.async_accept(sock, boost::cobalt::use_op);
+                }
+                catch (...)
+                {
+                    break;
+                }
+                try
+                {
+                    boost::beast::flat_buffer buf;
+                    boost::beast::http::request<boost::beast::http::string_body> req;
+                    co_await boost::beast::http::async_read(sock, buf, req, boost::cobalt::use_op);
+                    boost::beast::http::response<boost::beast::http::string_body> res;
+                    res.version(11);
+                    res.keep_alive(false);
+                    res.result(boost::beast::http::status::ok);
+                    const std::string_view target = req.target();
+                    std::string body_data;
+                    if (target == "/gz-br")
+                    {
+                        res.set(boost::beast::http::field::content_encoding, "gzip, br");
+                        body_data = gz_then_br;
+                    }
+                    else if (target == "/multi-hdr")
+                    {
+                        // Two distinct Content-Encoding header lines (RFC 9110 §5.3).
+                        res.insert(boost::beast::http::field::content_encoding, "br");
+                        res.insert(boost::beast::http::field::content_encoding, "zstd");
+                        body_data = br_then_zstd;
+                    }
+                    else if (target == "/mixed-id")
+                    {
+                        res.set(boost::beast::http::field::content_encoding,
+                                "identity, zstd, identity, gzip");
+                        body_data = zstd_then_gz;
+                    }
+                    else
+                    {
+                        res.set(boost::beast::http::field::content_encoding, "gzip, unknown");
+                        body_data = gz_then_br;
+                    }
+                    res.set(boost::beast::http::field::accept_ranges, "bytes");
+                    res.set(boost::beast::http::field::content_length,
+                            std::to_string(body_data.size()));
+                    if (req.method() != boost::beast::http::verb::head)
+                    {
+                        res.body() = std::move(body_data);
+                    }
+                    co_await boost::beast::http::async_write(sock, res, boost::cobalt::use_op);
+                }
+                catch (...)
+                {
+                }
+            }
+        };
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), serve(),
+                             [](std::exception_ptr) -> void {});
+
+        const auto tmp_dir =
+            std::filesystem::temp_directory_path() / "aria2_next_http_stacked_ce_test";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+
+        BlockingPool pool(2U);
+        ResumeDatabase db(pool);
+        co_await db.asyncOpen((tmp_dir / "resume.db").string());
+        RateLimiter limiter;
+        std::atomic<bool> stop_flag{false};
+        const std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+        auto runDownload = [&](std::string_view path,
+                               std::string_view out_name) -> boost::cobalt::task<ExitCode>
+        {
+            OptionStore opts;
+            applyDefaultValues(opts);
+            opts.put(PrefId::dir, tmp_dir.string());
+            opts.put(PrefId::out, std::string(out_name));
+            opts.put(PrefId::http_accept_gzip, "true");
+            opts.put(PrefId::async_dns, "false");
+            opts.put(PrefId::no_proxy, "127.0.0.1");
+            opts.put(PrefId::file_allocation, "none");
+            opts.put(PrefId::split, "4");
+            opts.put(PrefId::max_tries, "1");
+            HttpDownloadTask task({base + std::string(path)}, opts, pool, db, limiter, stop_flag);
+            const auto res = co_await task.asyncRun();
+            co_return res.exit_code_;
+        };
+
+        auto checkOk = [&](std::string_view path,
+                           std::string_view out_name) -> boost::cobalt::task<void>
+        {
+            BOOST_REQUIRE(co_await runDownload(path, out_name) == ExitCode::finished);
+            std::ifstream in(tmp_dir / out_name, std::ios::binary);
+            std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            BOOST_CHECK_EQUAL(got.size(), plain.size());
+            BOOST_CHECK_EQUAL(computeSha256Hex(got), expected_sha);
+        };
+
+        co_await checkOk("/gz-br", "gz_br.bin");
+        co_await checkOk("/multi-hdr", "multi_hdr.bin");
+        co_await checkOk("/mixed-id", "mixed_id.bin");
+        bool threw_unsupported = false;
+        try
+        {
+            const auto code = co_await runDownload("/bad-ce", "bad_ce.bin");
+            BOOST_CHECK(code != ExitCode::finished);
+        }
+        catch (const std::runtime_error& err)
+        {
+            threw_unsupported =
+                std::string_view(err.what()).find("Unsupported HTTP Content-Encoding: unknown") !=
+                std::string_view::npos;
+        }
+        BOOST_CHECK(threw_unsupported);
+
+        co_await db.asyncClose();
+        stop_server.store(true, std::memory_order_relaxed);
+        boost::system::error_code ec;
+        acceptor.close(ec);
+        std::filesystem::remove_all(tmp_dir);
+    };
+    boost::cobalt::run(run());
+}
+#endif

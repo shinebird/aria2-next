@@ -15,6 +15,7 @@ namespace aria2_next::protocol::http
             z_stream zs_{};
             bool initialized_ = false;
             bool finished_ = false;
+            bool has_pending_output_ = false;
 
             Impl()
             {
@@ -82,7 +83,11 @@ namespace aria2_next::protocol::http
     auto GzipDecoder::feedTo(std::span<const std::byte> compressed, std::span<std::byte> out)
         -> FeedResult
     {
-        if (compressed.empty() || out.empty() || impl_->finished_)
+        if (out.empty() || impl_->finished_)
+        {
+            return {};
+        }
+        if (compressed.empty() && !impl_->has_pending_output_)
         {
             return {};
         }
@@ -101,12 +106,26 @@ namespace aria2_next::protocol::http
         if (rc == Z_STREAM_END)
         {
             impl_->finished_ = true;
+            impl_->has_pending_output_ = false;
         }
-        else if (rc != Z_OK && rc != Z_BUF_ERROR)
+        else if (rc == Z_OK)
+        {
+            impl_->has_pending_output_ = (impl_->zs_.avail_out == 0U);
+        }
+        else if (rc == Z_BUF_ERROR)
+        {
+            impl_->has_pending_output_ = false;
+        }
+        else
         {
             throw std::runtime_error("zlib inflate error while decoding HTTP body");
         }
         return {consumed, produced};
+    }
+
+    auto GzipDecoder::hasPendingOutput() const noexcept -> bool
+    {
+        return impl_->has_pending_output_;
     }
 
     auto GzipDecoder::finished() const noexcept -> bool { return impl_->finished_; }

@@ -5,6 +5,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace aria2_next::protocol::http
 {
@@ -17,7 +18,12 @@ namespace aria2_next::protocol::http
         zstd,
     };
 
+    inline constexpr std::size_t kMaxContentEncodingLayers = 8U;
+
     [[nodiscard]] auto parseContentEncoding(std::string_view header_value) -> ContentEncoding;
+    [[nodiscard]] auto parseContentEncodingList(std::string_view header_value)
+        -> std::vector<ContentEncoding>;
+    [[nodiscard]] auto hasCompressedEncoding(std::string_view header_value) noexcept -> bool;
     [[nodiscard]] auto isCompressedEncoding(ContentEncoding encoding) noexcept -> bool;
     [[nodiscard]] auto supportedAcceptEncoding() noexcept -> std::string_view;
 
@@ -31,6 +37,9 @@ namespace aria2_next::protocol::http
             };
 
             explicit ContentDecoder(ContentEncoding encoding);
+            // Accepts codings in HTTP Content-Encoding header order (first applied first).
+            // Internally constructs decoders in reverse order (outermost wire layer first).
+            explicit ContentDecoder(std::span<const ContentEncoding> encodings);
             ~ContentDecoder();
 
             ContentDecoder(const ContentDecoder&) = delete;

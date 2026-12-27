@@ -947,10 +947,9 @@ namespace aria2_next::core
                     probe.last_modified_ = hp.last_modified_;
                     probe.remote_mtime_ = util::parseHttpDate(hp.last_modified_);
                     probe.suggested_filename_ = hp.suggested_filename_;
-                    const auto lower_ce = util::toLowerAscii(util::trim(hp.content_encoding_));
-                    identity_encoding = lower_ce.empty() || lower_ce == "identity";
-                    probe.is_compressed_transfer_ = protocol::http::isCompressedEncoding(
-                        protocol::http::parseContentEncoding(lower_ce));
+                    probe.is_compressed_transfer_ =
+                        protocol::http::hasCompressedEncoding(hp.content_encoding_);
+                    identity_encoding = !probe.is_compressed_transfer_;
                 }
                 else if (probe.protocol_ == UriProtocol::ftp ||
                          probe.protocol_ == UriProtocol::ftps)

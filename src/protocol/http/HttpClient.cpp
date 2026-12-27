@@ -628,6 +628,27 @@ namespace aria2_next::protocol::http
 
     namespace
     {
+        auto joinContentEncoding(
+            const boost::beast::http::header<false, boost::beast::http::fields>& msg) -> std::string
+        {
+            std::string combined;
+            const auto [first, last] = msg.equal_range(boost::beast::http::field::content_encoding);
+            for (auto it = first; it != last; ++it)
+            {
+                const std::string_view part = util::trim(it->value());
+                if (part.empty())
+                {
+                    continue;
+                }
+                if (!combined.empty())
+                {
+                    combined.append(", ");
+                }
+                combined.append(part);
+            }
+            return combined;
+        }
+
         auto populateProbeFromMessage(
             HttpProbeResult& out, const std::string& current_uri, const ParsedHttpUri& parsed,
             const boost::beast::http::header<false, boost::beast::http::fields>& msg,
@@ -639,7 +660,7 @@ namespace aria2_next::protocol::http
             out.etag_ = std::string(msg[boost::beast::http::field::etag]);
             out.last_modified_ = std::string(msg[boost::beast::http::field::last_modified]);
             out.content_type_ = std::string(msg[boost::beast::http::field::content_type]);
-            out.content_encoding_ = std::string(msg[boost::beast::http::field::content_encoding]);
+            out.content_encoding_ = joinContentEncoding(msg);
 
             const auto accept_ranges = msg[boost::beast::http::field::accept_ranges];
             out.accept_ranges_ =
@@ -1638,18 +1659,18 @@ namespace aria2_next::protocol::http
             impl->keep_alive_eligible_ =
                 config_.keep_alive_ && impl->parser_->keep_alive() && !impl->parser_->need_eof();
 
-            const auto ce =
-                util::toLowerAscii(util::trim(msg[boost::beast::http::field::content_encoding]));
-            if (const auto enc = parseContentEncoding(ce); enc != ContentEncoding::none)
+            const auto ce = joinContentEncoding(msg);
+            const auto ce_list = parseContentEncodingList(ce);
+            if (!ce_list.empty())
             {
-                impl->content_decoder_ = std::make_unique<ContentDecoder>(enc);
+                impl->content_decoder_ = std::make_unique<ContentDecoder>(ce_list);
             }
 
             if (hop == 0 && !parsed.is_ftp_ && proxy.kind_ == net::ProxyKind::none &&
                 !impl->parser_->chunked() && !impl->parser_->need_eof() &&
                 impl->content_length_.has_value() &&
                 impl->parser_->content_length_remaining() == impl->content_length_ &&
-                (ce.empty() || ce == "identity") &&
+                ce_list.empty() &&
                 ((status == 200U && impl->start_offset_ == 0U) ||
                  (status == 206U && impl->range_total_.has_value() &&
                   *impl->range_total_ >= impl->start_offset_ &&
@@ -1834,11 +1855,11 @@ namespace aria2_next::protocol::http
             impl->keep_alive_eligible_ =
                 config_.keep_alive_ && impl->parser_->keep_alive() && !impl->parser_->need_eof();
 
-            const auto ce =
-                util::toLowerAscii(util::trim(msg[boost::beast::http::field::content_encoding]));
-            if (const auto enc = parseContentEncoding(ce); enc != ContentEncoding::none)
+            const auto ce = joinContentEncoding(msg);
+            const auto ce_list = parseContentEncodingList(ce);
+            if (!ce_list.empty())
             {
-                impl->content_decoder_ = std::make_unique<ContentDecoder>(enc);
+                impl->content_decoder_ = std::make_unique<ContentDecoder>(ce_list);
             }
 
             // Only a validated, unencoded 206 has an exact body boundary here.
@@ -1849,7 +1870,7 @@ namespace aria2_next::protocol::http
                 *impl->content_length_ == *range_end_inclusive - range_start + 1 &&
                 !impl->parser_->chunked() && !impl->parser_->need_eof() &&
                 impl->parser_->content_length_remaining() == impl->content_length_ &&
-                (ce.empty() || ce == "identity"))
+                ce_list.empty())
             {
                 impl->direct_remaining_ = impl->content_length_;
                 co_return HttpRangeStream(std::move(impl));

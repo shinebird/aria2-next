@@ -25,6 +25,7 @@ namespace aria2_next::protocol::http
             auto feed(std::span<const std::byte> compressed, std::vector<std::byte>& out) -> void;
             auto feedTo(std::span<const std::byte> compressed, std::span<std::byte> out)
                 -> FeedResult;
+            [[nodiscard]] auto hasPendingOutput() const noexcept -> bool;
             [[nodiscard]] auto finished() const noexcept -> bool;
 
         private:
