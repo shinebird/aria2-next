@@ -8,6 +8,11 @@
 #include <fstream>
 #include <memory>
 
+#include <boost/asio/buffer.hpp>
+#include <boost/asio/error.hpp>
+#include <boost/cobalt/io/random_access_file.hpp>
+#include <boost/cobalt/op.hpp>
+
 namespace aria2_next::bt::native
 {
     namespace co = boost::cobalt;
@@ -34,9 +39,61 @@ namespace aria2_next::bt::native
             throw ProtocolError("Seed file changed or unreadable");
     }
 
+    struct SeedSource::OpenFileCache
+    {
+            static constexpr std::size_t max_entries = 16U;
+#if defined(BOOST_ASIO_HAS_FILE)
+            struct Entry
+            {
+                    std::size_t index_{};
+                    std::shared_ptr<boost::cobalt::io::random_access_file> file_;
+            };
+            std::list<Entry> lru_;
+            std::unordered_map<std::size_t, std::list<Entry>::iterator> map_;
+
+            auto find(std::size_t idx) -> std::shared_ptr<boost::cobalt::io::random_access_file>
+            {
+                if (const auto it = map_.find(idx); it != map_.end())
+                {
+                    lru_.splice(lru_.begin(), lru_, it->second);
+                    return it->second->file_;
+                }
+                return nullptr;
+            }
+
+            void put(std::size_t idx, std::shared_ptr<boost::cobalt::io::random_access_file> file)
+            {
+                if (const auto it = map_.find(idx); it != map_.end())
+                {
+                    it->second->file_ = std::move(file);
+                    lru_.splice(lru_.begin(), lru_, it->second);
+                    return;
+                }
+                while (lru_.size() >= max_entries)
+                {
+                    const auto last = std::prev(lru_.end());
+                    map_.erase(last->index_);
+                    lru_.pop_back();
+                }
+                lru_.push_front(Entry{idx, std::move(file)});
+                map_[idx] = lru_.begin();
+            }
+
+            void erase(std::size_t idx)
+            {
+                if (const auto it = map_.find(idx); it != map_.end())
+                {
+                    lru_.erase(it->second);
+                    map_.erase(it);
+                }
+            }
+#endif
+    };
+
     SeedSource::SeedSource(const fs::path& root, std::span<const File> files,
                            const V1Payload& payload, core::BlockingPool& pool)
-        : layout_(files, payload.offsets()), payload_(payload), pool_(pool)
+        : layout_(files, payload.offsets()), payload_(payload), pool_(pool),
+          open_files_(std::make_unique<OpenFileCache>())
     {
         if (!payload.valid() || layout_.size() != payload.length_)
             throw ProtocolError("Invalid seed layout");
@@ -47,6 +104,8 @@ namespace aria2_next::bt::native
             else
                 paths_.push_back(root / util::pathFromUtf8(file.path_));
     }
+
+    SeedSource::~SeedSource() = default;
 
     auto SeedSource::prepareHashes(const fs::path& root, std::span<const File> files)
         -> co::promise<void>
@@ -235,6 +294,66 @@ namespace aria2_next::bt::native
             }
             ++cache_misses_;
         }
+#if defined(BOOST_ASIO_HAS_FILE)
+        auto offset = static_cast<std::uint64_t>(index) * payload_.piece_size_;
+        auto remaining = buffer;
+        while (!remaining.empty())
+        {
+            const auto i = layout_.locate(offset);
+            if (const auto n = layout_.readPadding(i, offset, remaining))
+            {
+                remaining = remaining.subspan(n);
+                offset += n;
+                continue;
+            }
+            const auto expected_len = layout_.end(i) - layout_.begin(i);
+            const auto file_off = offset - layout_.begin(i);
+            const auto count = std::min<std::uint64_t>(remaining.size(), layout_.end(i) - offset);
+            if (paths_[i].empty() || file_off > expected_len)
+                throw ProtocolError("Invalid seed range");
+
+            auto file = open_files_->find(i);
+            if (!file)
+            {
+                const auto u8 = paths_[i].u8string();
+                std::string path_utf8(reinterpret_cast<const char*>(u8.data()), u8.size());
+                auto opened = std::make_shared<boost::cobalt::io::random_access_file>();
+                co_await pool_.asyncRun(
+                    [&]
+                    {
+                        auto res = opened->open(path_utf8, boost::cobalt::io::file::read_only);
+                        if (!res)
+                            throw ProtocolError("Seed file changed or unreadable");
+                    });
+                file = std::move(opened);
+                open_files_->put(i, file);
+            }
+            const auto sz_res = file->size();
+            if (!sz_res || *sz_res > expected_len || (strictSize && *sz_res != expected_len))
+            {
+                open_files_->erase(i);
+                throw ProtocolError("Seed file changed or unreadable");
+            }
+            std::size_t done = 0U;
+            while (done < count)
+            {
+                const auto slice = remaining.subspan(done, count - done);
+                const auto [ec, got] = co_await boost::cobalt::as_tuple(file->read_some_at(
+                    file_off + done, boost::asio::buffer(slice.data(), slice.size())));
+                if (ec || got == 0U)
+                {
+                    open_files_->erase(i);
+                    throw ProtocolError("Seed file changed or unreadable");
+                }
+                done += got;
+            }
+            remaining = remaining.subspan(count);
+            offset += count;
+        }
+        const auto data =
+            payload_.pureV2() ? buffer.first(payload_.v2_->piece(index).size_) : buffer;
+        co_await pool_.asyncRun([&] { matches = payload_.verifyPiece(index, data); });
+#else
         co_await pool_.asyncRun(
             [&]
             {
@@ -262,6 +381,7 @@ namespace aria2_next::bt::native
                     payload_.pureV2() ? buffer.first(payload_.v2_->piece(index).size_) : buffer;
                 matches = payload_.verifyPiece(index, data);
             });
+#endif
         if (matches && cache_budget_ > 0 && buffer.size() <= cache_budget_ / 2U)
         {
             if (const auto it = cache_map_.find(index); it != cache_map_.end())

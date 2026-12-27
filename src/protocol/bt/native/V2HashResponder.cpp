@@ -12,9 +12,14 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#include <boost/asio/buffer.hpp>
+#include <boost/cobalt/io/random_access_file.hpp>
+#include <boost/cobalt/op.hpp>
 
 namespace aria2_next::bt::native
 {
@@ -93,6 +98,7 @@ namespace aria2_next::bt::native
                     return true;
                 }
 
+#if !defined(BOOST_ASIO_HAS_FILE)
                 void blocks(const V2Payload& payload, bool strictSize)
                 {
                     const auto& r = request_;
@@ -158,6 +164,7 @@ namespace aria2_next::bt::native
                          step <= r.proof_layers_; ++step)
                         hashes_.push_back(layer_.node(r.base_ + step, (r.index_ >> step) ^ 1U));
                 }
+#endif
         };
     } // namespace
 
@@ -234,8 +241,97 @@ namespace aria2_next::bt::native
         }
         try
         {
+#if defined(BOOST_ASIO_HAS_FILE)
+            const bool strict = source.strict_ && !growing;
+            const auto& r = proof.request_;
+            const auto& layer = proof.layer_;
+            const auto& payload = source.payload_;
+            hashes_.reserve(r.responseCount());
+            if (r.base_ == layer.base_)
+            {
+                for (std::uint32_t i = 0; i < r.count_; ++i)
+                    hashes_.push_back(layer.node(r.base_, r.index_ + i));
+            }
+            else
+            {
+                hashes_.resize(r.count_);
+                const auto width = 1U << layer.base_;
+                const auto first = r.index_ >> layer.base_;
+                std::vector<V2Hash> nodes(2 * width);
+                if (proof.sources_.empty())
+                {
+                    V2Payload::buildParents(std::span(nodes).subspan(width), 0,
+                                            std::span(nodes).first(width));
+                }
+                else
+                {
+                    std::optional<boost::cobalt::io::random_access_file> file;
+                    for (std::uint32_t i = 0; i < proof.sources_.size(); ++i)
+                    {
+                        const auto* copy = proof.sources_[i];
+                        const auto file_off = (std::uint64_t(first) + i) * payload.pieceSize();
+                        if (!i || proof.sources_[i - 1] != copy)
+                        {
+                            if (copy->path_.empty() || file_off > layer.length_)
+                                throw ProtocolError("Invalid seed range");
+                            const auto u8 = copy->path_.u8string();
+                            std::string path_utf8(reinterpret_cast<const char*>(u8.data()),
+                                                  u8.size());
+                            file.emplace();
+                            co_await pool_.asyncRun(
+                                [&]
+                                {
+                                    auto res =
+                                        file->open(path_utf8, boost::cobalt::io::file::read_only);
+                                    if (!res)
+                                        throw ProtocolError("Seed file changed or unreadable");
+                                    const auto sz_res = file->size();
+                                    if (!sz_res || *sz_res > layer.length_ ||
+                                        (strict && *sz_res != layer.length_))
+                                        throw ProtocolError("Seed file changed or unreadable");
+                                });
+                        }
+                        const auto index = copy->first_ + first + i;
+                        const auto piece = payload.piece(index);
+                        const auto data = proof.bytes_.first(piece.wire_size_);
+                        std::size_t done = 0U;
+                        while (done < piece.size_)
+                        {
+                            const auto slice = data.subspan(done, piece.size_ - done);
+                            const auto [ec, got] =
+                                co_await boost::cobalt::as_tuple(file->read_some_at(
+                                    file_off + done,
+                                    boost::asio::buffer(slice.data(), slice.size())));
+                            if (ec || got == 0U)
+                                throw ProtocolError("Seed file changed or unreadable");
+                            done += got;
+                        }
+                        std::ranges::fill(data.subspan(piece.size_), std::byte{});
+                        V2Payload::Check check = V2Payload::Check::valid;
+                        co_await pool_.asyncRun(
+                            [&] { check = payload.checkPiece(index, data, nodes); });
+                        if (check != V2Payload::Check::valid)
+                            throw ProtocolError("Changed v2 seed piece");
+                        const auto start = i ? 0U : r.index_ % width;
+                        std::copy_n(nodes.begin() + width + start, std::min(width, r.count_),
+                                    hashes_.begin() + i * width);
+                    }
+                }
+                for (auto level = static_cast<unsigned>(std::countr_zero(r.count_));
+                     level < layer.base_ && level <= r.proof_layers_; ++level)
+                {
+                    const auto sibling = ((r.index_ % width) >> level) ^ 1U;
+                    hashes_.push_back(nodes[(width >> level) + sibling]);
+                }
+            }
+            const auto covered = static_cast<unsigned>(std::countr_zero(r.count_));
+            for (auto step = std::max(covered, layer.base_ - r.base_); step <= r.proof_layers_;
+                 ++step)
+                hashes_.push_back(layer.node(r.base_ + step, (r.index_ >> step) ^ 1U));
+#else
             co_await pool_.asyncRun([&]
                                     { proof.build(source.payload_, source.strict_ && !growing); });
+#endif
         }
         catch (const ProtocolError&)
         {

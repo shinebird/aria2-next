@@ -30,6 +30,9 @@ namespace aria2_next::bt::native
         public:
             SeedSource(const std::filesystem::path& root, std::span<const File> files,
                        const V1Payload& payload, core::BlockingPool& pool);
+            ~SeedSource();
+            SeedSource(const SeedSource&) = delete;
+            auto operator=(const SeedSource&) -> SeedSource& = delete;
             // Build once from reserved file names, before exposing a hybrid seed.
             auto prepareHashes(const std::filesystem::path& root, std::span<const File> files)
                 -> boost::cobalt::promise<void>;
@@ -66,6 +69,7 @@ namespace aria2_next::bt::native
                     std::uint32_t index_{};
                     std::vector<std::byte> bytes_;
             };
+            struct OpenFileCache;
             auto readPiece(std::uint32_t index, std::span<std::byte> buffer, bool strictSize) const
                 -> boost::cobalt::promise<bool>;
             FileLayout layout_;
@@ -78,5 +82,6 @@ namespace aria2_next::bt::native
             mutable std::uint64_t cache_hits_{}, cache_misses_{};
             mutable std::list<CacheEntry> cache_lru_;
             mutable std::unordered_map<std::uint32_t, std::list<CacheEntry>::iterator> cache_map_;
+            mutable std::unique_ptr<OpenFileCache> open_files_;
     };
 } // namespace aria2_next::bt::native
