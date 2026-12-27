@@ -55,11 +55,21 @@ namespace aria2_next::protocol::http
     namespace
     {
         constexpr std::size_t kMaxUdpDatagram = 65536U;
-        constexpr std::size_t kMaxStreamPendingBytes = 2U * 1024U * 1024U;
-        constexpr std::size_t kStreamReadChunk = 64U * 1024U;
+        constexpr std::size_t kDgramSlotSize = 2048U;
+        constexpr std::size_t kRecvBatchSize = 128U;
+        constexpr std::size_t kSendBatchSize = 64U;
+        constexpr std::size_t kMaxOutPoolSlots = 256U;
+        constexpr std::size_t kMaxStreamPendingBytes = 4U * 1024U * 1024U;
+        constexpr std::size_t kStreamReadChunk = 128U * 1024U;
         constexpr std::uint32_t kMaxAltSvcAgeSec = 86400U;
         constexpr std::uint32_t kMaxConcurrentStreams = 100U;
         constexpr std::uint64_t kH3RequestCancelled = 0x010CU; // NGHTTP3_H3_REQUEST_CANCELLED
+
+        struct DgramSlot
+        {
+                std::array<std::byte, kDgramSlotSize> data_{};
+                std::size_t len_ = 0U;
+        };
 
         auto nowNs() noexcept -> nghttp3_tstamp
         {
@@ -381,7 +391,18 @@ namespace aria2_next::protocol::http
             std::unordered_map<std::int64_t, SSL*> uni_recv_streams_;
             std::unordered_map<std::int64_t, std::shared_ptr<Http3StreamHandle::State>> streams_;
 
-            std::deque<std::vector<std::byte>> out_dgrams_;
+            std::array<DgramSlot, kRecvBatchSize> rx_slots_{};
+            std::array<BIO_MSG, kRecvBatchSize> rx_msgs_{};
+            std::array<DgramSlot, kSendBatchSize> tx_slots_{};
+            std::array<BIO_MSG, kSendBatchSize> tx_msgs_{};
+            std::vector<std::byte> rx_fallback_;
+            std::vector<std::byte> recv_stream_buf_;
+            std::vector<std::int64_t> active_ids_;
+
+            std::deque<DgramSlot> out_dgrams_;
+            std::vector<DgramSlot> out_pool_;
+            std::chrono::steady_clock::time_point armed_deadline_ =
+                std::chrono::steady_clock::time_point::max();
             WaitSignal pump_signal_;
             WaitSignal write_signal_;
             bool closed_ = false;
@@ -392,7 +413,8 @@ namespace aria2_next::protocol::http
             Impl(const boost::asio::any_io_executor& ex, const boost::asio::ip::udp::endpoint& peer,
                  const net::TlsContextOptions& tls_opts)
                 : executor_(ex), udp_sock_(ex), peer_ep_(peer), peer_addr_(::BIO_ADDR_new()),
-                  ssl_ctx_(createQuicClientContext(tls_opts)), pump_signal_(ex), write_signal_(ex)
+                  ssl_ctx_(createQuicClientContext(tls_opts)), recv_stream_buf_(kStreamReadChunk),
+                  pump_signal_(ex), write_signal_(ex)
             {
                 if (!peer_addr_ || !fillBioAddr(peer_addr_, peer_ep_))
                 {
@@ -409,6 +431,7 @@ namespace aria2_next::protocol::http
                 {
                     throw boost::system::system_error(ec);
                 }
+                udp_sock_.non_blocking(true, ec);
                 // Enlarge UDP receive buffer for high-throughput QUIC bursts.
                 boost::system::error_code buf_ec;
                 udp_sock_.set_option(boost::asio::socket_base::receive_buffer_size(2 * 1024 * 1024),
@@ -520,32 +543,111 @@ namespace aria2_next::protocol::http
                 write_signal_.notify();
             }
 
+            auto allocOutSlot(const std::byte* data, std::size_t len) -> DgramSlot
+            {
+                DgramSlot slot;
+                if (!out_pool_.empty())
+                {
+                    slot = std::move(out_pool_.back());
+                    out_pool_.pop_back();
+                }
+                const std::size_t copy_len = std::min(len, slot.data_.size());
+                if (copy_len > 0U)
+                {
+                    std::memcpy(slot.data_.data(), data, copy_len);
+                }
+                slot.len_ = copy_len;
+                return slot;
+            }
+
+            auto recycleOutSlot(DgramSlot&& slot) noexcept -> void
+            {
+                if (out_pool_.size() < kMaxOutPoolSlots)
+                {
+                    slot.len_ = 0U;
+                    out_pool_.push_back(std::move(slot));
+                }
+            }
+
             auto drainOutgoingDatagrams() -> void
             {
-                if (wbio_ == nullptr)
+                if (wbio_ == nullptr || closed_)
                 {
                     return;
                 }
-                std::vector<std::byte> buf(kMaxUdpDatagram);
+                bool need_wake = false;
                 for (;;)
                 {
-                    BIO_MSG msg{};
-                    msg.data = buf.data();
-                    msg.data_len = buf.size();
-                    msg.peer = nullptr;
-                    msg.local = nullptr;
+                    for (std::size_t i = 0U; i < kSendBatchSize; ++i)
+                    {
+                        tx_msgs_[i].data = tx_slots_[i].data_.data();
+                        tx_msgs_[i].data_len = tx_slots_[i].data_.size();
+                        tx_msgs_[i].peer = nullptr;
+                        tx_msgs_[i].local = nullptr;
+                        tx_msgs_[i].flags = 0U;
+                    }
                     std::size_t processed = 0U;
-                    const int ok = ::BIO_recvmmsg(wbio_, &msg, sizeof(BIO_MSG), 1U, 0U, &processed);
-                    if (ok != 1 || processed == 0U || msg.data_len == 0U)
+                    const int ok = ::BIO_recvmmsg(wbio_, tx_msgs_.data(), sizeof(BIO_MSG),
+                                                  kSendBatchSize, 0U, &processed);
+                    if (ok != 1 || processed == 0U)
                     {
                         break;
                     }
-                    out_dgrams_.emplace_back(
-                        buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(msg.data_len));
+                    for (std::size_t i = 0U; i < processed; ++i)
+                    {
+                        const std::size_t len = tx_msgs_[i].data_len;
+                        if (len == 0U)
+                        {
+                            continue;
+                        }
+                        if (out_dgrams_.empty())
+                        {
+                            boost::system::error_code send_ec;
+                            static_cast<void>(udp_sock_.send(
+                                boost::asio::buffer(tx_slots_[i].data_.data(), len), 0, send_ec));
+                            if (!send_ec)
+                            {
+                                continue;
+                            }
+                            if (send_ec != boost::asio::error::would_block &&
+                                send_ec != boost::asio::error::try_again)
+                            {
+                                failAll(
+                                    std::make_exception_ptr(boost::system::system_error(send_ec)));
+                                return;
+                            }
+                        }
+                        out_dgrams_.push_back(allocOutSlot(tx_slots_[i].data_.data(), len));
+                        need_wake = true;
+                    }
+                    if (processed < kSendBatchSize)
+                    {
+                        break;
+                    }
                 }
-                if (!out_dgrams_.empty())
+                if (need_wake)
                 {
                     write_signal_.notify();
+                }
+            }
+
+            auto maybeNotifyTimer() noexcept -> void
+            {
+                if (closed_ || !conn_)
+                {
+                    return;
+                }
+                struct timeval tv{};
+                int is_infinite = 1;
+                if (::SSL_get_event_timeout(conn_, &tv, &is_infinite) == 1 && is_infinite == 0)
+                {
+                    const auto next_tp = std::chrono::steady_clock::now() +
+                                         std::chrono::seconds(tv.tv_sec) +
+                                         std::chrono::microseconds(tv.tv_usec);
+                    if (next_tp < armed_deadline_)
+                    {
+                        pump_signal_.notify();
+                    }
                 }
             }
 
@@ -636,7 +738,7 @@ namespace aria2_next::protocol::http
                         uni_recv_streams_.emplace(id, s);
                     }
 
-                    std::vector<std::byte> rbuf(kStreamReadChunk);
+                    auto& rbuf = recv_stream_buf_;
                     // Read incoming server uni streams.
                     for (auto it = uni_recv_streams_.begin(); it != uni_recv_streams_.end();)
                     {
@@ -685,14 +787,14 @@ namespace aria2_next::protocol::http
                     }
 
                     // Read active request bidirectional streams.
-                    std::vector<std::int64_t> active_ids;
-                    active_ids.reserve(streams_.size());
+                    active_ids_.clear();
+                    active_ids_.reserve(streams_.size());
                     for (const auto& [id, st] : streams_)
                     {
                         static_cast<void>(st);
-                        active_ids.push_back(id);
+                        active_ids_.push_back(id);
                     }
-                    for (const std::int64_t sid : active_ids)
+                    for (const std::int64_t sid : active_ids_)
                     {
                         auto it = streams_.find(sid);
                         if (it == streams_.end())
@@ -705,7 +807,7 @@ namespace aria2_next::protocol::http
                         {
                             continue;
                         }
-                        for (int iter = 0; iter < 8; ++iter)
+                        for (int iter = 0; iter < 32; ++iter)
                         {
                             if (st->closed_by_caller_ ||
                                 st->pendingSize() >= kMaxStreamPendingBytes)
@@ -1023,11 +1125,51 @@ namespace aria2_next::protocol::http
                 -> boost::cobalt::task<void>
             {
                 auto* self = owner->impl_.get();
-                std::vector<std::byte> buf(kMaxUdpDatagram);
                 while (!self->closed_)
                 {
                     auto [ec, n] = co_await boost::cobalt::as_tuple(self->udp_sock_.async_receive(
-                        boost::asio::buffer(buf), boost::cobalt::use_op));
+                        boost::asio::buffer(self->rx_slots_[0].data_), boost::cobalt::use_op));
+                    std::size_t count = 0U;
+                    if (ec == boost::asio::error::message_size)
+                    {
+                        if (self->rx_fallback_.empty())
+                        {
+                            self->rx_fallback_.resize(kMaxUdpDatagram);
+                        }
+                        auto [fb_ec, fb_n] =
+                            co_await boost::cobalt::as_tuple(self->udp_sock_.async_receive(
+                                boost::asio::buffer(self->rx_fallback_), boost::cobalt::use_op));
+                        if (fb_ec)
+                        {
+                            if (!self->closed_)
+                            {
+                                self->failAll(
+                                    std::make_exception_ptr(boost::system::system_error(fb_ec)));
+                            }
+                            break;
+                        }
+                        if (fb_n > 0U && self->rbio_ != nullptr)
+                        {
+                            BIO_MSG msg{};
+                            msg.data = self->rx_fallback_.data();
+                            msg.data_len = fb_n;
+                            msg.peer = self->peer_addr_;
+                            msg.local = nullptr;
+                            std::size_t processed = 0U;
+                            static_cast<void>(::BIO_sendmmsg(self->rbio_, &msg, sizeof(BIO_MSG), 1U,
+                                                             0U, &processed));
+                            if (self->handshake_done_)
+                            {
+                                self->pumpOnce();
+                                self->maybeNotifyTimer();
+                            }
+                            else
+                            {
+                                self->pump_signal_.notify();
+                            }
+                        }
+                        continue;
+                    }
                     if (ec)
                     {
                         if (!self->closed_)
@@ -1036,17 +1178,62 @@ namespace aria2_next::protocol::http
                         }
                         break;
                     }
-                    if (n > 0U && self->rbio_ != nullptr)
+                    if (n > 0U)
                     {
-                        BIO_MSG msg{};
-                        msg.data = buf.data();
-                        msg.data_len = n;
-                        msg.peer = self->peer_addr_;
-                        msg.local = nullptr;
-                        std::size_t processed = 0U;
-                        static_cast<void>(
-                            ::BIO_sendmmsg(self->rbio_, &msg, sizeof(BIO_MSG), 1U, 0U, &processed));
-                        self->pump_signal_.notify();
+                        self->rx_slots_[0].len_ = n;
+                        self->rx_msgs_[0].data = self->rx_slots_[0].data_.data();
+                        self->rx_msgs_[0].data_len = n;
+                        self->rx_msgs_[0].peer = self->peer_addr_;
+                        self->rx_msgs_[0].local = nullptr;
+                        self->rx_msgs_[0].flags = 0U;
+                        count = 1U;
+                    }
+                    // Drain any already-queued UDP datagrams non-blockingly into one batch.
+                    while (count < kRecvBatchSize && !self->closed_)
+                    {
+                        boost::system::error_code nb_ec;
+                        const std::size_t got = self->udp_sock_.receive(
+                            boost::asio::buffer(self->rx_slots_[count].data_), 0, nb_ec);
+                        if (nb_ec)
+                        {
+                            break;
+                        }
+                        if (got == 0U)
+                        {
+                            break;
+                        }
+                        self->rx_slots_[count].len_ = got;
+                        self->rx_msgs_[count].data = self->rx_slots_[count].data_.data();
+                        self->rx_msgs_[count].data_len = got;
+                        self->rx_msgs_[count].peer = self->peer_addr_;
+                        self->rx_msgs_[count].local = nullptr;
+                        self->rx_msgs_[count].flags = 0U;
+                        ++count;
+                    }
+                    if (count > 0U && self->rbio_ != nullptr)
+                    {
+                        std::size_t fed = 0U;
+                        while (fed < count)
+                        {
+                            std::size_t processed = 0U;
+                            const int ok =
+                                ::BIO_sendmmsg(self->rbio_, self->rx_msgs_.data() + fed,
+                                               sizeof(BIO_MSG), count - fed, 0U, &processed);
+                            if (ok != 1 || processed == 0U)
+                            {
+                                break;
+                            }
+                            fed += processed;
+                        }
+                        if (self->handshake_done_)
+                        {
+                            self->pumpOnce();
+                            self->maybeNotifyTimer();
+                        }
+                        else
+                        {
+                            self->pump_signal_.notify();
+                        }
                     }
                 }
             }
@@ -1063,8 +1250,10 @@ namespace aria2_next::protocol::http
                         self->out_dgrams_.pop_front();
                         auto [ec, sent] =
                             co_await boost::cobalt::as_tuple(self->udp_sock_.async_send(
-                                boost::asio::buffer(dgram), boost::cobalt::use_op));
+                                boost::asio::buffer(dgram.data_.data(), dgram.len_),
+                                boost::cobalt::use_op));
                         static_cast<void>(sent);
+                        self->recycleOutSlot(std::move(dgram));
                         if (ec && !self->closed_)
                         {
                             self->failAll(std::make_exception_ptr(boost::system::system_error(ec)));
@@ -1104,6 +1293,7 @@ namespace aria2_next::protocol::http
                         }
                         wait_until = std::chrono::steady_clock::now() + dur;
                     }
+                    self->armed_deadline_ = wait_until;
                     co_await self->pump_signal_.waitUntil(wait_until);
                 }
             }
