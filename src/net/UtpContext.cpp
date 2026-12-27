@@ -302,6 +302,10 @@ namespace aria2_next::net
             std::deque<PendingDatagram> send_queue_v4_;
             std::deque<PendingDatagram> send_queue_v6_;
             std::vector<std::vector<std::byte>> free_bufs_;
+            std::vector<std::shared_ptr<UtpConnection>> timer_snapshot_;
+            std::vector<std::shared_ptr<UtpConnection>> pending_ack_conns_;
+            std::vector<std::shared_ptr<UtpConnection>> pending_ack_scratch_;
+            std::uint64_t timer_due_us_ = 0U;
             bool sending_v4_ = false;
             bool sending_v6_ = false;
             bool open_ = false;
@@ -358,21 +362,30 @@ namespace aria2_next::net
                     recycleBuf(std::move(bytes));
                     return;
                 }
-                if (is_v6)
+                auto& sock = is_v6 ? sock_v6_ : sock_v4_;
+                auto& queue = is_v6 ? send_queue_v6_ : send_queue_v4_;
+                auto& sending = is_v6 ? sending_v6_ : sending_v4_;
+                if (!sending && queue.empty())
                 {
-                    send_queue_v6_.push_back({remote, std::move(bytes)});
-                    if (!sending_v6_)
+                    boost::system::error_code ec;
+                    (void)sock.send_to(asio::buffer(bytes), remote, 0, ec);
+                    if (ec != asio::error::would_block && ec != asio::error::try_again)
                     {
-                        sending_v6_ = true;
-                        send_task_v6_.emplace(sendLoop(true));
+                        recycleBuf(std::move(bytes));
+                        ++stats_.packets_sent_;
+                        return;
                     }
                 }
-                else
+                queue.push_back({remote, std::move(bytes)});
+                if (!sending)
                 {
-                    send_queue_v4_.push_back({remote, std::move(bytes)});
-                    if (!sending_v4_)
+                    sending = true;
+                    if (is_v6)
                     {
-                        sending_v4_ = true;
+                        send_task_v6_.emplace(sendLoop(true));
+                    }
+                    else
+                    {
                         send_task_v4_.emplace(sendLoop(false));
                     }
                 }
@@ -433,13 +446,21 @@ namespace aria2_next::net
                 enqueueDatagram(remote, std::move(buf));
             }
 
-            auto wakeTimer() noexcept -> void
+            auto wakeTimer(std::uint64_t due_us = 0U) noexcept -> void
             {
-                if (!shutting_down_)
+                if (shutting_down_)
                 {
-                    timer_.cancel();
+                    return;
                 }
+                if (due_us != 0U && timer_due_us_ != 0U && due_us >= timer_due_us_)
+                {
+                    return;
+                }
+                timer_due_us_ = due_us;
+                timer_.cancel();
             }
+
+            auto flushPendingAcks() -> void;
 
             auto pickRecvId(const udp::endpoint& remote) -> std::uint16_t
             {
@@ -515,9 +536,11 @@ namespace aria2_next::net
             std::uint64_t last_sent_us_ = 0U;
             std::uint64_t last_recv_us_ = 0U;
             bool delayed_ack_pending_ = false;
+            bool ack_queued_ = false;
             std::uint64_t delayed_ack_due_us_ = 0U;
             std::uint32_t unacked_recv_packets_ = 0U;
             std::uint32_t duplicate_acks_ = 0U;
+            std::vector<std::byte> sack_scratch_;
 
             std::deque<OutPacket> outgoing_;
             std::size_t bytes_in_flight_ = 0U;
@@ -631,13 +654,13 @@ namespace aria2_next::net
                 hdr.seq_nr_ = seq;
                 hdr.ack_nr_ = ack_nr_;
 
-                std::vector<std::byte> sack;
+                sack_scratch_.clear();
                 if (include_sack && type != UtpPacketType::syn && type != UtpPacketType::reset)
                 {
-                    buildSackBits(sack);
+                    buildSackBits(sack_scratch_);
                 }
                 auto buf = ctx->allocBuf();
-                encodeUtpPacket(hdr, sack, payload, buf);
+                encodeUtpPacket(hdr, sack_scratch_, payload, buf);
                 ctx->enqueueDatagram(key_.remote_, std::move(buf));
                 last_sent_us_ = now;
             }
@@ -652,7 +675,7 @@ namespace aria2_next::net
             auto scheduleDelayedAck(std::uint64_t now_us) -> void
             {
                 ++unacked_recv_packets_;
-                if (unacked_recv_packets_ >= 2U || !reorder_buf_.empty())
+                if (unacked_recv_packets_ >= 8U || !reorder_buf_.empty())
                 {
                     sendAck();
                     return;
@@ -661,9 +684,13 @@ namespace aria2_next::net
                 {
                     delayed_ack_pending_ = true;
                     delayed_ack_due_us_ = now_us + delayed_ack_us;
+                }
+                if (!ack_queued_)
+                {
                     if (auto ctx = ctx_.lock())
                     {
-                        ctx->wakeTimer();
+                        ack_queued_ = true;
+                        ctx->pending_ack_conns_.push_back(shared_from_this());
                     }
                 }
             }
@@ -1227,10 +1254,6 @@ namespace aria2_next::net
 
                 flushOutgoing();
                 tryCompleteWrite();
-                if (auto ctx = ctx_.lock())
-                {
-                    ctx->wakeTimer();
-                }
             }
 
             auto onTick(std::uint64_t now_us) -> std::uint64_t
@@ -1504,6 +1527,24 @@ namespace aria2_next::net
         }
     }
 
+    auto UtpContext::Impl::flushPendingAcks() -> void
+    {
+        if (pending_ack_conns_.empty())
+        {
+            return;
+        }
+        pending_ack_scratch_.swap(pending_ack_conns_);
+        for (auto& conn : pending_ack_scratch_)
+        {
+            conn->ack_queued_ = false;
+            if (conn->delayed_ack_pending_ && conn->state_ == ConnState::connected)
+            {
+                conn->sendAck();
+            }
+        }
+        pending_ack_scratch_.clear();
+    }
+
     auto UtpContext::Impl::recvLoop(bool is_v6) -> co::promise<void>
     {
         auto& sock = is_v6 ? sock_v6_ : sock_v4_;
@@ -1522,6 +1563,18 @@ namespace aria2_next::net
                 continue;
             }
             handleDatagram(remote, std::span(buf).first(n));
+            for (std::size_t drained = 1U; drained < 64U && !shutting_down_ && sock.is_open();
+                 ++drained)
+            {
+                boost::system::error_code rec;
+                const auto rn = sock.receive_from(asio::buffer(buf), remote, 0, rec);
+                if (rec)
+                {
+                    break;
+                }
+                handleDatagram(remote, std::span(buf).first(rn));
+            }
+            flushPendingAcks();
         }
     }
 
@@ -1531,13 +1584,13 @@ namespace aria2_next::net
         {
             const auto now = nowMicros();
             std::uint64_t next_due = now + max_tick_sleep_ms * 1000ULL;
-            std::vector<std::shared_ptr<Impl::UtpConnection>> snapshot;
-            snapshot.reserve(connections_.size());
+            timer_snapshot_.clear();
+            timer_snapshot_.reserve(connections_.size());
             for (const auto& [_, conn] : connections_)
             {
-                snapshot.push_back(conn);
+                timer_snapshot_.push_back(conn);
             }
-            for (const auto& conn : snapshot)
+            for (const auto& conn : timer_snapshot_)
             {
                 const auto due = conn->onTick(now);
                 if (due < next_due)
@@ -1545,10 +1598,13 @@ namespace aria2_next::net
                     next_due = due;
                 }
             }
+            timer_snapshot_.clear();
+            timer_due_us_ = next_due;
             const std::uint64_t wait_us = next_due > now ? (next_due - now) : 1000ULL;
             timer_.expires_after(std::chrono::microseconds(
                 std::clamp<std::uint64_t>(wait_us, 1000ULL, max_tick_sleep_ms * 1000ULL)));
             auto [ec] = co_await co::as_tuple(timer_.async_wait(co::use_op));
+            timer_due_us_ = 0U;
             if (shutting_down_)
             {
                 break;
