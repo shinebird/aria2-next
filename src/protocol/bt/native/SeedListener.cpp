@@ -465,6 +465,8 @@ namespace aria2_next::bt::native
                         co_await listener.async_accept(socket, remote, co::use_op);
                         boost::system::error_code ignored;
                         socket.set_option(tcp::no_delay(true), ignored);
+                        socket.set_option(asio::socket_base::send_buffer_size(1024 * 1024),
+                                          ignored);
                         net::applySocketRecvBufferSize(socket, recv_buffer_size_);
                         co_await dispatchAccepted(net::wrapTcpSocket(std::move(socket)), remote);
                     }

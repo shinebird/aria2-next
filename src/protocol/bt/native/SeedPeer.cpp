@@ -545,19 +545,49 @@ namespace aria2_next::bt::native
         }
         // Cancellation after the frame header can only close the connection or
         // finish this frame. Neither path reuses the buffer until the write returns.
+        const bool unlimited = swarm_.rate_.unlimited() && swarm_.budget_->rate_.unlimited() &&
+                               !swarm_.budget_->blocked_;
+        std::uint32_t total_bytes = r.length_;
         sending_ = true;
-        const auto write_start = std::chrono::steady_clock::now();
-        co_await wire.writePiece(r, {bytes_.get() + r.offset_, r.length_});
-        const auto write_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  std::chrono::steady_clock::now() - write_start)
-                                  .count();
+        if (unlimited && cached_ == r.piece_ && !queue_.empty() &&
+            queue_.front().kind_ == Kind::piece && queue_.front().range_.piece_ == r.piece_)
+        {
+            constexpr std::size_t max_batch_blocks = 8U;
+            batch_buf_.clear();
+            if (batch_buf_.capacity() < max_batch_blocks * (13U + block_size))
+                batch_buf_.reserve(max_batch_blocks * (13U + block_size));
+            auto append = [&](const BlockRequest& req)
+            {
+                const auto hdr = encodePieceHeader(req, req.length_);
+                const auto old_sz = batch_buf_.size();
+                batch_buf_.resize(old_sz + hdr.size() + req.length_);
+                std::memcpy(batch_buf_.data() + old_sz, hdr.data(), hdr.size());
+                std::memcpy(batch_buf_.data() + old_sz + hdr.size(), bytes_.get() + req.offset_,
+                            req.length_);
+            };
+            append(r);
+            std::size_t count = 1U;
+            while (count < max_batch_blocks && !queue_.empty() &&
+                   queue_.front().kind_ == Kind::piece && queue_.front().range_.piece_ == r.piece_)
+            {
+                const auto next = queue_.front().range_;
+                queue_.pop_front();
+                append(next);
+                total_bytes += next.length_;
+                ++count;
+            }
+            co_await wire.writeRaw(batch_buf_);
+        }
+        else
+        {
+            co_await wire.writePiece(r, {bytes_.get() + r.offset_, r.length_});
+        }
         sending_ = false;
-        recordWatermarkSample(0, write_ms);
         current_.reset();
-        swarm_.uploaded_ += r.length_;
+        swarm_.uploaded_ += total_bytes;
         if (auto* status = swarm_.options_.status_)
-            status->uploaded_ += r.length_;
-        co_return r.length_;
+            status->uploaded_ += total_bytes;
+        co_return total_bytes;
     }
 
     auto SeedPeer::write() -> co::promise<void>
