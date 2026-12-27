@@ -320,10 +320,20 @@ namespace aria2_next::bt::native
             if (i >= next_)
                 throw ProtocolError("Piece outside current window");
         }
-        auto it = std::ranges::find(slots_, i, &Piece::index_);
-        if (it == slots_.end())
-            throw ProtocolError("Piece outside current window");
-        auto& slot = *it;
+        Piece* slot_ptr = nullptr;
+        if (last_slot_ < slots_.size() && slots_[last_slot_].index_ == i)
+        {
+            slot_ptr = &slots_[last_slot_];
+        }
+        else
+        {
+            auto it = std::ranges::find(slots_, i, &Piece::index_);
+            if (it == slots_.end())
+                throw ProtocolError("Piece outside current window");
+            last_slot_ = static_cast<std::size_t>(it - slots_.begin());
+            slot_ptr = &*it;
+        }
+        auto& slot = *slot_ptr;
         const auto offset = boost::endian::load_big_u32(p + 4);
         if (offset % block_size || offset >= slot.data_.size())
             throw ProtocolError("Invalid block offset");

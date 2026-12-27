@@ -167,7 +167,6 @@ namespace aria2_next::bt::native
             std::unique_ptr<V2State> v2_;
             net::AnyStream stream_;
             std::vector<std::byte> input_;
-            std::vector<std::byte> write_buf_;
             std::size_t begin_{};
             std::size_t end_{};
             PeerExtensions extensions_;

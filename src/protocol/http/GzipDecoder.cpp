@@ -79,5 +79,35 @@ namespace aria2_next::protocol::http
         }
     }
 
+    auto GzipDecoder::feedTo(std::span<const std::byte> compressed, std::span<std::byte> out)
+        -> FeedResult
+    {
+        if (compressed.empty() || out.empty() || impl_->finished_)
+        {
+            return {};
+        }
+
+        impl_->zs_.next_in = reinterpret_cast<Bytef*>(const_cast<std::byte*>(
+            compressed.data())); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+        impl_->zs_.avail_in = static_cast<uInt>(compressed.size());
+        impl_->zs_.next_out = reinterpret_cast<Bytef*>(
+            out.data()); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+        impl_->zs_.avail_out = static_cast<uInt>(out.size());
+
+        const int rc = inflate(&impl_->zs_, Z_NO_FLUSH);
+        const std::size_t consumed =
+            compressed.size() - static_cast<std::size_t>(impl_->zs_.avail_in);
+        const std::size_t produced = out.size() - static_cast<std::size_t>(impl_->zs_.avail_out);
+        if (rc == Z_STREAM_END)
+        {
+            impl_->finished_ = true;
+        }
+        else if (rc != Z_OK && rc != Z_BUF_ERROR)
+        {
+            throw std::runtime_error("zlib inflate error while decoding HTTP body");
+        }
+        return {consumed, produced};
+    }
+
     auto GzipDecoder::finished() const noexcept -> bool { return impl_->finished_; }
 } // namespace aria2_next::protocol::http

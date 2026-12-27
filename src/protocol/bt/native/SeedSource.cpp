@@ -6,8 +6,11 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <memory>
+#include <optional>
+#include <thread>
 
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/error.hpp>
@@ -141,45 +144,76 @@ namespace aria2_next::bt::native
         const auto total_pieces = payload_.pieceCount();
         if (total_pieces == 0U || stopping)
             co_return;
-        std::array<std::unique_ptr<std::byte[]>, 2> bufs{
-            std::make_unique_for_overwrite<std::byte[]>(payload_.piece_size_),
-            std::make_unique_for_overwrite<std::byte[]>(payload_.piece_size_)};
-        std::uint32_t idx = 0U;
-        std::size_t buf_i = 0U;
-        co_await readPieceRaw(idx, {bufs[buf_i].get(), pieceLength(idx)}, true);
-        while (idx < total_pieces && !stopping)
+        const std::size_t hw = std::max<std::size_t>(1U, std::thread::hardware_concurrency());
+        const std::size_t budget_slots = std::max<std::size_t>(
+            1U, (16U * 1024U * 1024U) / std::max<std::size_t>(1U, payload_.piece_size_));
+        const std::size_t slot_count = std::clamp<std::size_t>(std::min(hw, budget_slots), 2U, 8U);
+        struct VerifySlot
         {
-            const std::uint32_t cur_idx = idx;
-            const std::size_t cur_buf = buf_i;
-            const auto cur_len = pieceLength(cur_idx);
-            const std::span<const std::byte> full_span(bufs[cur_buf].get(), cur_len);
-            const auto data =
-                payload_.pureV2() ? full_span.first(payload_.v2_->piece(cur_idx).size_) : full_span;
-            bool ok = false;
-            auto verify_job = pool_.asyncRunEager([&, cur_idx, data]
-                                                  { ok = payload_.verifyPiece(cur_idx, data); });
-            std::exception_ptr read_err;
-            const std::uint32_t next_idx = idx + 1U;
-            if (next_idx < total_pieces && !stopping)
+                std::unique_ptr<std::byte[]> buf_;
+                std::uint32_t index_{};
+                bool ok_{false};
+                std::optional<co::promise<void>> job_;
+        };
+        std::vector<VerifySlot> slots(slot_count);
+        for (auto& s : slots)
+            s.buf_ = std::make_unique_for_overwrite<std::byte[]>(payload_.piece_size_);
+
+        std::deque<std::size_t> in_flight;
+        std::size_t next_free = 0U;
+        std::exception_ptr first_error;
+        auto wait_oldest = [&]() -> co::promise<void>
+        {
+            const auto sid = in_flight.front();
+            in_flight.pop_front();
+            auto& s = slots[sid];
+            try
             {
-                buf_i = 1U - buf_i;
-                try
-                {
-                    co_await readPieceRaw(next_idx, {bufs[buf_i].get(), pieceLength(next_idx)},
-                                          true);
-                }
-                catch (...)
-                {
-                    read_err = std::current_exception();
-                }
+                co_await *s.job_;
             }
-            co_await std::move(verify_job);
-            if (!ok)
-                throw ProtocolError("Corrupt seed piece " + std::to_string(cur_idx));
-            if (read_err)
-                std::rethrow_exception(read_err);
-            idx = next_idx;
+            catch (...)
+            {
+                if (!first_error)
+                    first_error = std::current_exception();
+            }
+            s.job_.reset();
+            if (!first_error && !s.ok_)
+                first_error = std::make_exception_ptr(
+                    ProtocolError("Corrupt seed piece " + std::to_string(s.index_)));
+        };
+
+        for (std::uint32_t idx = 0U; idx < total_pieces && !stopping && !first_error; ++idx)
+        {
+            if (in_flight.size() == slot_count)
+                co_await wait_oldest();
+            if (first_error)
+                break;
+            const auto sid = next_free;
+            next_free = (next_free + 1U) % slot_count;
+            auto& s = slots[sid];
+            const auto cur_len = pieceLength(idx);
+            try
+            {
+                co_await readPieceRaw(idx, {s.buf_.get(), cur_len}, true);
+            }
+            catch (...)
+            {
+                first_error = std::current_exception();
+                break;
+            }
+            s.index_ = idx;
+            s.ok_ = false;
+            const std::span<const std::byte> full_span(s.buf_.get(), cur_len);
+            const auto data =
+                payload_.pureV2() ? full_span.first(payload_.v2_->piece(idx).size_) : full_span;
+            s.job_.emplace(pool_.asyncRunEager([this, &s, idx, data]
+                                               { s.ok_ = payload_.verifyPiece(idx, data); }));
+            in_flight.push_back(sid);
         }
+        while (!in_flight.empty())
+            co_await wait_oldest();
+        if (first_error)
+            std::rethrow_exception(first_error);
 #else
         auto bytes = std::make_unique_for_overwrite<std::byte[]>(payload_.piece_size_);
         for (std::uint32_t i = 0; i < payload_.pieceCount() && !stopping; ++i)

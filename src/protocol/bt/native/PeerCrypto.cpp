@@ -311,6 +311,19 @@ namespace aria2_next::bt::native
                         std::move(wrapped));
                 }
 
+                auto asyncWritePair(asio::const_buffer first, asio::const_buffer second,
+                                    net::IoCompletionHandler handler) -> void
+                {
+                    if (first.size() > 0U)
+                    {
+                        asyncWriteSome(first, std::move(handler));
+                    }
+                    else
+                    {
+                        asyncWriteSome(second, std::move(handler));
+                    }
+                }
+
                 auto asyncWriteSome(asio::const_buffer buffer, net::IoCompletionHandler handler)
                     -> void
                 {

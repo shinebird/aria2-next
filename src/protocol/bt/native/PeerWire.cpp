@@ -122,19 +122,7 @@ namespace aria2_next::bt::native
         Operation write(writing_, closed_);
         try
         {
-            if (body.empty())
-            {
-                co_await stream_.writeAll(header);
-            }
-            else
-            {
-                const std::size_t total = header.size() + body.size();
-                if (write_buf_.size() < total)
-                    write_buf_.resize(total);
-                std::memcpy(write_buf_.data(), header.data(), header.size());
-                std::memcpy(write_buf_.data() + header.size(), body.data(), body.size());
-                co_await stream_.writeAll(std::span(write_buf_).first(total));
-            }
+            co_await stream_.writeAll(header, body);
         }
         catch (...)
         {

@@ -855,8 +855,8 @@ namespace aria2_next::protocol::http
             bool gzip_encoded_ = false;
             std::unique_ptr<GzipDecoder> gzip_decoder_;
             std::vector<std::byte> gzip_raw_buf_;
-            std::vector<std::byte> decoded_buf_;
-            std::size_t decoded_offset_ = 0U;
+            std::size_t gzip_raw_offset_ = 0U;
+            std::size_t gzip_raw_len_ = 0U;
             std::shared_ptr<HttpConnectionPool> pool_;
             PoolKey pool_key_;
             bool keep_alive_eligible_ = false;
@@ -1114,11 +1114,38 @@ namespace aria2_next::protocol::http
         }
         if (impl_->gzip_encoded_)
         {
-            while (impl_->decoded_offset_ >= impl_->decoded_buf_.size())
+            for (;;)
             {
-                if (impl_->parser_->is_done())
+                if (impl_->gzip_raw_offset_ < impl_->gzip_raw_len_ &&
+                    !impl_->gzip_decoder_->finished())
                 {
-                    if (impl_->read_buf_.size() == 0U)
+                    const auto rem = std::span<const std::byte>(impl_->gzip_raw_buf_)
+                                         .subspan(impl_->gzip_raw_offset_,
+                                                  impl_->gzip_raw_len_ - impl_->gzip_raw_offset_);
+                    const auto res = impl_->gzip_decoder_->feedTo(rem, out);
+                    impl_->gzip_raw_offset_ += res.consumed_;
+                    if (res.produced_ > 0U)
+                    {
+                        if (impl_->parser_->is_done() &&
+                            impl_->gzip_raw_offset_ >= impl_->gzip_raw_len_ &&
+                            impl_->gzip_decoder_->finished() && impl_->read_buf_.size() == 0U)
+                        {
+                            impl_->body_eof_ = true;
+                        }
+                        co_return res.produced_;
+                    }
+                    if (impl_->gzip_decoder_->finished())
+                    {
+                        if (impl_->parser_->is_done() && impl_->read_buf_.size() == 0U)
+                        {
+                            impl_->body_eof_ = true;
+                        }
+                        co_return 0U;
+                    }
+                }
+                if (impl_->parser_->is_done() || impl_->gzip_decoder_->finished())
+                {
+                    if (impl_->parser_->is_done() && impl_->read_buf_.size() == 0U)
                     {
                         impl_->body_eof_ = true;
                     }
@@ -1163,16 +1190,9 @@ namespace aria2_next::protocol::http
                     std::rethrow_exception(err_ptr);
                 }
 
-                const std::size_t raw_got = impl_->gzip_raw_buf_.size() - body.size;
-                impl_->decoded_buf_.clear();
-                impl_->decoded_offset_ = 0U;
-                if (raw_got > 0U)
-                {
-                    impl_->gzip_decoder_->feed(
-                        std::span<const std::byte>(impl_->gzip_raw_buf_.data(), raw_got),
-                        impl_->decoded_buf_);
-                }
-                if (raw_got == 0U &&
+                impl_->gzip_raw_offset_ = 0U;
+                impl_->gzip_raw_len_ = impl_->gzip_raw_buf_.size() - body.size;
+                if (impl_->gzip_raw_len_ == 0U &&
                     (impl_->parser_->is_done() || ec == boost::beast::http::error::end_of_stream))
                 {
                     if (impl_->parser_->is_done() && impl_->read_buf_.size() == 0U)
@@ -1182,19 +1202,6 @@ namespace aria2_next::protocol::http
                     co_return 0U;
                 }
             }
-
-            const std::size_t avail = impl_->decoded_buf_.size() - impl_->decoded_offset_;
-            const std::size_t take = std::min(avail, out.size());
-            const auto src = std::span<const std::byte>(impl_->decoded_buf_)
-                                 .subspan(impl_->decoded_offset_, take);
-            std::ranges::copy(src, out.begin());
-            impl_->decoded_offset_ += take;
-            if (impl_->parser_->is_done() && impl_->decoded_offset_ >= impl_->decoded_buf_.size() &&
-                impl_->read_buf_.size() == 0U)
-            {
-                impl_->body_eof_ = true;
-            }
-            co_return take;
         }
 
         auto& body = impl_->parser_->get().body();

@@ -6,8 +6,11 @@
 #include <bit>
 #include <chrono>
 #include <cstddef>
+#include <deque>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
+#include <thread>
 
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/error.hpp>
@@ -389,112 +392,230 @@ namespace aria2_next::bt::native
         const auto expected_pieces =
             total_bytes ? static_cast<std::size_t>((total_bytes + piece_len - 1U) / piece_len) : 0U;
         pieces_blob.reserve(expected_pieces * 20U);
-
-        std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(),
-                                                                    EVP_MD_CTX_free);
-        if (!ctx)
-            throw std::runtime_error("Failed to allocate SHA-1 context");
-        if (EVP_DigestInit_ex(ctx.get(), EVP_sha1(), nullptr) != 1)
-            throw std::runtime_error("Failed to initialize SHA-1");
-
-        const auto chunk_cap = std::min<std::size_t>(piece_len, 256U * 1024U);
-        std::array<std::vector<std::byte>, 2> buffers{std::vector<std::byte>(chunk_cap),
-                                                      std::vector<std::byte>(chunk_cap)};
-        std::size_t in_piece = 0;
         std::uint32_t piece_count = 0;
-        auto flush_piece = [&]
-        {
-            unsigned char digest[20]{};
-            unsigned dlen = 0;
-            if (EVP_DigestFinal_ex(ctx.get(), digest, &dlen) != 1 || dlen != 20)
-                throw std::runtime_error("Failed to finalize SHA-1");
-            pieces_blob.append(reinterpret_cast<const char*>(digest), 20);
-            ++piece_count;
-            in_piece = 0;
-            if (EVP_DigestInit_ex(ctx.get(), EVP_sha1(), nullptr) != 1)
-                throw std::runtime_error("Failed to reinitialize SHA-1");
-        };
 
-        for (const auto& f : files)
+        if (piece_len <= 8U * 1024U * 1024U && expected_pieces >= 2U)
         {
-            if (!f.length_)
-                continue;
-            const auto path_utf8 = utf8Str(f.abs_path_);
-            boost::cobalt::io::stream_file file;
-            co_await pool.asyncRun(
-                [&]
-                {
-                    auto res = file.open(path_utf8, boost::cobalt::io::file::read_only);
-                    if (!res)
-                        throw std::runtime_error("Failed to open file while hashing");
-                });
-            std::uint64_t left = f.length_;
-            std::size_t buf_idx = 0;
-            std::size_t read_pending = std::min<std::uint64_t>(left, buffers[buf_idx].size());
-            auto readChunk = [&](std::size_t idx,
-                                 std::size_t max_n) -> boost::cobalt::promise<std::size_t>
+            const std::size_t hw = std::max<std::size_t>(1U, std::thread::hardware_concurrency());
+            const std::size_t budget_slots = std::max<std::size_t>(
+                1U, (16U * 1024U * 1024U) / static_cast<std::size_t>(piece_len));
+            const std::size_t slot_count =
+                std::clamp<std::size_t>(std::min(hw, budget_slots), 2U, 8U);
+            struct HashSlot
             {
-                std::size_t total_got = 0;
-                while (total_got < max_n)
-                {
-                    const auto [ec, got] = co_await boost::cobalt::as_tuple(file.read_some(
-                        boost::asio::buffer(buffers[idx].data() + total_got, max_n - total_got)));
-                    if (ec && ec != boost::asio::error::eof)
-                        throw std::runtime_error("Short read while hashing torrent source");
-                    if (got == 0)
-                        throw std::runtime_error("Short read while hashing torrent source");
-                    total_got += got;
-                }
-                co_return total_got;
+                    std::vector<std::byte> buf_;
+                    std::array<unsigned char, 20> digest_{};
+                    std::optional<boost::cobalt::promise<void>> job_;
             };
-            auto count = co_await readChunk(buf_idx, read_pending);
-            left -= count;
-            while (count > 0)
+            std::vector<HashSlot> slots(slot_count);
+            for (auto& s : slots)
+                s.buf_.resize(piece_len);
+
+            std::deque<std::size_t> in_flight;
+            std::size_t next_free = 0U;
+            std::size_t filled = 0U;
+            std::exception_ptr first_err;
+            auto drain_one = [&]() -> boost::cobalt::promise<void>
             {
-                const std::size_t cur_idx = buf_idx;
-                const std::size_t cur_count = count;
-                auto hash_job = pool.asyncRunEager(
-                    [&, cur_idx, cur_count]
-                    {
-                        std::size_t pos = 0;
-                        while (pos < cur_count)
-                        {
-                            const auto take =
-                                std::min<std::size_t>(cur_count - pos, piece_len - in_piece);
-                            if (EVP_DigestUpdate(ctx.get(), buffers[cur_idx].data() + pos, take) !=
-                                1)
-                                throw std::runtime_error("SHA-1 update failed");
-                            in_piece += take;
-                            pos += take;
-                            if (in_piece == piece_len)
-                                flush_piece();
-                        }
-                    });
-                std::exception_ptr failure;
-                std::size_t next_count = 0;
-                if (left > 0)
+                const auto sid = in_flight.front();
+                in_flight.pop_front();
+                auto& s = slots[sid];
+                try
                 {
-                    buf_idx = 1 - buf_idx;
-                    const auto next_want = static_cast<std::size_t>(
-                        std::min<std::uint64_t>(left, buffers[buf_idx].size()));
-                    try
+                    co_await *s.job_;
+                }
+                catch (...)
+                {
+                    if (!first_err)
+                        first_err = std::current_exception();
+                }
+                s.job_.reset();
+                if (!first_err)
+                {
+                    pieces_blob.append(reinterpret_cast<const char*>(s.digest_.data()), 20);
+                    ++piece_count;
+                }
+            };
+            auto submit_slot = [&](std::size_t sid, std::size_t bytes) -> void
+            {
+                auto& s = slots[sid];
+                s.job_.emplace(pool.asyncRunEager(
+                    [&s, bytes]
                     {
-                        next_count = co_await readChunk(buf_idx, next_want);
-                        left -= next_count;
+                        thread_local std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(
+                            EVP_MD_CTX_new(), EVP_MD_CTX_free);
+                        unsigned dlen = 0;
+                        if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha1(), nullptr) != 1 ||
+                            EVP_DigestUpdate(ctx.get(), s.buf_.data(), bytes) != 1 ||
+                            EVP_DigestFinal_ex(ctx.get(), s.digest_.data(), &dlen) != 1 ||
+                            dlen != 20)
+                            throw std::runtime_error("SHA-1 piece hashing failed");
+                    }));
+                in_flight.push_back(sid);
+            };
+
+            for (const auto& f : files)
+            {
+                if (!f.length_)
+                    continue;
+                const auto path_utf8 = utf8Str(f.abs_path_);
+                boost::cobalt::io::stream_file file;
+                co_await pool.asyncRun(
+                    [&]
+                    {
+                        auto res = file.open(path_utf8, boost::cobalt::io::file::read_only);
+                        if (!res)
+                            throw std::runtime_error("Failed to open file while hashing");
+                    });
+                std::uint64_t left = f.length_;
+                while (left > 0U && !first_err)
+                {
+                    const auto take =
+                        static_cast<std::size_t>(std::min<std::uint64_t>(left, piece_len - filled));
+                    std::size_t total_got = 0U;
+                    while (total_got < take)
+                    {
+                        const auto [ec, got] = co_await boost::cobalt::as_tuple(file.read_some(
+                            boost::asio::buffer(slots[next_free].buf_.data() + filled + total_got,
+                                                take - total_got)));
+                        if ((ec && ec != boost::asio::error::eof) || got == 0U)
+                            throw std::runtime_error("Short read while hashing torrent source");
+                        total_got += got;
                     }
-                    catch (...)
+                    filled += take;
+                    left -= take;
+                    if (filled == piece_len)
                     {
-                        failure = std::current_exception();
+                        const auto sid = next_free;
+                        submit_slot(sid, piece_len);
+                        filled = 0U;
+                        next_free = (next_free + 1U) % slot_count;
+                        if (in_flight.size() == slot_count)
+                            co_await drain_one();
                     }
                 }
-                co_await std::move(hash_job);
-                if (failure)
-                    std::rethrow_exception(failure);
-                count = next_count;
+                if (first_err)
+                    break;
             }
+            if (!first_err && filled > 0U)
+            {
+                const auto sid = next_free;
+                submit_slot(sid, filled);
+                filled = 0U;
+            }
+            while (!in_flight.empty())
+                co_await drain_one();
+            if (first_err)
+                std::rethrow_exception(first_err);
         }
-        if (in_piece > 0)
-            flush_piece();
+        else
+        {
+            std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(),
+                                                                        EVP_MD_CTX_free);
+            if (!ctx)
+                throw std::runtime_error("Failed to allocate SHA-1 context");
+            if (EVP_DigestInit_ex(ctx.get(), EVP_sha1(), nullptr) != 1)
+                throw std::runtime_error("Failed to initialize SHA-1");
+
+            const auto chunk_cap = std::min<std::size_t>(piece_len, 256U * 1024U);
+            std::array<std::vector<std::byte>, 2> buffers{std::vector<std::byte>(chunk_cap),
+                                                          std::vector<std::byte>(chunk_cap)};
+            std::size_t in_piece = 0;
+            auto flush_piece = [&]
+            {
+                unsigned char digest[20]{};
+                unsigned dlen = 0;
+                if (EVP_DigestFinal_ex(ctx.get(), digest, &dlen) != 1 || dlen != 20)
+                    throw std::runtime_error("Failed to finalize SHA-1");
+                pieces_blob.append(reinterpret_cast<const char*>(digest), 20);
+                ++piece_count;
+                in_piece = 0;
+                if (EVP_DigestInit_ex(ctx.get(), EVP_sha1(), nullptr) != 1)
+                    throw std::runtime_error("Failed to reinitialize SHA-1");
+            };
+
+            for (const auto& f : files)
+            {
+                if (!f.length_)
+                    continue;
+                const auto path_utf8 = utf8Str(f.abs_path_);
+                boost::cobalt::io::stream_file file;
+                co_await pool.asyncRun(
+                    [&]
+                    {
+                        auto res = file.open(path_utf8, boost::cobalt::io::file::read_only);
+                        if (!res)
+                            throw std::runtime_error("Failed to open file while hashing");
+                    });
+                std::uint64_t left = f.length_;
+                std::size_t buf_idx = 0;
+                std::size_t read_pending = std::min<std::uint64_t>(left, buffers[buf_idx].size());
+                auto readChunk = [&](std::size_t idx,
+                                     std::size_t max_n) -> boost::cobalt::promise<std::size_t>
+                {
+                    std::size_t total_got = 0;
+                    while (total_got < max_n)
+                    {
+                        const auto [ec, got] =
+                            co_await boost::cobalt::as_tuple(file.read_some(boost::asio::buffer(
+                                buffers[idx].data() + total_got, max_n - total_got)));
+                        if (ec && ec != boost::asio::error::eof)
+                            throw std::runtime_error("Short read while hashing torrent source");
+                        if (got == 0)
+                            throw std::runtime_error("Short read while hashing torrent source");
+                        total_got += got;
+                    }
+                    co_return total_got;
+                };
+                auto count = co_await readChunk(buf_idx, read_pending);
+                left -= count;
+                while (count > 0)
+                {
+                    const std::size_t cur_idx = buf_idx;
+                    const std::size_t cur_count = count;
+                    auto hash_job = pool.asyncRunEager(
+                        [&, cur_idx, cur_count]
+                        {
+                            std::size_t pos = 0;
+                            while (pos < cur_count)
+                            {
+                                const auto take =
+                                    std::min<std::size_t>(cur_count - pos, piece_len - in_piece);
+                                if (EVP_DigestUpdate(ctx.get(), buffers[cur_idx].data() + pos,
+                                                     take) != 1)
+                                    throw std::runtime_error("SHA-1 update failed");
+                                in_piece += take;
+                                pos += take;
+                                if (in_piece == piece_len)
+                                    flush_piece();
+                            }
+                        });
+                    std::exception_ptr failure;
+                    std::size_t next_count = 0;
+                    if (left > 0)
+                    {
+                        buf_idx = 1 - buf_idx;
+                        const auto next_want = static_cast<std::size_t>(
+                            std::min<std::uint64_t>(left, buffers[buf_idx].size()));
+                        try
+                        {
+                            next_count = co_await readChunk(buf_idx, next_want);
+                            left -= next_count;
+                        }
+                        catch (...)
+                        {
+                            failure = std::current_exception();
+                        }
+                    }
+                    co_await std::move(hash_job);
+                    if (failure)
+                        std::rethrow_exception(failure);
+                    count = next_count;
+                }
+            }
+            if (in_piece > 0)
+                flush_piece();
+        }
 
         CreateTorrentResult result;
         co_await pool.asyncRun(

@@ -27,6 +27,7 @@ namespace aria2_next::net
 
     PRO_DEF_MEM_DISPATCH(MemAsyncReadSome, asyncReadSome);
     PRO_DEF_MEM_DISPATCH(MemAsyncWriteSome, asyncWriteSome);
+    PRO_DEF_MEM_DISPATCH(MemAsyncWritePair, asyncWritePair);
     PRO_DEF_MEM_DISPATCH(MemGetExecutor, getExecutor);
     PRO_DEF_MEM_DISPATCH(MemCancel, cancel);
     PRO_DEF_MEM_DISPATCH(MemClose, close);
@@ -36,9 +37,13 @@ namespace aria2_next::net
               MemAsyncReadSome, auto(boost::asio::mutable_buffer, IoCompletionHandler)->void>::
               add_convention<MemAsyncWriteSome,
                              auto(boost::asio::const_buffer, IoCompletionHandler)->void>::
-                  add_convention<MemGetExecutor, auto() const->boost::asio::any_io_executor>::
-                      add_convention<MemCancel, auto() noexcept -> void>::add_convention<
-                          MemClose, auto() noexcept -> void>::build
+                  add_convention<MemAsyncWritePair,
+                                 auto(boost::asio::const_buffer, boost::asio::const_buffer,
+                                      IoCompletionHandler)
+                                     ->void>::
+                      add_convention<MemGetExecutor, auto() const->boost::asio::any_io_executor>::
+                          add_convention<MemCancel, auto() noexcept -> void>::add_convention<
+                              MemClose, auto() noexcept -> void>::build
     {
     };
 } // namespace aria2_next::net

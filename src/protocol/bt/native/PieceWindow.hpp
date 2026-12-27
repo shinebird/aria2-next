@@ -71,6 +71,7 @@ namespace aria2_next::bt::native
             const V1Payload& file_;
             const VerifiedPieces* verified_{};
             std::uint32_t size_, count_, head_{}, next_{};
+            mutable std::size_t last_slot_{};
             std::size_t priority_pos_{};
             std::vector<std::uint32_t> priority_;
             std::vector<std::uint8_t> in_priority_;

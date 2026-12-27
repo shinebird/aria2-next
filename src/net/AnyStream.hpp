@@ -33,6 +33,8 @@ namespace aria2_next::net
             [[nodiscard]] auto writeSome(std::span<const std::byte> buffer)
                 -> boost::cobalt::promise<std::size_t>;
             auto writeAll(std::span<const std::byte> buffer) -> boost::cobalt::promise<void>;
+            auto writeAll(std::span<const std::byte> first, std::span<const std::byte> second)
+                -> boost::cobalt::promise<void>;
 
             auto asyncReadErased(pro::proxy_view<const MutableBufferSeqFacade> buffers,
                                  IoCompletionHandler handler) -> void;

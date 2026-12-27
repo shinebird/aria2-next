@@ -1,5 +1,6 @@
 #include "net/AnyStream.hpp"
 
+#include <array>
 #include <cstddef>
 #include <span>
 #include <utility>
@@ -56,6 +57,27 @@ namespace aria2_next::net
                 }
         };
 
+        struct ErasedWritePairOp final : boost::cobalt::op<boost::system::error_code, std::size_t>
+        {
+                pro::proxy<StreamFacade>* impl_ = nullptr;
+                boost::asio::const_buffer first_;
+                boost::asio::const_buffer second_;
+
+                ErasedWritePairOp(pro::proxy<StreamFacade>& impl, boost::asio::const_buffer first,
+                                  boost::asio::const_buffer second) noexcept
+                    : impl_(&impl), first_(first), second_(second)
+                {
+                }
+
+                auto
+                initiate(boost::cobalt::completion_handler<boost::system::error_code, std::size_t>
+                             complete) -> void override
+                {
+                    (*impl_)->asyncWritePair(first_, second_,
+                                             IoCompletionHandler(std::move(complete)));
+                }
+        };
+
         class TcpStreamImpl
         {
             public:
@@ -73,6 +95,14 @@ namespace aria2_next::net
                     -> void
                 {
                     socket_.async_write_some(buffer, std::move(handler));
+                }
+
+                auto asyncWritePair(boost::asio::const_buffer first,
+                                    boost::asio::const_buffer second, IoCompletionHandler handler)
+                    -> void
+                {
+                    const std::array<boost::asio::const_buffer, 2> bufs{first, second};
+                    socket_.async_write_some(bufs, std::move(handler));
                 }
 
                 [[nodiscard]] auto getExecutor() const -> boost::asio::any_io_executor
@@ -165,6 +195,51 @@ namespace aria2_next::net
                 throw boost::system::system_error(boost::asio::error::eof);
             }
             written += n;
+        }
+    }
+
+    auto AnyStream::writeAll(std::span<const std::byte> first, std::span<const std::byte> second)
+        -> boost::cobalt::promise<void>
+    {
+        if (second.empty())
+        {
+            co_await writeAll(first);
+            co_return;
+        }
+        if (first.empty())
+        {
+            co_await writeAll(second);
+            co_return;
+        }
+        if (!impl_.has_value())
+        {
+            throw boost::system::system_error(boost::asio::error::bad_descriptor);
+        }
+        std::size_t off1 = 0U;
+        std::size_t off2 = 0U;
+        while (off1 < first.size())
+        {
+            const auto s1 = first.subspan(off1);
+            const auto n =
+                co_await ErasedWritePairOp{impl_, boost::asio::buffer(s1.data(), s1.size()),
+                                           boost::asio::buffer(second.data(), second.size())};
+            if (n == 0U)
+            {
+                throw boost::system::system_error(boost::asio::error::eof);
+            }
+            if (n < s1.size())
+            {
+                off1 += n;
+            }
+            else
+            {
+                off2 = n - s1.size();
+                off1 = first.size();
+            }
+        }
+        if (off2 < second.size())
+        {
+            co_await writeAll(second.subspan(off2));
         }
     }
 
