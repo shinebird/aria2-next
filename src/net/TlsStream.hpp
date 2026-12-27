@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <boost/asio/ssl/context.hpp>
 #include <boost/cobalt/promise.hpp>
@@ -47,6 +48,8 @@ namespace aria2_next::net
             std::size_t input_buffer_size_ = 0U;
             std::size_t output_buffer_size_ = 0U;
             std::string session_cache_key_;
+            std::vector<std::string> alpn_protocols_;
+            std::string* negotiated_alpn_ = nullptr;
     };
 
     [[nodiscard]] auto upgradeToTlsStream(CobaltTcpSocket socket,

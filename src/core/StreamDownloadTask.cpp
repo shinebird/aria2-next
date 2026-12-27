@@ -648,6 +648,7 @@ namespace aria2_next::core
         http_cfg.http_auth_challenge_ = opts.getBool(PrefId::http_auth_challenge);
         http_cfg.use_head_ = opts.getBool(PrefId::use_head);
         http_cfg.keep_alive_ = opts.getBool(PrefId::enable_http_keep_alive);
+        http_cfg.enable_http2_ = opts.getBool(PrefId::enable_http2);
         http_cfg.content_disposition_default_utf8_ =
             opts.getBool(PrefId::content_disposition_default_utf8);
         const auto socket_recv_buffer_size = static_cast<std::size_t>(

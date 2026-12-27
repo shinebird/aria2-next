@@ -571,7 +571,7 @@ namespace aria2_next::net
                         {
                             total += got;
                         }
-                        if (::BIO_ctrl_pending(ext_bio_) > 0U)
+                        if (!flush_in_flight_ && ::BIO_ctrl_pending(ext_bio_) > 0U)
                         {
                             need_flush = true;
                             return;
@@ -582,7 +582,7 @@ namespace aria2_next::net
                         }
                         if (ssl_err == SSL_ERROR_WANT_WRITE)
                         {
-                            need_flush = true;
+                            need_flush = !flush_in_flight_;
                             return;
                         }
                         if (ssl_err == SSL_ERROR_WANT_READ)
@@ -760,15 +760,18 @@ namespace aria2_next::net
                         char* src = nullptr;
                         const int avail = ::BIO_nread0(ext_bio_, &src);
                         const std::size_t pending = ::BIO_ctrl_pending(ext_bio_);
-                        if (avail > 0 && src != nullptr &&
+                        if (!flush_in_flight_ && avail > 0 && src != nullptr &&
                             static_cast<std::size_t>(avail) == pending)
                         {
+                            flush_in_flight_ = true;
                             socket_.async_write_some(
                                 boost::asio::buffer(src, static_cast<std::size_t>(avail)),
                                 [this, src, pending, written,
                                  handler = std::move(handler)](const boost::system::error_code& ec,
                                                                std::size_t n) mutable -> void
                                 {
+                                    flush_in_flight_ = false;
+                                    static_cast<void>(pending);
                                     if (n > 0U)
                                     {
                                         char* cur = src;
@@ -779,7 +782,7 @@ namespace aria2_next::net
                                         std::move(handler)(ec, 0U);
                                         return;
                                     }
-                                    if (n < pending)
+                                    if (::BIO_ctrl_pending(ext_bio_) > 0U)
                                     {
                                         spawnIoTask(
                                             boost::asio::any_io_executor(socket_.get_executor()),
@@ -818,6 +821,17 @@ namespace aria2_next::net
 
                 auto flushOutput() -> boost::cobalt::task<boost::system::error_code>
                 {
+                    if (flush_in_flight_)
+                    {
+                        co_return boost::system::error_code{};
+                    }
+                    struct FlushGuard
+                    {
+                            bool& flag_;
+                            ~FlushGuard() noexcept { flag_ = false; }
+                    };
+                    flush_in_flight_ = true;
+                    FlushGuard guard{flush_in_flight_};
                     while (::BIO_ctrl_pending(ext_bio_) > 0U)
                     {
                         char* src = nullptr;
@@ -1062,6 +1076,7 @@ namespace aria2_next::net
                 BIO* ext_bio_ = nullptr;
                 std::shared_ptr<TlsSessionState> bound_session_state_;
                 bool eof_ = false;
+                bool flush_in_flight_ = false;
                 boost::system::error_code pending_error_;
         };
     } // namespace
@@ -1128,9 +1143,46 @@ namespace aria2_next::net
             }
         }
 
+        if (!options.alpn_protocols_.empty())
+        {
+            std::vector<unsigned char> wire;
+            for (const auto& proto : options.alpn_protocols_)
+            {
+                if (proto.empty() || proto.size() > 255U)
+                {
+                    throw std::invalid_argument("Invalid ALPN protocol name");
+                }
+                wire.push_back(static_cast<unsigned char>(proto.size()));
+                wire.insert(wire.end(), proto.begin(), proto.end());
+            }
+            if (::SSL_set_alpn_protos(ssl_stream->native_handle(), wire.data(),
+                                      static_cast<unsigned>(wire.size())) != 0)
+            {
+                throw std::runtime_error("Failed to configure TLS ALPN protocols");
+            }
+        }
+
         co_await ssl_stream->async_handshake(boost::asio::ssl::stream_base::client,
                                              boost::cobalt::use_op);
         ssl_stream->next_layer().finishHandshake();
+
+        if (options.negotiated_alpn_ != nullptr)
+        {
+            const unsigned char* selected = nullptr;
+            unsigned int selected_len = 0U;
+            ::SSL_get0_alpn_selected(ssl_stream->native_handle(), &selected, &selected_len);
+            if (selected != nullptr && selected_len > 0U)
+            {
+                options.negotiated_alpn_->assign(
+                    reinterpret_cast<const char*>(
+                        selected), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                    selected_len);
+            }
+            else
+            {
+                options.negotiated_alpn_->clear();
+            }
+        }
 
         std::shared_ptr<TlsSessionState> bound_state;
         if (options.bind_control_session_ && options.session_slot_ != nullptr &&

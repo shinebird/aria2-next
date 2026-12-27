@@ -5,6 +5,9 @@
 #include "net/TlsStream.hpp"
 #include "protocol/http/ContentDecoder.hpp"
 #include "protocol/http/ContentDisposition.hpp"
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+    #include "protocol/http/Http2Session.hpp"
+#endif
 #include "protocol/http/HttpAuth.hpp"
 #include "util/Compiler.hpp"
 #include "util/StringUtil.hpp"
@@ -428,7 +431,8 @@ namespace aria2_next::protocol::http
         auto openTransportStreamInner(net::DnsResolver& resolver,
                                       net::ClientTlsContext& tls_context,
                                       const HttpClientConfig& cfg, const ParsedHttpUri& parsed,
-                                      const net::ProxyConfig& proxy)
+                                      const net::ProxyConfig& proxy,
+                                      std::string* negotiated_alpn = nullptr)
             -> boost::cobalt::promise<net::AnyStream>
         {
             auto tcp_sock = co_await net::connectThroughProxy(
@@ -447,21 +451,33 @@ namespace aria2_next::protocol::http
             hs_opts.input_buffer_size_ = 256U * 1024U;
             hs_opts.session_cache_key_ =
                 util::toLowerAscii(parsed.host_) + ':' + std::to_string(parsed.port_);
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+            if (cfg.enable_http2_ && negotiated_alpn != nullptr)
+            {
+                hs_opts.session_cache_key_.append("|h2");
+                hs_opts.alpn_protocols_ = {"h2", "http/1.1"};
+                hs_opts.negotiated_alpn_ = negotiated_alpn;
+            }
+#else
+            static_cast<void>(negotiated_alpn);
+#endif
             co_return co_await net::upgradeToTlsStream(std::move(tcp_sock), *ssl_ctx, hs_opts);
         }
 
         auto openTransportStream(net::DnsResolver& resolver, net::ClientTlsContext& tls_context,
                                  const HttpClientConfig& cfg, const ParsedHttpUri& parsed,
-                                 const net::ProxyConfig& proxy)
+                                 const net::ProxyConfig& proxy,
+                                 std::string* negotiated_alpn = nullptr)
             -> boost::cobalt::promise<net::AnyStream>
         {
             if (cfg.connect_timeout_sec_ == 0U)
             {
                 co_return co_await openTransportStreamInner(resolver, tls_context, cfg, parsed,
-                                                            proxy);
+                                                            proxy, negotiated_alpn);
             }
             auto outcome = co_await boost::cobalt::race(
-                openTransportStreamInner(resolver, tls_context, cfg, parsed, proxy),
+                openTransportStreamInner(resolver, tls_context, cfg, parsed, proxy,
+                                         negotiated_alpn),
                 sleepTimeout(cfg.connect_timeout_sec_));
             if (outcome.index() == 1U)
             {
@@ -536,7 +552,44 @@ namespace aria2_next::protocol::http
 
             std::mutex mutex_;
             std::vector<Entry> entries_;
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+            struct H2Entry
+            {
+                    PoolKey key_;
+                    std::shared_ptr<Http2Session> session_;
+            };
+            std::vector<H2Entry> h2_sessions_;
+#endif
             std::atomic<std::size_t> reused_count_{0U};
+
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+            [[nodiscard]] auto takeH2(const PoolKey& key) -> std::shared_ptr<Http2Session>
+            {
+                std::lock_guard lock(mutex_);
+                std::erase_if(h2_sessions_, [](const H2Entry& e) noexcept -> bool
+                              { return !e.session_ || !e.session_->isAlive(); });
+                for (auto it = h2_sessions_.rbegin(); it != h2_sessions_.rend(); ++it)
+                {
+                    if (it->key_ == key && it->session_->canAcceptNewStream())
+                    {
+                        return it->session_;
+                    }
+                }
+                return {};
+            }
+
+            auto putH2(PoolKey key, std::shared_ptr<Http2Session> session) -> void
+            {
+                if (!session || !session->isAlive())
+                {
+                    return;
+                }
+                std::lock_guard lock(mutex_);
+                std::erase_if(h2_sessions_, [](const H2Entry& e) noexcept -> bool
+                              { return !e.session_ || !e.session_->isAlive(); });
+                h2_sessions_.push_back(H2Entry{std::move(key), std::move(session)});
+            }
+#endif
 
             auto pruneExpired(std::chrono::steady_clock::time_point now) -> void
             {
@@ -614,6 +667,16 @@ namespace aria2_next::protocol::http
                     e.stream_.close();
                 }
                 entries_.clear();
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+                for (auto& e : h2_sessions_)
+                {
+                    if (e.session_)
+                    {
+                        e.session_->close();
+                    }
+                }
+                h2_sessions_.clear();
+#endif
             }
 
             ~HttpConnectionPool() { clear(); }
@@ -628,6 +691,186 @@ namespace aria2_next::protocol::http
 
     namespace
     {
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+        auto findH2Header(const Http2ResponseHeaders& resp, std::string_view name)
+            -> std::string_view
+        {
+            for (const auto& [k, v] : resp.headers_)
+            {
+                if (util::iequalsAscii(k, name))
+                {
+                    return v;
+                }
+            }
+            return {};
+        }
+
+        auto joinH2Header(const Http2ResponseHeaders& resp, std::string_view name) -> std::string
+        {
+            std::string combined;
+            for (const auto& [k, v] : resp.headers_)
+            {
+                if (!util::iequalsAscii(k, name))
+                {
+                    continue;
+                }
+                const std::string_view part = util::trim(v);
+                if (part.empty())
+                {
+                    continue;
+                }
+                if (!combined.empty())
+                {
+                    combined.append(", ");
+                }
+                combined.append(part);
+            }
+            return combined;
+        }
+
+        auto buildH2Headers(
+            const ParsedHttpUri& parsed, const HttpClientConfig& cfg,
+            const CookieStore& cookie_store,
+            const std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>& range,
+            std::string_view if_range, bool allow_gzip, bool send_auth,
+            std::string_view if_modified_since) -> std::vector<std::pair<std::string, std::string>>
+        {
+            std::vector<std::pair<std::string, std::string>> headers;
+            headers.reserve(12U + cfg.custom_headers_.size());
+            headers.emplace_back("user-agent", cfg.user_agent_);
+            headers.emplace_back("accept", "*/*");
+            if (cfg.http_no_cache_)
+            {
+                headers.emplace_back("cache-control", "no-cache");
+                headers.emplace_back("pragma", "no-cache");
+            }
+            if (!if_modified_since.empty())
+            {
+                headers.emplace_back("if-modified-since", std::string(if_modified_since));
+            }
+            if (!cfg.referer_.empty())
+            {
+                headers.emplace_back("referer", cfg.referer_);
+            }
+            if (allow_gzip && cfg.accept_gzip_)
+            {
+                headers.emplace_back("accept-encoding", std::string(supportedAcceptEncoding()));
+            }
+            if (range.has_value())
+            {
+                const std::string range_hdr =
+                    range->second.has_value()
+                        ? std::format("bytes={}-{}", range->first, *range->second)
+                        : std::format("bytes={}-", range->first);
+                headers.emplace_back("range", range_hdr);
+                if (!if_range.empty())
+                {
+                    headers.emplace_back("if-range", std::string(if_range));
+                }
+            }
+            if (send_auth)
+            {
+                std::string user;
+                std::string pass;
+                if (!parsed.user_.empty())
+                {
+                    user = parsed.user_;
+                    pass = parsed.password_;
+                }
+                else if (!cfg.http_user_.empty())
+                {
+                    user = cfg.http_user_;
+                    pass = cfg.http_passwd_;
+                }
+                else if (cfg.netrc_)
+                {
+                    if (const auto cred = lookupNetrcCredentials(*cfg.netrc_, parsed.host_))
+                    {
+                        user = cred->username_;
+                        pass = cred->password_;
+                    }
+                }
+                if (!user.empty() || !pass.empty())
+                {
+                    headers.emplace_back("authorization", encodeBasicAuthHeader(user, pass));
+                }
+            }
+            const auto cookie_hdr =
+                cookie_store.buildCookieHeader(parsed.host_, parsed.target_, parsed.is_https_);
+            if (!cookie_hdr.empty())
+            {
+                headers.emplace_back("cookie", cookie_hdr);
+            }
+            for (const auto& [name, val] : cfg.custom_headers_)
+            {
+                const auto lower = util::toLowerAscii(name);
+                if (lower == "host" || lower == "connection" || lower == "transfer-encoding" ||
+                    lower == "keep-alive" || lower == "upgrade")
+                {
+                    continue;
+                }
+                headers.emplace_back(lower, val);
+            }
+            return headers;
+        }
+
+        auto awaitH2Headers(Http2StreamHandle& stream, std::uint32_t timeout_sec)
+            -> boost::cobalt::promise<Http2ResponseHeaders>
+        {
+            if (timeout_sec == 0U)
+            {
+                co_return co_await stream.asyncReadHeaders();
+            }
+            auto outcome =
+                co_await boost::cobalt::race(stream.asyncReadHeaders(), sleepTimeout(timeout_sec));
+            if (outcome.index() == 1U)
+            {
+                stream.close();
+                throw std::runtime_error("HTTP/2 header read timed out");
+            }
+            co_return std::move(boost::variant2::get<0>(outcome));
+        }
+
+        auto populateProbeFromH2Headers(HttpProbeResult& out, const std::string& current_uri,
+                                        const ParsedHttpUri& parsed,
+                                        const Http2ResponseHeaders& resp,
+                                        bool content_disposition_default_utf8) -> void
+        {
+            out.final_uri_ = current_uri;
+            out.status_code_ = resp.status_code_;
+            out.etag_ = std::string(findH2Header(resp, "etag"));
+            out.last_modified_ = std::string(findH2Header(resp, "last-modified"));
+            out.content_type_ = std::string(findH2Header(resp, "content-type"));
+            out.content_encoding_ = joinH2Header(resp, "content-encoding");
+
+            const auto accept_ranges = findH2Header(resp, "accept-ranges");
+            out.accept_ranges_ = util::iequalsAscii(util::trim(accept_ranges), "bytes") ||
+                                 (resp.status_code_ == 206U);
+
+            if (resp.status_code_ == 206U)
+            {
+                out.total_length_ = parseContentRangeTotal(findH2Header(resp, "content-range"));
+            }
+            if (!out.total_length_.has_value())
+            {
+                const auto cl = findH2Header(resp, "content-length");
+                if (const auto len = util::parseInt64(cl); len && *len >= 0)
+                {
+                    out.total_length_ = static_cast<std::uint64_t>(*len);
+                }
+            }
+            const auto cd = findH2Header(resp, "content-disposition");
+            if (auto fn = parseContentDispositionFilename(cd, content_disposition_default_utf8))
+            {
+                out.suggested_filename_ = std::move(*fn);
+            }
+            else
+            {
+                out.suggested_filename_ = extractFilenameFromUrlPath(parsed.target_);
+            }
+        }
+#endif
+
         auto joinContentEncoding(
             const boost::beast::http::header<false, boost::beast::http::fields>& msg) -> std::string
         {
@@ -877,6 +1120,9 @@ namespace aria2_next::protocol::http
             std::vector<std::byte> encoded_raw_buf_;
             std::size_t encoded_raw_offset_ = 0U;
             std::size_t encoded_raw_len_ = 0U;
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+            std::shared_ptr<Http2StreamHandle> h2_stream_;
+#endif
             std::shared_ptr<HttpConnectionPool> pool_;
             PoolKey pool_key_;
             bool keep_alive_eligible_ = false;
@@ -972,6 +1218,14 @@ namespace aria2_next::protocol::http
                 {
                     timeout_state_->stop();
                 }
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+                if (h2_stream_)
+                {
+                    h2_stream_->close();
+                    h2_stream_.reset();
+                    return;
+                }
+#endif
                 if (body_eof_ && keep_alive_eligible_ && pool_ && stream_.valid())
                 {
                     pool_->put(pool_key_, std::move(stream_));
@@ -1081,7 +1335,61 @@ namespace aria2_next::protocol::http
     auto HttpRangeStream::asyncReadChunk(std::span<std::byte> out)
         -> boost::cobalt::promise<std::size_t>
     {
-        if (!impl_ || !impl_->parser_ || out.empty())
+        if (!impl_ || out.empty())
+        {
+            co_return 0U;
+        }
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+        if (impl_->h2_stream_)
+        {
+            if (!impl_->content_decoder_)
+            {
+                co_return co_await impl_->h2_stream_->asyncReadData(out);
+            }
+            for (;;)
+            {
+                if ((impl_->encoded_raw_offset_ < impl_->encoded_raw_len_ ||
+                     impl_->content_decoder_->hasPendingOutput()) &&
+                    !impl_->content_decoder_->finished())
+                {
+                    const auto rem =
+                        (impl_->encoded_raw_offset_ < impl_->encoded_raw_len_)
+                            ? std::span<const std::byte>(impl_->encoded_raw_buf_)
+                                  .subspan(impl_->encoded_raw_offset_,
+                                           impl_->encoded_raw_len_ - impl_->encoded_raw_offset_)
+                            : std::span<const std::byte>{};
+                    const auto res = impl_->content_decoder_->feedTo(rem, out);
+                    impl_->encoded_raw_offset_ += res.consumed_;
+                    if (res.produced_ > 0U)
+                    {
+                        co_return res.produced_;
+                    }
+                    if (impl_->content_decoder_->finished())
+                    {
+                        co_return 0U;
+                    }
+                }
+                if (impl_->content_decoder_->finished())
+                {
+                    co_return 0U;
+                }
+                if (impl_->encoded_raw_buf_.empty())
+                {
+                    impl_->encoded_raw_buf_.resize(
+                        impl_->content_decoder_->preferredInputBufferSize());
+                }
+                const std::size_t got =
+                    co_await impl_->h2_stream_->asyncReadData(impl_->encoded_raw_buf_);
+                impl_->encoded_raw_offset_ = 0U;
+                impl_->encoded_raw_len_ = got;
+                if (got == 0U && !impl_->content_decoder_->hasPendingOutput())
+                {
+                    co_return 0U;
+                }
+            }
+        }
+#endif
+        if (!impl_->parser_)
         {
             co_return 0U;
         }
@@ -1331,13 +1639,140 @@ namespace aria2_next::protocol::http
 
             net::AnyStream stream;
             bool reused = false;
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+            bool handled_h2 = false;
+            std::shared_ptr<Http2StreamHandle> h2_stream;
+            Http2ResponseHeaders h2_resp;
+            if (parsed.is_https_ && config_.enable_http2_)
+            {
+                const auto verb_str =
+                    use_get_probe ? std::string_view("GET") : std::string_view("HEAD");
+                const auto range =
+                    use_get_probe
+                        ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
+                              {0U, 0U})
+                        : std::nullopt;
+                const auto h2_hdrs = buildH2Headers(parsed, config_, *cookie_store_, range, {},
+                                                    false, send_auth, ims_copy);
+                for (int attempt = 0; attempt < 2; ++attempt)
+                {
+                    std::shared_ptr<Http2Session> h2_session;
+                    bool from_pool = false;
+                    if (attempt == 0 && pool_)
+                    {
+                        h2_session = pool_->takeH2(pool_key);
+                        from_pool = static_cast<bool>(h2_session);
+                    }
+                    if (!h2_session && attempt == 0 && config_.keep_alive_ && pool_)
+                    {
+                        stream = pool_->take(pool_key);
+                        if (stream.valid())
+                        {
+                            reused = true;
+                            break;
+                        }
+                    }
+                    if (!h2_session)
+                    {
+                        std::string alpn;
+                        stream = co_await openTransportStream(*resolver_, *tls_context_, config_,
+                                                              parsed, proxy, &alpn);
+                        if (alpn != "h2")
+                        {
+                            break;
+                        }
+                        h2_session = Http2Session::create(std::move(stream));
+                        stream = {};
+                        if (pool_)
+                        {
+                            pool_->putH2(pool_key, h2_session);
+                        }
+                    }
+                    try
+                    {
+                        h2_stream = h2_session->openStream(verb_str, "https", parsed.host_header_,
+                                                           parsed.target_, h2_hdrs);
+                        h2_resp = co_await awaitH2Headers(*h2_stream, config_.io_timeout_sec_);
+                        if (from_pool && pool_)
+                        {
+                            pool_->reused_count_.fetch_add(1U, std::memory_order_relaxed);
+                        }
+                        handled_h2 = true;
+                        break;
+                    }
+                    catch (...)
+                    {
+                        if (h2_stream)
+                        {
+                            h2_stream->close();
+                            h2_stream.reset();
+                        }
+                        if (!from_pool)
+                        {
+                            throw;
+                        }
+                    }
+                }
+                if (handled_h2)
+                {
+                    for (const auto& [k, v] : h2_resp.headers_)
+                    {
+                        if (util::iequalsAscii(k, "set-cookie"))
+                        {
+                            cookie_store_->ingestSetCookie(v, parsed.host_, parsed.target_);
+                        }
+                    }
+                    h2_stream->close();
+                    h2_stream.reset();
+                    const std::uint32_t status = h2_resp.status_code_;
+                    if (isRedirectStatus(status))
+                    {
+                        const auto loc = findH2Header(h2_resp, "location");
+                        if (!loc.empty())
+                        {
+                            current_uri = resolveRedirectUri(current_uri, loc);
+                            continue;
+                        }
+                    }
+                    if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+                    {
+                        send_auth = true;
+                        continue;
+                    }
+                    if (status == 304U)
+                    {
+                        HttpProbeResult out;
+                        out.final_uri_ = current_uri;
+                        out.status_code_ = 304U;
+                        out.etag_ = std::string(findH2Header(h2_resp, "etag"));
+                        out.last_modified_ = std::string(findH2Header(h2_resp, "last-modified"));
+                        co_return out;
+                    }
+                    if (!use_get_probe && (status == 405U || status == 501U || status == 403U))
+                    {
+                        use_get_probe = true;
+                        continue;
+                    }
+                    HttpProbeResult out;
+                    populateProbeFromH2Headers(out, current_uri, parsed, h2_resp,
+                                               config_.content_disposition_default_utf8_);
+                    if (!use_get_probe && !out.total_length_.has_value() && status >= 200U &&
+                        status < 300U)
+                    {
+                        use_get_probe = true;
+                        continue;
+                    }
+                    co_return out;
+                }
+            }
+#endif
             boost::beast::flat_buffer read_buf;
             std::optional<boost::beast::http::response_parser<boost::beast::http::empty_body>>
                 parser;
 
             for (int attempt = 0; attempt < 2; ++attempt)
             {
-                if (attempt == 0 && config_.keep_alive_ && pool_)
+                if (attempt == 0 && !stream.valid() && !reused && config_.keep_alive_ && pool_)
                 {
                     stream = pool_->take(pool_key);
                     reused = stream.valid();
@@ -1512,9 +1947,160 @@ namespace aria2_next::protocol::http
             impl->pool_key_ = pool_key;
 
             bool reused = false;
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+            if (parsed.is_https_ && config_.enable_http2_)
+            {
+                const auto range_opt =
+                    want_range
+                        ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
+                              {*resume_offset, std::nullopt})
+                        : std::nullopt;
+                const auto h2_hdrs = buildH2Headers(parsed, config_, *cookie_store_, range_opt, {},
+                                                    !want_range, send_auth, ims_copy);
+                std::shared_ptr<Http2StreamHandle> h2_stream;
+                Http2ResponseHeaders h2_resp;
+                bool handled_h2 = false;
+                for (int attempt = 0; attempt < 2; ++attempt)
+                {
+                    std::shared_ptr<Http2Session> h2_session;
+                    bool from_pool = false;
+                    if (attempt == 0 && pool_)
+                    {
+                        h2_session = pool_->takeH2(pool_key);
+                        from_pool = static_cast<bool>(h2_session);
+                    }
+                    if (!h2_session && attempt == 0 && config_.keep_alive_ && pool_)
+                    {
+                        impl->stream_ = pool_->take(pool_key);
+                        if (impl->stream_.valid())
+                        {
+                            reused = true;
+                            break;
+                        }
+                    }
+                    if (!h2_session)
+                    {
+                        std::string alpn;
+                        impl->stream_ = co_await openTransportStream(*resolver_, *tls_context_,
+                                                                     config_, parsed, proxy, &alpn);
+                        if (alpn != "h2")
+                        {
+                            break;
+                        }
+                        h2_session = Http2Session::create(std::move(impl->stream_));
+                        impl->stream_ = {};
+                        if (pool_)
+                        {
+                            pool_->putH2(pool_key, h2_session);
+                        }
+                    }
+                    try
+                    {
+                        h2_stream = h2_session->openStream("GET", "https", parsed.host_header_,
+                                                           parsed.target_, h2_hdrs);
+                        h2_resp = co_await awaitH2Headers(*h2_stream, config_.io_timeout_sec_);
+                        if (from_pool && pool_)
+                        {
+                            pool_->reused_count_.fetch_add(1U, std::memory_order_relaxed);
+                        }
+                        handled_h2 = true;
+                        break;
+                    }
+                    catch (...)
+                    {
+                        if (h2_stream)
+                        {
+                            h2_stream->close();
+                            h2_stream.reset();
+                        }
+                        if (!from_pool)
+                        {
+                            throw;
+                        }
+                    }
+                }
+                if (handled_h2)
+                {
+                    for (const auto& [k, v] : h2_resp.headers_)
+                    {
+                        if (util::iequalsAscii(k, "set-cookie"))
+                        {
+                            cookie_store_->ingestSetCookie(v, parsed.host_, parsed.target_);
+                        }
+                    }
+                    const std::uint32_t status = h2_resp.status_code_;
+                    if (isRedirectStatus(status))
+                    {
+                        const auto loc = findH2Header(h2_resp, "location");
+                        if (!loc.empty())
+                        {
+                            h2_stream->close();
+                            current_uri = resolveRedirectUri(current_uri, loc);
+                            continue;
+                        }
+                    }
+                    if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+                    {
+                        h2_stream->close();
+                        send_auth = true;
+                        continue;
+                    }
+                    if (status == 416U && want_range)
+                    {
+                        h2_stream->close();
+                        want_range = false;
+                        continue;
+                    }
+                    HttpOpenProbeResult result;
+                    if (status == 304U)
+                    {
+                        h2_stream->close();
+                        result.probe_.final_uri_ = current_uri;
+                        result.probe_.status_code_ = 304U;
+                        result.probe_.etag_ = std::string(findH2Header(h2_resp, "etag"));
+                        result.probe_.last_modified_ =
+                            std::string(findH2Header(h2_resp, "last-modified"));
+                        co_return result;
+                    }
+                    populateProbeFromH2Headers(result.probe_, current_uri, parsed, h2_resp,
+                                               config_.content_disposition_default_utf8_);
+                    if (status != 200U && status != 206U)
+                    {
+                        h2_stream->close();
+                        co_return result;
+                    }
+                    if (status == 206U)
+                    {
+                        impl->range_total_ =
+                            parseContentRangeTotal(findH2Header(h2_resp, "content-range"));
+                        if (want_range)
+                        {
+                            impl->start_offset_ = *resume_offset;
+                        }
+                    }
+                    impl->status_code_ = status;
+                    impl->etag_ = result.probe_.etag_;
+                    impl->last_modified_ = result.probe_.last_modified_;
+                    if (const auto cl = util::parseInt64(findH2Header(h2_resp, "content-length"));
+                        cl && *cl >= 0)
+                    {
+                        impl->content_length_ = static_cast<std::uint64_t>(*cl);
+                    }
+                    const auto ce_list =
+                        parseContentEncodingList(joinH2Header(h2_resp, "content-encoding"));
+                    if (!ce_list.empty())
+                    {
+                        impl->content_decoder_ = std::make_unique<ContentDecoder>(ce_list);
+                    }
+                    impl->h2_stream_ = std::move(h2_stream);
+                    result.stream_.emplace(HttpRangeStream(std::move(impl)));
+                    co_return result;
+                }
+            }
+#endif
             for (int attempt = 0; attempt < 2; ++attempt)
             {
-                if (attempt == 0 && config_.keep_alive_ && pool_)
+                if (attempt == 0 && !impl->stream_.valid() && config_.keep_alive_ && pool_)
                 {
                     impl->stream_ = pool_->take(pool_key);
                     reused = impl->stream_.valid();
@@ -1714,9 +2300,165 @@ namespace aria2_next::protocol::http
             impl->pool_key_ = pool_key;
 
             bool reused = false;
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+            if (parsed.is_https_ && config_.enable_http2_)
+            {
+                const auto range_opt =
+                    want_range
+                        ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
+                              {range_start, range_end_inclusive})
+                        : std::nullopt;
+                const auto h2_hdrs = buildH2Headers(parsed, config_, *cookie_store_, range_opt,
+                                                    if_range, !want_range, send_auth, {});
+                std::shared_ptr<Http2StreamHandle> h2_stream;
+                Http2ResponseHeaders h2_resp;
+                bool handled_h2 = false;
+                for (int attempt = 0; attempt < 2; ++attempt)
+                {
+                    std::shared_ptr<Http2Session> h2_session;
+                    bool from_pool = false;
+                    if (attempt == 0 && pool_)
+                    {
+                        h2_session = pool_->takeH2(pool_key);
+                        from_pool = static_cast<bool>(h2_session);
+                    }
+                    if (!h2_session && attempt == 0 && config_.keep_alive_ && pool_)
+                    {
+                        impl->stream_ = pool_->take(pool_key);
+                        if (impl->stream_.valid())
+                        {
+                            reused = true;
+                            break;
+                        }
+                    }
+                    if (!h2_session)
+                    {
+                        std::string alpn;
+                        impl->stream_ = co_await openTransportStream(*resolver_, *tls_context_,
+                                                                     config_, parsed, proxy, &alpn);
+                        if (alpn != "h2")
+                        {
+                            break;
+                        }
+                        h2_session = Http2Session::create(std::move(impl->stream_));
+                        impl->stream_ = {};
+                        if (pool_)
+                        {
+                            pool_->putH2(pool_key, h2_session);
+                        }
+                    }
+                    try
+                    {
+                        h2_stream = h2_session->openStream("GET", "https", parsed.host_header_,
+                                                           parsed.target_, h2_hdrs);
+                        h2_resp = co_await awaitH2Headers(*h2_stream, config_.io_timeout_sec_);
+                        if (from_pool && pool_)
+                        {
+                            pool_->reused_count_.fetch_add(1U, std::memory_order_relaxed);
+                        }
+                        handled_h2 = true;
+                        break;
+                    }
+                    catch (...)
+                    {
+                        if (h2_stream)
+                        {
+                            h2_stream->close();
+                            h2_stream.reset();
+                        }
+                        if (!from_pool)
+                        {
+                            throw;
+                        }
+                    }
+                }
+                if (handled_h2)
+                {
+                    for (const auto& [k, v] : h2_resp.headers_)
+                    {
+                        if (util::iequalsAscii(k, "set-cookie"))
+                        {
+                            cookie_store_->ingestSetCookie(v, parsed.host_, parsed.target_);
+                        }
+                    }
+                    const std::uint32_t status = h2_resp.status_code_;
+                    if (isRedirectStatus(status))
+                    {
+                        const auto loc = findH2Header(h2_resp, "location");
+                        if (!loc.empty())
+                        {
+                            h2_stream->close();
+                            current_uri = resolveRedirectUri(current_uri, loc);
+                            continue;
+                        }
+                    }
+                    if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+                    {
+                        h2_stream->close();
+                        send_auth = true;
+                        continue;
+                    }
+                    if (status != 200U && status != 206U)
+                    {
+                        h2_stream->close();
+                        auto err = [&]() NO_INLINE
+                        {
+                            return std::format("HTTP error status {} for '{}'", status,
+                                               current_uri);
+                        }();
+                        throw std::runtime_error(err);
+                    }
+                    const auto content_range = findH2Header(h2_resp, "content-range");
+                    if (want_range && status == 206U)
+                    {
+                        const auto dash = content_range.find('-');
+                        const auto slash = content_range.find('/');
+                        if (!content_range.starts_with("bytes ") || dash == content_range.npos ||
+                            slash == content_range.npos || dash < 6 || slash <= dash)
+                        {
+                            h2_stream->close();
+                            throw std::runtime_error("Invalid HTTP Content-Range");
+                        }
+                        auto begin = util::parseInt64(content_range.substr(6, dash - 6));
+                        auto end =
+                            util::parseInt64(content_range.substr(dash + 1, slash - dash - 1));
+                        if (!begin || !end || *begin < 0 || *end < *begin ||
+                            static_cast<std::uint64_t>(*begin) != range_start ||
+                            (range_end_inclusive &&
+                             static_cast<std::uint64_t>(*end) != *range_end_inclusive))
+                        {
+                            h2_stream->close();
+                            throw std::runtime_error(
+                                "HTTP Content-Range does not match requested segment");
+                        }
+                    }
+                    if (status == 206U)
+                    {
+                        impl->range_total_ = parseContentRangeTotal(content_range);
+                    }
+                    impl->status_code_ = status;
+                    impl->etag_ = std::string(findH2Header(h2_resp, "etag"));
+                    impl->last_modified_ = std::string(findH2Header(h2_resp, "last-modified"));
+                    if (const auto cl = util::parseInt64(findH2Header(h2_resp, "content-length"));
+                        cl && *cl >= 0)
+                    {
+                        impl->content_length_ = static_cast<std::uint64_t>(*cl);
+                    }
+                    impl->start_offset_ = (status == 206U) ? range_start : 0U;
+                    const auto ce_list =
+                        parseContentEncodingList(joinH2Header(h2_resp, "content-encoding"));
+                    if (!ce_list.empty())
+                    {
+                        impl->content_decoder_ = std::make_unique<ContentDecoder>(ce_list);
+                    }
+                    impl->h2_stream_ = std::move(h2_stream);
+                    co_return HttpRangeStream(std::move(impl));
+                }
+            }
+#endif
             for (int attempt = 0; attempt < 2; ++attempt)
             {
-                if (attempt == 0 && config_.keep_alive_ && pool_)
+                if (attempt == 0 && !impl->stream_.valid() && config_.keep_alive_ && pool_)
                 {
                     impl->stream_ = pool_->take(pool_key);
                     reused = impl->stream_.valid();

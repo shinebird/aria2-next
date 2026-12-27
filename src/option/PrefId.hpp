@@ -132,6 +132,7 @@ namespace aria2_next::option
         content_disposition_default_utf8,
         enable_http_keep_alive,
         enable_http_pipelining,
+        enable_http2,
         header,
         http_accept_gzip,
         http_auth_challenge,

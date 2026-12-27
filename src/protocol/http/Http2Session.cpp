@@ -1,0 +1,765 @@
+#include "protocol/http/Http2Session.hpp"
+#include "net/AnyStream.hpp"
+#include "util/Compiler.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <format>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/cobalt/op.hpp>
+#include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/spawn.hpp>
+#include <boost/cobalt/task.hpp>
+
+#ifndef NGHTTP2_NO_SSIZE_T
+    #define NGHTTP2_NO_SSIZE_T
+#endif
+#include <nghttp2/nghttp2.h>
+
+namespace aria2_next::protocol::http
+{
+    namespace
+    {
+        constexpr std::uint32_t kInitialStreamWindowSize = 16U * 1024U * 1024U;
+        constexpr std::int32_t kInitialConnWindowSize = 32 * 1024 * 1024;
+        constexpr std::uint32_t kMaxConcurrentStreams = 100U;
+        constexpr std::size_t kReadBufferSize = 128U * 1024U;
+        constexpr std::size_t kSendCoalesceLimit = 256U * 1024U;
+
+        struct WaitSignal
+        {
+                boost::asio::steady_timer timer_;
+                bool notified_ = false;
+
+                explicit WaitSignal(const boost::asio::any_io_executor& ex) : timer_(ex) {}
+
+                auto notify() noexcept -> void
+                {
+                    notified_ = true;
+                    timer_.cancel();
+                }
+
+                auto wait() -> boost::cobalt::promise<void>
+                {
+                    while (!notified_)
+                    {
+                        timer_.expires_at(std::chrono::steady_clock::time_point::max());
+                        static_cast<void>(co_await boost::cobalt::as_tuple(
+                            timer_.async_wait(boost::cobalt::use_op)));
+                    }
+                    notified_ = false;
+                }
+        };
+
+        auto makeNv(std::string_view name, std::string_view value) noexcept -> nghttp2_nv
+        {
+            return nghttp2_nv{
+                const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(
+                    name.data())), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(
+                    value.data())), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                name.size(),
+                value.size(),
+                NGHTTP2_NV_FLAG_NONE,
+            };
+        }
+
+        auto parseStatus(std::string_view value) noexcept -> std::uint32_t
+        {
+            std::uint32_t code = 0U;
+            for (const char ch : value)
+            {
+                if (ch < '0' || ch > '9')
+                {
+                    return 0U;
+                }
+                code = code * 10U + static_cast<std::uint32_t>(ch - '0');
+            }
+            return code;
+        }
+    } // namespace
+
+    struct Http2StreamHandle::State
+    {
+            std::int32_t stream_id_ = -1;
+            Http2ResponseHeaders headers_;
+            bool headers_done_ = false;
+            bool eof_ = false;
+            bool closed_by_caller_ = false;
+            std::exception_ptr error_;
+
+            std::span<std::byte> direct_out_;
+            std::size_t direct_written_ = 0U;
+            std::vector<std::byte> pending_;
+            std::size_t pending_offset_ = 0U;
+
+            WaitSignal headers_signal_;
+            WaitSignal data_signal_;
+
+            explicit State(const boost::asio::any_io_executor& ex)
+                : headers_signal_(ex), data_signal_(ex)
+            {
+            }
+
+            [[nodiscard]] auto pendingSize() const noexcept -> std::size_t
+            {
+                return pending_.size() - pending_offset_;
+            }
+
+            auto appendPending(const std::byte* data, std::size_t len) -> void
+            {
+                if (len == 0U)
+                {
+                    return;
+                }
+                if (pending_offset_ >= pending_.size())
+                {
+                    pending_.clear();
+                    pending_offset_ = 0U;
+                }
+                else if (pending_offset_ > 0U && pending_offset_ >= pending_.size() / 2U)
+                {
+                    const std::size_t rem = pending_.size() - pending_offset_;
+                    std::memmove(pending_.data(), pending_.data() + pending_offset_, rem);
+                    pending_.resize(rem);
+                    pending_offset_ = 0U;
+                }
+                pending_.insert(pending_.end(), data,
+                                data +
+                                    len); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+            }
+
+            auto drainPending(std::span<std::byte> out) noexcept -> std::size_t
+            {
+                const std::size_t avail = pendingSize();
+                if (avail == 0U || out.empty())
+                {
+                    return 0U;
+                }
+                const std::size_t take = std::min(avail, out.size());
+                std::memcpy(out.data(), pending_.data() + pending_offset_, take);
+                pending_offset_ += take;
+                if (pending_offset_ >= pending_.size())
+                {
+                    pending_.clear();
+                    pending_offset_ = 0U;
+                }
+                return take;
+            }
+    };
+
+    struct Http2Session::Impl
+    {
+            net::AnyStream stream_;
+            boost::asio::any_io_executor executor_;
+            nghttp2_session* session_ = nullptr;
+            std::unordered_map<std::int32_t, std::shared_ptr<Http2StreamHandle::State>> streams_;
+            std::vector<std::byte> send_buf_;
+            WaitSignal write_signal_;
+            bool closed_ = false;
+            bool goaway_received_ = false;
+            bool loops_started_ = false;
+            std::int32_t last_stream_id_ = 0;
+            std::uint32_t peer_max_concurrent_streams_ = kMaxConcurrentStreams;
+
+            explicit Impl(net::AnyStream stream)
+                : stream_(std::move(stream)), executor_(stream_.getExecutor()),
+                  write_signal_(executor_)
+            {
+                nghttp2_session_callbacks* cbs = nullptr;
+                if (nghttp2_session_callbacks_new(&cbs) != 0)
+                {
+                    throw std::runtime_error("Failed to allocate nghttp2 callbacks");
+                }
+                nghttp2_session_callbacks_set_on_begin_headers_callback(cbs, onBeginHeaders);
+                nghttp2_session_callbacks_set_on_header_callback(cbs, onHeader);
+                nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, onFrameRecv);
+                nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, onDataChunkRecv);
+                nghttp2_session_callbacks_set_on_stream_close_callback(cbs, onStreamClose);
+
+                nghttp2_option* opt = nullptr;
+                if (nghttp2_option_new(&opt) != 0)
+                {
+                    nghttp2_session_callbacks_del(cbs);
+                    throw std::runtime_error("Failed to allocate nghttp2 options");
+                }
+                // Defer WINDOW_UPDATE until the caller actually reads/consumes bytes.
+                nghttp2_option_set_no_auto_window_update(opt, 1);
+
+                const int rc = nghttp2_session_client_new2(&session_, cbs, this, opt);
+                nghttp2_option_del(opt);
+                nghttp2_session_callbacks_del(cbs);
+                if (rc != 0 || session_ == nullptr)
+                {
+                    throw std::runtime_error("Failed to initialize nghttp2 client session");
+                }
+
+                const std::array<nghttp2_settings_entry, 3> settings{
+                    {
+                     {NGHTTP2_SETTINGS_ENABLE_PUSH, 0U},
+                     {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, kMaxConcurrentStreams},
+                     {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, kInitialStreamWindowSize},
+                     }
+                };
+                if (nghttp2_submit_settings(session_, NGHTTP2_FLAG_NONE, settings.data(),
+                                            settings.size()) != 0)
+                {
+                    nghttp2_session_del(session_);
+                    session_ = nullptr;
+                    throw std::runtime_error("Failed to queue HTTP/2 SETTINGS frame");
+                }
+                constexpr std::int32_t conn_delta = kInitialConnWindowSize - 65535;
+                static_cast<void>(
+                    nghttp2_submit_window_update(session_, NGHTTP2_FLAG_NONE, 0, conn_delta));
+            }
+
+            ~Impl()
+            {
+                if (session_ != nullptr)
+                {
+                    nghttp2_session_del(session_);
+                    session_ = nullptr;
+                }
+            }
+
+            auto failAll(std::exception_ptr err) noexcept -> void
+            {
+                closed_ = true;
+                for (auto& [id, st] : streams_)
+                {
+                    static_cast<void>(id);
+                    if (!st->error_ && !st->eof_)
+                    {
+                        st->error_ = err;
+                    }
+                    st->eof_ = true;
+                    st->headers_signal_.notify();
+                    st->data_signal_.notify();
+                }
+                streams_.clear();
+                write_signal_.notify();
+            }
+
+            auto wakeWriter() noexcept -> void
+            {
+                if (!closed_ && session_ != nullptr && nghttp2_session_want_write(session_) != 0)
+                {
+                    write_signal_.notify();
+                }
+            }
+
+            static auto onBeginHeaders(nghttp2_session*, const nghttp2_frame* frame,
+                                       void* user_data) -> int
+            {
+                auto* self = static_cast<Impl*>(user_data);
+                if (frame->hd.type != NGHTTP2_HEADERS ||
+                    frame->headers.cat != NGHTTP2_HCAT_RESPONSE)
+                {
+                    return 0;
+                }
+                if (auto it = self->streams_.find(frame->hd.stream_id); it != self->streams_.end())
+                {
+                    it->second->headers_ = {};
+                }
+                return 0;
+            }
+
+            static auto onHeader(nghttp2_session*, const nghttp2_frame* frame,
+                                 const std::uint8_t* name, std::size_t namelen,
+                                 const std::uint8_t* value, std::size_t valuelen, std::uint8_t,
+                                 void* user_data) -> int
+            {
+                auto* self = static_cast<Impl*>(user_data);
+                if (frame->hd.type != NGHTTP2_HEADERS ||
+                    frame->headers.cat != NGHTTP2_HCAT_RESPONSE)
+                {
+                    return 0;
+                }
+                auto it = self->streams_.find(frame->hd.stream_id);
+                if (it == self->streams_.end())
+                {
+                    return 0;
+                }
+                const std::string_view k(
+                    reinterpret_cast<const char*>(
+                        name), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                    namelen);
+                const std::string_view v(
+                    reinterpret_cast<const char*>(
+                        value), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                    valuelen);
+                if (k == ":status")
+                {
+                    it->second->headers_.status_code_ = parseStatus(v);
+                }
+                else if (!k.empty() && k[0] != ':')
+                {
+                    it->second->headers_.headers_.emplace_back(k, v);
+                }
+                return 0;
+            }
+
+            static auto onFrameRecv(nghttp2_session* session, const nghttp2_frame* frame,
+                                    void* user_data) -> int
+            {
+                auto* self = static_cast<Impl*>(user_data);
+                if (frame->hd.type == NGHTTP2_SETTINGS &&
+                    (frame->hd.flags & NGHTTP2_FLAG_ACK) == 0U)
+                {
+                    const auto peer_max = nghttp2_session_get_remote_settings(
+                        session, NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
+                    if (peer_max > 0U)
+                    {
+                        self->peer_max_concurrent_streams_ = peer_max;
+                    }
+                    return 0;
+                }
+                if (frame->hd.type == NGHTTP2_GOAWAY)
+                {
+                    self->goaway_received_ = true;
+                    self->last_stream_id_ = frame->goaway.last_stream_id;
+                    for (auto it = self->streams_.begin(); it != self->streams_.end();)
+                    {
+                        if (it->first > self->last_stream_id_)
+                        {
+                            if (!it->second->error_ && !it->second->eof_)
+                            {
+                                it->second->error_ = std::make_exception_ptr(
+                                    std::runtime_error("HTTP/2 stream rejected by GOAWAY"));
+                            }
+                            it->second->eof_ = true;
+                            it->second->headers_signal_.notify();
+                            it->second->data_signal_.notify();
+                            it = self->streams_.erase(it);
+                        }
+                        else
+                        {
+                            ++it;
+                        }
+                    }
+                    return 0;
+                }
+                if (frame->hd.type == NGHTTP2_HEADERS &&
+                    frame->headers.cat == NGHTTP2_HCAT_RESPONSE)
+                {
+                    auto it = self->streams_.find(frame->hd.stream_id);
+                    if (it != self->streams_.end())
+                    {
+                        auto& st = *it->second;
+                        if (st.headers_.status_code_ >= 200U)
+                        {
+                            st.headers_done_ = true;
+                            st.headers_signal_.notify();
+                        }
+                        if ((frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0U)
+                        {
+                            st.eof_ = true;
+                            st.data_signal_.notify();
+                        }
+                    }
+                    return 0;
+                }
+                if (frame->hd.type == NGHTTP2_DATA &&
+                    (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0U)
+                {
+                    auto it = self->streams_.find(frame->hd.stream_id);
+                    if (it != self->streams_.end())
+                    {
+                        it->second->eof_ = true;
+                        it->second->data_signal_.notify();
+                    }
+                }
+                return 0;
+            }
+
+            static auto onDataChunkRecv(nghttp2_session* session, std::uint8_t,
+                                        std::int32_t stream_id, const std::uint8_t* data,
+                                        std::size_t len, void* user_data) -> int
+            {
+                auto* self = static_cast<Impl*>(user_data);
+                auto it = self->streams_.find(stream_id);
+                if (it == self->streams_.end() || it->second->closed_by_caller_)
+                {
+                    static_cast<void>(nghttp2_session_consume(session, stream_id, len));
+                    return 0;
+                }
+                auto& st = *it->second;
+                const auto* raw = reinterpret_cast<const std::byte*>(
+                    data); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                std::size_t consumed_now = 0U;
+                if (!st.direct_out_.empty() && st.pendingSize() == 0U &&
+                    st.direct_written_ < st.direct_out_.size())
+                {
+                    const std::size_t take =
+                        std::min(len, st.direct_out_.size() - st.direct_written_);
+                    std::memcpy(st.direct_out_.data() + st.direct_written_, raw, take);
+                    st.direct_written_ += take;
+                    consumed_now = take;
+                    static_cast<void>(nghttp2_session_consume(session, stream_id, take));
+                }
+                if (consumed_now < len)
+                {
+                    st.appendPending(
+                        raw +
+                            consumed_now, // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                        len - consumed_now);
+                }
+                st.data_signal_.notify();
+                return 0;
+            }
+
+            static auto onStreamClose(nghttp2_session*, std::int32_t stream_id,
+                                      std::uint32_t error_code, void* user_data) -> int
+            {
+                auto* self = static_cast<Impl*>(user_data);
+                auto it = self->streams_.find(stream_id);
+                if (it == self->streams_.end())
+                {
+                    return 0;
+                }
+                auto st = std::move(it->second);
+                self->streams_.erase(it);
+                if (error_code != NGHTTP2_NO_ERROR && !st->closed_by_caller_ && !st->error_)
+                {
+                    auto msg = [&]() NO_INLINE
+                    {
+                        return std::format("HTTP/2 stream reset: {}",
+                                           nghttp2_http2_strerror(error_code));
+                    }();
+                    st->error_ = std::make_exception_ptr(std::runtime_error(msg));
+                }
+                st->eof_ = true;
+                st->headers_signal_.notify();
+                st->data_signal_.notify();
+                return 0;
+            }
+
+            static auto runReadLoop(std::shared_ptr<Http2Session> owner)
+                -> boost::cobalt::task<void>
+            {
+                auto* self = owner->impl_.get();
+                std::vector<std::byte> buf(kReadBufferSize);
+                try
+                {
+                    while (!self->closed_)
+                    {
+                        const std::size_t n = co_await self->stream_.readSomeOrEof(buf);
+                        if (n == 0U)
+                        {
+                            self->failAll(std::make_exception_ptr(
+                                std::runtime_error("HTTP/2 connection closed by peer")));
+                            break;
+                        }
+                        const auto rc = nghttp2_session_mem_recv2(
+                            self->session_,
+                            reinterpret_cast<const std::uint8_t*>(
+                                buf.data()), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                            n);
+                        if (rc < 0)
+                        {
+                            auto msg = [&]() NO_INLINE
+                            {
+                                return std::format("HTTP/2 receive error: {}",
+                                                   nghttp2_strerror(static_cast<int>(rc)));
+                            }();
+                            self->failAll(std::make_exception_ptr(std::runtime_error(msg)));
+                            self->stream_.close();
+                            break;
+                        }
+                        self->wakeWriter();
+                        if (nghttp2_session_want_read(self->session_) == 0 &&
+                            nghttp2_session_want_write(self->session_) == 0)
+                        {
+                            self->failAll(std::make_exception_ptr(
+                                std::runtime_error("HTTP/2 session ended")));
+                            self->stream_.close();
+                            break;
+                        }
+                    }
+                }
+                catch (...)
+                {
+                    self->failAll(std::current_exception());
+                    self->stream_.close();
+                }
+            }
+
+            static auto runWriteLoop(std::shared_ptr<Http2Session> owner)
+                -> boost::cobalt::task<void>
+            {
+                auto* self = owner->impl_.get();
+                try
+                {
+                    while (!self->closed_)
+                    {
+                        self->send_buf_.clear();
+                        while (self->send_buf_.size() < kSendCoalesceLimit)
+                        {
+                            const std::uint8_t* ptr = nullptr;
+                            const auto n = nghttp2_session_mem_send2(self->session_, &ptr);
+                            if (n < 0)
+                            {
+                                auto msg = [&]() NO_INLINE
+                                {
+                                    return std::format("HTTP/2 send error: {}",
+                                                       nghttp2_strerror(static_cast<int>(n)));
+                                }();
+                                self->failAll(std::make_exception_ptr(std::runtime_error(msg)));
+                                self->stream_.close();
+                                co_return;
+                            }
+                            if (n == 0)
+                            {
+                                break;
+                            }
+                            const auto* raw = reinterpret_cast<const std::byte*>(
+                                ptr); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                            self->send_buf_.insert(
+                                self->send_buf_.end(), raw,
+                                raw + n); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                        }
+                        if (!self->send_buf_.empty())
+                        {
+                            co_await self->stream_.writeAll(self->send_buf_);
+                            continue;
+                        }
+                        if (nghttp2_session_want_read(self->session_) == 0 &&
+                            nghttp2_session_want_write(self->session_) == 0)
+                        {
+                            self->failAll(std::make_exception_ptr(
+                                std::runtime_error("HTTP/2 session ended")));
+                            self->stream_.close();
+                            break;
+                        }
+                        co_await self->write_signal_.wait();
+                    }
+                }
+                catch (...)
+                {
+                    self->failAll(std::current_exception());
+                    self->stream_.close();
+                }
+            }
+    };
+
+    Http2StreamHandle::Http2StreamHandle(std::shared_ptr<Http2Session> session,
+                                         std::shared_ptr<State> state) noexcept
+        : session_(std::move(session)), state_(std::move(state))
+    {
+    }
+
+    Http2StreamHandle::~Http2StreamHandle() { close(); }
+
+    auto Http2StreamHandle::asyncReadHeaders() -> boost::cobalt::promise<Http2ResponseHeaders>
+    {
+        while (!state_->headers_done_ && !state_->eof_ && !state_->error_)
+        {
+            co_await state_->headers_signal_.wait();
+        }
+        if (state_->headers_done_)
+        {
+            co_return state_->headers_;
+        }
+        if (state_->error_)
+        {
+            std::rethrow_exception(state_->error_);
+        }
+        throw std::runtime_error("HTTP/2 stream closed before response headers arrived");
+    }
+
+    auto Http2StreamHandle::asyncReadData(std::span<std::byte> out)
+        -> boost::cobalt::promise<std::size_t>
+    {
+        if (out.empty())
+        {
+            co_return 0U;
+        }
+        if (const std::size_t drained = state_->drainPending(out); drained > 0U)
+        {
+            session_->consumeWindow(state_->stream_id_, drained);
+            co_return drained;
+        }
+        if (state_->error_)
+        {
+            std::rethrow_exception(state_->error_);
+        }
+        if (state_->eof_)
+        {
+            co_return 0U;
+        }
+
+        struct DirectGuard
+        {
+                State* st_;
+                ~DirectGuard() noexcept { st_->direct_out_ = {}; }
+        };
+        state_->direct_out_ = out;
+        state_->direct_written_ = 0U;
+        DirectGuard guard{state_.get()};
+
+        while (state_->direct_written_ == 0U && state_->pendingSize() == 0U && !state_->eof_ &&
+               !state_->error_)
+        {
+            co_await state_->data_signal_.wait();
+        }
+
+        if (state_->direct_written_ > 0U)
+        {
+            const std::size_t got = state_->direct_written_;
+            state_->direct_written_ = 0U;
+            co_return got;
+        }
+        if (const std::size_t drained = state_->drainPending(out); drained > 0U)
+        {
+            session_->consumeWindow(state_->stream_id_, drained);
+            co_return drained;
+        }
+        if (state_->error_)
+        {
+            std::rethrow_exception(state_->error_);
+        }
+        co_return 0U;
+    }
+
+    auto Http2StreamHandle::eof() const noexcept -> bool
+    {
+        return state_->eof_ && state_->pendingSize() == 0U;
+    }
+
+    auto Http2StreamHandle::close() noexcept -> void
+    {
+        if (state_ && !state_->closed_by_caller_)
+        {
+            state_->closed_by_caller_ = true;
+            if (!state_->eof_ && session_)
+            {
+                session_->cancelStream(state_->stream_id_);
+            }
+        }
+    }
+
+    auto Http2Session::create(net::AnyStream stream) -> std::shared_ptr<Http2Session>
+    {
+        std::shared_ptr<Http2Session> session(new Http2Session(std::move(stream)));
+        session->startLoops();
+        return session;
+    }
+
+    Http2Session::Http2Session(net::AnyStream stream)
+        : impl_(std::make_unique<Impl>(std::move(stream)))
+    {
+    }
+
+    Http2Session::~Http2Session() = default;
+
+    auto Http2Session::startLoops() -> void
+    {
+        if (impl_->loops_started_)
+        {
+            return;
+        }
+        impl_->loops_started_ = true;
+        auto self = shared_from_this();
+        boost::cobalt::spawn(impl_->executor_, Impl::runWriteLoop(self),
+                             [](std::exception_ptr) noexcept -> void {});
+        boost::cobalt::spawn(impl_->executor_, Impl::runReadLoop(self),
+                             [](std::exception_ptr) noexcept -> void {});
+    }
+
+    auto Http2Session::isAlive() const noexcept -> bool
+    {
+        return impl_ != nullptr && !impl_->closed_ && impl_->session_ != nullptr;
+    }
+
+    auto Http2Session::canAcceptNewStream() const noexcept -> bool
+    {
+        return isAlive() && !impl_->goaway_received_ &&
+               impl_->streams_.size() < impl_->peer_max_concurrent_streams_;
+    }
+
+    auto Http2Session::openStream(std::string_view method, std::string_view scheme,
+                                  std::string_view authority, std::string_view path,
+                                  std::span<const std::pair<std::string, std::string>> headers)
+        -> std::shared_ptr<Http2StreamHandle>
+    {
+        if (!canAcceptNewStream())
+        {
+            throw std::runtime_error("HTTP/2 session cannot accept new stream");
+        }
+        std::vector<nghttp2_nv> nva;
+        nva.reserve(4U + headers.size());
+        nva.push_back(makeNv(":method", method));
+        nva.push_back(makeNv(":scheme", scheme));
+        nva.push_back(makeNv(":authority", authority));
+        nva.push_back(makeNv(":path", path));
+        for (const auto& [name, value] : headers)
+        {
+            nva.push_back(makeNv(name, value));
+        }
+
+        const std::int32_t stream_id = nghttp2_submit_request2(impl_->session_, nullptr, nva.data(),
+                                                               nva.size(), nullptr, nullptr);
+        if (stream_id < 0)
+        {
+            throw std::runtime_error(std::string("Failed to submit HTTP/2 request: ") +
+                                     nghttp2_strerror(stream_id));
+        }
+        auto state = std::make_shared<Http2StreamHandle::State>(impl_->executor_);
+        state->stream_id_ = stream_id;
+        impl_->streams_.emplace(stream_id, state);
+        impl_->wakeWriter();
+        return std::make_shared<Http2StreamHandle>(shared_from_this(), std::move(state));
+    }
+
+    auto Http2Session::consumeWindow(std::int32_t stream_id, std::size_t bytes) noexcept -> void
+    {
+        if (!impl_->closed_ && impl_->session_ != nullptr && bytes > 0U)
+        {
+            static_cast<void>(nghttp2_session_consume(impl_->session_, stream_id, bytes));
+            impl_->wakeWriter();
+        }
+    }
+
+    auto Http2Session::cancelStream(std::int32_t stream_id) noexcept -> void
+    {
+        auto it = impl_->streams_.find(stream_id);
+        if (it == impl_->streams_.end())
+        {
+            return;
+        }
+        if (!impl_->closed_ && impl_->session_ != nullptr)
+        {
+            static_cast<void>(nghttp2_submit_rst_stream(impl_->session_, NGHTTP2_FLAG_NONE,
+                                                        stream_id, NGHTTP2_CANCEL));
+            impl_->wakeWriter();
+        }
+        it->second->eof_ = true;
+        it->second->headers_signal_.notify();
+        it->second->data_signal_.notify();
+        impl_->streams_.erase(it);
+    }
+
+    auto Http2Session::close() noexcept -> void
+    {
+        if (impl_ && !impl_->closed_)
+        {
+            impl_->failAll(std::make_exception_ptr(std::runtime_error("HTTP/2 session closed")));
+            impl_->stream_.close();
+        }
+    }
+} // namespace aria2_next::protocol::http

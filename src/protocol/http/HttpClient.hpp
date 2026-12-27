@@ -64,6 +64,7 @@ namespace aria2_next::protocol::http
             bool http_auth_challenge_ = false;
             bool use_head_ = true;
             bool keep_alive_ = true;
+            bool enable_http2_ = true;
             bool content_disposition_default_utf8_ = false;
             bool check_certificate_ = true;
             std::string tls_policy_key_;

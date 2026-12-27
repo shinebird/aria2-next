@@ -22,6 +22,8 @@ option(ARIA2_NEXT_ENABLE_BROTLI "Enable Brotli HTTP Content-Encoding decompressi
 set(ARIA2_NEXT_BROTLI_ROOT "" CACHE PATH "Path to Brotli install prefix")
 option(ARIA2_NEXT_ENABLE_ZSTD "Enable Zstd HTTP Content-Encoding decompression" ON)
 set(ARIA2_NEXT_ZSTD_ROOT "" CACHE PATH "Path to Zstd install prefix")
+option(ARIA2_NEXT_ENABLE_HTTP2 "Enable HTTP/2 support via nghttp2" ON)
+set(ARIA2_NEXT_NGHTTP2_ROOT "" CACHE PATH "Path to nghttp2 install prefix")
 option(ARIA2_NEXT_RELEASE_BUILD "Build release configuration without developer-only options" OFF)
 option(ARIA2_NEXT_ENABLE_WEBUI "Embed built Vue WebUI from data/ui" ON)
 option(ARIA2_NEXT_ENABLE_WEBUI_DIR "Enable developer-only --webui-dir option" ON)
@@ -99,6 +101,27 @@ if(ARIA2_NEXT_ENABLE_ZSTD)
     endif()
 endif()
 
+set(ARIA2_NEXT_NGHTTP2_TARGET "")
+if(ARIA2_NEXT_ENABLE_HTTP2)
+    if(ARIA2_NEXT_NGHTTP2_ROOT)
+        find_package(nghttp2 CONFIG QUIET
+                     HINTS "${ARIA2_NEXT_NGHTTP2_ROOT}/lib/cmake/nghttp2" NO_DEFAULT_PATH)
+    else()
+        find_package(nghttp2 CONFIG QUIET)
+    endif()
+    if(TARGET nghttp2::nghttp2_static)
+        set(ARIA2_NEXT_NGHTTP2_TARGET nghttp2::nghttp2_static)
+        set(ARIA2_NEXT_NGHTTP2_STATIC ON)
+    elseif(TARGET nghttp2::nghttp2)
+        set(ARIA2_NEXT_NGHTTP2_TARGET nghttp2::nghttp2)
+        set(ARIA2_NEXT_NGHTTP2_STATIC OFF)
+    else()
+        message(FATAL_ERROR
+            "ARIA2_NEXT_ENABLE_HTTP2 is ON but nghttp2 CMake package was not found. "
+            "Set ARIA2_NEXT_NGHTTP2_ROOT or pass -DARIA2_NEXT_ENABLE_HTTP2=OFF.")
+    endif()
+endif()
+
 add_library(
     aria2next_core STATIC
     src/util/StringUtil.cpp
@@ -147,6 +170,7 @@ add_library(
     src/protocol/http/ContentDecoder.cpp
     src/protocol/http/GzipDecoder.cpp
     src/protocol/http/HttpClient.cpp
+    $<$<BOOL:${ARIA2_NEXT_ENABLE_HTTP2}>:src/protocol/http/Http2Session.cpp>
     src/protocol/ftp/FtpReply.cpp
     src/protocol/ftp/FtpClient.cpp
     src/protocol/sftp/SftpClient.cpp
@@ -184,6 +208,14 @@ endif()
 if(ARIA2_NEXT_ENABLE_ZSTD)
     target_link_libraries(aria2next_core PRIVATE ${ARIA2_NEXT_ZSTD_TARGET})
     target_compile_definitions(aria2next_core PUBLIC ARIA2_NEXT_HAVE_ZSTD=1)
+endif()
+
+if(ARIA2_NEXT_ENABLE_HTTP2)
+    target_link_libraries(aria2next_core PRIVATE ${ARIA2_NEXT_NGHTTP2_TARGET})
+    target_compile_definitions(aria2next_core PUBLIC ARIA2_NEXT_HAVE_HTTP2=1)
+    if(ARIA2_NEXT_NGHTTP2_STATIC)
+        target_compile_definitions(aria2next_core PRIVATE NGHTTP2_STATICLIB)
+    endif()
 endif()
 
 if(ARIA2_NEXT_ENABLE_BT)
@@ -724,6 +756,25 @@ if(BUILD_TESTING)
     aria2_next_add_test(aria2_next_net_tests tests/NetAndTlsSplitTest.cpp)
     aria2_next_add_test(aria2_next_utp_tests tests/UtpTest.cpp)
     aria2_next_add_test(aria2_next_http_tests tests/HttpDownloadTest.cpp)
+    if(ARIA2_NEXT_ENABLE_HTTP2)
+        aria2_next_add_test(aria2_next_http2_tests tests/Http2Test.cpp)
+        target_link_libraries(aria2_next_http2_tests PRIVATE ${ARIA2_NEXT_NGHTTP2_TARGET})
+        if(ARIA2_NEXT_NGHTTP2_STATIC)
+            target_compile_definitions(aria2_next_http2_tests PRIVATE NGHTTP2_STATICLIB)
+        endif()
+        if(ARIA2_NEXT_ENABLE_BROTLI AND ARIA2_NEXT_BROTLIENC_LIBRARY)
+            target_include_directories(aria2_next_http2_tests PRIVATE
+                                       "${ARIA2_NEXT_BROTLI_INCLUDE_DIR}")
+            target_link_libraries(aria2_next_http2_tests PRIVATE
+                "${ARIA2_NEXT_BROTLIENC_LIBRARY}"
+                "${ARIA2_NEXT_BROTLICOMMON_LIBRARY}")
+            target_compile_definitions(aria2_next_http2_tests PRIVATE ARIA2_NEXT_HAVE_BROTLI_ENC=1)
+        endif()
+        if(ARIA2_NEXT_ENABLE_ZSTD)
+            target_link_libraries(aria2_next_http2_tests PRIVATE ${ARIA2_NEXT_ZSTD_TARGET})
+        endif()
+        set_tests_properties(aria2_next_http2_tests PROPERTIES TIMEOUT 60)
+    endif()
     if(ARIA2_NEXT_ENABLE_BROTLI AND ARIA2_NEXT_BROTLIENC_LIBRARY)
         target_include_directories(aria2_next_http_tests PRIVATE "${ARIA2_NEXT_BROTLI_INCLUDE_DIR}")
         target_link_libraries(aria2_next_http_tests PRIVATE

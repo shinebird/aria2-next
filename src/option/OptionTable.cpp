@@ -1196,6 +1196,16 @@ namespace aria2_next::option
              .description_ = "Enable HTTP/1.1 request pipelining.",
              },
             {
+             .id_ = PrefId::enable_http2,
+             .name_ = "enable-http2",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "true",
+             .help_tags_ = tag::http,
+             .flags_ = task_rw,
+             .description_ = "Negotiate HTTP/2 (h2) over TLS via ALPN when supported.",
+             },
+            {
              .id_ = PrefId::header,
              .name_ = "header",
              .validator_ = ValidatorKind::string_any,
