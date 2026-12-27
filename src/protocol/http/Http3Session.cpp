@@ -12,7 +12,9 @@
 #include <deque>
 #include <exception>
 #include <format>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -28,7 +30,6 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
-#include <boost/cobalt/race.hpp>
 #include <boost/cobalt/spawn.hpp>
 #include <boost/cobalt/task.hpp>
 
@@ -37,9 +38,12 @@
 #endif
 #include <nghttp3/nghttp3.h>
 
-#include <openssl/bio.h>
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <ngtcp2/ngtcp2_crypto_ossl.h>
+
 #include <openssl/err.h>
-#include <openssl/quic.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
@@ -48,6 +52,7 @@
     #include <ws2tcpip.h>
 #else
     #include <netinet/in.h>
+    #include <sys/socket.h>
 #endif
 
 namespace aria2_next::protocol::http
@@ -57,25 +62,130 @@ namespace aria2_next::protocol::http
         constexpr std::size_t kMaxUdpDatagram = 65536U;
         constexpr std::size_t kDgramSlotSize = 2048U;
         constexpr std::size_t kRecvBatchSize = 128U;
-        constexpr std::size_t kSendBatchSize = 64U;
         constexpr std::size_t kMaxOutPoolSlots = 256U;
         constexpr std::size_t kMaxStreamPendingBytes = 4U * 1024U * 1024U;
-        constexpr std::size_t kStreamReadChunk = 128U * 1024U;
+        constexpr std::size_t kRingInitialCap = 64U * 1024U;
+        constexpr std::uint64_t kConnRxWindow = 32ULL * 1024ULL * 1024ULL;
+        constexpr std::uint64_t kBidiStreamRxWindow = 16ULL * 1024ULL * 1024ULL;
+        constexpr std::uint64_t kUniStreamRxWindow = 256ULL * 1024ULL;
+        constexpr std::uint64_t kQuicUniStreamMax = 3ULL;
+        constexpr std::uint64_t kQuicIdleTimeoutNs = 30ULL * NGTCP2_SECONDS;
         constexpr std::uint32_t kMaxAltSvcAgeSec = 86400U;
-        constexpr std::uint32_t kMaxConcurrentStreams = 100U;
+        constexpr std::uint64_t kMaxConcurrentStreams = 100ULL;
         constexpr std::uint64_t kH3RequestCancelled = 0x010CU; // NGHTTP3_H3_REQUEST_CANCELLED
+        constexpr std::uint64_t kH3NoError = 0x0100U;          // NGHTTP3_H3_NO_ERROR
 
         struct DgramSlot
         {
                 std::array<std::byte, kDgramSlotSize> data_{};
+                std::vector<std::byte> overflow_;
                 std::size_t len_ = 0U;
+
+                [[nodiscard]] auto ptr() const noexcept -> const std::byte*
+                {
+                    return overflow_.empty() ? data_.data() : overflow_.data();
+                }
+
+                [[nodiscard]] auto ptr() noexcept -> std::byte*
+                {
+                    return overflow_.empty() ? data_.data() : overflow_.data();
+                }
         };
 
-        auto nowNs() noexcept -> nghttp3_tstamp
+        class ByteRingBuffer
+        {
+            public:
+                [[nodiscard]] auto size() const noexcept -> std::size_t { return size_; }
+
+                auto append(const std::byte* src, std::size_t len) -> void
+                {
+                    if (len == 0U)
+                    {
+                        return;
+                    }
+                    ensureCapacity(size_ + len);
+                    const std::size_t cap = buf_.size();
+                    const std::size_t mask = cap - 1U;
+                    const std::size_t tail = (head_ + size_) & mask;
+                    const std::size_t first = std::min(len, cap - tail);
+                    std::memcpy(buf_.data() + tail, src, first);
+                    if (first < len)
+                    {
+                        std::memcpy(
+                            buf_.data(),
+                            src + first, // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                            len - first);
+                    }
+                    size_ += len;
+                }
+
+                auto drain(std::span<std::byte> dst) noexcept -> std::size_t
+                {
+                    if (size_ == 0U || dst.empty())
+                    {
+                        return 0U;
+                    }
+                    const std::size_t take = std::min(size_, dst.size());
+                    const std::size_t cap = buf_.size();
+                    const std::size_t first = std::min(take, cap - head_);
+                    std::memcpy(dst.data(), buf_.data() + head_, first);
+                    if (first < take)
+                    {
+                        std::memcpy(dst.data() + first, buf_.data(), take - first);
+                    }
+                    head_ = (head_ + take) & (cap - 1U);
+                    size_ -= take;
+                    if (size_ == 0U)
+                    {
+                        head_ = 0U;
+                    }
+                    return take;
+                }
+
+            private:
+                auto ensureCapacity(std::size_t needed) -> void
+                {
+                    if (needed <= buf_.size())
+                    {
+                        return;
+                    }
+                    std::size_t new_cap = buf_.empty() ? kRingInitialCap : buf_.size();
+                    while (new_cap < needed)
+                    {
+                        new_cap *= 2U;
+                    }
+                    std::vector<std::byte> next(new_cap);
+                    if (size_ > 0U)
+                    {
+                        const std::size_t cap = buf_.size();
+                        const std::size_t first = std::min(size_, cap - head_);
+                        std::memcpy(next.data(), buf_.data() + head_, first);
+                        if (first < size_)
+                        {
+                            std::memcpy(next.data() + first, buf_.data(), size_ - first);
+                        }
+                    }
+                    buf_.swap(next);
+                    head_ = 0U;
+                }
+
+                std::vector<std::byte> buf_;
+                std::size_t head_ = 0U;
+                std::size_t size_ = 0U;
+        };
+
+        auto ensureNgtcp2CryptoInit() noexcept -> void
+        {
+            static std::once_flag once;
+            std::call_once(once,
+                           []() noexcept -> void { static_cast<void>(ngtcp2_crypto_ossl_init()); });
+        }
+
+        auto nowNs() noexcept -> ngtcp2_tstamp
         {
             const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch());
-            return static_cast<nghttp3_tstamp>(std::max<std::int64_t>(0, ns.count()));
+            return static_cast<ngtcp2_tstamp>(std::max<std::int64_t>(0, ns.count()));
         }
 
         struct WaitSignal
@@ -144,16 +254,19 @@ namespace aria2_next::protocol::http
             return code;
         }
 
-        auto fillBioAddr(BIO_ADDR* ap, const boost::asio::ip::udp::endpoint& ep) -> bool
+        auto fillSockAddr(const boost::asio::ip::udp::endpoint& ep,
+                          std::array<std::byte, sizeof(sockaddr_storage)>& storage) noexcept
+            -> ngtcp2_addr
         {
-            const auto port_be = htons(ep.port());
-            if (ep.address().is_v4())
-            {
-                const auto bytes = ep.address().to_v4().to_bytes();
-                return ::BIO_ADDR_rawmake(ap, AF_INET, bytes.data(), bytes.size(), port_be) == 1;
-            }
-            const auto bytes = ep.address().to_v6().to_bytes();
-            return ::BIO_ADDR_rawmake(ap, AF_INET6, bytes.data(), bytes.size(), port_be) == 1;
+            storage.fill(std::byte{0});
+            const auto* src = ep.data();
+            const std::size_t len = ep.size();
+            std::memcpy(storage.data(), src, std::min(len, storage.size()));
+            ngtcp2_addr addr{};
+            addr.addr = reinterpret_cast<ngtcp2_sockaddr*>(
+                storage.data()); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+            addr.addrlen = static_cast<ngtcp2_socklen>(len);
+            return addr;
         }
 
         auto lastOpenSslError(std::string_view prefix) -> std::string
@@ -168,12 +281,17 @@ namespace aria2_next::protocol::http
             return std::string(prefix) + ": " + buf.data();
         }
 
-        auto createQuicClientContext(const net::TlsContextOptions& opts) -> SSL_CTX*
+        auto createTlsClientContext(const net::TlsContextOptions& opts) -> SSL_CTX*
         {
-            SSL_CTX* ctx = ::SSL_CTX_new(::OSSL_QUIC_client_method());
+            SSL_CTX* ctx = ::SSL_CTX_new(::TLS_client_method());
             if (!ctx)
             {
-                throw std::runtime_error(lastOpenSslError("Failed to create OpenSSL QUIC SSL_CTX"));
+                throw std::runtime_error(lastOpenSslError("Failed to create OpenSSL TLS SSL_CTX"));
+            }
+            if (::SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1)
+            {
+                ::SSL_CTX_free(ctx);
+                throw std::runtime_error(lastOpenSslError("Failed to enforce TLS 1.3 for HTTP/3"));
             }
             if (opts.check_certificate_)
             {
@@ -297,19 +415,16 @@ namespace aria2_next::protocol::http
     struct Http3StreamHandle::State
     {
             std::int64_t stream_id_ = -1;
-            SSL* ssl_ = nullptr;
             Http3ResponseHeaders headers_;
             bool headers_done_ = false;
             bool eof_ = false;
-            bool quic_read_eof_ = false;
             bool closed_by_caller_ = false;
-            bool request_fin_sent_ = false;
             std::exception_ptr error_;
 
             std::span<std::byte> direct_out_;
             std::size_t direct_written_ = 0U;
-            std::vector<std::byte> pending_;
-            std::size_t pending_offset_ = 0U;
+            ByteRingBuffer pending_;
+            std::uint64_t held_rx_credit_ = 0U;
 
             WaitSignal headers_signal_;
             WaitSignal data_signal_;
@@ -319,59 +434,19 @@ namespace aria2_next::protocol::http
             {
             }
 
-            ~State()
-            {
-                if (ssl_ != nullptr)
-                {
-                    ::SSL_free(ssl_);
-                    ssl_ = nullptr;
-                }
-            }
-
             [[nodiscard]] auto pendingSize() const noexcept -> std::size_t
             {
-                return pending_.size() - pending_offset_;
+                return pending_.size();
             }
 
             auto appendPending(const std::byte* data, std::size_t len) -> void
             {
-                if (len == 0U)
-                {
-                    return;
-                }
-                if (pending_offset_ >= pending_.size())
-                {
-                    pending_.clear();
-                    pending_offset_ = 0U;
-                }
-                else if (pending_offset_ > 0U && pending_offset_ >= pending_.size() / 2U)
-                {
-                    const std::size_t rem = pending_.size() - pending_offset_;
-                    std::memmove(pending_.data(), pending_.data() + pending_offset_, rem);
-                    pending_.resize(rem);
-                    pending_offset_ = 0U;
-                }
-                pending_.insert(pending_.end(), data,
-                                data +
-                                    len); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                pending_.append(data, len);
             }
 
             auto drainPending(std::span<std::byte> out) noexcept -> std::size_t
             {
-                const std::size_t avail = pendingSize();
-                if (avail == 0U || out.empty())
-                {
-                    return 0U;
-                }
-                const std::size_t take = std::min(avail, out.size());
-                std::memcpy(out.data(), pending_.data() + pending_offset_, take);
-                pending_offset_ += take;
-                if (pending_offset_ >= pending_.size())
-                {
-                    pending_.clear();
-                    pending_offset_ = 0U;
-                }
-                return take;
+                return pending_.drain(out);
             }
     };
 
@@ -380,46 +455,48 @@ namespace aria2_next::protocol::http
             boost::asio::any_io_executor executor_;
             boost::asio::ip::udp::socket udp_sock_;
             boost::asio::ip::udp::endpoint peer_ep_;
-            BIO_ADDR* peer_addr_ = nullptr;
+            std::array<std::byte, sizeof(sockaddr_storage)> local_addr_storage_{};
+            std::array<std::byte, sizeof(sockaddr_storage)> remote_addr_storage_{};
+            ngtcp2_path path_{};
+
             SSL_CTX* ssl_ctx_ = nullptr;
-            SSL* conn_ = nullptr;
-            BIO* rbio_ = nullptr; // owned by conn_
-            BIO* wbio_ = nullptr; // owned by conn_
+            SSL* ssl_ = nullptr;
+            ngtcp2_crypto_ossl_ctx* ossl_ctx_ = nullptr;
+            ngtcp2_crypto_conn_ref conn_ref_{};
+            ngtcp2_conn* conn_ = nullptr;
             nghttp3_conn* h3_ = nullptr;
 
-            std::unordered_map<std::int64_t, SSL*> uni_send_streams_;
-            std::unordered_map<std::int64_t, SSL*> uni_recv_streams_;
             std::unordered_map<std::int64_t, std::shared_ptr<Http3StreamHandle::State>> streams_;
 
             std::array<DgramSlot, kRecvBatchSize> rx_slots_{};
-            std::array<BIO_MSG, kRecvBatchSize> rx_msgs_{};
-            std::array<DgramSlot, kSendBatchSize> tx_slots_{};
-            std::array<BIO_MSG, kSendBatchSize> tx_msgs_{};
             std::vector<std::byte> rx_fallback_;
-            std::vector<std::byte> recv_stream_buf_;
-            std::vector<std::int64_t> active_ids_;
-
+            std::array<std::byte, kDgramSlotSize> tx_buf_{};
             std::deque<DgramSlot> out_dgrams_;
             std::vector<DgramSlot> out_pool_;
             std::chrono::steady_clock::time_point armed_deadline_ =
                 std::chrono::steady_clock::time_point::max();
+
             WaitSignal pump_signal_;
             WaitSignal write_signal_;
+            WaitSignal handshake_signal_;
+
             bool closed_ = false;
             bool goaway_received_ = false;
             bool handshake_done_ = false;
+            std::exception_ptr handshake_error_;
             std::uint64_t peer_max_streams_ = kMaxConcurrentStreams;
+            ngtcp2_ccerr last_error_{};
 
             Impl(const boost::asio::any_io_executor& ex, const boost::asio::ip::udp::endpoint& peer,
-                 const net::TlsContextOptions& tls_opts)
-                : executor_(ex), udp_sock_(ex), peer_ep_(peer), peer_addr_(::BIO_ADDR_new()),
-                  ssl_ctx_(createQuicClientContext(tls_opts)), recv_stream_buf_(kStreamReadChunk),
-                  pump_signal_(ex), write_signal_(ex)
+                 std::string_view sni_host, const net::TlsContextOptions& tls_opts,
+                 std::uint32_t connect_timeout_sec)
+                : executor_(ex), udp_sock_(ex), peer_ep_(peer),
+                  ssl_ctx_(createTlsClientContext(tls_opts)), pump_signal_(ex), write_signal_(ex),
+                  handshake_signal_(ex)
             {
-                if (!peer_addr_ || !fillBioAddr(peer_addr_, peer_ep_))
-                {
-                    throw std::runtime_error("Failed to encode peer UDP address for HTTP/3");
-                }
+                ensureNgtcp2CryptoInit();
+                ngtcp2_ccerr_default(&last_error_);
+
                 boost::system::error_code ec;
                 udp_sock_.open(peer_ep_.protocol(), ec);
                 if (ec)
@@ -432,54 +509,136 @@ namespace aria2_next::protocol::http
                     throw boost::system::system_error(ec);
                 }
                 udp_sock_.non_blocking(true, ec);
-                // Enlarge UDP receive buffer for high-throughput QUIC bursts.
                 boost::system::error_code buf_ec;
                 udp_sock_.set_option(boost::asio::socket_base::receive_buffer_size(2 * 1024 * 1024),
                                      buf_ec);
                 udp_sock_.set_option(boost::asio::socket_base::send_buffer_size(2 * 1024 * 1024),
                                      buf_ec);
 
-                conn_ = ::SSL_new(ssl_ctx_);
-                if (!conn_)
+                const auto local_ep = udp_sock_.local_endpoint(ec);
+                if (ec)
                 {
-                    throw std::runtime_error(lastOpenSslError("Failed to create QUIC SSL object"));
+                    throw boost::system::system_error(ec);
                 }
-                rbio_ = ::BIO_new(::BIO_s_dgram_mem());
-                wbio_ = ::BIO_new(::BIO_s_dgram_mem());
-                if (!rbio_ || !wbio_)
-                {
-                    if (rbio_)
-                        ::BIO_free(rbio_);
-                    if (wbio_)
-                        ::BIO_free(wbio_);
-                    throw std::runtime_error("Failed to allocate OpenSSL dgram memory BIOs");
-                }
-                static_cast<void>(BIO_dgram_set_caps(rbio_, BIO_DGRAM_CAP_HANDLES_DST_ADDR |
-                                                                BIO_DGRAM_CAP_PROVIDES_SRC_ADDR |
-                                                                BIO_DGRAM_CAP_PROVIDES_DST_ADDR));
-                static_cast<void>(BIO_dgram_set_caps(wbio_, BIO_DGRAM_CAP_HANDLES_DST_ADDR |
-                                                                BIO_DGRAM_CAP_PROVIDES_SRC_ADDR |
-                                                                BIO_DGRAM_CAP_PROVIDES_DST_ADDR));
-                ::SSL_set_bio(conn_, rbio_, wbio_); // conn_ now owns rbio_ & wbio_.
+                path_.local = fillSockAddr(local_ep, local_addr_storage_);
+                path_.remote = fillSockAddr(peer_ep_, remote_addr_storage_);
 
-                if (::SSL_set1_initial_peer_addr(conn_, peer_addr_) != 1)
+                ngtcp2_cid dcid{};
+                ngtcp2_cid scid{};
+                dcid.datalen = NGTCP2_MAX_CIDLEN;
+                scid.datalen = NGTCP2_MAX_CIDLEN;
+                if (::RAND_bytes(dcid.data, static_cast<int>(dcid.datalen)) != 1 ||
+                    ::RAND_bytes(scid.data, static_cast<int>(scid.datalen)) != 1)
                 {
-                    throw std::runtime_error(
-                        lastOpenSslError("Failed to set initial QUIC peer address"));
+                    throw std::runtime_error("Failed to generate QUIC connection IDs");
                 }
-                if (::SSL_set_blocking_mode(conn_, 0) != 1)
+
+                ngtcp2_settings settings{};
+                ngtcp2_settings_default(&settings);
+                settings.initial_ts = nowNs();
+                settings.handshake_timeout =
+                    (connect_timeout_sec > 0U)
+                        ? (static_cast<ngtcp2_duration>(connect_timeout_sec) * NGTCP2_SECONDS)
+                        : (10ULL * NGTCP2_SECONDS);
+                settings.max_window = kConnRxWindow;
+                settings.max_stream_window = 0U; // Managed explicitly via extend_max_*_offset.
+                settings.no_pmtud = 0;
+                settings.cc_algo = NGTCP2_CC_ALGO_CUBIC;
+                settings.ack_thresh = 2U;
+
+                ngtcp2_transport_params params{};
+                ngtcp2_transport_params_default(&params);
+                params.initial_max_streams_bidi = 0U;
+                params.initial_max_stream_data_bidi_remote = 0U;
+                params.initial_max_streams_uni = kQuicUniStreamMax;
+                params.initial_max_stream_data_uni = kUniStreamRxWindow;
+                params.initial_max_data = kConnRxWindow;
+                params.initial_max_stream_data_bidi_local = kBidiStreamRxWindow;
+                params.max_idle_timeout = kQuicIdleTimeoutNs;
+
+                ngtcp2_callbacks cbs{};
+                cbs.client_initial = ngtcp2_crypto_client_initial_cb;
+                cbs.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+                cbs.handshake_completed = onQuicHandshakeCompleted;
+                cbs.encrypt = ngtcp2_crypto_encrypt_cb;
+                cbs.decrypt = ngtcp2_crypto_decrypt_cb;
+                cbs.hp_mask = ngtcp2_crypto_hp_mask_cb;
+                cbs.recv_stream_data = onQuicRecvStreamData;
+                cbs.acked_stream_data_offset = onQuicAckedStreamData;
+                cbs.stream_close = onQuicStreamClose;
+                cbs.recv_retry = ngtcp2_crypto_recv_retry_cb;
+                cbs.extend_max_local_streams_bidi = onQuicExtendMaxLocalStreamsBidi;
+                cbs.rand = onQuicRand;
+                cbs.get_new_connection_id = onQuicGetNewCid;
+                cbs.update_key = ngtcp2_crypto_update_key_cb;
+                cbs.stream_reset = onQuicStreamReset;
+                cbs.extend_max_stream_data = onQuicExtendMaxStreamData;
+                cbs.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+                cbs.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+                cbs.get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb;
+                cbs.stream_stop_sending = onQuicStreamStopSending;
+                cbs.recv_rx_key = onQuicRecvRxKey;
+
+                const int rc =
+                    ngtcp2_conn_client_new(&conn_, &dcid, &scid, &path_, NGTCP2_PROTO_VER_V1, &cbs,
+                                           &settings, &params, nullptr, this);
+                if (rc != 0 || conn_ == nullptr)
                 {
-                    throw std::runtime_error(
-                        lastOpenSslError("Failed to set QUIC non-blocking mode"));
+                    throw std::runtime_error(std::string("Failed to create ngtcp2 client: ") +
+                                             ngtcp2_strerror(rc));
                 }
-                static_cast<void>(
-                    ::SSL_set_default_stream_mode(conn_, SSL_DEFAULT_STREAM_MODE_NONE));
-                static_cast<void>(
-                    ::SSL_set_incoming_stream_policy(conn_, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0U));
+
+                conn_ref_.get_conn = getConnFromRef;
+                conn_ref_.user_data = this;
+
+                ssl_ = ::SSL_new(ssl_ctx_);
+                if (!ssl_)
+                {
+                    throw std::runtime_error(lastOpenSslError("Failed to create QUIC TLS SSL"));
+                }
+                SSL_set_app_data(ssl_, &conn_ref_);
+                ::SSL_set_connect_state(ssl_);
+
                 static constexpr unsigned char kAlpnH3[] = {2, 'h', '3'};
-                if (::SSL_set_alpn_protos(conn_, kAlpnH3, sizeof(kAlpnH3)) != 0)
+                if (::SSL_set_alpn_protos(ssl_, kAlpnH3, sizeof(kAlpnH3)) != 0)
                 {
                     throw std::runtime_error("Failed to set ALPN h3 for HTTP/3");
+                }
+
+                if (!sni_host.empty())
+                {
+                    std::string host_str(sni_host);
+                    boost::system::error_code ip_ec;
+                    boost::asio::ip::make_address(host_str, ip_ec);
+                    if (ip_ec)
+                    {
+                        if (::SSL_set_tlsext_host_name(ssl_, host_str.c_str()) != 1)
+                        {
+                            throw std::runtime_error("Failed to set SNI host for HTTP/3");
+                        }
+                    }
+                    if (tls_opts.check_certificate_)
+                    {
+                        X509_VERIFY_PARAM* param = ::SSL_get0_param(ssl_);
+                        if (ip_ec)
+                        {
+                            ::X509_VERIFY_PARAM_set1_host(param, host_str.c_str(), host_str.size());
+                        }
+                        else
+                        {
+                            ::X509_VERIFY_PARAM_set1_ip_asc(param, host_str.c_str());
+                        }
+                    }
+                }
+
+                if (ngtcp2_crypto_ossl_ctx_new(&ossl_ctx_, ssl_) != 0 || ossl_ctx_ == nullptr)
+                {
+                    throw std::runtime_error("Failed to create ngtcp2_crypto_ossl_ctx");
+                }
+                ngtcp2_conn_set_tls_native_handle(conn_, ossl_ctx_);
+                if (ngtcp2_crypto_ossl_configure_client_session(ssl_) != 0)
+                {
+                    throw std::runtime_error("Failed to configure OpenSSL QUIC-TLS callbacks");
                 }
             }
 
@@ -490,43 +649,45 @@ namespace aria2_next::protocol::http
                     nghttp3_conn_del(h3_);
                     h3_ = nullptr;
                 }
-                for (auto& [id, s] : uni_send_streams_)
+                streams_.clear();
+                // Per ngtcp2_crypto_ossl.h: detach app_data and free SSL before ngtcp2_conn.
+                if (ssl_ != nullptr)
                 {
-                    static_cast<void>(id);
-                    if (s != nullptr)
-                        ::SSL_free(s);
+                    SSL_set_app_data(ssl_, nullptr);
+                    ::SSL_free(ssl_);
+                    ssl_ = nullptr;
                 }
-                uni_send_streams_.clear();
-                for (auto& [id, s] : uni_recv_streams_)
-                {
-                    static_cast<void>(id);
-                    if (s != nullptr)
-                        ::SSL_free(s);
-                }
-                uni_recv_streams_.clear();
-                streams_.clear(); // frees stream SSL* before conn_.
                 if (conn_ != nullptr)
                 {
-                    ::SSL_free(conn_);
+                    ngtcp2_conn_del(conn_);
                     conn_ = nullptr;
+                }
+                if (ossl_ctx_ != nullptr)
+                {
+                    ngtcp2_crypto_ossl_ctx_del(ossl_ctx_);
+                    ossl_ctx_ = nullptr;
                 }
                 if (ssl_ctx_ != nullptr)
                 {
                     ::SSL_CTX_free(ssl_ctx_);
                     ssl_ctx_ = nullptr;
                 }
-                if (peer_addr_ != nullptr)
-                {
-                    ::BIO_ADDR_free(peer_addr_);
-                    peer_addr_ = nullptr;
-                }
                 boost::system::error_code ignored;
                 udp_sock_.close(ignored);
+            }
+
+            static auto getConnFromRef(ngtcp2_crypto_conn_ref* ref) noexcept -> ngtcp2_conn*
+            {
+                return static_cast<Impl*>(ref->user_data)->conn_;
             }
 
             auto failAll(std::exception_ptr err) noexcept -> void
             {
                 closed_ = true;
+                if (!handshake_done_ && !handshake_error_)
+                {
+                    handshake_error_ = err;
+                }
                 for (auto& [id, st] : streams_)
                 {
                     static_cast<void>(id);
@@ -539,8 +700,26 @@ namespace aria2_next::protocol::http
                     st->data_signal_.notify();
                 }
                 streams_.clear();
+                handshake_signal_.notify();
                 pump_signal_.notify();
                 write_signal_.notify();
+            }
+
+            auto sendConnectionCloseBestEffort() noexcept -> void
+            {
+                if (conn_ == nullptr || !udp_sock_.is_open())
+                {
+                    return;
+                }
+                std::array<std::uint8_t, NGTCP2_MAX_UDP_PAYLOAD_SIZE> buf{};
+                const auto n = ngtcp2_conn_write_connection_close(
+                    conn_, nullptr, nullptr, buf.data(), buf.size(), &last_error_, nowNs());
+                if (n > 0)
+                {
+                    boost::system::error_code ignored;
+                    static_cast<void>(udp_sock_.send(
+                        boost::asio::buffer(buf.data(), static_cast<std::size_t>(n)), 0, ignored));
+                }
             }
 
             auto allocOutSlot(const std::byte* data, std::size_t len) -> DgramSlot
@@ -551,396 +730,443 @@ namespace aria2_next::protocol::http
                     slot = std::move(out_pool_.back());
                     out_pool_.pop_back();
                 }
-                const std::size_t copy_len = std::min(len, slot.data_.size());
-                if (copy_len > 0U)
+                if (len <= slot.data_.size())
                 {
-                    std::memcpy(slot.data_.data(), data, copy_len);
+                    slot.overflow_.clear();
+                    if (len > 0U)
+                    {
+                        std::memcpy(slot.data_.data(), data, len);
+                    }
                 }
-                slot.len_ = copy_len;
+                else
+                {
+                    slot.overflow_.assign(
+                        data,
+                        data + len); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                }
+                slot.len_ = len;
                 return slot;
             }
 
             auto recycleOutSlot(DgramSlot&& slot) noexcept -> void
             {
-                if (out_pool_.size() < kMaxOutPoolSlots)
+                if (out_pool_.size() < kMaxOutPoolSlots && slot.overflow_.empty())
                 {
                     slot.len_ = 0U;
                     out_pool_.push_back(std::move(slot));
                 }
             }
 
-            auto drainOutgoingDatagrams() -> void
+            auto sendDatagramFast(const std::byte* data, std::size_t len) -> bool
             {
-                if (wbio_ == nullptr || closed_)
+                if (closed_ || len == 0U)
+                {
+                    return false;
+                }
+                if (out_dgrams_.empty())
+                {
+                    boost::system::error_code send_ec;
+                    static_cast<void>(udp_sock_.send(boost::asio::buffer(data, len), 0, send_ec));
+                    if (!send_ec || send_ec == boost::asio::error::message_size)
+                    {
+                        return true;
+                    }
+                    if (send_ec != boost::asio::error::would_block &&
+                        send_ec != boost::asio::error::try_again)
+                    {
+                        failAll(std::make_exception_ptr(boost::system::system_error(send_ec)));
+                        return false;
+                    }
+                }
+                out_dgrams_.push_back(allocOutSlot(data, len));
+                write_signal_.notify();
+                return true;
+            }
+
+            auto extendRxCredit(std::int64_t sid, std::uint64_t bytes) noexcept -> void
+            {
+                if (closed_ || conn_ == nullptr || bytes == 0U)
                 {
                     return;
                 }
-                bool need_wake = false;
-                for (;;)
-                {
-                    for (std::size_t i = 0U; i < kSendBatchSize; ++i)
-                    {
-                        tx_msgs_[i].data = tx_slots_[i].data_.data();
-                        tx_msgs_[i].data_len = tx_slots_[i].data_.size();
-                        tx_msgs_[i].peer = nullptr;
-                        tx_msgs_[i].local = nullptr;
-                        tx_msgs_[i].flags = 0U;
-                    }
-                    std::size_t processed = 0U;
-                    const int ok = ::BIO_recvmmsg(wbio_, tx_msgs_.data(), sizeof(BIO_MSG),
-                                                  kSendBatchSize, 0U, &processed);
-                    if (ok != 1 || processed == 0U)
-                    {
-                        break;
-                    }
-                    for (std::size_t i = 0U; i < processed; ++i)
-                    {
-                        const std::size_t len = tx_msgs_[i].data_len;
-                        if (len == 0U)
-                        {
-                            continue;
-                        }
-                        if (out_dgrams_.empty())
-                        {
-                            boost::system::error_code send_ec;
-                            static_cast<void>(udp_sock_.send(
-                                boost::asio::buffer(tx_slots_[i].data_.data(), len), 0, send_ec));
-                            if (!send_ec)
-                            {
-                                continue;
-                            }
-                            if (send_ec != boost::asio::error::would_block &&
-                                send_ec != boost::asio::error::try_again)
-                            {
-                                failAll(
-                                    std::make_exception_ptr(boost::system::system_error(send_ec)));
-                                return;
-                            }
-                        }
-                        out_dgrams_.push_back(allocOutSlot(tx_slots_[i].data_.data(), len));
-                        need_wake = true;
-                    }
-                    if (processed < kSendBatchSize)
-                    {
-                        break;
-                    }
-                }
-                if (need_wake)
-                {
-                    write_signal_.notify();
-                }
+                ngtcp2_conn_extend_max_stream_offset(conn_, sid, bytes);
+                ngtcp2_conn_extend_max_offset(conn_, bytes);
             }
 
-            auto maybeNotifyTimer() noexcept -> void
+            auto initH3() -> bool
             {
-                if (closed_ || !conn_)
+                if (h3_ != nullptr)
                 {
-                    return;
+                    return true;
                 }
-                struct timeval tv{};
-                int is_infinite = 1;
-                if (::SSL_get_event_timeout(conn_, &tv, &is_infinite) == 1 && is_infinite == 0)
-                {
-                    const auto next_tp = std::chrono::steady_clock::now() +
-                                         std::chrono::seconds(tv.tv_sec) +
-                                         std::chrono::microseconds(tv.tv_usec);
-                    if (next_tp < armed_deadline_)
-                    {
-                        pump_signal_.notify();
-                    }
-                }
-            }
-
-            auto initH3() -> void
-            {
                 nghttp3_callbacks cbs{};
-                cbs.begin_headers = onBeginHeaders;
-                cbs.recv_header = onRecvHeader;
-                cbs.end_headers = onEndHeaders;
-                cbs.recv_data = onRecvData;
-                cbs.stream_close = onStreamClose;
-                cbs.stop_sending = onStopSending;
-                cbs.reset_stream = onResetStream;
-                cbs.shutdown = onShutdown;
+                cbs.begin_headers = onH3BeginHeaders;
+                cbs.recv_header = onH3RecvHeader;
+                cbs.end_headers = onH3EndHeaders;
+                cbs.recv_data = onH3RecvData;
+                cbs.deferred_consume = onH3DeferredConsume;
+                cbs.stream_close = onH3StreamClose;
+                cbs.stop_sending = onH3StopSending;
+                cbs.reset_stream = onH3ResetStream;
+                cbs.shutdown = onH3Shutdown;
 
                 nghttp3_settings settings{};
                 nghttp3_settings_default(&settings);
                 settings.qpack_max_dtable_capacity = 4096U;
                 settings.qpack_blocked_streams = 100U;
 
-                const int rc = nghttp3_conn_client_new(&h3_, &cbs, &settings, nullptr, this);
-                if (rc != 0 || h3_ == nullptr)
+                if (nghttp3_conn_client_new(&h3_, &cbs, &settings, nullptr, this) != 0 ||
+                    h3_ == nullptr)
                 {
-                    throw std::runtime_error(std::string("Failed to create nghttp3 client: ") +
-                                             nghttp3_strerror(rc));
+                    return false;
                 }
 
-                auto openUni = [&]() -> std::pair<std::int64_t, SSL*>
+                std::int64_t ctrl_id = -1;
+                std::int64_t qenc_id = -1;
+                std::int64_t qdec_id = -1;
+                if (ngtcp2_conn_open_uni_stream(conn_, &ctrl_id, nullptr) != 0 ||
+                    nghttp3_conn_bind_control_stream(h3_, ctrl_id) != 0 ||
+                    ngtcp2_conn_open_uni_stream(conn_, &qenc_id, nullptr) != 0 ||
+                    ngtcp2_conn_open_uni_stream(conn_, &qdec_id, nullptr) != 0 ||
+                    nghttp3_conn_bind_qpack_streams(h3_, qenc_id, qdec_id) != 0)
                 {
-                    SSL* s = ::SSL_new_stream(conn_, SSL_STREAM_FLAG_UNI);
-                    if (!s)
-                    {
-                        throw std::runtime_error(
-                            lastOpenSslError("Failed to open HTTP/3 unidirectional stream"));
-                    }
-                    const auto id = static_cast<std::int64_t>(::SSL_get_stream_id(s));
-                    uni_send_streams_.emplace(id, s);
-                    return {id, s};
-                };
-
-                const auto [ctrl_id, ctrl_ssl] = openUni();
-                const auto [qenc_id, qenc_ssl] = openUni();
-                const auto [qdec_id, qdec_ssl] = openUni();
-                static_cast<void>(ctrl_ssl);
-                static_cast<void>(qenc_ssl);
-                static_cast<void>(qdec_ssl);
-
-                if (const int r = nghttp3_conn_bind_control_stream(h3_, ctrl_id); r != 0)
-                {
-                    throw std::runtime_error(std::string("Failed to bind H3 control stream: ") +
-                                             nghttp3_strerror(r));
+                    return false;
                 }
-                if (const int r = nghttp3_conn_bind_qpack_streams(h3_, qenc_id, qdec_id); r != 0)
-                {
-                    throw std::runtime_error(std::string("Failed to bind H3 QPACK streams: ") +
-                                             nghttp3_strerror(r));
-                }
+                return true;
             }
 
-            auto findSendStream(std::int64_t sid) noexcept -> SSL*
+            auto progressEgress() -> void
             {
-                if (auto it = uni_send_streams_.find(sid); it != uni_send_streams_.end())
-                {
-                    return it->second;
-                }
-                if (auto it = streams_.find(sid); it != streams_.end())
-                {
-                    return it->second->ssl_;
-                }
-                return nullptr;
-            }
-
-            auto pumpOnce() -> void
-            {
-                if (closed_ || !conn_)
+                if (closed_ || conn_ == nullptr)
                 {
                     return;
                 }
-                ::SSL_handle_events(conn_);
+                const ngtcp2_tstamp ts = nowNs();
+                const std::size_t max_pkt = std::min<std::size_t>(
+                    tx_buf_.size(), ngtcp2_conn_get_max_tx_udp_payload_size(conn_));
+                const std::size_t quantum =
+                    std::max<std::size_t>(max_pkt, ngtcp2_conn_get_send_quantum(conn_));
+                const bool can_write_stream =
+                    (h3_ != nullptr) && (ngtcp2_conn_get_max_data_left(conn_) > 0U);
 
-                if (h3_ != nullptr)
+                std::size_t total_sent = 0U;
+                bool sent_any = false;
+                while (total_sent < quantum && !closed_)
                 {
-                    // Accept server unidirectional streams (control, QPACK encoder/decoder).
-                    while (SSL* s = ::SSL_accept_stream(conn_, SSL_ACCEPT_STREAM_NO_BLOCK |
-                                                                   SSL_ACCEPT_STREAM_UNI))
-                    {
-                        const auto id = static_cast<std::int64_t>(::SSL_get_stream_id(s));
-                        uni_recv_streams_.emplace(id, s);
-                    }
+                    std::array<nghttp3_vec, 16> vecs{};
+                    std::int64_t sid = -1;
+                    int fin = 0;
+                    nghttp3_ssize veccnt = 0;
 
-                    auto& rbuf = recv_stream_buf_;
-                    // Read incoming server uni streams.
-                    for (auto it = uni_recv_streams_.begin(); it != uni_recv_streams_.end();)
+                    for (;;)
                     {
-                        const std::int64_t sid = it->first;
-                        SSL* s = it->second;
-                        bool erase_stream = false;
-                        for (;;)
+                        veccnt = 0;
+                        sid = -1;
+                        fin = 0;
+                        if (can_write_stream)
                         {
-                            std::size_t got = 0U;
-                            const int rc = ::SSL_read_ex(s, rbuf.data(), rbuf.size(), &got);
-                            if (rc == 1 && got > 0U)
+                            veccnt = nghttp3_conn_writev_stream(h3_, &sid, &fin, vecs.data(),
+                                                                vecs.size());
+                            if (veccnt < 0)
                             {
-                                const auto n = nghttp3_conn_read_stream2(
-                                    h3_, sid,
-                                    reinterpret_cast<const std::uint8_t*>(
-                                        rbuf.data()), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-                                    got, 0, nowNs());
-                                if (n < 0)
-                                {
-                                    failAll(std::make_exception_ptr(std::runtime_error(
-                                        std::string("HTTP/3 control read error: ") +
-                                        nghttp3_strerror(static_cast<int>(n)))));
-                                    return;
-                                }
-                                continue;
+                                failAll(std::make_exception_ptr(std::runtime_error(
+                                    std::string("HTTP/3 writev error: ") +
+                                    nghttp3_strerror(static_cast<int>(veccnt)))));
+                                return;
                             }
-                            const int err = ::SSL_get_error(s, rc);
-                            if (err == SSL_ERROR_ZERO_RETURN ||
-                                ::SSL_get_stream_read_state(s) == SSL_STREAM_STATE_FINISHED)
+                        }
+                        const std::uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE |
+                                                    (fin != 0 ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0U);
+                        ngtcp2_ssize ndatalen = -1;
+                        const ngtcp2_ssize n = ngtcp2_conn_writev_stream(
+                            conn_, &path_, nullptr,
+                            reinterpret_cast<std::uint8_t*>(
+                                tx_buf_
+                                    .data()), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                            max_pkt, &ndatalen, flags, sid,
+                            reinterpret_cast<const ngtcp2_vec*>(
+                                vecs.data()), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                            static_cast<std::size_t>(veccnt), ts);
+                        if (n == 0)
+                        {
+                            if (sent_any)
                             {
-                                static_cast<void>(
-                                    nghttp3_conn_read_stream2(h3_, sid, nullptr, 0U, 1, nowNs()));
-                                erase_stream = true;
+                                ngtcp2_conn_update_pkt_tx_time(conn_, nowNs());
                             }
-                            break;
-                        }
-                        if (erase_stream)
-                        {
-                            ::SSL_free(s);
-                            it = uni_recv_streams_.erase(it);
-                        }
-                        else
-                        {
-                            ++it;
-                        }
-                    }
-
-                    // Read active request bidirectional streams.
-                    active_ids_.clear();
-                    active_ids_.reserve(streams_.size());
-                    for (const auto& [id, st] : streams_)
-                    {
-                        static_cast<void>(st);
-                        active_ids_.push_back(id);
-                    }
-                    for (const std::int64_t sid : active_ids_)
-                    {
-                        auto it = streams_.find(sid);
-                        if (it == streams_.end())
-                        {
-                            continue;
-                        }
-                        auto st = it->second;
-                        if (st->closed_by_caller_ || st->quic_read_eof_ || !st->ssl_ ||
-                            st->pendingSize() >= kMaxStreamPendingBytes)
-                        {
-                            continue;
-                        }
-                        for (int iter = 0; iter < 32; ++iter)
-                        {
-                            if (st->closed_by_caller_ ||
-                                st->pendingSize() >= kMaxStreamPendingBytes)
-                            {
-                                break;
-                            }
-                            std::size_t got = 0U;
-                            const int rc = ::SSL_read_ex(st->ssl_, rbuf.data(), rbuf.size(), &got);
-                            if (rc == 1 && got > 0U)
-                            {
-                                const auto n = nghttp3_conn_read_stream2(
-                                    h3_, sid,
-                                    reinterpret_cast<const std::uint8_t*>(
-                                        rbuf.data()), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-                                    got, 0, nowNs());
-                                if (n < 0)
-                                {
-                                    st->error_ = std::make_exception_ptr(std::runtime_error(
-                                        std::string("HTTP/3 stream decode error: ") +
-                                        nghttp3_strerror(static_cast<int>(n))));
-                                    st->eof_ = true;
-                                    st->headers_signal_.notify();
-                                    st->data_signal_.notify();
-                                    break;
-                                }
-                                continue;
-                            }
-                            const int rstate = ::SSL_get_stream_read_state(st->ssl_);
-                            const int err = ::SSL_get_error(st->ssl_, rc);
-                            if (err == SSL_ERROR_ZERO_RETURN || rstate == SSL_STREAM_STATE_FINISHED)
-                            {
-                                st->quic_read_eof_ = true;
-                                static_cast<void>(
-                                    nghttp3_conn_read_stream2(h3_, sid, nullptr, 0U, 1, nowNs()));
-                                st->eof_ = true;
-                                st->headers_signal_.notify();
-                                st->data_signal_.notify();
-                            }
-                            else if (rstate == SSL_STREAM_STATE_RESET_REMOTE ||
-                                     rstate == SSL_STREAM_STATE_CONN_CLOSED)
-                            {
-                                if (!st->error_)
-                                {
-                                    st->error_ = std::make_exception_ptr(
-                                        std::runtime_error("HTTP/3 stream reset by peer"));
-                                }
-                                st->eof_ = true;
-                                st->headers_signal_.notify();
-                                st->data_signal_.notify();
-                            }
-                            break;
-                        }
-                    }
-
-                    // Flush pending HTTP/3 frames into QUIC streams.
-                    for (int guard = 0; guard < 64; ++guard)
-                    {
-                        std::array<nghttp3_vec, 16> vecs{};
-                        std::int64_t sid = -1;
-                        int fin = 0;
-                        const auto veccnt =
-                            nghttp3_conn_writev_stream(h3_, &sid, &fin, vecs.data(), vecs.size());
-                        if (veccnt < 0)
-                        {
-                            failAll(std::make_exception_ptr(
-                                std::runtime_error(std::string("HTTP/3 writev error: ") +
-                                                   nghttp3_strerror(static_cast<int>(veccnt)))));
                             return;
                         }
-                        if (sid == -1 && veccnt == 0)
+                        if (n < 0)
                         {
-                            break;
-                        }
-                        SSL* s = findSendStream(sid);
-                        if (!s)
-                        {
-                            static_cast<void>(nghttp3_conn_close_stream2(
-                                h3_, 0U, sid, kH3RequestCancelled, kH3RequestCancelled));
-                            continue;
-                        }
-                        std::size_t total_written = 0U;
-                        bool blocked = false;
-                        for (nghttp3_ssize i = 0; i < veccnt; ++i)
-                        {
-                            if (vecs[static_cast<std::size_t>(i)].len == 0U)
+                            if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED)
                             {
+                                static_cast<void>(nghttp3_conn_block_stream(h3_, sid));
                                 continue;
                             }
-                            std::size_t w = 0U;
-                            const int rc =
-                                ::SSL_write_ex(s, vecs[static_cast<std::size_t>(i)].base,
-                                               vecs[static_cast<std::size_t>(i)].len, &w);
-                            if (rc == 1 && w > 0U)
+                            if (n == NGTCP2_ERR_STREAM_NOT_FOUND || n == NGTCP2_ERR_STREAM_SHUT_WR)
                             {
-                                total_written += w;
-                                if (w < vecs[static_cast<std::size_t>(i)].len)
+                                static_cast<void>(nghttp3_conn_shutdown_stream_write(h3_, sid));
+                                continue;
+                            }
+                            if (n == NGTCP2_ERR_WRITE_MORE)
+                            {
+                                if (ndatalen >= 0)
                                 {
-                                    blocked = true;
-                                    break;
+                                    static_cast<void>(nghttp3_conn_add_write_offset(
+                                        h3_, sid, static_cast<std::size_t>(ndatalen)));
                                 }
+                                continue;
                             }
-                            else
-                            {
-                                blocked = true;
-                                break;
-                            }
+                            failAll(std::make_exception_ptr(
+                                std::runtime_error(std::string("ngtcp2 write error: ") +
+                                                   ngtcp2_strerror(static_cast<int>(n)))));
+                            return;
                         }
-                        if (total_written > 0U)
+                        if (ndatalen >= 0 && h3_ != nullptr)
                         {
-                            static_cast<void>(
-                                nghttp3_conn_add_write_offset(h3_, sid, total_written));
-                            static_cast<void>(nghttp3_conn_add_ack_offset(h3_, sid, total_written));
+                            static_cast<void>(nghttp3_conn_add_write_offset(
+                                h3_, sid, static_cast<std::size_t>(ndatalen)));
                         }
-                        if (fin != 0 && !blocked)
+                        if (!sendDatagramFast(tx_buf_.data(), static_cast<std::size_t>(n)))
                         {
-                            static_cast<void>(::SSL_stream_conclude(s, 0U));
-                            if (auto it = streams_.find(sid); it != streams_.end())
-                            {
-                                it->second->request_fin_sent_ = true;
-                            }
-                            static_cast<void>(nghttp3_conn_add_write_offset(h3_, sid, 0U));
+                            return;
                         }
-                        if (blocked)
-                        {
-                            break;
-                        }
+                        total_sent += static_cast<std::size_t>(n);
+                        sent_any = true;
+                        break;
                     }
                 }
-
-                drainOutgoingDatagrams();
+                if (sent_any && conn_ != nullptr)
+                {
+                    ngtcp2_conn_update_pkt_tx_time(conn_, nowNs());
+                }
             }
 
-            static auto onBeginHeaders(nghttp3_conn*, std::int64_t sid, void* conn_ud, void*) -> int
+            auto maybeNotifyTimer() noexcept -> void
+            {
+                if (closed_ || conn_ == nullptr)
+                {
+                    return;
+                }
+                const ngtcp2_tstamp expiry = ngtcp2_conn_get_expiry(conn_);
+                if (expiry == std::numeric_limits<ngtcp2_tstamp>::max())
+                {
+                    return;
+                }
+                const ngtcp2_tstamp now = nowNs();
+                if (expiry <= now)
+                {
+                    pump_signal_.notify();
+                    return;
+                }
+                const auto next_tp =
+                    std::chrono::steady_clock::now() + std::chrono::nanoseconds(expiry - now);
+                if (next_tp < armed_deadline_)
+                {
+                    pump_signal_.notify();
+                }
+            }
+
+            auto processIncomingPacket(const std::byte* data, std::size_t len, ngtcp2_tstamp ts)
+                -> bool
+            {
+                if (closed_ || conn_ == nullptr || len == 0U)
+                {
+                    return false;
+                }
+                ngtcp2_pkt_info pi{};
+                const int rv = ngtcp2_conn_read_pkt(
+                    conn_, &path_, &pi,
+                    reinterpret_cast<const std::uint8_t*>(
+                        data), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                    len, ts);
+                if (rv != 0)
+                {
+                    if (rv == NGTCP2_ERR_CRYPTO)
+                    {
+                        auto msg = [&]() NO_INLINE
+                        { return lastOpenSslError("HTTP/3 QUIC TLS handshake failed"); }();
+                        failAll(std::make_exception_ptr(std::runtime_error(msg)));
+                    }
+                    else
+                    {
+                        failAll(std::make_exception_ptr(std::runtime_error(
+                            std::string("ngtcp2 read error: ") + ngtcp2_strerror(rv))));
+                    }
+                    return false;
+                }
+                return true;
+            }
+
+            static auto onQuicRand(std::uint8_t* dest, std::size_t destlen, const ngtcp2_rand_ctx*)
+                -> void
+            {
+                if (destlen > 0U && ::RAND_bytes(dest, static_cast<int>(destlen)) != 1)
+                {
+                    std::memset(dest, 0, destlen);
+                }
+            }
+
+            static auto onQuicGetNewCid(ngtcp2_conn*, ngtcp2_cid* cid, std::uint8_t* token,
+                                        std::size_t cidlen, void*) -> int
+            {
+                if (::RAND_bytes(cid->data, static_cast<int>(cidlen)) != 1 ||
+                    ::RAND_bytes(token, NGTCP2_STATELESS_RESET_TOKENLEN) != 1)
+                {
+                    return NGTCP2_ERR_CALLBACK_FAILURE;
+                }
+                cid->datalen = cidlen;
+                return 0;
+            }
+
+            static auto onQuicRecvRxKey(ngtcp2_conn*, ngtcp2_encryption_level level, void* ud)
+                -> int
+            {
+                if (level != NGTCP2_ENCRYPTION_LEVEL_1RTT)
+                {
+                    return 0;
+                }
+                auto* self = static_cast<Impl*>(ud);
+                return self->initH3() ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+            }
+
+            static auto onQuicHandshakeCompleted(ngtcp2_conn*, void* ud) -> int
+            {
+                auto* self = static_cast<Impl*>(ud);
+                const unsigned char* alpn = nullptr;
+                unsigned int alpn_len = 0U;
+                ::SSL_get0_alpn_selected(self->ssl_, &alpn, &alpn_len);
+                if (!alpn || alpn_len != 2U || std::memcmp(alpn, "h3", 2U) != 0)
+                {
+                    self->handshake_error_ = std::make_exception_ptr(
+                        std::runtime_error("HTTP/3 ALPN negotiation failed"));
+                    return NGTCP2_ERR_CALLBACK_FAILURE;
+                }
+                if (!self->initH3())
+                {
+                    self->handshake_error_ = std::make_exception_ptr(
+                        std::runtime_error("Failed to initialize HTTP/3 control streams"));
+                    return NGTCP2_ERR_CALLBACK_FAILURE;
+                }
+                self->handshake_done_ = true;
+                self->handshake_signal_.notify();
+                return 0;
+            }
+
+            static auto onQuicRecvStreamData(ngtcp2_conn*, std::uint32_t flags, std::int64_t sid,
+                                             std::uint64_t, const std::uint8_t* data,
+                                             std::size_t datalen, void* ud, void*) -> int
+            {
+                auto* self = static_cast<Impl*>(ud);
+                if (self->h3_ == nullptr)
+                {
+                    self->extendRxCredit(sid, datalen);
+                    return 0;
+                }
+                const int fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0U ? 1 : 0;
+                const nghttp3_ssize n =
+                    nghttp3_conn_read_stream2(self->h3_, sid, data, datalen, fin, nowNs());
+                if (n < 0)
+                {
+                    if (auto it = self->streams_.find(sid); it != self->streams_.end())
+                    {
+                        if (!it->second->error_)
+                        {
+                            it->second->error_ = std::make_exception_ptr(
+                                std::runtime_error(std::string("HTTP/3 stream decode error: ") +
+                                                   nghttp3_strerror(static_cast<int>(n))));
+                        }
+                        it->second->eof_ = true;
+                        it->second->headers_signal_.notify();
+                        it->second->data_signal_.notify();
+                    }
+                    return NGTCP2_ERR_CALLBACK_FAILURE;
+                }
+                if (n > 0)
+                {
+                    self->extendRxCredit(sid, static_cast<std::uint64_t>(n));
+                }
+                return 0;
+            }
+
+            static auto onQuicAckedStreamData(ngtcp2_conn*, std::int64_t sid, std::uint64_t,
+                                              std::uint64_t datalen, void* ud, void*) -> int
+            {
+                auto* self = static_cast<Impl*>(ud);
+                if (self->h3_ != nullptr)
+                {
+                    const int rv = nghttp3_conn_add_ack_offset(self->h3_, sid, datalen);
+                    if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND)
+                    {
+                        return NGTCP2_ERR_CALLBACK_FAILURE;
+                    }
+                }
+                return 0;
+            }
+
+            static auto onQuicStreamClose(ngtcp2_conn* conn, std::uint32_t flags, std::int64_t sid,
+                                          std::uint64_t app_error_code, void* ud, void*) -> int
+            {
+                auto* self = static_cast<Impl*>(ud);
+                const std::uint64_t code =
+                    (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) != 0U ? app_error_code
+                                                                                : kH3NoError;
+                if (self->h3_ != nullptr)
+                {
+                    const int rv = nghttp3_conn_close_stream(self->h3_, sid, code);
+                    if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND)
+                    {
+                        return NGTCP2_ERR_CALLBACK_FAILURE;
+                    }
+                }
+                if (!ngtcp2_is_bidi_stream(sid) && !ngtcp2_conn_is_local_stream(conn, sid))
+                {
+                    ngtcp2_conn_extend_max_streams_uni(conn, 1U);
+                }
+                return 0;
+            }
+
+            static auto onQuicStreamReset(ngtcp2_conn*, std::int64_t sid, std::uint64_t,
+                                          std::uint64_t, void* ud, void*) -> int
+            {
+                auto* self = static_cast<Impl*>(ud);
+                if (self->h3_ != nullptr)
+                {
+                    static_cast<void>(nghttp3_conn_shutdown_stream_read(self->h3_, sid));
+                }
+                return 0;
+            }
+
+            static auto onQuicStreamStopSending(ngtcp2_conn*, std::int64_t sid, std::uint64_t,
+                                                void* ud, void*) -> int
+            {
+                auto* self = static_cast<Impl*>(ud);
+                if (self->h3_ != nullptr)
+                {
+                    static_cast<void>(nghttp3_conn_shutdown_stream_read(self->h3_, sid));
+                }
+                return 0;
+            }
+
+            static auto onQuicExtendMaxStreamData(ngtcp2_conn*, std::int64_t sid, std::uint64_t,
+                                                  void* ud, void*) -> int
+            {
+                auto* self = static_cast<Impl*>(ud);
+                if (self->h3_ != nullptr)
+                {
+                    static_cast<void>(nghttp3_conn_unblock_stream(self->h3_, sid));
+                }
+                return 0;
+            }
+
+            static auto onQuicExtendMaxLocalStreamsBidi(ngtcp2_conn*, std::uint64_t max_streams,
+                                                        void* ud) -> int
+            {
+                static_cast<Impl*>(ud)->peer_max_streams_ = max_streams;
+                return 0;
+            }
+
+            static auto onH3BeginHeaders(nghttp3_conn*, std::int64_t sid, void* conn_ud, void*)
+                -> int
             {
                 auto* self = static_cast<Impl*>(conn_ud);
                 if (auto it = self->streams_.find(sid); it != self->streams_.end())
@@ -950,9 +1176,9 @@ namespace aria2_next::protocol::http
                 return 0;
             }
 
-            static auto onRecvHeader(nghttp3_conn*, std::int64_t sid, std::int32_t,
-                                     nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t,
-                                     void* conn_ud, void*) -> int
+            static auto onH3RecvHeader(nghttp3_conn*, std::int64_t sid, std::int32_t,
+                                       nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t,
+                                       void* conn_ud, void*) -> int
             {
                 auto* self = static_cast<Impl*>(conn_ud);
                 auto it = self->streams_.find(sid);
@@ -981,8 +1207,8 @@ namespace aria2_next::protocol::http
                 return 0;
             }
 
-            static auto onEndHeaders(nghttp3_conn*, std::int64_t sid, int fin, void* conn_ud, void*)
-                -> int
+            static auto onH3EndHeaders(nghttp3_conn*, std::int64_t sid, int fin, void* conn_ud,
+                                       void*) -> int
             {
                 auto* self = static_cast<Impl*>(conn_ud);
                 auto it = self->streams_.find(sid);
@@ -1004,13 +1230,14 @@ namespace aria2_next::protocol::http
                 return 0;
             }
 
-            static auto onRecvData(nghttp3_conn*, std::int64_t sid, const std::uint8_t* data,
-                                   std::size_t datalen, void* conn_ud, void*) -> int
+            static auto onH3RecvData(nghttp3_conn*, std::int64_t sid, const std::uint8_t* data,
+                                     std::size_t datalen, void* conn_ud, void*) -> int
             {
                 auto* self = static_cast<Impl*>(conn_ud);
                 auto it = self->streams_.find(sid);
                 if (it == self->streams_.end() || it->second->closed_by_caller_)
                 {
+                    self->extendRxCredit(sid, datalen);
                     return 0;
                 }
                 auto& st = *it->second;
@@ -1032,12 +1259,31 @@ namespace aria2_next::protocol::http
                         raw + offset, // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
                         datalen - offset);
                 }
+                if (st.pendingSize() <= kMaxStreamPendingBytes)
+                {
+                    self->extendRxCredit(sid, datalen);
+                }
+                else
+                {
+                    if (offset > 0U)
+                    {
+                        self->extendRxCredit(sid, offset);
+                    }
+                    st.held_rx_credit_ += (datalen - offset);
+                }
                 st.data_signal_.notify();
                 return 0;
             }
 
-            static auto onStreamClose(nghttp3_conn*, std::int64_t sid, std::uint64_t app_error_code,
-                                      void* conn_ud, void*) -> int
+            static auto onH3DeferredConsume(nghttp3_conn*, std::int64_t sid, std::size_t consumed,
+                                            void* conn_ud, void*) -> int
+            {
+                static_cast<Impl*>(conn_ud)->extendRxCredit(sid, consumed);
+                return 0;
+            }
+
+            static auto onH3StreamClose(nghttp3_conn*, std::int64_t sid,
+                                        std::uint64_t app_error_code, void* conn_ud, void*) -> int
             {
                 auto* self = static_cast<Impl*>(conn_ud);
                 auto it = self->streams_.find(sid);
@@ -1047,7 +1293,7 @@ namespace aria2_next::protocol::http
                 }
                 auto st = std::move(it->second);
                 self->streams_.erase(it);
-                if (app_error_code != 0U && app_error_code != NGHTTP3_H3_NO_ERROR &&
+                if (app_error_code != 0U && app_error_code != kH3NoError &&
                     !st->closed_by_caller_ && !st->error_)
                 {
                     auto msg = [&]() NO_INLINE
@@ -1062,21 +1308,27 @@ namespace aria2_next::protocol::http
                 return 0;
             }
 
-            static auto onStopSending(nghttp3_conn*, std::int64_t sid, std::uint64_t, void* conn_ud,
-                                      void*) -> int
+            static auto onH3StopSending(nghttp3_conn*, std::int64_t sid,
+                                        std::uint64_t app_error_code, void* conn_ud, void*) -> int
             {
                 auto* self = static_cast<Impl*>(conn_ud);
-                if (auto* s = self->findSendStream(sid); s != nullptr)
+                if (self->conn_ != nullptr)
                 {
-                    static_cast<void>(::SSL_stream_reset(s, nullptr, 0U));
+                    static_cast<void>(
+                        ngtcp2_conn_shutdown_stream_read(self->conn_, 0U, sid, app_error_code));
                 }
                 return 0;
             }
 
-            static auto onResetStream(nghttp3_conn*, std::int64_t sid, std::uint64_t app_error_code,
-                                      void* conn_ud, void*) -> int
+            static auto onH3ResetStream(nghttp3_conn*, std::int64_t sid,
+                                        std::uint64_t app_error_code, void* conn_ud, void*) -> int
             {
                 auto* self = static_cast<Impl*>(conn_ud);
+                if (self->conn_ != nullptr)
+                {
+                    static_cast<void>(
+                        ngtcp2_conn_shutdown_stream_write(self->conn_, 0U, sid, app_error_code));
+                }
                 if (auto it = self->streams_.find(sid); it != self->streams_.end())
                 {
                     if (!it->second->closed_by_caller_ && !it->second->error_)
@@ -1095,7 +1347,7 @@ namespace aria2_next::protocol::http
                 return 0;
             }
 
-            static auto onShutdown(nghttp3_conn*, std::int64_t id, void* conn_ud) -> int
+            static auto onH3Shutdown(nghttp3_conn*, std::int64_t id, void* conn_ud) -> int
             {
                 auto* self = static_cast<Impl*>(conn_ud);
                 self->goaway_received_ = true;
@@ -1148,25 +1400,11 @@ namespace aria2_next::protocol::http
                             }
                             break;
                         }
-                        if (fb_n > 0U && self->rbio_ != nullptr)
+                        if (fb_n > 0U &&
+                            self->processIncomingPacket(self->rx_fallback_.data(), fb_n, nowNs()))
                         {
-                            BIO_MSG msg{};
-                            msg.data = self->rx_fallback_.data();
-                            msg.data_len = fb_n;
-                            msg.peer = self->peer_addr_;
-                            msg.local = nullptr;
-                            std::size_t processed = 0U;
-                            static_cast<void>(::BIO_sendmmsg(self->rbio_, &msg, sizeof(BIO_MSG), 1U,
-                                                             0U, &processed));
-                            if (self->handshake_done_)
-                            {
-                                self->pumpOnce();
-                                self->maybeNotifyTimer();
-                            }
-                            else
-                            {
-                                self->pump_signal_.notify();
-                            }
+                            self->progressEgress();
+                            self->maybeNotifyTimer();
                         }
                         continue;
                     }
@@ -1181,58 +1419,38 @@ namespace aria2_next::protocol::http
                     if (n > 0U)
                     {
                         self->rx_slots_[0].len_ = n;
-                        self->rx_msgs_[0].data = self->rx_slots_[0].data_.data();
-                        self->rx_msgs_[0].data_len = n;
-                        self->rx_msgs_[0].peer = self->peer_addr_;
-                        self->rx_msgs_[0].local = nullptr;
-                        self->rx_msgs_[0].flags = 0U;
                         count = 1U;
                     }
-                    // Drain any already-queued UDP datagrams non-blockingly into one batch.
+                    // Drain queued UDP datagrams non-blockingly in one burst.
                     while (count < kRecvBatchSize && !self->closed_)
                     {
                         boost::system::error_code nb_ec;
                         const std::size_t got = self->udp_sock_.receive(
                             boost::asio::buffer(self->rx_slots_[count].data_), 0, nb_ec);
-                        if (nb_ec)
-                        {
-                            break;
-                        }
-                        if (got == 0U)
+                        if (nb_ec || got == 0U)
                         {
                             break;
                         }
                         self->rx_slots_[count].len_ = got;
-                        self->rx_msgs_[count].data = self->rx_slots_[count].data_.data();
-                        self->rx_msgs_[count].data_len = got;
-                        self->rx_msgs_[count].peer = self->peer_addr_;
-                        self->rx_msgs_[count].local = nullptr;
-                        self->rx_msgs_[count].flags = 0U;
                         ++count;
                     }
-                    if (count > 0U && self->rbio_ != nullptr)
+                    if (count > 0U)
                     {
-                        std::size_t fed = 0U;
-                        while (fed < count)
+                        const ngtcp2_tstamp ts = nowNs();
+                        bool ok = true;
+                        for (std::size_t i = 0U; i < count; ++i)
                         {
-                            std::size_t processed = 0U;
-                            const int ok =
-                                ::BIO_sendmmsg(self->rbio_, self->rx_msgs_.data() + fed,
-                                               sizeof(BIO_MSG), count - fed, 0U, &processed);
-                            if (ok != 1 || processed == 0U)
+                            if (!self->processIncomingPacket(self->rx_slots_[i].data_.data(),
+                                                             self->rx_slots_[i].len_, ts))
                             {
+                                ok = false;
                                 break;
                             }
-                            fed += processed;
                         }
-                        if (self->handshake_done_)
+                        if (ok && !self->closed_)
                         {
-                            self->pumpOnce();
+                            self->progressEgress();
                             self->maybeNotifyTimer();
-                        }
-                        else
-                        {
-                            self->pump_signal_.notify();
                         }
                     }
                 }
@@ -1248,10 +1466,9 @@ namespace aria2_next::protocol::http
                     {
                         auto dgram = std::move(self->out_dgrams_.front());
                         self->out_dgrams_.pop_front();
-                        auto [ec, sent] =
-                            co_await boost::cobalt::as_tuple(self->udp_sock_.async_send(
-                                boost::asio::buffer(dgram.data_.data(), dgram.len_),
-                                boost::cobalt::use_op));
+                        auto [ec, sent] = co_await boost::cobalt::as_tuple(
+                            self->udp_sock_.async_send(boost::asio::buffer(dgram.ptr(), dgram.len_),
+                                                       boost::cobalt::use_op));
                         static_cast<void>(sent);
                         self->recycleOutSlot(std::move(dgram));
                         if (ec && !self->closed_)
@@ -1268,30 +1485,40 @@ namespace aria2_next::protocol::http
                 }
             }
 
-            static auto runPumpLoop(std::shared_ptr<Http3Session> owner)
+            static auto runTimerLoop(std::shared_ptr<Http3Session> owner)
                 -> boost::cobalt::task<void>
             {
                 auto* self = owner->impl_.get();
                 while (!self->closed_)
                 {
-                    self->pumpOnce();
+                    const ngtcp2_tstamp now = nowNs();
+                    const ngtcp2_tstamp expiry = ngtcp2_conn_get_expiry(self->conn_);
+                    if (expiry <= now)
+                    {
+                        const int rv = ngtcp2_conn_handle_expiry(self->conn_, now);
+                        if (rv != 0)
+                        {
+                            self->failAll(std::make_exception_ptr(std::runtime_error(
+                                std::string("ngtcp2 expiry error: ") + ngtcp2_strerror(rv))));
+                            break;
+                        }
+                    }
+                    self->progressEgress();
                     if (self->closed_)
                     {
                         break;
                     }
                     auto wait_until = std::chrono::steady_clock::time_point::max();
-                    struct timeval tv{};
-                    int is_infinite = 1;
-                    if (::SSL_get_event_timeout(self->conn_, &tv, &is_infinite) == 1 &&
-                        is_infinite == 0)
+                    const ngtcp2_tstamp next_expiry = ngtcp2_conn_get_expiry(self->conn_);
+                    if (next_expiry != std::numeric_limits<ngtcp2_tstamp>::max())
                     {
-                        const auto dur =
-                            std::chrono::seconds(tv.tv_sec) + std::chrono::microseconds(tv.tv_usec);
-                        if (dur <= std::chrono::microseconds(0))
+                        const ngtcp2_tstamp cur = nowNs();
+                        if (next_expiry <= cur)
                         {
                             continue;
                         }
-                        wait_until = std::chrono::steady_clock::now() + dur;
+                        wait_until = std::chrono::steady_clock::now() +
+                                     std::chrono::nanoseconds(next_expiry - cur);
                     }
                     self->armed_deadline_ = wait_until;
                     co_await self->pump_signal_.waitUntil(wait_until);
@@ -1402,38 +1629,17 @@ namespace aria2_next::protocol::http
                                std::uint32_t connect_timeout_sec)
         -> boost::cobalt::promise<std::shared_ptr<Http3Session>>
     {
-        auto impl = std::make_unique<Impl>(ex, peer, tls_opts);
-        if (!sni_host.empty())
-        {
-            std::string host_str(sni_host);
-            boost::system::error_code ip_ec;
-            boost::asio::ip::make_address(host_str, ip_ec);
-            if (ip_ec)
-            {
-                if (::SSL_set_tlsext_host_name(impl->conn_, host_str.c_str()) != 1)
-                {
-                    throw std::runtime_error("Failed to set SNI host for HTTP/3");
-                }
-            }
-            if (tls_opts.check_certificate_)
-            {
-                X509_VERIFY_PARAM* param = ::SSL_get0_param(impl->conn_);
-                if (ip_ec)
-                {
-                    ::X509_VERIFY_PARAM_set1_host(param, host_str.c_str(), host_str.size());
-                }
-                else
-                {
-                    ::X509_VERIFY_PARAM_set1_ip_asc(param, host_str.c_str());
-                }
-            }
-        }
-
+        auto impl = std::make_unique<Impl>(ex, peer, sni_host, tls_opts, connect_timeout_sec);
         std::shared_ptr<Http3Session> session(new Http3Session(std::move(impl)));
         auto* self = session->impl_.get();
+
+        // Kick off Initial packet before spawning loops.
+        self->progressEgress();
         boost::cobalt::spawn(self->executor_, Impl::runRecvLoop(session),
                              [](std::exception_ptr) noexcept -> void {});
         boost::cobalt::spawn(self->executor_, Impl::runWriteLoop(session),
+                             [](std::exception_ptr) noexcept -> void {});
+        boost::cobalt::spawn(self->executor_, Impl::runTimerLoop(session),
                              [](std::exception_ptr) noexcept -> void {});
 
         const auto deadline =
@@ -1441,59 +1647,24 @@ namespace aria2_next::protocol::http
                 ? (std::chrono::steady_clock::now() + std::chrono::seconds(connect_timeout_sec))
                 : std::chrono::steady_clock::time_point::max();
 
-        while (!self->closed_)
+        while (!self->handshake_done_ && !self->closed_ && !self->handshake_error_)
         {
-            ::SSL_handle_events(self->conn_);
-            const int rc = ::SSL_connect(self->conn_);
-            self->drainOutgoingDatagrams();
-            if (rc == 1)
-            {
-                const unsigned char* alpn = nullptr;
-                unsigned int alpn_len = 0U;
-                ::SSL_get0_alpn_selected(self->conn_, &alpn, &alpn_len);
-                if (!alpn || alpn_len != 2U || std::memcmp(alpn, "h3", 2U) != 0)
-                {
-                    session->close();
-                    throw std::runtime_error("HTTP/3 ALPN negotiation failed");
-                }
-                self->handshake_done_ = true;
-                self->initH3();
-                self->pumpOnce();
-                boost::cobalt::spawn(self->executor_, Impl::runPumpLoop(session),
-                                     [](std::exception_ptr) noexcept -> void {});
-                co_return session;
-            }
-            const int ssl_err = ::SSL_get_error(self->conn_, rc);
-            if (ssl_err != SSL_ERROR_WANT_READ && ssl_err != SSL_ERROR_WANT_WRITE)
-            {
-                auto msg = [&]() NO_INLINE
-                { return lastOpenSslError("HTTP/3 QUIC handshake failed"); }();
-                session->close();
-                throw std::runtime_error(msg);
-            }
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline)
+            if (std::chrono::steady_clock::now() >= deadline)
             {
                 session->close();
                 throw std::runtime_error("HTTP/3 QUIC handshake timed out");
             }
-            auto wait_until = deadline;
-            struct timeval tv{};
-            int is_infinite = 1;
-            if (::SSL_get_event_timeout(self->conn_, &tv, &is_infinite) == 1 && is_infinite == 0)
-            {
-                const auto q_tp =
-                    now + std::chrono::seconds(tv.tv_sec) + std::chrono::microseconds(tv.tv_usec);
-                if (q_tp < wait_until)
-                {
-                    wait_until = q_tp;
-                }
-            }
-            if (wait_until <= now)
-            {
-                continue;
-            }
-            co_await self->pump_signal_.waitUntil(wait_until);
+            co_await self->handshake_signal_.waitUntil(deadline);
+        }
+        if (self->handshake_done_ && !self->closed_)
+        {
+            co_return session;
+        }
+        auto err = self->handshake_error_;
+        session->close();
+        if (err)
+        {
+            std::rethrow_exception(err);
         }
         throw std::runtime_error("HTTP/3 connection closed during handshake");
     }
@@ -1523,12 +1694,12 @@ namespace aria2_next::protocol::http
         {
             throw std::runtime_error("HTTP/3 session cannot accept new stream");
         }
-        SSL* stream_ssl = ::SSL_new_stream(impl_->conn_, 0U);
-        if (!stream_ssl)
+        std::int64_t sid = -1;
+        if (const int rc = ngtcp2_conn_open_bidi_stream(impl_->conn_, &sid, nullptr); rc != 0)
         {
-            throw std::runtime_error(lastOpenSslError("Failed to open HTTP/3 request stream"));
+            throw std::runtime_error(std::string("Failed to open HTTP/3 request stream: ") +
+                                     ngtcp2_strerror(rc));
         }
-        const auto sid = static_cast<std::int64_t>(::SSL_get_stream_id(stream_ssl));
 
         std::vector<nghttp3_nv> nva;
         nva.reserve(4U + headers.size());
@@ -1543,7 +1714,6 @@ namespace aria2_next::protocol::http
 
         auto state = std::make_shared<Http3StreamHandle::State>(impl_->executor_);
         state->stream_id_ = sid;
-        state->ssl_ = stream_ssl;
         impl_->streams_.emplace(sid, state);
 
         const int rc =
@@ -1551,18 +1721,33 @@ namespace aria2_next::protocol::http
         if (rc != 0)
         {
             impl_->streams_.erase(sid);
-            auto msg = lastOpenSslError("Failed to submit HTTP/3 request");
-            throw std::runtime_error(msg + " (" + nghttp3_strerror(rc) + ")");
+            static_cast<void>(
+                ngtcp2_conn_shutdown_stream(impl_->conn_, 0U, sid, kH3RequestCancelled));
+            throw std::runtime_error(std::string("Failed to submit HTTP/3 request: ") +
+                                     nghttp3_strerror(rc));
         }
-        impl_->pump_signal_.notify();
+        impl_->progressEgress();
+        impl_->maybeNotifyTimer();
         return std::make_shared<Http3StreamHandle>(shared_from_this(), std::move(state));
     }
 
-    auto Http3Session::onStreamDrained(std::int64_t) noexcept -> void
+    auto Http3Session::onStreamDrained(std::int64_t stream_id) noexcept -> void
     {
-        if (impl_ && !impl_->closed_)
+        if (!impl_ || impl_->closed_)
         {
-            impl_->pump_signal_.notify();
+            return;
+        }
+        if (auto it = impl_->streams_.find(stream_id); it != impl_->streams_.end())
+        {
+            auto& st = *it->second;
+            if (st.held_rx_credit_ > 0U && st.pendingSize() <= kMaxStreamPendingBytes / 2U)
+            {
+                const std::uint64_t credit = st.held_rx_credit_;
+                st.held_rx_credit_ = 0U;
+                impl_->extendRxCredit(stream_id, credit);
+                impl_->progressEgress();
+                impl_->maybeNotifyTimer();
+            }
         }
     }
 
@@ -1577,16 +1762,22 @@ namespace aria2_next::protocol::http
         impl_->streams_.erase(it);
         if (!impl_->closed_)
         {
-            if (st->ssl_ != nullptr)
+            if (st->held_rx_credit_ > 0U)
             {
-                static_cast<void>(::SSL_stream_reset(st->ssl_, nullptr, 0U));
+                impl_->extendRxCredit(stream_id, st->held_rx_credit_);
+                st->held_rx_credit_ = 0U;
+            }
+            if (impl_->conn_ != nullptr)
+            {
+                static_cast<void>(
+                    ngtcp2_conn_shutdown_stream(impl_->conn_, 0U, stream_id, kH3RequestCancelled));
             }
             if (impl_->h3_ != nullptr)
             {
-                static_cast<void>(nghttp3_conn_close_stream2(
-                    impl_->h3_, 0U, stream_id, kH3RequestCancelled, kH3RequestCancelled));
+                static_cast<void>(nghttp3_conn_shutdown_stream_write(impl_->h3_, stream_id));
             }
-            impl_->pump_signal_.notify();
+            impl_->progressEgress();
+            impl_->maybeNotifyTimer();
         }
         st->eof_ = true;
         st->headers_signal_.notify();
@@ -1597,6 +1788,7 @@ namespace aria2_next::protocol::http
     {
         if (impl_ && !impl_->closed_)
         {
+            impl_->sendConnectionCloseBestEffort();
             impl_->failAll(std::make_exception_ptr(std::runtime_error("HTTP/3 session closed")));
             boost::system::error_code ignored;
             impl_->udp_sock_.close(ignored);

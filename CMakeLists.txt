@@ -24,8 +24,9 @@ option(ARIA2_NEXT_ENABLE_ZSTD "Enable Zstd HTTP Content-Encoding decompression" 
 set(ARIA2_NEXT_ZSTD_ROOT "" CACHE PATH "Path to Zstd install prefix")
 option(ARIA2_NEXT_ENABLE_HTTP2 "Enable HTTP/2 support via nghttp2" ON)
 set(ARIA2_NEXT_NGHTTP2_ROOT "" CACHE PATH "Path to nghttp2 install prefix")
-option(ARIA2_NEXT_ENABLE_HTTP3 "Enable HTTP/3 support via OpenSSL QUIC and nghttp3" ON)
+option(ARIA2_NEXT_ENABLE_HTTP3 "Enable HTTP/3 support via ngtcp2, OpenSSL and nghttp3" ON)
 set(ARIA2_NEXT_NGHTTP3_ROOT "" CACHE PATH "Path to nghttp3 install prefix")
+set(ARIA2_NEXT_NGTCP2_ROOT "" CACHE PATH "Path to ngtcp2 install prefix")
 option(ARIA2_NEXT_RELEASE_BUILD "Build release configuration without developer-only options" OFF)
 option(ARIA2_NEXT_ENABLE_WEBUI "Embed built Vue WebUI from data/ui" ON)
 option(ARIA2_NEXT_ENABLE_WEBUI_DIR "Enable developer-only --webui-dir option" ON)
@@ -125,6 +126,7 @@ if(ARIA2_NEXT_ENABLE_HTTP2)
 endif()
 
 set(ARIA2_NEXT_NGHTTP3_TARGET "")
+set(ARIA2_NEXT_NGTCP2_TARGETS "")
 if(ARIA2_NEXT_ENABLE_HTTP3)
     if(ARIA2_NEXT_NGHTTP3_ROOT)
         find_package(nghttp3 CONFIG QUIET
@@ -142,6 +144,26 @@ if(ARIA2_NEXT_ENABLE_HTTP3)
         message(FATAL_ERROR
             "ARIA2_NEXT_ENABLE_HTTP3 is ON but nghttp3 CMake package was not found. "
             "Set ARIA2_NEXT_NGHTTP3_ROOT or pass -DARIA2_NEXT_ENABLE_HTTP3=OFF.")
+    endif()
+
+    if(ARIA2_NEXT_NGTCP2_ROOT)
+        find_package(ngtcp2 CONFIG QUIET
+                     HINTS "${ARIA2_NEXT_NGTCP2_ROOT}/lib/cmake/ngtcp2" NO_DEFAULT_PATH)
+    else()
+        find_package(ngtcp2 CONFIG QUIET)
+    endif()
+    if(TARGET ngtcp2::ngtcp2_static AND TARGET ngtcp2::ngtcp2_crypto_ossl_static)
+        set(ARIA2_NEXT_NGTCP2_TARGETS
+            ngtcp2::ngtcp2_crypto_ossl_static
+            ngtcp2::ngtcp2_static)
+    elseif(TARGET ngtcp2::ngtcp2 AND TARGET ngtcp2::ngtcp2_crypto_ossl)
+        set(ARIA2_NEXT_NGTCP2_TARGETS
+            ngtcp2::ngtcp2_crypto_ossl
+            ngtcp2::ngtcp2)
+    else()
+        message(FATAL_ERROR
+            "ARIA2_NEXT_ENABLE_HTTP3 is ON but ngtcp2 (with crypto_ossl) was not found. "
+            "Set ARIA2_NEXT_NGTCP2_ROOT or pass -DARIA2_NEXT_ENABLE_HTTP3=OFF.")
     endif()
 endif()
 
@@ -243,7 +265,9 @@ if(ARIA2_NEXT_ENABLE_HTTP2)
 endif()
 
 if(ARIA2_NEXT_ENABLE_HTTP3)
-    target_link_libraries(aria2next_core PRIVATE ${ARIA2_NEXT_NGHTTP3_TARGET})
+    target_link_libraries(aria2next_core PRIVATE
+        ${ARIA2_NEXT_NGHTTP3_TARGET}
+        ${ARIA2_NEXT_NGTCP2_TARGETS})
     target_compile_definitions(aria2next_core PUBLIC ARIA2_NEXT_HAVE_HTTP3=1)
     if(ARIA2_NEXT_NGHTTP3_STATIC)
         target_compile_definitions(aria2next_core PRIVATE NGHTTP3_STATICLIB)
