@@ -65,8 +65,10 @@ namespace aria2_next::protocol::http
             bool use_head_ = true;
             bool keep_alive_ = true;
             bool enable_http2_ = true;
+            bool enable_http3_ = true;
             bool content_disposition_default_utf8_ = false;
             bool check_certificate_ = true;
+            net::TlsContextOptions tls_options_;
             std::string tls_policy_key_;
             std::size_t tls_split_size_ = 0U;
             net::TlsSplitMode tls_split_mode_ = net::TlsSplitMode::record;

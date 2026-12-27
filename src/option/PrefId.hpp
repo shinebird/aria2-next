@@ -133,6 +133,7 @@ namespace aria2_next::option
         enable_http_keep_alive,
         enable_http_pipelining,
         enable_http2,
+        enable_http3,
         header,
         http_accept_gzip,
         http_auth_challenge,

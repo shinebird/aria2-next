@@ -1,0 +1,790 @@
+#define BOOST_TEST_MODULE Aria2NextHttp3Tests
+#include "checksum/DigestEngine.hpp"
+#include "core/BlockingPool.hpp"
+#include "core/ExitCode.hpp"
+#include "core/RateLimiter.hpp"
+#include "net/DnsResolver.hpp"
+#include "net/TlsContextFactory.hpp"
+#include "protocol/http/ContentDecoder.hpp"
+#include "protocol/http/CookieStore.hpp"
+#include "protocol/http/Http3Session.hpp"
+#include "protocol/http/HttpClient.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <boost/asio/ip/address.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/ip/udp.hpp>
+#include <boost/asio/ssl/context.hpp>
+#include <boost/asio/ssl/stream.hpp>
+#include <boost/asio/ssl/stream_base.hpp>
+#include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/http/field.hpp>
+#include <boost/beast/http/message.hpp>
+#include <boost/beast/http/read.hpp>
+#include <boost/beast/http/string_body.hpp>
+#include <boost/beast/http/write.hpp>
+#include <boost/cobalt/op.hpp>
+#include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/run.hpp>
+#include <boost/cobalt/spawn.hpp>
+#include <boost/cobalt/task.hpp>
+#include <boost/cobalt/this_thread.hpp>
+#include <boost/test/unit_test.hpp>
+
+#ifndef NGHTTP3_NO_SSIZE_T
+    #define NGHTTP3_NO_SSIZE_T
+#endif
+#include <nghttp3/nghttp3.h>
+
+#include <openssl/asn1.h>
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/quic.h>
+#include <openssl/rsa.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+#include <zlib.h>
+
+#ifdef ARIA2_NEXT_HAVE_BROTLI_ENC
+    #include <brotli/encode.h>
+#endif
+
+#ifdef ARIA2_NEXT_HAVE_ZSTD
+    #include <zstd.h>
+#endif
+
+#ifdef _WIN32
+    #include <winsock2.h>
+    #include <ws2tcpip.h>
+#endif
+
+namespace
+{
+    using aria2_next::checksum::DigestEngine;
+    using aria2_next::core::BlockingPool;
+    using aria2_next::net::ClientTlsContext;
+    using aria2_next::net::DnsResolver;
+    using aria2_next::net::TlsContextOptions;
+    using aria2_next::protocol::http::ContentDecoder;
+    using aria2_next::protocol::http::ContentEncoding;
+    using aria2_next::protocol::http::CookieStore;
+    using aria2_next::protocol::http::createHttpConnectionPool;
+    using aria2_next::protocol::http::Http3Session;
+    using aria2_next::protocol::http::HttpClient;
+    using aria2_next::protocol::http::HttpClientConfig;
+    using aria2_next::protocol::http::parseAltSvcH3;
+
+    auto computeSha256Hex(std::string_view data) -> std::string
+    {
+        auto engine = DigestEngine::create("sha-256");
+        BOOST_REQUIRE(engine.has_value());
+        engine->update(std::as_bytes(std::span<const char>(data)));
+        return engine->finalizeHex();
+    }
+
+    auto gzipCompress(std::string_view input) -> std::string
+    {
+        z_stream zs{};
+        BOOST_REQUIRE_EQUAL(deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 16 + MAX_WBITS, 8,
+                                         Z_DEFAULT_STRATEGY),
+                            Z_OK);
+        zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+        zs.avail_in = static_cast<uInt>(input.size());
+        std::string out(deflateBound(&zs, static_cast<uLong>(input.size())) + 64U, '\0');
+        zs.next_out = reinterpret_cast<Bytef*>(out.data());
+        zs.avail_out = static_cast<uInt>(out.size());
+        BOOST_REQUIRE_EQUAL(deflate(&zs, Z_FINISH), Z_STREAM_END);
+        out.resize(zs.total_out);
+        deflateEnd(&zs);
+        return out;
+    }
+
+#ifdef ARIA2_NEXT_HAVE_BROTLI_ENC
+    auto brCompress(std::string_view input) -> std::string
+    {
+        std::size_t max_len = BrotliEncoderMaxCompressedSize(input.size());
+        std::string out(max_len, '\0');
+        const int ok =
+            BrotliEncoderCompress(6, BROTLI_DEFAULT_WINDOW, BROTLI_MODE_GENERIC, input.size(),
+                                  reinterpret_cast<const std::uint8_t*>(input.data()), &max_len,
+                                  reinterpret_cast<std::uint8_t*>(out.data()));
+        BOOST_REQUIRE_EQUAL(ok, BROTLI_TRUE);
+        out.resize(max_len);
+        return out;
+    }
+#endif
+
+#ifdef ARIA2_NEXT_HAVE_ZSTD
+    auto zstdCompress(std::string_view input) -> std::string
+    {
+        std::string out(ZSTD_compressBound(input.size()), '\0');
+        const std::size_t n = ZSTD_compress(out.data(), out.size(), input.data(), input.size(), 3);
+        BOOST_REQUIRE(!ZSTD_isError(n));
+        out.resize(n);
+        return out;
+    }
+#endif
+
+    auto makeSelfSignedCert(SSL_CTX* ctx) -> void
+    {
+        EVP_PKEY* pkey = EVP_RSA_gen(2048);
+        BOOST_REQUIRE(pkey != nullptr);
+        X509* x509 = X509_new();
+        BOOST_REQUIRE(x509 != nullptr);
+        ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
+        X509_gmtime_adj(X509_get_notBefore(x509), 0);
+        X509_gmtime_adj(X509_get_notAfter(x509), 3600 * 24);
+        X509_set_pubkey(x509, pkey);
+        X509_NAME* name = X509_NAME_new();
+        BOOST_REQUIRE(name != nullptr);
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>("127.0.0.1"), -1, -1, 0);
+        X509_set_subject_name(x509, name);
+        X509_set_issuer_name(x509, name);
+        X509_NAME_free(name);
+        BOOST_REQUIRE(X509_sign(x509, pkey, EVP_sha256()) > 0);
+        BOOST_REQUIRE_EQUAL(SSL_CTX_use_certificate(ctx, x509), 1);
+        BOOST_REQUIRE_EQUAL(SSL_CTX_use_PrivateKey(ctx, pkey), 1);
+        X509_free(x509);
+        EVP_PKEY_free(pkey);
+    }
+
+    auto makeNv(std::string_view k, std::string_view v) noexcept -> nghttp3_nv
+    {
+        return nghttp3_nv{
+            const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(k.data())),
+            const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(v.data())),
+            k.size(),
+            v.size(),
+            NGHTTP3_NV_FLAG_NONE,
+        };
+    }
+
+    auto nowNs() noexcept -> nghttp3_tstamp
+    {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch());
+        return static_cast<nghttp3_tstamp>(std::max<std::int64_t>(0, ns.count()));
+    }
+
+    struct EmbeddedH3Server
+    {
+            std::string payload_;
+            std::string br_payload_;
+            std::string zstd_payload_;
+            std::string gz_br_payload_;
+            std::atomic<bool> stop_{false};
+            std::atomic<std::size_t> accepted_conns_{0U};
+            std::atomic<std::size_t> h3_requests_{0U};
+            std::uint16_t port_ = 0U;
+            std::thread thread_;
+
+            explicit EmbeddedH3Server(std::string payload) : payload_(std::move(payload))
+            {
+#ifdef ARIA2_NEXT_HAVE_BROTLI_ENC
+                br_payload_ = brCompress(payload_);
+                gz_br_payload_ = brCompress(gzipCompress(payload_));
+#endif
+#ifdef ARIA2_NEXT_HAVE_ZSTD
+                zstd_payload_ = zstdCompress(payload_);
+#endif
+                SOCKET fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+                BOOST_REQUIRE(fd != INVALID_SOCKET);
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                addr.sin_port = 0;
+                BOOST_REQUIRE_EQUAL(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+                                    0);
+                int alen = sizeof(addr);
+                BOOST_REQUIRE_EQUAL(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &alen),
+                                    0);
+                port_ = ntohs(addr.sin_port);
+                u_long nb = 1;
+                ::ioctlsocket(fd, FIONBIO, &nb);
+
+                SSL_CTX* ctx = ::SSL_CTX_new(::OSSL_QUIC_server_method());
+                BOOST_REQUIRE(ctx != nullptr);
+                makeSelfSignedCert(ctx);
+                SSL_CTX_set_alpn_select_cb(
+                    ctx,
+                    [](SSL*, const unsigned char** out, unsigned char* outlen,
+                       const unsigned char* in, unsigned int inlen, void*) -> int
+                    {
+                        static constexpr unsigned char kH3[] = {2, 'h', '3'};
+                        unsigned char* chosen = nullptr;
+                        unsigned char chosen_len = 0U;
+                        if (SSL_select_next_proto(&chosen, &chosen_len, kH3, sizeof(kH3), in,
+                                                  inlen) == OPENSSL_NPN_NEGOTIATED)
+                        {
+                            *out = chosen;
+                            *outlen = chosen_len;
+                            return SSL_TLSEXT_ERR_OK;
+                        }
+                        return SSL_TLSEXT_ERR_NOACK;
+                    },
+                    nullptr);
+
+                thread_ = std::thread([this, ctx, fd]() { runServer(ctx, fd); });
+            }
+
+            ~EmbeddedH3Server()
+            {
+                stop_.store(true, std::memory_order_relaxed);
+                if (thread_.joinable())
+                {
+                    thread_.join();
+                }
+            }
+
+            struct ReqState
+            {
+                    std::string method_;
+                    std::string path_;
+                    std::string range_;
+            };
+
+            struct BodyState
+            {
+                    std::string data_;
+                    std::size_t off_ = 0U;
+            };
+
+            auto runServer(SSL_CTX* ctx, SOCKET fd) -> void
+            {
+                SSL* listener = ::SSL_new_listener(ctx, 0U);
+                if (!listener)
+                {
+                    ::closesocket(fd);
+                    ::SSL_CTX_free(ctx);
+                    return;
+                }
+                if (::SSL_set_fd(listener, static_cast<int>(fd)) != 1 ||
+                    ::SSL_listen(listener) != 1 || ::SSL_set_blocking_mode(listener, 0) != 1)
+                {
+                    ::SSL_free(listener);
+                    ::closesocket(fd);
+                    ::SSL_CTX_free(ctx);
+                    return;
+                }
+
+                struct ConnCtx
+                {
+                        EmbeddedH3Server* srv_;
+                        SSL* conn_ = nullptr;
+                        nghttp3_conn* h3_ = nullptr;
+                        std::unordered_map<std::int64_t, SSL*> uni_send_;
+                        std::unordered_map<std::int64_t, SSL*> uni_recv_;
+                        std::unordered_map<std::int64_t, SSL*> bidi_;
+                        std::unordered_map<std::int64_t, ReqState> reqs_;
+                        std::unordered_map<std::int64_t, std::unique_ptr<BodyState>> bodies_;
+                };
+
+                std::vector<std::unique_ptr<ConnCtx>> conns;
+                std::vector<std::uint8_t> buf(65536U);
+
+                while (!stop_.load(std::memory_order_relaxed))
+                {
+                    ::SSL_handle_events(listener);
+                    if (SSL* c = ::SSL_accept_connection(listener, SSL_ACCEPT_CONNECTION_NO_BLOCK))
+                    {
+                        accepted_conns_.fetch_add(1U, std::memory_order_relaxed);
+                        ::SSL_set_blocking_mode(c, 0);
+                        ::SSL_set_default_stream_mode(c, SSL_DEFAULT_STREAM_MODE_NONE);
+                        ::SSL_set_incoming_stream_policy(c, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0U);
+                        auto cc = std::make_unique<ConnCtx>();
+                        cc->srv_ = this;
+                        cc->conn_ = c;
+                        conns.push_back(std::move(cc));
+                    }
+
+                    for (auto& cc : conns)
+                    {
+                        ::SSL_handle_events(cc->conn_);
+                        if (!cc->h3_ && ::SSL_is_init_finished(cc->conn_) == 1)
+                        {
+                            nghttp3_callbacks cbs{};
+                            cbs.recv_header = [](nghttp3_conn*, std::int64_t sid, std::int32_t,
+                                                 nghttp3_rcbuf* name, nghttp3_rcbuf* value,
+                                                 std::uint8_t, void* ud, void*) -> int
+                            {
+                                auto* cctx = static_cast<ConnCtx*>(ud);
+                                auto nb = nghttp3_rcbuf_get_buf(name);
+                                auto vb = nghttp3_rcbuf_get_buf(value);
+                                std::string_view k(reinterpret_cast<const char*>(nb.base), nb.len);
+                                std::string_view v(reinterpret_cast<const char*>(vb.base), vb.len);
+                                auto& r = cctx->reqs_[sid];
+                                if (k == ":method")
+                                    r.method_ = std::string(v);
+                                else if (k == ":path")
+                                    r.path_ = std::string(v);
+                                else if (k == "range")
+                                    r.range_ = std::string(v);
+                                return 0;
+                            };
+                            cbs.end_headers = [](nghttp3_conn* h3, std::int64_t sid, int, void* ud,
+                                                 void*) -> int
+                            {
+                                auto* cctx = static_cast<ConnCtx*>(ud);
+                                auto req = cctx->reqs_[sid];
+                                cctx->reqs_.erase(sid);
+                                cctx->srv_->h3_requests_.fetch_add(1U, std::memory_order_relaxed);
+                                if (req.path_ == "/rst")
+                                {
+                                    if (auto it = cctx->bidi_.find(sid); it != cctx->bidi_.end())
+                                    {
+                                        SSL_STREAM_RESET_ARGS args{0x010CU};
+                                        static_cast<void>(
+                                            ::SSL_stream_reset(it->second, &args, sizeof(args)));
+                                    }
+                                    return 0;
+                                }
+                                std::string body;
+                                std::string ce;
+                                std::string status = "200";
+                                std::string cr;
+                                if (req.path_ == "/br")
+                                {
+                                    body = cctx->srv_->br_payload_;
+                                    ce = "br";
+                                }
+                                else if (req.path_ == "/zstd")
+                                {
+                                    body = cctx->srv_->zstd_payload_;
+                                    ce = "zstd";
+                                }
+                                else if (req.path_ == "/gz-br")
+                                {
+                                    body = cctx->srv_->gz_br_payload_;
+                                    ce = "gzip, br";
+                                }
+                                else if (!req.range_.empty() && req.range_.starts_with("bytes="))
+                                {
+                                    const auto spec = req.range_.substr(6);
+                                    const auto dash = spec.find('-');
+                                    const std::size_t start = std::stoull(spec.substr(0, dash));
+                                    const std::size_t end =
+                                        (dash + 1 < spec.size())
+                                            ? std::stoull(spec.substr(dash + 1))
+                                            : (cctx->srv_->payload_.size() - 1U);
+                                    body = cctx->srv_->payload_.substr(start, end - start + 1U);
+                                    status = "206";
+                                    cr = "bytes " + std::to_string(start) + "-" +
+                                         std::to_string(end) + "/" +
+                                         std::to_string(cctx->srv_->payload_.size());
+                                }
+                                else
+                                {
+                                    body = cctx->srv_->payload_;
+                                }
+                                std::string len_s = std::to_string(body.size());
+                                std::vector<nghttp3_nv> nva;
+                                nva.push_back(makeNv(":status", status));
+                                nva.push_back(makeNv("accept-ranges", "bytes"));
+                                nva.push_back(makeNv("content-length", len_s));
+                                if (!ce.empty())
+                                    nva.push_back(makeNv("content-encoding", ce));
+                                if (!cr.empty())
+                                    nva.push_back(makeNv("content-range", cr));
+                                if (req.method_ == "HEAD" || body.empty())
+                                {
+                                    nghttp3_conn_submit_response(h3, sid, nva.data(), nva.size(),
+                                                                 nullptr);
+                                    return 0;
+                                }
+                                auto bs = std::make_unique<BodyState>();
+                                bs->data_ = std::move(body);
+                                nghttp3_data_reader dr{};
+                                dr.read_data = [](nghttp3_conn*, std::int64_t, nghttp3_vec* vec,
+                                                  std::size_t, std::uint32_t* pflags, void* ud2,
+                                                  void* sud) -> nghttp3_ssize
+                                {
+                                    static_cast<void>(ud2);
+                                    auto* b = static_cast<BodyState*>(sud);
+                                    const std::size_t rem = b->data_.size() - b->off_;
+                                    if (rem == 0U)
+                                    {
+                                        *pflags |= NGHTTP3_DATA_FLAG_EOF;
+                                        return 0;
+                                    }
+                                    vec[0].base = const_cast<std::uint8_t*>(
+                                        reinterpret_cast<const std::uint8_t*>(b->data_.data() +
+                                                                              b->off_));
+                                    vec[0].len = rem;
+                                    b->off_ += rem;
+                                    *pflags |= NGHTTP3_DATA_FLAG_EOF;
+                                    return 1;
+                                };
+                                cctx->bodies_[sid] = std::move(bs);
+                                nghttp3_conn_set_stream_user_data(h3, sid,
+                                                                  cctx->bodies_[sid].get());
+                                nghttp3_conn_submit_response(h3, sid, nva.data(), nva.size(), &dr);
+                                return 0;
+                            };
+                            nghttp3_settings st{};
+                            nghttp3_settings_default(&st);
+                            if (nghttp3_conn_server_new(&cc->h3_, &cbs, &st, nullptr, cc.get()) ==
+                                0)
+                            {
+                                nghttp3_conn_set_max_client_streams_bidi(cc->h3_, 100);
+                                auto openUni = [&]() -> std::int64_t
+                                {
+                                    SSL* s = ::SSL_new_stream(cc->conn_, SSL_STREAM_FLAG_UNI);
+                                    const auto id =
+                                        static_cast<std::int64_t>(::SSL_get_stream_id(s));
+                                    cc->uni_send_[id] = s;
+                                    return id;
+                                };
+                                nghttp3_conn_bind_control_stream(cc->h3_, openUni());
+                                const auto qenc = openUni();
+                                const auto qdec = openUni();
+                                nghttp3_conn_bind_qpack_streams(cc->h3_, qenc, qdec);
+                            }
+                        }
+                        if (!cc->h3_)
+                        {
+                            continue;
+                        }
+                        while (SSL* s = ::SSL_accept_stream(cc->conn_, SSL_ACCEPT_STREAM_NO_BLOCK))
+                        {
+                            const auto id = static_cast<std::int64_t>(::SSL_get_stream_id(s));
+                            if (::SSL_get_stream_type(s) == SSL_STREAM_TYPE_BIDI)
+                                cc->bidi_[id] = s;
+                            else
+                                cc->uni_recv_[id] = s;
+                        }
+                        auto pumpRead = [&](std::unordered_map<std::int64_t, SSL*>& map)
+                        {
+                            for (auto& [sid, s] : map)
+                            {
+                                for (int k = 0; k < 4; ++k)
+                                {
+                                    std::size_t got = 0U;
+                                    const int rc = ::SSL_read_ex(s, buf.data(), buf.size(), &got);
+                                    if (rc == 1 && got > 0U)
+                                    {
+                                        nghttp3_conn_read_stream2(cc->h3_, sid, buf.data(), got, 0,
+                                                                  nowNs());
+                                        continue;
+                                    }
+                                    if (::SSL_get_stream_read_state(s) == SSL_STREAM_STATE_FINISHED)
+                                    {
+                                        nghttp3_conn_read_stream2(cc->h3_, sid, nullptr, 0U, 1,
+                                                                  nowNs());
+                                    }
+                                    break;
+                                }
+                            }
+                        };
+                        pumpRead(cc->uni_recv_);
+                        pumpRead(cc->bidi_);
+
+                        for (int g = 0; g < 64; ++g)
+                        {
+                            std::array<nghttp3_vec, 16> vecs{};
+                            std::int64_t sid = -1;
+                            int fin = 0;
+                            const auto cnt = nghttp3_conn_writev_stream(cc->h3_, &sid, &fin,
+                                                                        vecs.data(), vecs.size());
+                            if (cnt < 0 || (sid == -1 && cnt == 0))
+                                break;
+                            SSL* s = nullptr;
+                            if (auto it = cc->uni_send_.find(sid); it != cc->uni_send_.end())
+                                s = it->second;
+                            else if (auto it2 = cc->bidi_.find(sid); it2 != cc->bidi_.end())
+                                s = it2->second;
+                            if (!s)
+                                break;
+                            std::size_t total = 0U;
+                            bool blocked = false;
+                            for (nghttp3_ssize i = 0; i < cnt; ++i)
+                            {
+                                if (vecs[static_cast<std::size_t>(i)].len == 0U)
+                                    continue;
+                                std::size_t w = 0U;
+                                const int rc =
+                                    ::SSL_write_ex(s, vecs[static_cast<std::size_t>(i)].base,
+                                                   vecs[static_cast<std::size_t>(i)].len, &w);
+                                if (rc == 1 && w > 0U)
+                                {
+                                    total += w;
+                                    if (w < vecs[static_cast<std::size_t>(i)].len)
+                                    {
+                                        blocked = true;
+                                        break;
+                                    }
+                                }
+                                else
+                                {
+                                    blocked = true;
+                                    break;
+                                }
+                            }
+                            if (total > 0U)
+                            {
+                                nghttp3_conn_add_write_offset(cc->h3_, sid, total);
+                                nghttp3_conn_add_ack_offset(cc->h3_, sid, total);
+                            }
+                            if (fin != 0 && !blocked)
+                            {
+                                static_cast<void>(::SSL_stream_conclude(s, 0U));
+                                nghttp3_conn_add_write_offset(cc->h3_, sid, 0U);
+                            }
+                            if (blocked)
+                                break;
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+
+                for (auto& cc : conns)
+                {
+                    if (cc->h3_)
+                        nghttp3_conn_del(cc->h3_);
+                    for (auto& [_, s] : cc->uni_send_)
+                        ::SSL_free(s);
+                    for (auto& [_, s] : cc->uni_recv_)
+                        ::SSL_free(s);
+                    for (auto& [_, s] : cc->bidi_)
+                        ::SSL_free(s);
+                    if (cc->conn_)
+                        ::SSL_free(cc->conn_);
+                }
+                ::SSL_free(listener);
+                ::closesocket(fd);
+                ::SSL_CTX_free(ctx);
+            }
+    };
+} // namespace
+
+BOOST_AUTO_TEST_CASE(altSvcParsingTest)
+{
+    const auto h1 = parseAltSvcH3("h3=\":443\"; ma=86400", 443U);
+    BOOST_REQUIRE(h1.has_value());
+    BOOST_CHECK(!h1->clear_);
+    BOOST_CHECK_EQUAL(h1->port_, 443U);
+    BOOST_CHECK_EQUAL(h1->max_age_sec_, 86400U);
+
+    const auto h2 = parseAltSvcH3("h3-29=\":443\", h3=\":8443\"; ma=120", 443U);
+    BOOST_REQUIRE(h2.has_value());
+    BOOST_CHECK_EQUAL(h2->port_, 8443U);
+    BOOST_CHECK_EQUAL(h2->max_age_sec_, 120U);
+
+    const auto clr = parseAltSvcH3("clear", 443U);
+    BOOST_REQUIRE(clr.has_value());
+    BOOST_CHECK(clr->clear_);
+
+    const auto zero_ma = parseAltSvcH3("h3=\":443\"; ma=0", 443U);
+    BOOST_REQUIRE(zero_ma.has_value());
+    BOOST_CHECK(zero_ma->clear_);
+
+    // Reject cross-origin host hijack.
+    BOOST_CHECK(!parseAltSvcH3("h3=\"evil.example:443\"; ma=600", 443U).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(http3OpenSslQuicMultiplexAndEncodingTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        std::string payload;
+        payload.reserve(256U * 1024U);
+        for (std::size_t i = 0U; i < 4096U; ++i)
+        {
+            payload += "aria2-next HTTP/3 OpenSSL QUIC + nghttp3 line #" + std::to_string(i) +
+                       " 0123456789abcdef\n";
+        }
+        const std::string expected_sha = computeSha256Hex(payload);
+
+        EmbeddedH3Server h3_srv(payload);
+        const boost::asio::ip::udp::endpoint peer(boost::asio::ip::make_address_v4("127.0.0.1"),
+                                                  h3_srv.port_);
+        TlsContextOptions tls_opts{.check_certificate_ = false};
+        auto session = co_await Http3Session::connect(boost::cobalt::this_thread::get_executor(),
+                                                      peer, "127.0.0.1", tls_opts, 5U);
+        BOOST_REQUIRE(session && session->isAlive());
+
+        const std::string authority = "127.0.0.1:" + std::to_string(h3_srv.port_);
+        auto readStream = [](auto& st) -> boost::cobalt::promise<std::string>
+        {
+            std::string out;
+            std::vector<std::byte> buf(16384U);
+            for (;;)
+            {
+                const std::size_t n = co_await st.asyncReadData(buf);
+                if (n == 0U)
+                    break;
+                out.append(reinterpret_cast<const char*>(buf.data()), n);
+            }
+            co_return out;
+        };
+
+        // 1. 4 concurrent Range streams multiplexed over 1 single QUIC connection.
+        const std::size_t part = payload.size() / 4U;
+        auto mkRange = [](std::size_t a,
+                          std::size_t b) -> std::vector<std::pair<std::string, std::string>>
+        {
+            return {
+                {"range", "bytes=" + std::to_string(a) + "-" + std::to_string(b)}
+            };
+        };
+        const auto r0 = mkRange(0U, part - 1U);
+        const auto r1 = mkRange(part, 2U * part - 1U);
+        const auto r2 = mkRange(2U * part, 3U * part - 1U);
+        const auto r3 = mkRange(3U * part, payload.size() - 1U);
+        auto s0 = session->openStream("GET", authority, "/f", r0);
+        auto s1 = session->openStream("GET", authority, "/f", r1);
+        auto s2 = session->openStream("GET", authority, "/f", r2);
+        auto s3 = session->openStream("GET", authority, "/f", r3);
+
+        BOOST_CHECK_EQUAL((co_await s0->asyncReadHeaders()).status_code_, 206U);
+        BOOST_CHECK_EQUAL((co_await s1->asyncReadHeaders()).status_code_, 206U);
+        BOOST_CHECK_EQUAL((co_await s2->asyncReadHeaders()).status_code_, 206U);
+        BOOST_CHECK_EQUAL((co_await s3->asyncReadHeaders()).status_code_, 206U);
+
+        const std::string combined = (co_await readStream(*s0)) + (co_await readStream(*s1)) +
+                                     (co_await readStream(*s2)) + (co_await readStream(*s3));
+        BOOST_CHECK_EQUAL(combined.size(), payload.size());
+        BOOST_CHECK_EQUAL(computeSha256Hex(combined), expected_sha);
+        BOOST_CHECK_EQUAL(h3_srv.accepted_conns_.load(), 1U);
+
+        // 2. Content-Encoding (br, zstd, stacked gzip, br) over HTTP/3.
+        auto checkDecoded = [&](std::string_view path,
+                                std::string_view ce_hdr) -> boost::cobalt::task<void>
+        {
+            auto st = session->openStream("GET", authority, path, {});
+            const auto hdrs = co_await st->asyncReadHeaders();
+            BOOST_REQUIRE_EQUAL(hdrs.status_code_, 200U);
+            const std::string raw = co_await readStream(*st);
+            const auto list = aria2_next::protocol::http::parseContentEncodingList(ce_hdr);
+            ContentDecoder dec(list);
+            std::string decoded;
+            std::vector<std::byte> out(16384U);
+            std::size_t off = 0U;
+            while (off < raw.size() || dec.hasPendingOutput())
+            {
+                const auto res = dec.feedTo(
+                    std::as_bytes(std::span<const char>(raw.data() + off, raw.size() - off)), out);
+                off += res.consumed_;
+                decoded.append(reinterpret_cast<const char*>(out.data()), res.produced_);
+                if (res.consumed_ == 0U && res.produced_ == 0U && !dec.hasPendingOutput())
+                    break;
+            }
+            BOOST_CHECK(dec.complete());
+            BOOST_CHECK_EQUAL(computeSha256Hex(decoded), expected_sha);
+        };
+#ifdef ARIA2_NEXT_HAVE_BROTLI_ENC
+        co_await checkDecoded("/br", "br");
+        co_await checkDecoded("/gz-br", "gzip, br");
+#endif
+#ifdef ARIA2_NEXT_HAVE_ZSTD
+        co_await checkDecoded("/zstd", "zstd");
+#endif
+        // 3. Alt-Svc upgrade end-to-end via HttpClient (HTTP/1.1 advertises h3, 2nd req uses H3).
+        using tcp = boost::asio::ip::tcp;
+        using ssl_sock = boost::asio::ssl::stream<tcp::socket>;
+        boost::asio::ssl::context h1_ctx(boost::asio::ssl::context::tls_server);
+        makeSelfSignedCert(h1_ctx.native_handle());
+        tcp::acceptor acc(boost::cobalt::this_thread::get_executor(),
+                          tcp::endpoint(boost::asio::ip::make_address_v4("127.0.0.1"), 0U));
+        const std::uint16_t h1_port = acc.local_endpoint().port();
+        std::atomic<bool> stop_h1{false};
+        const std::string alt_svc = "h3=\":" + std::to_string(h3_srv.port_) + "\"; ma=60";
+
+        auto serveH1 = [&]() -> boost::cobalt::task<void>
+        {
+            while (!stop_h1.load(std::memory_order_relaxed))
+            {
+                tcp::socket ts(boost::cobalt::this_thread::get_executor());
+                try
+                {
+                    co_await acc.async_accept(ts, boost::cobalt::use_op);
+                }
+                catch (...)
+                {
+                    break;
+                }
+                ssl_sock ss(std::move(ts), h1_ctx);
+                try
+                {
+                    co_await ss.async_handshake(boost::asio::ssl::stream_base::server,
+                                                boost::cobalt::use_op);
+                    boost::beast::flat_buffer buf;
+                    boost::beast::http::request<boost::beast::http::string_body> req;
+                    co_await boost::beast::http::async_read(ss, buf, req, boost::cobalt::use_op);
+                    boost::beast::http::response<boost::beast::http::string_body> res;
+                    res.version(11);
+                    res.keep_alive(false);
+                    res.result(boost::beast::http::status::ok);
+                    res.set(boost::beast::http::field::alt_svc, alt_svc);
+                    res.set(boost::beast::http::field::content_length,
+                            std::to_string(payload.size()));
+                    if (req.method() != boost::beast::http::verb::head)
+                    {
+                        res.body() = payload;
+                    }
+                    co_await boost::beast::http::async_write(ss, res, boost::cobalt::use_op);
+                }
+                catch (...)
+                {
+                }
+            }
+        };
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), serveH1(),
+                             [](std::exception_ptr) noexcept -> void {});
+
+        BlockingPool pool(2U);
+        DnsResolver resolver;
+        ClientTlsContext tls(pool, {.check_certificate_ = false});
+        CookieStore cookies;
+        HttpClientConfig cfg;
+        cfg.check_certificate_ = false;
+        cfg.enable_http3_ = true;
+        cfg.enable_http2_ = false;
+        cfg.no_proxy_ = "127.0.0.1";
+        auto conn_pool = createHttpConnectionPool();
+        HttpClient client(resolver, tls, cookies, cfg, conn_pool);
+        const std::string h1_url = "https://127.0.0.1:" + std::to_string(h1_port) + "/f";
+
+        // First probe over HTTP/1.1 receives Alt-Svc: h3=":<h3_port>".
+        const auto p1 = co_await client.asyncProbe(h1_url);
+        BOOST_CHECK_EQUAL(p1.status_code_, 200U);
+        // Second request must automatically upgrade to HTTP/3!
+        const std::size_t before_h3 = h3_srv.h3_requests_.load();
+        auto upgraded = co_await client.asyncOpenRange(h1_url, 0U, std::nullopt);
+        BOOST_CHECK_EQUAL(upgraded.statusCode(), 200U);
+        std::string got;
+        std::vector<std::byte> buf(32768U);
+        for (;;)
+        {
+            const std::size_t n = co_await upgraded.asyncReadChunk(buf);
+            if (n == 0U)
+                break;
+            got.append(reinterpret_cast<const char*>(buf.data()), n);
+        }
+        BOOST_CHECK_EQUAL(computeSha256Hex(got), expected_sha);
+        BOOST_CHECK(h3_srv.h3_requests_.load() > before_h3);
+
+        stop_h1.store(true, std::memory_order_relaxed);
+        boost::system::error_code ec;
+        acc.close(ec);
+        session->close();
+    };
+    boost::cobalt::run(run());
+}

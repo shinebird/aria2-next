@@ -649,6 +649,7 @@ namespace aria2_next::core
         http_cfg.use_head_ = opts.getBool(PrefId::use_head);
         http_cfg.keep_alive_ = opts.getBool(PrefId::enable_http_keep_alive);
         http_cfg.enable_http2_ = opts.getBool(PrefId::enable_http2);
+        http_cfg.enable_http3_ = opts.getBool(PrefId::enable_http3);
         http_cfg.content_disposition_default_utf8_ =
             opts.getBool(PrefId::content_disposition_default_utf8);
         const auto socket_recv_buffer_size = static_cast<std::size_t>(
@@ -659,6 +660,7 @@ namespace aria2_next::core
         http_cfg.io_timeout_sec_ =
             static_cast<std::uint32_t>(std::max<std::int64_t>(0, opts.getInt64(PrefId::timeout)));
         http_cfg.check_certificate_ = tls_opts.check_certificate_;
+        http_cfg.tls_options_ = tls_opts;
         http_cfg.tls_policy_key_.reserve(tls_opts.min_tls_version_.size() +
                                          tls_opts.ca_certificate_path_.size() +
                                          tls_opts.client_certificate_path_.size() +

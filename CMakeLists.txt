@@ -24,6 +24,8 @@ option(ARIA2_NEXT_ENABLE_ZSTD "Enable Zstd HTTP Content-Encoding decompression" 
 set(ARIA2_NEXT_ZSTD_ROOT "" CACHE PATH "Path to Zstd install prefix")
 option(ARIA2_NEXT_ENABLE_HTTP2 "Enable HTTP/2 support via nghttp2" ON)
 set(ARIA2_NEXT_NGHTTP2_ROOT "" CACHE PATH "Path to nghttp2 install prefix")
+option(ARIA2_NEXT_ENABLE_HTTP3 "Enable HTTP/3 support via OpenSSL QUIC and nghttp3" ON)
+set(ARIA2_NEXT_NGHTTP3_ROOT "" CACHE PATH "Path to nghttp3 install prefix")
 option(ARIA2_NEXT_RELEASE_BUILD "Build release configuration without developer-only options" OFF)
 option(ARIA2_NEXT_ENABLE_WEBUI "Embed built Vue WebUI from data/ui" ON)
 option(ARIA2_NEXT_ENABLE_WEBUI_DIR "Enable developer-only --webui-dir option" ON)
@@ -122,6 +124,27 @@ if(ARIA2_NEXT_ENABLE_HTTP2)
     endif()
 endif()
 
+set(ARIA2_NEXT_NGHTTP3_TARGET "")
+if(ARIA2_NEXT_ENABLE_HTTP3)
+    if(ARIA2_NEXT_NGHTTP3_ROOT)
+        find_package(nghttp3 CONFIG QUIET
+                     HINTS "${ARIA2_NEXT_NGHTTP3_ROOT}/lib/cmake/nghttp3" NO_DEFAULT_PATH)
+    else()
+        find_package(nghttp3 CONFIG QUIET)
+    endif()
+    if(TARGET nghttp3::nghttp3_static)
+        set(ARIA2_NEXT_NGHTTP3_TARGET nghttp3::nghttp3_static)
+        set(ARIA2_NEXT_NGHTTP3_STATIC ON)
+    elseif(TARGET nghttp3::nghttp3)
+        set(ARIA2_NEXT_NGHTTP3_TARGET nghttp3::nghttp3)
+        set(ARIA2_NEXT_NGHTTP3_STATIC OFF)
+    else()
+        message(FATAL_ERROR
+            "ARIA2_NEXT_ENABLE_HTTP3 is ON but nghttp3 CMake package was not found. "
+            "Set ARIA2_NEXT_NGHTTP3_ROOT or pass -DARIA2_NEXT_ENABLE_HTTP3=OFF.")
+    endif()
+endif()
+
 add_library(
     aria2next_core STATIC
     src/util/StringUtil.cpp
@@ -171,6 +194,7 @@ add_library(
     src/protocol/http/GzipDecoder.cpp
     src/protocol/http/HttpClient.cpp
     $<$<BOOL:${ARIA2_NEXT_ENABLE_HTTP2}>:src/protocol/http/Http2Session.cpp>
+    $<$<BOOL:${ARIA2_NEXT_ENABLE_HTTP3}>:src/protocol/http/Http3Session.cpp>
     src/protocol/ftp/FtpReply.cpp
     src/protocol/ftp/FtpClient.cpp
     src/protocol/sftp/SftpClient.cpp
@@ -215,6 +239,14 @@ if(ARIA2_NEXT_ENABLE_HTTP2)
     target_compile_definitions(aria2next_core PUBLIC ARIA2_NEXT_HAVE_HTTP2=1)
     if(ARIA2_NEXT_NGHTTP2_STATIC)
         target_compile_definitions(aria2next_core PRIVATE NGHTTP2_STATICLIB)
+    endif()
+endif()
+
+if(ARIA2_NEXT_ENABLE_HTTP3)
+    target_link_libraries(aria2next_core PRIVATE ${ARIA2_NEXT_NGHTTP3_TARGET})
+    target_compile_definitions(aria2next_core PUBLIC ARIA2_NEXT_HAVE_HTTP3=1)
+    if(ARIA2_NEXT_NGHTTP3_STATIC)
+        target_compile_definitions(aria2next_core PRIVATE NGHTTP3_STATICLIB)
     endif()
 endif()
 
@@ -774,6 +806,25 @@ if(BUILD_TESTING)
             target_link_libraries(aria2_next_http2_tests PRIVATE ${ARIA2_NEXT_ZSTD_TARGET})
         endif()
         set_tests_properties(aria2_next_http2_tests PROPERTIES TIMEOUT 60)
+    endif()
+    if(ARIA2_NEXT_ENABLE_HTTP3)
+        aria2_next_add_test(aria2_next_http3_tests tests/Http3Test.cpp)
+        target_link_libraries(aria2_next_http3_tests PRIVATE ${ARIA2_NEXT_NGHTTP3_TARGET})
+        if(ARIA2_NEXT_NGHTTP3_STATIC)
+            target_compile_definitions(aria2_next_http3_tests PRIVATE NGHTTP3_STATICLIB)
+        endif()
+        if(ARIA2_NEXT_ENABLE_BROTLI AND ARIA2_NEXT_BROTLIENC_LIBRARY)
+            target_include_directories(aria2_next_http3_tests PRIVATE
+                                       "${ARIA2_NEXT_BROTLI_INCLUDE_DIR}")
+            target_link_libraries(aria2_next_http3_tests PRIVATE
+                "${ARIA2_NEXT_BROTLIENC_LIBRARY}"
+                "${ARIA2_NEXT_BROTLICOMMON_LIBRARY}")
+            target_compile_definitions(aria2_next_http3_tests PRIVATE ARIA2_NEXT_HAVE_BROTLI_ENC=1)
+        endif()
+        if(ARIA2_NEXT_ENABLE_ZSTD)
+            target_link_libraries(aria2_next_http3_tests PRIVATE ${ARIA2_NEXT_ZSTD_TARGET})
+        endif()
+        set_tests_properties(aria2_next_http3_tests PROPERTIES TIMEOUT 60)
     endif()
     if(ARIA2_NEXT_ENABLE_BROTLI AND ARIA2_NEXT_BROTLIENC_LIBRARY)
         target_include_directories(aria2_next_http_tests PRIVATE "${ARIA2_NEXT_BROTLI_INCLUDE_DIR}")

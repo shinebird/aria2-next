@@ -1206,6 +1206,16 @@ namespace aria2_next::option
              .description_ = "Negotiate HTTP/2 (h2) over TLS via ALPN when supported.",
              },
             {
+             .id_ = PrefId::enable_http3,
+             .name_ = "enable-http3",
+             .arg_kind_ = ArgKind::opt_arg,
+             .validator_ = ValidatorKind::boolean,
+             .default_value_ = "true",
+             .help_tags_ = tag::http,
+             .flags_ = task_rw,
+             .description_ = "Upgrade HTTPS requests to HTTP/3 (h3) over QUIC when advertised "
+                                "via Alt-Svc, falling back to HTTP/2 or HTTP/1.1 on failure.", },
+            {
              .id_ = PrefId::header,
              .name_ = "header",
              .validator_ = ValidatorKind::string_any,

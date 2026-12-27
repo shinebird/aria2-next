@@ -8,6 +8,9 @@
 #ifdef ARIA2_NEXT_HAVE_HTTP2
     #include "protocol/http/Http2Session.hpp"
 #endif
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+    #include "protocol/http/Http3Session.hpp"
+#endif
 #include "protocol/http/HttpAuth.hpp"
 #include "util/Compiler.hpp"
 #include "util/StringUtil.hpp"
@@ -27,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -35,6 +39,9 @@
 #include <boost/asio/async_result.hpp>
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/steady_timer.hpp>
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+    #include <boost/asio/ip/udp.hpp>
+#endif
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http/buffer_body.hpp>
 #include <boost/beast/http/empty_body.hpp>
@@ -560,7 +567,123 @@ namespace aria2_next::protocol::http
             };
             std::vector<H2Entry> h2_sessions_;
 #endif
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            struct H3Entry
+            {
+                    PoolKey key_;
+                    std::shared_ptr<Http3Session> session_;
+            };
+            struct AltSvcEntry
+            {
+                    std::uint16_t port_ = 443U;
+                    std::chrono::steady_clock::time_point expires_at_{};
+                    bool failed_ = false;
+            };
+            std::vector<H3Entry> h3_sessions_;
+            std::unordered_map<std::string, AltSvcEntry> alt_svc_cache_;
+#endif
             std::atomic<std::size_t> reused_count_{0U};
+
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            static auto makeOriginKey(const ParsedHttpUri& parsed) -> std::string
+            {
+                return util::toLowerAscii(parsed.host_) + ':' + std::to_string(parsed.port_);
+            }
+
+            [[nodiscard]] auto takeH3(const PoolKey& key) -> std::shared_ptr<Http3Session>
+            {
+                std::lock_guard lock(mutex_);
+                std::erase_if(h3_sessions_, [](const H3Entry& e) noexcept -> bool
+                              { return !e.session_ || !e.session_->isAlive(); });
+                for (auto it = h3_sessions_.rbegin(); it != h3_sessions_.rend(); ++it)
+                {
+                    if (it->key_ == key && it->session_->canAcceptNewStream())
+                    {
+                        return it->session_;
+                    }
+                }
+                return {};
+            }
+
+            auto putH3(PoolKey key, std::shared_ptr<Http3Session> session) -> void
+            {
+                if (!session || !session->isAlive())
+                {
+                    return;
+                }
+                std::lock_guard lock(mutex_);
+                std::erase_if(h3_sessions_, [](const H3Entry& e) noexcept -> bool
+                              { return !e.session_ || !e.session_->isAlive(); });
+                h3_sessions_.push_back(H3Entry{std::move(key), std::move(session)});
+            }
+
+            auto recordAltSvc(const ParsedHttpUri& parsed, std::string_view header_value) -> void
+            {
+                if (!parsed.is_https_)
+                {
+                    return;
+                }
+                const auto hint = parseAltSvcH3(header_value, parsed.port_);
+                if (!hint)
+                {
+                    return;
+                }
+                const auto origin_key = makeOriginKey(parsed);
+                std::lock_guard lock(mutex_);
+                if (hint->clear_)
+                {
+                    alt_svc_cache_.erase(origin_key);
+                    return;
+                }
+                const auto exp =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(hint->max_age_sec_);
+                auto& entry = alt_svc_cache_[origin_key];
+                if (!entry.failed_ || entry.port_ != hint->port_)
+                {
+                    entry.port_ = hint->port_;
+                    entry.expires_at_ = exp;
+                    entry.failed_ = false;
+                }
+            }
+
+            [[nodiscard]] auto lookupAltSvcPort(const ParsedHttpUri& parsed)
+                -> std::optional<std::uint16_t>
+            {
+                if (!parsed.is_https_)
+                {
+                    return std::nullopt;
+                }
+                const auto origin_key = makeOriginKey(parsed);
+                const auto now = std::chrono::steady_clock::now();
+                std::lock_guard lock(mutex_);
+                auto it = alt_svc_cache_.find(origin_key);
+                if (it == alt_svc_cache_.end())
+                {
+                    return std::nullopt;
+                }
+                if (now >= it->second.expires_at_)
+                {
+                    alt_svc_cache_.erase(it);
+                    return std::nullopt;
+                }
+                if (it->second.failed_)
+                {
+                    return std::nullopt;
+                }
+                return it->second.port_;
+            }
+
+            auto markAltSvcFailed(const ParsedHttpUri& parsed) -> void
+            {
+                const auto origin_key = makeOriginKey(parsed);
+                const auto exp = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+                std::lock_guard lock(mutex_);
+                auto& entry = alt_svc_cache_[origin_key];
+                entry.port_ = parsed.port_;
+                entry.expires_at_ = exp;
+                entry.failed_ = true;
+            }
+#endif
 
 #ifdef ARIA2_NEXT_HAVE_HTTP2
             [[nodiscard]] auto takeH2(const PoolKey& key) -> std::shared_ptr<Http2Session>
@@ -676,6 +799,17 @@ namespace aria2_next::protocol::http
                     }
                 }
                 h2_sessions_.clear();
+#endif
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+                for (auto& e : h3_sessions_)
+                {
+                    if (e.session_)
+                    {
+                        e.session_->close();
+                    }
+                }
+                h3_sessions_.clear();
+                alt_svc_cache_.clear();
 #endif
             }
 
@@ -867,6 +1001,148 @@ namespace aria2_next::protocol::http
             else
             {
                 out.suggested_filename_ = extractFilenameFromUrlPath(parsed.target_);
+            }
+        }
+#endif
+
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+        auto findH3Header(const Http3ResponseHeaders& resp, std::string_view name)
+            -> std::string_view
+        {
+            for (const auto& [k, v] : resp.headers_)
+            {
+                if (util::iequalsAscii(k, name))
+                {
+                    return v;
+                }
+            }
+            return {};
+        }
+
+        auto joinH3Header(const Http3ResponseHeaders& resp, std::string_view name) -> std::string
+        {
+            std::string combined;
+            for (const auto& [k, v] : resp.headers_)
+            {
+                if (!util::iequalsAscii(k, name))
+                {
+                    continue;
+                }
+                const std::string_view part = util::trim(v);
+                if (part.empty())
+                {
+                    continue;
+                }
+                if (!combined.empty())
+                {
+                    combined.append(", ");
+                }
+                combined.append(part);
+            }
+            return combined;
+        }
+
+        auto awaitH3Headers(Http3StreamHandle& stream, std::uint32_t timeout_sec)
+            -> boost::cobalt::promise<Http3ResponseHeaders>
+        {
+            if (timeout_sec == 0U)
+            {
+                co_return co_await stream.asyncReadHeaders();
+            }
+            auto outcome =
+                co_await boost::cobalt::race(stream.asyncReadHeaders(), sleepTimeout(timeout_sec));
+            if (outcome.index() == 1U)
+            {
+                stream.close();
+                throw std::runtime_error("HTTP/3 header read timed out");
+            }
+            co_return std::move(boost::variant2::get<0>(outcome));
+        }
+
+        auto populateProbeFromH3Headers(HttpProbeResult& out, const std::string& current_uri,
+                                        const ParsedHttpUri& parsed,
+                                        const Http3ResponseHeaders& resp,
+                                        bool content_disposition_default_utf8) -> void
+        {
+            out.final_uri_ = current_uri;
+            out.status_code_ = resp.status_code_;
+            out.etag_ = std::string(findH3Header(resp, "etag"));
+            out.last_modified_ = std::string(findH3Header(resp, "last-modified"));
+            out.content_type_ = std::string(findH3Header(resp, "content-type"));
+            out.content_encoding_ = joinH3Header(resp, "content-encoding");
+
+            const auto accept_ranges = findH3Header(resp, "accept-ranges");
+            out.accept_ranges_ = util::iequalsAscii(util::trim(accept_ranges), "bytes") ||
+                                 (resp.status_code_ == 206U);
+
+            if (resp.status_code_ == 206U)
+            {
+                out.total_length_ = parseContentRangeTotal(findH3Header(resp, "content-range"));
+            }
+            if (!out.total_length_.has_value())
+            {
+                const auto cl = findH3Header(resp, "content-length");
+                if (const auto len = util::parseInt64(cl); len && *len >= 0)
+                {
+                    out.total_length_ = static_cast<std::uint64_t>(*len);
+                }
+            }
+            const auto cd = findH3Header(resp, "content-disposition");
+            if (auto fn = parseContentDispositionFilename(cd, content_disposition_default_utf8))
+            {
+                out.suggested_filename_ = std::move(*fn);
+            }
+            else
+            {
+                out.suggested_filename_ = extractFilenameFromUrlPath(parsed.target_);
+            }
+        }
+
+        auto tryAcquireH3Session(net::DnsResolver& resolver, const HttpClientConfig& cfg,
+                                 const std::shared_ptr<HttpConnectionPool>& pool,
+                                 const PoolKey& pool_key, const ParsedHttpUri& parsed,
+                                 const net::ProxyConfig& proxy)
+            -> boost::cobalt::promise<std::pair<std::shared_ptr<Http3Session>, bool>>
+        {
+            if (!cfg.enable_http3_ || !parsed.is_https_ || proxy.kind_ != net::ProxyKind::none ||
+                !pool)
+            {
+                co_return std::pair<std::shared_ptr<Http3Session>, bool>{nullptr, false};
+            }
+            if (auto existing = pool->takeH3(pool_key))
+            {
+                co_return std::pair{std::move(existing), true};
+            }
+            // Only upgrade to HTTP/3 when advertised via Alt-Svc (no blind UDP 443 probing).
+            const auto alt_port = pool->lookupAltSvcPort(parsed);
+            if (!alt_port)
+            {
+                co_return std::pair<std::shared_ptr<Http3Session>, bool>{nullptr, false};
+            }
+            try
+            {
+                const auto tcp_eps = co_await resolver.asyncResolve(parsed.host_, *alt_port);
+                if (tcp_eps.empty())
+                {
+                    pool->markAltSvcFailed(parsed);
+                    co_return std::pair<std::shared_ptr<Http3Session>, bool>{nullptr, false};
+                }
+                const boost::asio::ip::udp::endpoint udp_ep(tcp_eps.front().address(), *alt_port);
+                auto tls_opts = cfg.tls_options_;
+                tls_opts.check_certificate_ = cfg.check_certificate_;
+                const std::uint32_t hs_timeout =
+                    (cfg.connect_timeout_sec_ > 0U) ? std::min(cfg.connect_timeout_sec_, 5U) : 5U;
+                auto session =
+                    co_await Http3Session::connect(boost::cobalt::this_thread::get_executor(),
+                                                   udp_ep, parsed.host_, tls_opts, hs_timeout);
+                pool->putH3(pool_key, session);
+                co_return std::pair{std::move(session), false};
+            }
+            catch (...)
+            {
+                // Transparent fallback to HTTP/2 or HTTP/1.1 with negative cache.
+                pool->markAltSvcFailed(parsed);
+                co_return std::pair<std::shared_ptr<Http3Session>, bool>{nullptr, false};
             }
         }
 #endif
@@ -1123,6 +1399,9 @@ namespace aria2_next::protocol::http
 #ifdef ARIA2_NEXT_HAVE_HTTP2
             std::shared_ptr<Http2StreamHandle> h2_stream_;
 #endif
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            std::shared_ptr<Http3StreamHandle> h3_stream_;
+#endif
             std::shared_ptr<HttpConnectionPool> pool_;
             PoolKey pool_key_;
             bool keep_alive_eligible_ = false;
@@ -1223,6 +1502,14 @@ namespace aria2_next::protocol::http
                 {
                     h2_stream_->close();
                     h2_stream_.reset();
+                    return;
+                }
+#endif
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+                if (h3_stream_)
+                {
+                    h3_stream_->close();
+                    h3_stream_.reset();
                     return;
                 }
 #endif
@@ -1380,6 +1667,56 @@ namespace aria2_next::protocol::http
                 }
                 const std::size_t got =
                     co_await impl_->h2_stream_->asyncReadData(impl_->encoded_raw_buf_);
+                impl_->encoded_raw_offset_ = 0U;
+                impl_->encoded_raw_len_ = got;
+                if (got == 0U && !impl_->content_decoder_->hasPendingOutput())
+                {
+                    co_return 0U;
+                }
+            }
+        }
+#endif
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+        if (impl_->h3_stream_)
+        {
+            if (!impl_->content_decoder_)
+            {
+                co_return co_await impl_->h3_stream_->asyncReadData(out);
+            }
+            for (;;)
+            {
+                if ((impl_->encoded_raw_offset_ < impl_->encoded_raw_len_ ||
+                     impl_->content_decoder_->hasPendingOutput()) &&
+                    !impl_->content_decoder_->finished())
+                {
+                    const auto rem =
+                        (impl_->encoded_raw_offset_ < impl_->encoded_raw_len_)
+                            ? std::span<const std::byte>(impl_->encoded_raw_buf_)
+                                  .subspan(impl_->encoded_raw_offset_,
+                                           impl_->encoded_raw_len_ - impl_->encoded_raw_offset_)
+                            : std::span<const std::byte>{};
+                    const auto res = impl_->content_decoder_->feedTo(rem, out);
+                    impl_->encoded_raw_offset_ += res.consumed_;
+                    if (res.produced_ > 0U)
+                    {
+                        co_return res.produced_;
+                    }
+                    if (impl_->content_decoder_->finished())
+                    {
+                        co_return 0U;
+                    }
+                }
+                if (impl_->content_decoder_->finished())
+                {
+                    co_return 0U;
+                }
+                if (impl_->encoded_raw_buf_.empty())
+                {
+                    impl_->encoded_raw_buf_.resize(
+                        impl_->content_decoder_->preferredInputBufferSize());
+                }
+                const std::size_t got =
+                    co_await impl_->h3_stream_->asyncReadData(impl_->encoded_raw_buf_);
                 impl_->encoded_raw_offset_ = 0U;
                 impl_->encoded_raw_len_ = got;
                 if (got == 0U && !impl_->content_decoder_->hasPendingOutput())
@@ -1639,6 +1976,98 @@ namespace aria2_next::protocol::http
 
             net::AnyStream stream;
             bool reused = false;
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            if (auto [h3_session, h3_reused] = co_await tryAcquireH3Session(
+                    *resolver_, config_, pool_, pool_key, parsed, proxy);
+                h3_session)
+            {
+                const auto verb_str =
+                    use_get_probe ? std::string_view("GET") : std::string_view("HEAD");
+                const auto range =
+                    use_get_probe
+                        ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
+                              {0U, 0U})
+                        : std::nullopt;
+                const auto h3_hdrs = buildH2Headers(parsed, config_, *cookie_store_, range, {},
+                                                    false, send_auth, ims_copy);
+                std::shared_ptr<Http3StreamHandle> h3_stream;
+                Http3ResponseHeaders h3_resp;
+                bool ok_h3 = false;
+                try
+                {
+                    h3_stream = h3_session->openStream(verb_str, parsed.host_header_,
+                                                       parsed.target_, h3_hdrs);
+                    h3_resp = co_await awaitH3Headers(*h3_stream, config_.io_timeout_sec_);
+                    if (h3_reused && pool_)
+                    {
+                        pool_->reused_count_.fetch_add(1U, std::memory_order_relaxed);
+                    }
+                    ok_h3 = true;
+                }
+                catch (...)
+                {
+                    if (h3_stream)
+                    {
+                        h3_stream->close();
+                    }
+                    pool_->markAltSvcFailed(parsed);
+                }
+                if (ok_h3)
+                {
+                    for (const auto& [k, v] : h3_resp.headers_)
+                    {
+                        if (util::iequalsAscii(k, "set-cookie"))
+                        {
+                            cookie_store_->ingestSetCookie(v, parsed.host_, parsed.target_);
+                        }
+                        else if (util::iequalsAscii(k, "alt-svc") && pool_)
+                        {
+                            pool_->recordAltSvc(parsed, v);
+                        }
+                    }
+                    h3_stream->close();
+                    const std::uint32_t status = h3_resp.status_code_;
+                    if (isRedirectStatus(status))
+                    {
+                        const auto loc = findH3Header(h3_resp, "location");
+                        if (!loc.empty())
+                        {
+                            current_uri = resolveRedirectUri(current_uri, loc);
+                            continue;
+                        }
+                    }
+                    if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+                    {
+                        send_auth = true;
+                        continue;
+                    }
+                    if (status == 304U)
+                    {
+                        HttpProbeResult out;
+                        out.final_uri_ = current_uri;
+                        out.status_code_ = 304U;
+                        out.etag_ = std::string(findH3Header(h3_resp, "etag"));
+                        out.last_modified_ = std::string(findH3Header(h3_resp, "last-modified"));
+                        co_return out;
+                    }
+                    if (!use_get_probe && (status == 405U || status == 501U || status == 403U))
+                    {
+                        use_get_probe = true;
+                        continue;
+                    }
+                    HttpProbeResult out;
+                    populateProbeFromH3Headers(out, current_uri, parsed, h3_resp,
+                                               config_.content_disposition_default_utf8_);
+                    if (!use_get_probe && !out.total_length_.has_value() && status >= 200U &&
+                        status < 300U)
+                    {
+                        use_get_probe = true;
+                        continue;
+                    }
+                    co_return out;
+                }
+            }
+#endif
 #ifdef ARIA2_NEXT_HAVE_HTTP2
             bool handled_h2 = false;
             std::shared_ptr<Http2StreamHandle> h2_stream;
@@ -1721,6 +2150,12 @@ namespace aria2_next::protocol::http
                         {
                             cookie_store_->ingestSetCookie(v, parsed.host_, parsed.target_);
                         }
+    #ifdef ARIA2_NEXT_HAVE_HTTP3
+                        else if (util::iequalsAscii(k, "alt-svc") && pool_)
+                        {
+                            pool_->recordAltSvc(parsed, v);
+                        }
+    #endif
                     }
                     h2_stream->close();
                     h2_stream.reset();
@@ -1851,6 +2286,12 @@ namespace aria2_next::protocol::http
                 {
                     cookie_store_->ingestSetCookie(field.value(), parsed.host_, parsed.target_);
                 }
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+                else if (field.name() == boost::beast::http::field::alt_svc && pool_)
+                {
+                    pool_->recordAltSvc(parsed, field.value());
+                }
+#endif
             }
 
             const std::uint32_t status = msg.result_int();
@@ -1947,6 +2388,123 @@ namespace aria2_next::protocol::http
             impl->pool_key_ = pool_key;
 
             bool reused = false;
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            if (auto [h3_session, h3_reused] = co_await tryAcquireH3Session(
+                    *resolver_, config_, pool_, pool_key, parsed, proxy);
+                h3_session)
+            {
+                const auto range_opt =
+                    want_range
+                        ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
+                              {*resume_offset, std::nullopt})
+                        : std::nullopt;
+                const auto h3_hdrs = buildH2Headers(parsed, config_, *cookie_store_, range_opt, {},
+                                                    !want_range, send_auth, ims_copy);
+                std::shared_ptr<Http3StreamHandle> h3_stream;
+                Http3ResponseHeaders h3_resp;
+                bool ok_h3 = false;
+                try
+                {
+                    h3_stream =
+                        h3_session->openStream("GET", parsed.host_header_, parsed.target_, h3_hdrs);
+                    h3_resp = co_await awaitH3Headers(*h3_stream, config_.io_timeout_sec_);
+                    if (h3_reused && pool_)
+                    {
+                        pool_->reused_count_.fetch_add(1U, std::memory_order_relaxed);
+                    }
+                    ok_h3 = true;
+                }
+                catch (...)
+                {
+                    if (h3_stream)
+                    {
+                        h3_stream->close();
+                    }
+                    pool_->markAltSvcFailed(parsed);
+                }
+                if (ok_h3)
+                {
+                    for (const auto& [k, v] : h3_resp.headers_)
+                    {
+                        if (util::iequalsAscii(k, "set-cookie"))
+                        {
+                            cookie_store_->ingestSetCookie(v, parsed.host_, parsed.target_);
+                        }
+                        else if (util::iequalsAscii(k, "alt-svc") && pool_)
+                        {
+                            pool_->recordAltSvc(parsed, v);
+                        }
+                    }
+                    const std::uint32_t status = h3_resp.status_code_;
+                    if (isRedirectStatus(status))
+                    {
+                        const auto loc = findH3Header(h3_resp, "location");
+                        if (!loc.empty())
+                        {
+                            h3_stream->close();
+                            current_uri = resolveRedirectUri(current_uri, loc);
+                            continue;
+                        }
+                    }
+                    if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+                    {
+                        h3_stream->close();
+                        send_auth = true;
+                        continue;
+                    }
+                    if (status == 416U && want_range)
+                    {
+                        h3_stream->close();
+                        want_range = false;
+                        continue;
+                    }
+                    HttpOpenProbeResult result;
+                    if (status == 304U)
+                    {
+                        h3_stream->close();
+                        result.probe_.final_uri_ = current_uri;
+                        result.probe_.status_code_ = 304U;
+                        result.probe_.etag_ = std::string(findH3Header(h3_resp, "etag"));
+                        result.probe_.last_modified_ =
+                            std::string(findH3Header(h3_resp, "last-modified"));
+                        co_return result;
+                    }
+                    populateProbeFromH3Headers(result.probe_, current_uri, parsed, h3_resp,
+                                               config_.content_disposition_default_utf8_);
+                    if (status != 200U && status != 206U)
+                    {
+                        h3_stream->close();
+                        co_return result;
+                    }
+                    if (status == 206U)
+                    {
+                        impl->range_total_ =
+                            parseContentRangeTotal(findH3Header(h3_resp, "content-range"));
+                        if (want_range)
+                        {
+                            impl->start_offset_ = *resume_offset;
+                        }
+                    }
+                    impl->status_code_ = status;
+                    impl->etag_ = result.probe_.etag_;
+                    impl->last_modified_ = result.probe_.last_modified_;
+                    if (const auto cl = util::parseInt64(findH3Header(h3_resp, "content-length"));
+                        cl && *cl >= 0)
+                    {
+                        impl->content_length_ = static_cast<std::uint64_t>(*cl);
+                    }
+                    const auto ce_list =
+                        parseContentEncodingList(joinH3Header(h3_resp, "content-encoding"));
+                    if (!ce_list.empty())
+                    {
+                        impl->content_decoder_ = std::make_unique<ContentDecoder>(ce_list);
+                    }
+                    impl->h3_stream_ = std::move(h3_stream);
+                    result.stream_.emplace(HttpRangeStream(std::move(impl)));
+                    co_return result;
+                }
+            }
+#endif
 #ifdef ARIA2_NEXT_HAVE_HTTP2
             if (parsed.is_https_ && config_.enable_http2_)
             {
@@ -2027,6 +2585,12 @@ namespace aria2_next::protocol::http
                         {
                             cookie_store_->ingestSetCookie(v, parsed.host_, parsed.target_);
                         }
+    #ifdef ARIA2_NEXT_HAVE_HTTP3
+                        else if (util::iequalsAscii(k, "alt-svc") && pool_)
+                        {
+                            pool_->recordAltSvc(parsed, v);
+                        }
+    #endif
                     }
                     const std::uint32_t status = h2_resp.status_code_;
                     if (isRedirectStatus(status))
@@ -2178,6 +2742,12 @@ namespace aria2_next::protocol::http
                 {
                     cookie_store_->ingestSetCookie(field.value(), parsed.host_, parsed.target_);
                 }
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+                else if (field.name() == boost::beast::http::field::alt_svc && pool_)
+                {
+                    pool_->recordAltSvc(parsed, field.value());
+                }
+#endif
             }
 
             const std::uint32_t status = msg.result_int();
@@ -2300,6 +2870,128 @@ namespace aria2_next::protocol::http
             impl->pool_key_ = pool_key;
 
             bool reused = false;
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            if (auto [h3_session, h3_reused] = co_await tryAcquireH3Session(
+                    *resolver_, config_, pool_, pool_key, parsed, proxy);
+                h3_session)
+            {
+                const auto range_opt =
+                    want_range
+                        ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
+                              {range_start, range_end_inclusive})
+                        : std::nullopt;
+                const auto h3_hdrs = buildH2Headers(parsed, config_, *cookie_store_, range_opt,
+                                                    if_range, !want_range, send_auth, {});
+                std::shared_ptr<Http3StreamHandle> h3_stream;
+                Http3ResponseHeaders h3_resp;
+                bool ok_h3 = false;
+                try
+                {
+                    h3_stream =
+                        h3_session->openStream("GET", parsed.host_header_, parsed.target_, h3_hdrs);
+                    h3_resp = co_await awaitH3Headers(*h3_stream, config_.io_timeout_sec_);
+                    if (h3_reused && pool_)
+                    {
+                        pool_->reused_count_.fetch_add(1U, std::memory_order_relaxed);
+                    }
+                    ok_h3 = true;
+                }
+                catch (...)
+                {
+                    if (h3_stream)
+                    {
+                        h3_stream->close();
+                    }
+                    pool_->markAltSvcFailed(parsed);
+                }
+                if (ok_h3)
+                {
+                    for (const auto& [k, v] : h3_resp.headers_)
+                    {
+                        if (util::iequalsAscii(k, "set-cookie"))
+                        {
+                            cookie_store_->ingestSetCookie(v, parsed.host_, parsed.target_);
+                        }
+                        else if (util::iequalsAscii(k, "alt-svc") && pool_)
+                        {
+                            pool_->recordAltSvc(parsed, v);
+                        }
+                    }
+                    const std::uint32_t status = h3_resp.status_code_;
+                    if (isRedirectStatus(status))
+                    {
+                        const auto loc = findH3Header(h3_resp, "location");
+                        if (!loc.empty())
+                        {
+                            h3_stream->close();
+                            current_uri = resolveRedirectUri(current_uri, loc);
+                            continue;
+                        }
+                    }
+                    if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+                    {
+                        h3_stream->close();
+                        send_auth = true;
+                        continue;
+                    }
+                    if (status != 200U && status != 206U)
+                    {
+                        h3_stream->close();
+                        auto err = [&]() NO_INLINE
+                        {
+                            return std::format("HTTP error status {} for '{}'", status,
+                                               current_uri);
+                        }();
+                        throw std::runtime_error(err);
+                    }
+                    const auto content_range = findH3Header(h3_resp, "content-range");
+                    if (want_range && status == 206U)
+                    {
+                        const auto dash = content_range.find('-');
+                        const auto slash = content_range.find('/');
+                        if (!content_range.starts_with("bytes ") || dash == content_range.npos ||
+                            slash == content_range.npos || dash < 6 || slash <= dash)
+                        {
+                            h3_stream->close();
+                            throw std::runtime_error("Invalid HTTP Content-Range");
+                        }
+                        auto begin = util::parseInt64(content_range.substr(6, dash - 6));
+                        auto end =
+                            util::parseInt64(content_range.substr(dash + 1, slash - dash - 1));
+                        if (!begin || !end || *begin < 0 || *end < *begin ||
+                            static_cast<std::uint64_t>(*begin) != range_start ||
+                            (range_end_inclusive &&
+                             static_cast<std::uint64_t>(*end) != *range_end_inclusive))
+                        {
+                            h3_stream->close();
+                            throw std::runtime_error(
+                                "HTTP Content-Range does not match requested segment");
+                        }
+                    }
+                    if (status == 206U)
+                    {
+                        impl->range_total_ = parseContentRangeTotal(content_range);
+                    }
+                    impl->status_code_ = status;
+                    impl->etag_ = std::string(findH3Header(h3_resp, "etag"));
+                    impl->last_modified_ = std::string(findH3Header(h3_resp, "last-modified"));
+                    if (const auto cl = util::parseInt64(findH3Header(h3_resp, "content-length"));
+                        cl && *cl >= 0)
+                    {
+                        impl->content_length_ = static_cast<std::uint64_t>(*cl);
+                    }
+                    impl->start_offset_ = (status == 206U) ? range_start : 0U;
+                    const auto ce_list =
+                        parseContentEncodingList(joinH3Header(h3_resp, "content-encoding"));
+                    if (!ce_list.empty())
+                    {
+                        impl->content_decoder_ = std::make_unique<ContentDecoder>(ce_list);
+                    }
+                    impl->h3_stream_ = std::move(h3_stream);
+                    co_return HttpRangeStream(std::move(impl));
+                }
+            }
+#endif
 #ifdef ARIA2_NEXT_HAVE_HTTP2
             if (parsed.is_https_ && config_.enable_http2_)
             {
@@ -2380,6 +3072,12 @@ namespace aria2_next::protocol::http
                         {
                             cookie_store_->ingestSetCookie(v, parsed.host_, parsed.target_);
                         }
+    #ifdef ARIA2_NEXT_HAVE_HTTP3
+                        else if (util::iequalsAscii(k, "alt-svc") && pool_)
+                        {
+                            pool_->recordAltSvc(parsed, v);
+                        }
+    #endif
                     }
                     const std::uint32_t status = h2_resp.status_code_;
                     if (isRedirectStatus(status))
@@ -2539,6 +3237,12 @@ namespace aria2_next::protocol::http
                 {
                     cookie_store_->ingestSetCookie(field.value(), parsed.host_, parsed.target_);
                 }
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+                else if (field.name() == boost::beast::http::field::alt_svc && pool_)
+                {
+                    pool_->recordAltSvc(parsed, field.value());
+                }
+#endif
             }
 
             const std::uint32_t status = msg.result_int();
