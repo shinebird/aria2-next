@@ -58,7 +58,98 @@ namespace aria2_next::net
         constexpr std::uint32_t min_window_bytes = 2U * 1200U;
         constexpr std::size_t max_reset_rate_per_window = 1000U;
         constexpr std::uint64_t reset_window_us = 10ULL * 1000000ULL;
-        constexpr std::size_t max_recycled_buffers = 64U;
+        constexpr std::size_t max_recycled_buffers = 512U;
+
+        struct ByteRing
+        {
+                std::vector<std::byte> storage_;
+                std::size_t head_ = 0U;
+                std::size_t size_ = 0U;
+
+                [[nodiscard]] auto empty() const noexcept -> bool { return size_ == 0U; }
+                [[nodiscard]] auto size() const noexcept -> std::size_t { return size_; }
+
+                auto clear() noexcept -> void
+                {
+                    head_ = 0U;
+                    size_ = 0U;
+                }
+
+                auto reserveCapacity(std::size_t cap) -> void
+                {
+                    if (cap <= storage_.size())
+                    {
+                        return;
+                    }
+                    std::vector<std::byte> next(cap);
+                    if (size_ > 0U)
+                    {
+                        const std::size_t first = std::min(size_, storage_.size() - head_);
+                        std::memcpy(next.data(), storage_.data() + head_, first);
+                        if (first < size_)
+                        {
+                            std::memcpy(next.data() + first, storage_.data(), size_ - first);
+                        }
+                    }
+                    storage_ = std::move(next);
+                    head_ = 0U;
+                }
+
+                auto push(std::span<const std::byte> data) -> void
+                {
+                    if (data.empty())
+                    {
+                        return;
+                    }
+                    const std::size_t needed = size_ + data.size();
+                    if (needed > storage_.size())
+                    {
+                        const std::size_t grown =
+                            std::max(needed, std::max<std::size_t>(65536U, storage_.size() * 2U));
+                        reserveCapacity(grown);
+                    }
+                    const std::size_t cap = storage_.size();
+                    std::size_t tail = head_ + size_;
+                    if (tail >= cap)
+                    {
+                        tail -= cap;
+                    }
+                    const std::size_t first = std::min(data.size(), cap - tail);
+                    std::memcpy(storage_.data() + tail, data.data(), first);
+                    if (first < data.size())
+                    {
+                        std::memcpy(storage_.data(), data.data() + first, data.size() - first);
+                    }
+                    size_ += data.size();
+                }
+
+                auto pop(std::span<std::byte> dst) noexcept -> std::size_t
+                {
+                    const std::size_t n = std::min(dst.size(), size_);
+                    if (n == 0U)
+                    {
+                        return 0U;
+                    }
+                    const std::size_t cap = storage_.size();
+                    const std::size_t first = std::min(n, cap - head_);
+                    std::memcpy(dst.data(), storage_.data() + head_, first);
+                    if (first < n)
+                    {
+                        std::memcpy(dst.data() + first, storage_.data(), n - first);
+                    }
+                    head_ += n;
+                    if (head_ >= cap)
+                    {
+                        head_ -= cap;
+                    }
+                    size_ -= n;
+                    if (size_ == 0U)
+                    {
+                        head_ = 0U;
+                    }
+                    return n;
+                }
+        };
 
         auto nowMicros() noexcept -> std::uint64_t
         {
@@ -297,10 +388,15 @@ namespace aria2_next::net
                 {
                     auto pkt = std::move(queue.front());
                     queue.pop_front();
-                    auto [ec, n] = co_await co::as_tuple(
-                        sock.async_send_to(asio::buffer(pkt.bytes_), pkt.remote_, co::use_op));
-                    (void)ec;
-                    (void)n;
+                    boost::system::error_code ec;
+                    (void)sock.send_to(asio::buffer(pkt.bytes_), pkt.remote_, 0, ec);
+                    if (ec == asio::error::would_block || ec == asio::error::try_again)
+                    {
+                        auto [aec, n] = co_await co::as_tuple(
+                            sock.async_send_to(asio::buffer(pkt.bytes_), pkt.remote_, co::use_op));
+                        (void)aec;
+                        (void)n;
+                    }
                     recycleBuf(std::move(pkt.bytes_));
                 }
                 while (!queue.empty())
@@ -425,8 +521,8 @@ namespace aria2_next::net
 
             std::deque<OutPacket> outgoing_;
             std::size_t bytes_in_flight_ = 0U;
-            std::deque<std::byte> send_buf_;
-            std::deque<std::byte> recv_buf_;
+            ByteRing send_buf_;
+            ByteRing recv_buf_;
             std::deque<std::optional<std::vector<std::byte>>> reorder_buf_;
 
             std::optional<asio::any_completion_handler<void(boost::system::error_code)>>
@@ -697,12 +793,12 @@ namespace aria2_next::net
                             mtu_probe_seq_ = pkt.seq_;
                             mtu_probe_size_ = chunk;
                         }
-                        pkt.payload_.reserve(chunk);
-                        for (std::size_t i = 0U; i < chunk; ++i)
+                        if (auto ctx = ctx_.lock())
                         {
-                            pkt.payload_.push_back(send_buf_.front());
-                            send_buf_.pop_front();
+                            pkt.payload_ = ctx->allocBuf();
                         }
+                        pkt.payload_.resize(chunk);
+                        static_cast<void>(send_buf_.pop(pkt.payload_));
                         pkt.time_sent_us_ = now;
                         pkt.transmissions_ = 1U;
                         bytes_in_flight_ += chunk;
@@ -757,13 +853,8 @@ namespace aria2_next::net
                     const auto avail_before = advertisedWindow();
                     auto pr = std::move(*pending_read_);
                     pending_read_.reset();
-                    const std::size_t n = std::min(pr.buffer_.size(), recv_buf_.size());
-                    auto* dst = static_cast<std::byte*>(pr.buffer_.data());
-                    for (std::size_t i = 0U; i < n; ++i)
-                    {
-                        dst[i] = recv_buf_.front();
-                        recv_buf_.pop_front();
-                    }
+                    const std::size_t n = recv_buf_.pop(std::span<std::byte>(
+                        static_cast<std::byte*>(pr.buffer_.data()), pr.buffer_.size()));
                     if (avail_before < max_payload_ && advertisedWindow() >= max_payload_ &&
                         state_ == ConnState::connected)
                     {
@@ -818,11 +909,8 @@ namespace aria2_next::net
                     pending_write_.reset();
                     const std::size_t space = max_send_buf_ - send_buf_.size();
                     const std::size_t n = std::min(pw.buffer_.size(), space);
-                    const auto* src = static_cast<const std::byte*>(pw.buffer_.data());
-                    for (std::size_t i = 0U; i < n; ++i)
-                    {
-                        send_buf_.push_back(src[i]);
-                    }
+                    send_buf_.push(std::span<const std::byte>(
+                        static_cast<const std::byte*>(pw.buffer_.data()), n));
                     flushOutgoing();
                     asio::post(ctx->executor_, [h = std::move(pw.handler_), n]() mutable -> void
                                { h(boost::system::error_code{}, n); });
@@ -837,6 +925,16 @@ namespace aria2_next::net
                 }
                 fatal_ec_ = ec;
                 state_ = ConnState::reset;
+                if (auto ctx = ctx_.lock())
+                {
+                    for (auto& pkt : outgoing_)
+                    {
+                        if (!pkt.payload_.empty())
+                        {
+                            ctx->recycleBuf(std::move(pkt.payload_));
+                        }
+                    }
+                }
                 outgoing_.clear();
                 bytes_in_flight_ = 0U;
                 send_buf_.clear();
@@ -879,6 +977,13 @@ namespace aria2_next::net
                         bytes_in_flight_ -= std::min(bytes_in_flight_, front.payload_.size());
                     }
                     const bool was_fin = front.is_fin_;
+                    if (!front.payload_.empty())
+                    {
+                        if (auto ctx = ctx_.lock())
+                        {
+                            ctx->recycleBuf(std::move(front.payload_));
+                        }
+                    }
                     outgoing_.pop_front();
                     acked_any = true;
                     if (was_fin && outgoing_.empty() && state_ == ConnState::fin_sent)
@@ -959,10 +1064,7 @@ namespace aria2_next::net
                 {
                     auto chunk = std::move(*reorder_buf_.front());
                     reorder_buf_.pop_front();
-                    for (const auto b : chunk)
-                    {
-                        recv_buf_.push_back(b);
-                    }
+                    recv_buf_.push(chunk);
                     ack_nr_ = static_cast<std::uint16_t>(ack_nr_ + 1U);
                 }
                 if (got_fin_ && static_cast<std::uint16_t>(ack_nr_ + 1U) == eof_seq_nr_)
@@ -1065,17 +1167,34 @@ namespace aria2_next::net
                         const std::size_t idx = static_cast<std::size_t>(diff);
                         if (recv_buf_.size() + pkt.payload_.size() <= recv_window_max_)
                         {
-                            if (reorder_buf_.size() <= idx)
+                            if (diff == 0 && reorder_buf_.empty())
                             {
-                                reorder_buf_.resize(idx + 1U);
+                                recv_buf_.push(pkt.payload_);
+                                ack_nr_ = static_cast<std::uint16_t>(ack_nr_ + 1U);
+                                if (got_fin_)
+                                {
+                                    deliverContiguous();
+                                }
+                                else
+                                {
+                                    tryCompleteRead();
+                                }
                             }
-                            if (!reorder_buf_[idx].has_value())
+                            else
                             {
-                                reorder_buf_[idx].emplace(pkt.payload_.begin(), pkt.payload_.end());
-                            }
-                            if (diff == 0)
-                            {
-                                deliverContiguous();
+                                if (reorder_buf_.size() <= idx)
+                                {
+                                    reorder_buf_.resize(idx + 1U);
+                                }
+                                if (!reorder_buf_[idx].has_value())
+                                {
+                                    reorder_buf_[idx].emplace(pkt.payload_.begin(),
+                                                              pkt.payload_.end());
+                                }
+                                if (diff == 0)
+                                {
+                                    deliverContiguous();
+                                }
                             }
                         }
                         scheduleDelayedAck(now);
@@ -1468,24 +1587,34 @@ namespace aria2_next::net
             return;
         }
         impl_->sock_v4_.open(udp::v4());
-        if (impl_->options_.recv_buffer_size_ > 0U)
         {
             boost::system::error_code ec;
-            const int bytes = static_cast<int>(std::min<std::size_t>(
-                impl_->options_.recv_buffer_size_, std::numeric_limits<int>::max()));
-            impl_->sock_v4_.set_option(asio::socket_base::receive_buffer_size(bytes), ec);
+            impl_->sock_v4_.non_blocking(true, ec);
+            const std::size_t rcv_bytes = impl_->options_.recv_buffer_size_ > 0U
+                                              ? impl_->options_.recv_buffer_size_
+                                              : 1024U * 1024U;
+            impl_->sock_v4_.set_option(
+                asio::socket_base::receive_buffer_size(static_cast<int>(
+                    std::min<std::size_t>(rcv_bytes, std::numeric_limits<int>::max()))),
+                ec);
+            impl_->sock_v4_.set_option(asio::socket_base::send_buffer_size(1024 * 1024), ec);
         }
         impl_->sock_v4_.bind({impl_->options_.bind_address_v4_, impl_->options_.listen_port_});
         if (impl_->options_.enable_ipv6_)
         {
             impl_->sock_v6_.open(udp::v6());
             impl_->sock_v6_.set_option(asio::ip::v6_only(true));
-            if (impl_->options_.recv_buffer_size_ > 0U)
             {
                 boost::system::error_code ec;
-                const int bytes = static_cast<int>(std::min<std::size_t>(
-                    impl_->options_.recv_buffer_size_, std::numeric_limits<int>::max()));
-                impl_->sock_v6_.set_option(asio::socket_base::receive_buffer_size(bytes), ec);
+                impl_->sock_v6_.non_blocking(true, ec);
+                const std::size_t rcv_bytes = impl_->options_.recv_buffer_size_ > 0U
+                                                  ? impl_->options_.recv_buffer_size_
+                                                  : 1024U * 1024U;
+                impl_->sock_v6_.set_option(
+                    asio::socket_base::receive_buffer_size(static_cast<int>(
+                        std::min<std::size_t>(rcv_bytes, std::numeric_limits<int>::max()))),
+                    ec);
+                impl_->sock_v6_.set_option(asio::socket_base::send_buffer_size(1024 * 1024), ec);
             }
             const auto port = impl_->options_.listen_port_
                                   ? impl_->options_.listen_port_
