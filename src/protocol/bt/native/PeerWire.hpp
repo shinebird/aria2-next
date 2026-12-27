@@ -5,8 +5,10 @@
 #include "protocol/bt/native/PeerProtocol.hpp"
 #include "protocol/bt/native/V2PeerProtocol.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -129,7 +131,17 @@ namespace aria2_next::bt::native
 
             // Extended messages expose handshake updates (ID zero) or locally enabled extensions.
             // The returned view borrows the receive buffer until the next read.
+            struct DirectPieceResult
+            {
+                    MessageView message_{};
+                    std::uint32_t direct_len_{};
+                    bool direct_{false};
+            };
+            using DirectPieceResolver = std::function<std::span<std::byte>(
+                std::uint32_t piece, std::uint32_t offset, std::uint32_t length)>;
             auto readMessage() -> boost::cobalt::promise<MessageView>;
+            auto readMessageDirect(const DirectPieceResolver& resolve)
+                -> boost::cobalt::promise<DirectPieceResult>;
             auto writeKeepAlive() -> boost::cobalt::promise<void>;
             auto writeControl(MessageId id) -> boost::cobalt::promise<void>;
             auto writeHave(std::uint32_t piece) -> boost::cobalt::promise<void>;
@@ -141,6 +153,8 @@ namespace aria2_next::bt::native
             auto writePiece(BlockRequest request, std::span<const std::byte> data)
                 -> boost::cobalt::promise<void>;
             auto writeRaw(std::span<const std::byte> frames) -> boost::cobalt::promise<void>;
+            auto writeVec(std::span<const std::span<const std::byte>> buffers)
+                -> boost::cobalt::promise<void>;
 
             // A cancelled frame may have been partially transferred. Do not reuse the connection.
             void cancel() noexcept;
@@ -167,6 +181,7 @@ namespace aria2_next::bt::native
             std::unique_ptr<V2State> v2_;
             net::AnyStream stream_;
             std::vector<std::byte> input_;
+            std::array<std::byte, 13> direct_hdr_{};
             std::size_t begin_{};
             std::size_t end_{};
             PeerExtensions extensions_;

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <span>
 #include <utility>
+#include <vector>
 
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/error.hpp>
@@ -78,6 +79,25 @@ namespace aria2_next::net
                 }
         };
 
+        struct ErasedWriteVecOp final : boost::cobalt::op<boost::system::error_code, std::size_t>
+        {
+                pro::proxy<StreamFacade>* impl_ = nullptr;
+                std::span<const boost::asio::const_buffer> buffers_;
+
+                ErasedWriteVecOp(pro::proxy<StreamFacade>& impl,
+                                 std::span<const boost::asio::const_buffer> buffers) noexcept
+                    : impl_(&impl), buffers_(buffers)
+                {
+                }
+
+                auto
+                initiate(boost::cobalt::completion_handler<boost::system::error_code, std::size_t>
+                             complete) -> void override
+                {
+                    (*impl_)->asyncWriteVec(buffers_, IoCompletionHandler(std::move(complete)));
+                }
+        };
+
         class TcpStreamImpl
         {
             public:
@@ -103,6 +123,12 @@ namespace aria2_next::net
                 {
                     const std::array<boost::asio::const_buffer, 2> bufs{first, second};
                     socket_.async_write_some(bufs, std::move(handler));
+                }
+
+                auto asyncWriteVec(std::span<const boost::asio::const_buffer> buffers,
+                                   IoCompletionHandler handler) -> void
+                {
+                    socket_.async_write_some(buffers, std::move(handler));
                 }
 
                 [[nodiscard]] auto getExecutor() const -> boost::asio::any_io_executor
@@ -240,6 +266,67 @@ namespace aria2_next::net
         if (off2 < second.size())
         {
             co_await writeAll(second.subspan(off2));
+        }
+    }
+
+    auto AnyStream::writeAllVec(std::span<const std::span<const std::byte>> buffers)
+        -> boost::cobalt::promise<void>
+    {
+        if (buffers.empty())
+        {
+            co_return;
+        }
+        if (!impl_.has_value())
+        {
+            throw boost::system::system_error(boost::asio::error::bad_descriptor);
+        }
+        std::array<boost::asio::const_buffer, 16> stack_bufs{};
+        std::vector<boost::asio::const_buffer> heap_bufs;
+        boost::asio::const_buffer* ptr = stack_bufs.data();
+        std::size_t count = 0U;
+        if (buffers.size() > stack_bufs.size())
+        {
+            heap_bufs.reserve(buffers.size());
+            for (const auto& s : buffers)
+            {
+                if (!s.empty())
+                    heap_bufs.push_back(boost::asio::buffer(s.data(), s.size()));
+            }
+            ptr = heap_bufs.data();
+            count = heap_bufs.size();
+        }
+        else
+        {
+            for (const auto& s : buffers)
+            {
+                if (!s.empty())
+                    stack_bufs[count++] = boost::asio::buffer(s.data(), s.size());
+            }
+        }
+        std::size_t idx = 0U;
+        while (idx < count)
+        {
+            const std::span<const boost::asio::const_buffer> rem(ptr + idx, count - idx);
+            const auto n = co_await ErasedWriteVecOp{impl_, rem};
+            if (n == 0U)
+            {
+                throw boost::system::system_error(boost::asio::error::eof);
+            }
+            std::size_t left = n;
+            while (idx < count && left > 0U)
+            {
+                const std::size_t sz = ptr[idx].size();
+                if (left < sz)
+                {
+                    ptr[idx] += left;
+                    left = 0U;
+                }
+                else
+                {
+                    left -= sz;
+                    ++idx;
+                }
+            }
         }
     }
 

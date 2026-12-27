@@ -324,6 +324,21 @@ namespace aria2_next::bt::native
                     }
                 }
 
+                auto asyncWriteVec(std::span<const asio::const_buffer> buffers,
+                                   net::IoCompletionHandler handler) -> void
+                {
+                    for (const auto& b : buffers)
+                    {
+                        if (b.size() > 0U)
+                        {
+                            asyncWriteSome(b, std::move(handler));
+                            return;
+                        }
+                    }
+                    asio::post(inner_.getExecutor(), [h = std::move(handler)]() mutable -> void
+                               { std::move(h)(boost::system::error_code{}, 0U); });
+                }
+
                 auto asyncWriteSome(asio::const_buffer buffer, net::IoCompletionHandler handler)
                     -> void
                 {

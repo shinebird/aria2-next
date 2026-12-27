@@ -275,6 +275,7 @@ namespace aria2_next::net
         {
                 asio::const_buffer buffer_;
                 asio::const_buffer buffer2_;
+                std::vector<asio::const_buffer> extra_;
                 IoCompletionHandler handler_;
         };
 
@@ -936,17 +937,35 @@ namespace aria2_next::net
                     auto pw = std::move(*pending_write_);
                     pending_write_.reset();
                     const std::size_t space = max_send_buf_ - send_buf_.size();
-                    const std::size_t n1 = std::min(pw.buffer_.size(), space);
-                    send_buf_.push(std::span<const std::byte>(
-                        static_cast<const std::byte*>(pw.buffer_.data()), n1));
-                    std::size_t n2 = 0U;
-                    if (n1 == pw.buffer_.size() && pw.buffer2_.size() > 0U && n1 < space)
+                    std::size_t n = 0U;
+                    if (!pw.extra_.empty())
                     {
-                        n2 = std::min(pw.buffer2_.size(), space - n1);
-                        send_buf_.push(std::span<const std::byte>(
-                            static_cast<const std::byte*>(pw.buffer2_.data()), n2));
+                        for (const auto& b : pw.extra_)
+                        {
+                            if (n >= space)
+                                break;
+                            const std::size_t take = std::min(b.size(), space - n);
+                            send_buf_.push(std::span<const std::byte>(
+                                static_cast<const std::byte*>(b.data()), take));
+                            n += take;
+                            if (take < b.size())
+                                break;
+                        }
                     }
-                    const std::size_t n = n1 + n2;
+                    else
+                    {
+                        const std::size_t n1 = std::min(pw.buffer_.size(), space);
+                        send_buf_.push(std::span<const std::byte>(
+                            static_cast<const std::byte*>(pw.buffer_.data()), n1));
+                        std::size_t n2 = 0U;
+                        if (n1 == pw.buffer_.size() && pw.buffer2_.size() > 0U && n1 < space)
+                        {
+                            n2 = std::min(pw.buffer2_.size(), space - n1);
+                            send_buf_.push(std::span<const std::byte>(
+                                static_cast<const std::byte*>(pw.buffer2_.data()), n2));
+                        }
+                        n = n1 + n2;
+                    }
                     flushOutgoing();
                     asio::post(ctx->executor_, [h = std::move(pw.handler_), n]() mutable -> void
                                { h(boost::system::error_code{}, n); });
@@ -1358,7 +1377,7 @@ namespace aria2_next::net
                     }
                     return;
                 }
-                pending_write_.emplace(PendingWrite{buffer, {}, std::move(handler)});
+                pending_write_.emplace(PendingWrite{buffer, {}, {}, std::move(handler)});
                 tryCompleteWrite();
             }
 
@@ -1374,7 +1393,26 @@ namespace aria2_next::net
                     }
                     return;
                 }
-                pending_write_.emplace(PendingWrite{first, second, std::move(handler)});
+                pending_write_.emplace(PendingWrite{first, second, {}, std::move(handler)});
+                tryCompleteWrite();
+            }
+
+            auto asyncWriteVec(std::span<const asio::const_buffer> buffers,
+                               IoCompletionHandler handler) -> void
+            {
+                if (buffers.empty())
+                {
+                    if (auto ctx = ctx_.lock())
+                    {
+                        asio::post(ctx->executor_, [h = std::move(handler)]() mutable -> void
+                                   { h(boost::system::error_code{}, 0U); });
+                    }
+                    return;
+                }
+                PendingWrite pw;
+                pw.extra_.assign(buffers.begin(), buffers.end());
+                pw.handler_ = std::move(handler);
+                pending_write_.emplace(std::move(pw));
                 tryCompleteWrite();
             }
 
@@ -1465,6 +1503,17 @@ namespace aria2_next::net
                     return;
                 }
                 conn_->asyncWritePair(first, second, std::move(handler));
+            }
+
+            auto asyncWriteVec(std::span<const asio::const_buffer> buffers,
+                               IoCompletionHandler handler) -> void
+            {
+                if (!conn_)
+                {
+                    handler(asio::error::bad_descriptor, 0U);
+                    return;
+                }
+                conn_->asyncWriteVec(buffers, std::move(handler));
             }
 
             [[nodiscard]] auto getExecutor() const -> asio::any_io_executor

@@ -92,6 +92,7 @@ namespace aria2_next::bt::native
 
     void UploadQueue::releaseBuffer() noexcept
     {
+        shared_piece_.reset();
         if (std::exchange(reserved_, false))
         {
             bytes_.reset();
@@ -494,6 +495,21 @@ namespace aria2_next::bt::native
         if (!current_ || current_->kind_ != Kind::piece || cached_ == r.piece_)
             co_return;
         const auto& source = swarm_.source_;
+        if (source.cacheBudget() > 0U && !bytes_)
+        {
+            if (!reserved_)
+            {
+                reserved_ = swarm_.budget_->reservePiece(source.payload().piece_size_);
+                if (!reserved_)
+                    throw ProtocolError("Upload buffer exhausted");
+            }
+            shared_piece_ = swarm_.growing_ ? co_await source.readVerifiedRangeShared(r.piece_)
+                                            : co_await source.readVerifiedShared(r.piece_);
+            if (current_)
+                cached_ = r.piece_;
+            co_return;
+        }
+        shared_piece_.reset();
         const auto piece = pieceBuffer().first(source.pieceLength(r.piece_));
         if (swarm_.growing_)
             co_await source.readVerifiedRange(r.piece_, piece);
@@ -545,6 +561,7 @@ namespace aria2_next::bt::native
         }
         // Cancellation after the frame header can only close the connection or
         // finish this frame. Neither path reuses the buffer until the write returns.
+        const std::byte* piece_ptr = shared_piece_ ? shared_piece_->data() : bytes_.get();
         const bool unlimited = swarm_.rate_.unlimited() && swarm_.budget_->rate_.unlimited() &&
                                !swarm_.budget_->blocked_;
         std::uint32_t total_bytes = r.length_;
@@ -553,20 +570,17 @@ namespace aria2_next::bt::native
             queue_.front().kind_ == Kind::piece && queue_.front().range_.piece_ == r.piece_)
         {
             constexpr std::size_t max_batch_blocks = 8U;
-            batch_buf_.clear();
-            if (batch_buf_.capacity() < max_batch_blocks * (13U + block_size))
-                batch_buf_.reserve(max_batch_blocks * (13U + block_size));
+            std::array<std::array<std::byte, 13>, max_batch_blocks> hdrs{};
+            std::array<std::span<const std::byte>, max_batch_blocks * 2U> iov{};
+            std::size_t count = 0U;
             auto append = [&](const BlockRequest& req)
             {
-                const auto hdr = encodePieceHeader(req, req.length_);
-                const auto old_sz = batch_buf_.size();
-                batch_buf_.resize(old_sz + hdr.size() + req.length_);
-                std::memcpy(batch_buf_.data() + old_sz, hdr.data(), hdr.size());
-                std::memcpy(batch_buf_.data() + old_sz + hdr.size(), bytes_.get() + req.offset_,
-                            req.length_);
+                hdrs[count] = encodePieceHeader(req, req.length_);
+                iov[count * 2U] = hdrs[count];
+                iov[count * 2U + 1U] = {piece_ptr + req.offset_, req.length_};
+                ++count;
             };
             append(r);
-            std::size_t count = 1U;
             while (count < max_batch_blocks && !queue_.empty() &&
                    queue_.front().kind_ == Kind::piece && queue_.front().range_.piece_ == r.piece_)
             {
@@ -574,13 +588,12 @@ namespace aria2_next::bt::native
                 queue_.pop_front();
                 append(next);
                 total_bytes += next.length_;
-                ++count;
             }
-            co_await wire.writeRaw(batch_buf_);
+            co_await wire.writeVec(std::span(iov).first(count * 2U));
         }
         else
         {
-            co_await wire.writePiece(r, {bytes_.get() + r.offset_, r.length_});
+            co_await wire.writePiece(r, {piece_ptr + r.offset_, r.length_});
         }
         sending_ = false;
         current_.reset();

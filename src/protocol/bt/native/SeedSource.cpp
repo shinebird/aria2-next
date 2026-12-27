@@ -335,6 +335,24 @@ namespace aria2_next::bt::native
             throw ProtocolError("Corrupt seed piece " + std::to_string(index));
     }
 
+    auto SeedSource::readVerifiedRangeShared(std::uint32_t index) const
+        -> co::promise<std::shared_ptr<const std::vector<std::byte>>>
+    {
+        auto out = co_await readPieceShared(index, false);
+        if (!out)
+            throw ProtocolError("Corrupt downloaded piece " + std::to_string(index));
+        co_return out;
+    }
+
+    auto SeedSource::readVerifiedShared(std::uint32_t index) const
+        -> co::promise<std::shared_ptr<const std::vector<std::byte>>>
+    {
+        auto out = co_await readPieceShared(index, true);
+        if (!out)
+            throw ProtocolError("Corrupt seed piece " + std::to_string(index));
+        co_return out;
+    }
+
     void SeedSource::setCacheBudget(std::size_t max_bytes) noexcept
     {
         cache_budget_ = max_bytes;
@@ -348,7 +366,7 @@ namespace aria2_next::bt::native
         while (cache_bytes_ > cache_budget_ && !cache_lru_.empty())
         {
             const auto last = std::prev(cache_lru_.end());
-            cache_bytes_ -= last->bytes_.size();
+            cache_bytes_ -= last->bytes_->size();
             cache_map_.erase(last->index_);
             cache_lru_.pop_back();
         }
@@ -442,6 +460,57 @@ namespace aria2_next::bt::native
 #endif
     }
 
+    auto SeedSource::readPieceShared(std::uint32_t index, bool strictSize) const
+        -> co::promise<std::shared_ptr<const std::vector<std::byte>>>
+    {
+        const auto len = pieceLength(index);
+        if (cache_budget_ > 0)
+        {
+            if (const auto it = cache_map_.find(index); it != cache_map_.end())
+            {
+                if (it->second->bytes_->size() == len)
+                {
+                    cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
+                    ++cache_hits_;
+                    co_return it->second->bytes_;
+                }
+            }
+            ++cache_misses_;
+        }
+        auto buf = std::make_shared<std::vector<std::byte>>(len);
+        co_await readPieceRaw(index, *buf, strictSize);
+        const std::span<const std::byte> full_span(*buf);
+        const auto data =
+            payload_.pureV2() ? full_span.first(payload_.v2_->piece(index).size_) : full_span;
+        bool matches = false;
+        co_await pool_.asyncRun([&] { matches = payload_.verifyPiece(index, data); });
+        if (!matches)
+            co_return nullptr;
+        std::shared_ptr<const std::vector<std::byte>> shared = std::move(buf);
+        if (cache_budget_ > 0 && shared->size() <= cache_budget_ / 2U)
+        {
+            if (const auto it = cache_map_.find(index); it != cache_map_.end())
+                cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
+            else
+            {
+                while (cache_bytes_ + shared->size() > cache_budget_ && !cache_lru_.empty())
+                {
+                    const auto last = std::prev(cache_lru_.end());
+                    cache_bytes_ -= last->bytes_->size();
+                    cache_map_.erase(last->index_);
+                    cache_lru_.pop_back();
+                }
+                if (cache_bytes_ + shared->size() <= cache_budget_)
+                {
+                    cache_bytes_ += shared->size();
+                    cache_lru_.push_front(CacheEntry{index, shared});
+                    cache_map_[index] = cache_lru_.begin();
+                }
+            }
+        }
+        co_return shared;
+    }
+
     auto SeedSource::readPiece(std::uint32_t index, std::span<std::byte> buffer,
                                bool strictSize) const -> co::promise<bool>
     {
@@ -452,9 +521,9 @@ namespace aria2_next::bt::native
         {
             if (const auto it = cache_map_.find(index); it != cache_map_.end())
             {
-                if (it->second->bytes_.size() == buffer.size())
+                if (it->second->bytes_->size() == buffer.size())
                 {
-                    std::memcpy(buffer.data(), it->second->bytes_.data(), buffer.size());
+                    std::memcpy(buffer.data(), it->second->bytes_->data(), buffer.size());
                     cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
                     ++cache_hits_;
                     co_return true;
@@ -475,14 +544,15 @@ namespace aria2_next::bt::native
                 while (cache_bytes_ + buffer.size() > cache_budget_ && !cache_lru_.empty())
                 {
                     const auto last = std::prev(cache_lru_.end());
-                    cache_bytes_ -= last->bytes_.size();
+                    cache_bytes_ -= last->bytes_->size();
                     cache_map_.erase(last->index_);
                     cache_lru_.pop_back();
                 }
                 if (cache_bytes_ + buffer.size() <= cache_budget_)
                 {
-                    std::vector<std::byte> copy(buffer.begin(), buffer.end());
-                    cache_bytes_ += copy.size();
+                    auto copy =
+                        std::make_shared<std::vector<std::byte>>(buffer.begin(), buffer.end());
+                    cache_bytes_ += copy->size();
                     cache_lru_.push_front(CacheEntry{index, std::move(copy)});
                     cache_map_[index] = cache_lru_.begin();
                 }

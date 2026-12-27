@@ -54,8 +54,14 @@ namespace aria2_next::bt::native
                 -> boost::cobalt::promise<void>;
             auto readVerified(std::uint32_t index, std::span<std::byte> buffer) const
                 -> boost::cobalt::promise<void>;
+            [[nodiscard]] auto readVerifiedRangeShared(std::uint32_t index) const
+                -> boost::cobalt::promise<std::shared_ptr<const std::vector<std::byte>>>;
+            [[nodiscard]] auto readVerifiedShared(std::uint32_t index) const
+                -> boost::cobalt::promise<std::shared_ptr<const std::vector<std::byte>>>;
             // Configure shared bounded LRU read cache (0 disables caching).
             void setCacheBudget(std::size_t max_bytes) noexcept;
+            // Add public accessor for zero-copy shared cache check.
+            [[nodiscard]] auto cacheBudget() const noexcept -> std::size_t { return cache_budget_; }
             [[nodiscard]] auto cacheBytes() const noexcept -> std::size_t { return cache_bytes_; }
             [[nodiscard]] auto cacheHits() const noexcept -> std::uint64_t { return cache_hits_; }
             [[nodiscard]] auto cacheMisses() const noexcept -> std::uint64_t
@@ -67,11 +73,13 @@ namespace aria2_next::bt::native
             struct CacheEntry
             {
                     std::uint32_t index_{};
-                    std::vector<std::byte> bytes_;
+                    std::shared_ptr<const std::vector<std::byte>> bytes_;
             };
             struct OpenFileCache;
             auto readPieceRaw(std::uint32_t index, std::span<std::byte> buffer,
                               bool strictSize) const -> boost::cobalt::promise<void>;
+            auto readPieceShared(std::uint32_t index, bool strictSize) const
+                -> boost::cobalt::promise<std::shared_ptr<const std::vector<std::byte>>>;
             auto readPiece(std::uint32_t index, std::span<std::byte> buffer, bool strictSize) const
                 -> boost::cobalt::promise<bool>;
             FileLayout layout_;

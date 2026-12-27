@@ -1937,9 +1937,38 @@ namespace aria2_next::bt::native
                             options_.peer_changed_(peer.slot_, &peer.state_);
                         }
                         peer.writer_.emplace(send(peer));
+                        std::optional<std::uint32_t> pinned_piece;
+                        const PeerWire::DirectPieceResolver direct_resolve =
+                            [&](std::uint32_t p_idx, std::uint32_t off,
+                                std::uint32_t len) -> std::span<std::byte>
+                        {
+                            const bool allow_eg =
+                                options_.enable_endgame_ && !peer.endgame_sent_.empty();
+                            const auto* unsent =
+                                wire.isV2() && peer.request_ ? &*peer.request_ : nullptr;
+                            auto span = pieces_.reserveDirectTarget(peer.slot_, p_idx, off, len,
+                                                                    unsent, allow_eg);
+                            if (!span.empty())
+                                pinned_piece = p_idx;
+                            return span;
+                        };
                         while (peer.alive_)
                         {
-                            const auto message = co_await wire.readMessage();
+                            pinned_piece.reset();
+                            PeerWire::DirectPieceResult res;
+                            {
+                                const boost::scope::scope_exit unpin(
+                                    [&]
+                                    {
+                                        if (pinned_piece)
+                                        {
+                                            pieces_.releaseDirectTarget(*pinned_piece);
+                                            pinned_piece.reset();
+                                        }
+                                    });
+                                res = co_await wire.readMessageDirect(direct_resolve);
+                            }
+                            const auto& message = res.message_;
                             if (!peer.alive_)
                                 break;
                             if (message.id_ != MessageId::piece)
@@ -1950,20 +1979,26 @@ namespace aria2_next::bt::native
                             std::uint8_t prev_owner = 255;
                             const bool allow_eg =
                                 options_.enable_endgame_ && !peer.endgame_sent_.empty();
-                            const auto bytes = pieces_.accept(
-                                peer.slot_, message,
-                                wire.isV2() && peer.request_ ? &*peer.request_ : nullptr, peer.tag_,
-                                allow_eg, &prev_owner);
+                            const auto* pp =
+                                reinterpret_cast<const unsigned char*>(message.payload_.data());
+                            const auto rec_piece = boost::endian::load_big_u32(pp);
+                            const auto rec_offset = boost::endian::load_big_u32(pp + 4);
+                            const auto bytes =
+                                res.direct_
+                                    ? pieces_.completeDirectTarget(peer.slot_, rec_piece,
+                                                                   rec_offset, res.direct_len_,
+                                                                   peer.tag_, &prev_owner)
+                                    : pieces_.accept(peer.slot_, message,
+                                                     wire.isV2() && peer.request_ ? &*peer.request_
+                                                                                  : nullptr,
+                                                     peer.tag_, allow_eg, &prev_owner);
                             if (!bytes)
                             {
                                 if (wire.isV2())
                                     throw ProtocolError("Unexpected v2 piece");
                                 continue;
                             }
-                            const auto* pp =
-                                reinterpret_cast<const unsigned char*>(message.payload_.data());
-                            const BlockRequest received_req{boost::endian::load_big_u32(pp),
-                                                            boost::endian::load_big_u32(pp + 4),
+                            const BlockRequest received_req{rec_piece, rec_offset,
                                                             static_cast<std::uint32_t>(bytes)};
                             if (prev_owner == peer.slot_)
                             {

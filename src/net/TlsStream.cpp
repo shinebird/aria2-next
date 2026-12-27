@@ -287,6 +287,22 @@ namespace aria2_next::net
                     }
                 }
 
+                auto asyncWriteVec(std::span<const boost::asio::const_buffer> buffers,
+                                   IoCompletionHandler handler) -> void
+                {
+                    for (const auto& b : buffers)
+                    {
+                        if (b.size() > 0U)
+                        {
+                            asyncWriteSome(b, std::move(handler));
+                            return;
+                        }
+                    }
+                    boost::asio::post(stream_->get_executor(),
+                                      [h = std::move(handler)]() mutable -> void
+                                      { std::move(h)(boost::system::error_code{}, 0U); });
+                }
+
                 [[nodiscard]] auto getExecutor() const -> boost::asio::any_io_executor
                 {
                     return stream_->get_executor();
@@ -447,6 +463,54 @@ namespace aria2_next::net
                     }
                     spawnIoTask(boost::asio::any_io_executor(socket_.get_executor()),
                                 writeCoro(first), std::move(handler));
+                }
+
+                auto asyncWriteVec(std::span<const boost::asio::const_buffer> buffers,
+                                   IoCompletionHandler handler) -> void
+                {
+                    if (buffers.empty())
+                    {
+                        boost::asio::post(socket_.get_executor(),
+                                          [h = std::move(handler)]() mutable -> void
+                                          { std::move(h)(boost::system::error_code{}, 0U); });
+                        return;
+                    }
+                    if (buffers.size() == 1U || ::BIO_ctrl_pending(ext_bio_) > 0U)
+                    {
+                        asyncWriteSome(buffers.front(), std::move(handler));
+                        return;
+                    }
+                    ::ERR_clear_error();
+                    std::size_t total = 0U;
+                    for (const auto& b : buffers)
+                    {
+                        if (b.size() == 0U)
+                            continue;
+                        std::size_t w = 0U;
+                        const int rc = ::SSL_write_ex(ssl_, b.data(), b.size(), &w);
+                        if (rc != 1)
+                            break;
+                        total += w;
+                        if (w < b.size())
+                            break;
+                    }
+                    if (total > 0U)
+                    {
+                        const std::size_t pending = ::BIO_ctrl_pending(ext_bio_);
+                        if (pending > 0U)
+                        {
+                            spawnIoTask(boost::asio::any_io_executor(socket_.get_executor()),
+                                        flushOutputThenReturn(total), std::move(handler));
+                            return;
+                        }
+                        boost::asio::post(
+                            socket_.get_executor(),
+                            [handler = std::move(handler), total]() mutable -> void
+                            { std::move(handler)(boost::system::error_code{}, total); });
+                        return;
+                    }
+                    spawnIoTask(boost::asio::any_io_executor(socket_.get_executor()),
+                                writeCoro(buffers.front()), std::move(handler));
                 }
 
                 [[nodiscard]] auto getExecutor() const -> boost::asio::any_io_executor

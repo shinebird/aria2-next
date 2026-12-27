@@ -354,6 +354,94 @@ namespace aria2_next::bt::native
         return bytes.size();
     }
 
+    auto PieceWindow::reserveDirectTarget(std::uint8_t peer, std::uint32_t i, std::uint32_t offset,
+                                          std::uint32_t length, const BlockRequest* unsent,
+                                          bool allow_endgame) -> std::span<std::byte>
+    {
+        if (allow_endgame || isEndgame() || !length || length > block_size || offset % block_size)
+            return {};
+        if (in_priority_.empty() && !rarest_first_ && piece_weights_.empty())
+        {
+            if (i < index() || i >= next_)
+                return {};
+        }
+        if (verified_->has(i))
+            return {};
+        Piece* slot_ptr = nullptr;
+        if (last_slot_ < slots_.size() && slots_[last_slot_].index_ == i)
+        {
+            slot_ptr = &slots_[last_slot_];
+        }
+        else
+        {
+            auto it = std::ranges::find(slots_, i, &Piece::index_);
+            if (it == slots_.end())
+                return {};
+            last_slot_ = static_cast<std::size_t>(it - slots_.begin());
+            slot_ptr = &*it;
+        }
+        auto& slot = *slot_ptr;
+        if (offset >= slot.data_.size())
+            return {};
+        const auto b = offset / block_size;
+        const auto request = slot.request(i, b);
+        if (request.length_ != length || (unsent && request == *unsent))
+            return {};
+        if (slot.owners_[b] != peer)
+            return {};
+        ++slot.direct_readers_;
+        return std::span<std::byte>(slot.data_).subspan(offset, length);
+    }
+
+    void PieceWindow::releaseDirectTarget(std::uint32_t i) noexcept
+    {
+        if (last_slot_ < slots_.size() && slots_[last_slot_].index_ == i)
+        {
+            if (slots_[last_slot_].direct_readers_ > 0U)
+                --slots_[last_slot_].direct_readers_;
+            return;
+        }
+        if (auto it = std::ranges::find(slots_, i, &Piece::index_); it != slots_.end())
+        {
+            if (it->direct_readers_ > 0U)
+                --it->direct_readers_;
+        }
+    }
+
+    auto PieceWindow::completeDirectTarget(std::uint8_t peer, std::uint32_t i, std::uint32_t offset,
+                                           std::uint32_t length, std::uint64_t contributor,
+                                           std::uint8_t* prev_owner) -> std::size_t
+    {
+        if (prev_owner)
+            *prev_owner = missing;
+        if (verified_->has(i))
+            return 0U;
+        Piece* slot_ptr = nullptr;
+        if (last_slot_ < slots_.size() && slots_[last_slot_].index_ == i)
+        {
+            slot_ptr = &slots_[last_slot_];
+        }
+        else
+        {
+            auto it = std::ranges::find(slots_, i, &Piece::index_);
+            if (it == slots_.end())
+                return 0U;
+            last_slot_ = static_cast<std::size_t>(it - slots_.begin());
+            slot_ptr = &*it;
+        }
+        auto& slot = *slot_ptr;
+        const auto b = offset / block_size;
+        auto& owner = slot.owners_[b];
+        if (owner != peer)
+            return 0U;
+        if (prev_owner)
+            *prev_owner = owner;
+        slot.contributors_[b] = contributor;
+        owner = complete;
+        --slot.remaining_;
+        return length;
+    }
+
     auto PieceWindow::promoteReady() noexcept -> bool
     {
         if (index() < file_.pieceCount() && !slots_[head_].remaining_)

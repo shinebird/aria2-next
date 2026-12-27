@@ -37,6 +37,16 @@ namespace aria2_next::bt::native
                         const BlockRequest* unsent = nullptr, std::uint64_t contributor = 0,
                         bool allow_endgame = false, std::uint8_t* prev_owner = nullptr)
                 -> std::size_t;
+            [[nodiscard]] auto reserveDirectTarget(std::uint8_t peer, std::uint32_t piece,
+                                                   std::uint32_t offset, std::uint32_t length,
+                                                   const BlockRequest* unsent, bool allow_endgame)
+                -> std::span<std::byte>;
+            void releaseDirectTarget(std::uint32_t piece) noexcept;
+            [[nodiscard]] auto completeDirectTarget(std::uint8_t peer, std::uint32_t piece,
+                                                    std::uint32_t offset, std::uint32_t length,
+                                                    std::uint64_t contributor,
+                                                    std::uint8_t* prev_owner = nullptr)
+                -> std::size_t;
             // Rotates a completed slot into head_ when out-of-order rarest-first is active.
             auto promoteReady() noexcept -> bool;
             // Only the exact owner may release or hand off one outstanding block.
@@ -63,7 +73,7 @@ namespace aria2_next::bt::native
                     std::vector<std::byte> data_;
                     std::vector<std::uint8_t> owners_;
                     std::vector<std::uint64_t> contributors_;
-                    std::uint32_t index_{}, next_{}, remaining_{};
+                    std::uint32_t index_{}, next_{}, remaining_{}, direct_readers_{};
                     auto request(std::uint32_t index, std::uint32_t block) const -> BlockRequest;
             };
             void fill(Piece& slot);

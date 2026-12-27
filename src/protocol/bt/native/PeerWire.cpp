@@ -116,6 +116,89 @@ namespace aria2_next::bt::native
         }
     }
 
+    auto PeerWire::readMessageDirect(const DirectPieceResolver& resolve)
+        -> boost::cobalt::promise<DirectPieceResult>
+    {
+        Operation read(reading_, closed_);
+        try
+        {
+            for (;;)
+            {
+                const auto input = std::span(input_).subspan(begin_, end_ - begin_);
+                if (resolve && input.size() >= 13U)
+                {
+                    const auto len = boost::endian::load_big_u32(
+                        reinterpret_cast<const unsigned char*>(input.data()));
+                    if (len > 9U && len <= 9U + block_size &&
+                        input[4] == static_cast<std::byte>(MessageId::piece))
+                    {
+                        const std::size_t frame_size = 4U + len;
+                        const auto block_len = static_cast<std::uint32_t>(len - 9U);
+                        // Only take the direct-read path when the frame payload is not already
+                        // fully buffered inside input_.
+                        if (input.size() < frame_size)
+                        {
+                            const auto piece_idx = boost::endian::load_big_u32(
+                                reinterpret_cast<const unsigned char*>(input.data() + 5));
+                            const auto offset = boost::endian::load_big_u32(
+                                reinterpret_cast<const unsigned char*>(input.data() + 9));
+                            const auto dst = resolve(piece_idx, offset, block_len);
+                            if (dst.size() == block_len)
+                            {
+                                // Save the 13-byte header + copy any payload bytes already in
+                                // input_, then stream the remaining payload straight into dst.
+                                std::memcpy(direct_hdr_.data(), input.data(), 13U);
+                                const std::size_t already = input.size() - 13U;
+                                if (already > 0U)
+                                    std::memcpy(dst.data(), input.data() + 13U, already);
+                                begin_ += input.size();
+                                if (begin_ == end_)
+                                    begin_ = end_ = 0U;
+                                std::size_t done = already;
+                                while (done < block_len)
+                                {
+                                    const auto n = co_await stream_.readSome(dst.subspan(done));
+                                    if (closed_)
+                                        throw boost::system::system_error(
+                                            boost::asio::error::operation_aborted);
+                                    if (!n)
+                                        throw boost::system::system_error(boost::asio::error::eof);
+                                    done += n;
+                                }
+                                MessageView msg;
+                                msg.id_ = MessageId::piece;
+                                msg.payload_ =
+                                    std::span<const std::byte>(direct_hdr_).subspan(5, 8);
+                                co_return DirectPieceResult{msg, block_len, true};
+                            }
+                        }
+                    }
+                }
+                const auto parsed = decodeMessage(input, isV2(), fastNegotiated());
+                if (auto* msg = std::get_if<MessageView>(&parsed))
+                {
+                    begin_ += msg->keepAlive() ? 4 : 5 + msg->payload_.size();
+                    if (msg->id_ == MessageId::extended)
+                    {
+                        if (!extensionsNegotiated())
+                            throw ProtocolError("Unnegotiated extension message");
+                        if (!extensions_.receive(msg->extension()))
+                            continue;
+                    }
+                    else if (msg->id_ == MessageId::hashes || msg->id_ == MessageId::hash_reject)
+                        co_await checkResponse(*msg);
+                    co_return DirectPieceResult{*msg, 0U, false};
+                }
+                co_await fillInput(std::get<std::size_t>(parsed));
+            }
+        }
+        catch (...)
+        {
+            close();
+            throw;
+        }
+    }
+
     auto PeerWire::writeFrame(std::span<const std::byte> header, std::span<const std::byte> body)
         -> boost::cobalt::promise<void>
     {
@@ -136,6 +219,23 @@ namespace aria2_next::bt::native
         if (frames.empty())
             co_return;
         co_await writeFrame(frames);
+    }
+
+    auto PeerWire::writeVec(std::span<const std::span<const std::byte>> buffers)
+        -> boost::cobalt::promise<void>
+    {
+        if (buffers.empty())
+            co_return;
+        Operation write(writing_, closed_);
+        try
+        {
+            co_await stream_.writeAllVec(buffers);
+        }
+        catch (...)
+        {
+            close();
+            throw;
+        }
     }
 
     auto PeerWire::writeHandshake(Handshake hello) -> boost::cobalt::promise<void>
