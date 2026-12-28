@@ -64,7 +64,7 @@ namespace aria2_next::protocol::http
         constexpr std::size_t kDgramSlotSize = 2048U;
         constexpr std::size_t kRecvBatchSize = 128U;
         constexpr std::size_t kMaxOutPoolSlots = 256U;
-        constexpr std::size_t kMaxStreamPendingBytes = 4U * 1024U * 1024U;
+        constexpr std::size_t kMaxStreamPendingBytes = 8U * 1024U * 1024U;
         constexpr std::uint64_t kConnRxWindow = 32ULL * 1024ULL * 1024ULL;
         constexpr std::uint64_t kBidiStreamRxWindow = 16ULL * 1024ULL * 1024ULL;
         constexpr std::uint64_t kUniStreamRxWindow = 256ULL * 1024ULL;
@@ -420,8 +420,7 @@ namespace aria2_next::protocol::http
             std::int64_t single_sid_ = -1;
             Http3StreamHandle::State* single_stream_ = nullptr;
 
-            std::array<DgramSlot, kRecvBatchSize> rx_slots_{};
-            std::vector<std::byte> rx_fallback_;
+            std::vector<std::byte> rx_buf_;
             std::array<std::byte, kDgramSlotSize> tx_buf_{};
             std::deque<DgramSlot> out_dgrams_;
             std::vector<DgramSlot> out_pool_;
@@ -470,7 +469,7 @@ namespace aria2_next::protocol::http
                 }
                 udp_sock_.non_blocking(true, ec);
                 boost::system::error_code buf_ec;
-                udp_sock_.set_option(boost::asio::socket_base::receive_buffer_size(4 * 1024 * 1024),
+                udp_sock_.set_option(boost::asio::socket_base::receive_buffer_size(8 * 1024 * 1024),
                                      buf_ec);
                 udp_sock_.set_option(boost::asio::socket_base::send_buffer_size(2 * 1024 * 1024),
                                      buf_ec);
@@ -1455,15 +1454,14 @@ namespace aria2_next::protocol::http
                 -> boost::cobalt::task<void>
             {
                 auto* self = owner->impl_.get();
-                if (self->rx_fallback_.empty())
+                if (self->rx_buf_.empty())
                 {
-                    self->rx_fallback_.resize(kMaxUdpDatagram);
+                    self->rx_buf_.resize(kMaxUdpDatagram);
                 }
-                bool large_rx_mode = false;
                 while (!self->closed_)
                 {
                     auto [ec, n] = co_await boost::cobalt::as_tuple(self->udp_sock_.async_receive(
-                        boost::asio::buffer(self->rx_fallback_), boost::cobalt::use_op));
+                        boost::asio::buffer(self->rx_buf_), boost::cobalt::use_op));
                     if (ec)
                     {
                         if (!self->closed_)
@@ -1476,61 +1474,20 @@ namespace aria2_next::protocol::http
                     {
                         continue;
                     }
-                    if (n >= kDgramSlotSize)
-                    {
-                        large_rx_mode = true;
-                    }
                     const ngtcp2_tstamp ts = nowNs();
                     self->current_rx_ts_ = ts;
                     self->in_rx_burst_ = true;
-                    bool ok = self->processIncomingPacket(self->rx_fallback_.data(), n, ts);
-                    if (large_rx_mode)
+                    bool ok = self->processIncomingPacket(self->rx_buf_.data(), n, ts);
+                    for (std::size_t i = 1U; ok && i < kRecvBatchSize && !self->closed_; ++i)
                     {
-                        for (std::size_t i = 1U; ok && i < kRecvBatchSize && !self->closed_; ++i)
+                        boost::system::error_code nb_ec;
+                        const std::size_t got =
+                            self->udp_sock_.receive(boost::asio::buffer(self->rx_buf_), 0, nb_ec);
+                        if (nb_ec || got == 0U)
                         {
-                            boost::system::error_code nb_ec;
-                            const std::size_t got = self->udp_sock_.receive(
-                                boost::asio::buffer(self->rx_fallback_), 0, nb_ec);
-                            if (nb_ec || got == 0U)
-                            {
-                                break;
-                            }
-                            ok = self->processIncomingPacket(self->rx_fallback_.data(), got, ts);
+                            break;
                         }
-                    }
-                    else
-                    {
-                        std::size_t count = 0U;
-                        while (ok && count + 1U < kRecvBatchSize && !self->closed_)
-                        {
-                            boost::system::error_code nb_ec;
-                            const std::size_t got = self->udp_sock_.receive(
-                                boost::asio::buffer(self->rx_slots_[count].data_), 0, nb_ec);
-                            if (nb_ec)
-                            {
-                                if (nb_ec == boost::asio::error::message_size)
-                                {
-                                    large_rx_mode = true;
-                                }
-                                break;
-                            }
-                            if (got == 0U)
-                            {
-                                break;
-                            }
-                            if (got == kDgramSlotSize)
-                            {
-                                large_rx_mode = true;
-                                break;
-                            }
-                            self->rx_slots_[count].len_ = got;
-                            ++count;
-                        }
-                        for (std::size_t i = 0U; ok && i < count; ++i)
-                        {
-                            ok = self->processIncomingPacket(self->rx_slots_[i].data_.data(),
-                                                             self->rx_slots_[i].len_, ts);
-                        }
+                        ok = self->processIncomingPacket(self->rx_buf_.data(), got, ts);
                     }
                     self->flushRxCredits();
                     if (ok && !self->closed_)
