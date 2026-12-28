@@ -40,7 +40,7 @@ namespace aria2_next::protocol::http
         constexpr std::uint32_t kInitialStreamWindowSize = 16U * 1024U * 1024U;
         constexpr std::int32_t kInitialConnWindowSize = 32 * 1024 * 1024;
         constexpr std::uint32_t kMaxConcurrentStreams = 100U;
-        constexpr std::size_t kReadBufferSize = 128U * 1024U;
+        constexpr std::size_t kReadBufferSize = 256U * 1024U;
         constexpr std::size_t kSendCoalesceLimit = 256U * 1024U;
 
         struct WaitSignal
