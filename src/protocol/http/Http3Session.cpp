@@ -53,6 +53,7 @@
     #include <winsock2.h>
     #include <ws2tcpip.h>
 #else
+    #include <cerrno>
     #include <netinet/in.h>
     #include <sys/socket.h>
 #endif
@@ -63,14 +64,15 @@ namespace aria2_next::protocol::http
     {
         constexpr std::size_t kMaxUdpDatagram = 65536U;
         constexpr std::size_t kDgramSlotSize = 2048U;
-        constexpr std::size_t kRecvBatchSize = 128U;
+        constexpr std::size_t kRecvBatchSize = 256U;
         constexpr std::size_t kMaxOutPoolSlots = 256U;
         constexpr std::size_t kMaxStreamPendingBytes = 8U * 1024U * 1024U;
         constexpr std::uint64_t kConnRxWindow = 32ULL * 1024ULL * 1024ULL;
         constexpr std::uint64_t kBidiStreamRxWindow = 16ULL * 1024ULL * 1024ULL;
         constexpr std::uint64_t kUniStreamRxWindow = 256ULL * 1024ULL;
         constexpr std::uint64_t kQuicUniStreamMax = 3ULL;
-        constexpr std::size_t kQuicAckThresh = 8U;
+        constexpr std::size_t kQuicAckThresh = 32U;
+        constexpr ngtcp2_duration kQuicMaxAckDelayNs = 10ULL * NGTCP2_MILLISECONDS;
         constexpr std::uint64_t kQuicIdleTimeoutNs = 30ULL * NGTCP2_SECONDS;
         constexpr std::uint32_t kMaxAltSvcAgeSec = 86400U;
         constexpr std::uint64_t kMaxConcurrentStreams = 100ULL;
@@ -517,6 +519,7 @@ namespace aria2_next::protocol::http
                 params.initial_max_data = kConnRxWindow;
                 params.initial_max_stream_data_bidi_local = kBidiStreamRxWindow;
                 params.max_idle_timeout = kQuicIdleTimeoutNs;
+                params.max_ack_delay = kQuicMaxAckDelayNs;
 
                 ngtcp2_callbacks cbs{};
                 cbs.client_initial = ngtcp2_crypto_client_initial_cb;
@@ -801,6 +804,23 @@ namespace aria2_next::protocol::http
                 }
             }
 
+            [[nodiscard]] auto recvNonBlocking(std::byte* dst, std::size_t cap) noexcept
+                -> std::size_t
+            {
+                const auto fd = udp_sock_.native_handle();
+#ifdef _WIN32
+                const int rc =
+                    ::recv(fd,
+                           reinterpret_cast<char*>(
+                               dst), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                           static_cast<int>(cap), 0);
+                return (rc > 0) ? static_cast<std::size_t>(rc) : 0U;
+#else
+                const ssize_t rc = ::recv(fd, dst, cap, 0);
+                return (rc > 0) ? static_cast<std::size_t>(rc) : 0U;
+#endif
+            }
+
             auto sendDatagramFast(const std::byte* data, std::size_t len) -> bool
             {
                 if (closed_ || len == 0U)
@@ -809,18 +829,46 @@ namespace aria2_next::protocol::http
                 }
                 if (out_dgrams_.empty())
                 {
-                    boost::system::error_code send_ec;
-                    static_cast<void>(udp_sock_.send(boost::asio::buffer(data, len), 0, send_ec));
-                    if (!send_ec || send_ec == boost::asio::error::message_size)
+                    const auto fd = udp_sock_.native_handle();
+#ifdef _WIN32
+                    const int rc =
+                        ::send(fd,
+                               reinterpret_cast<const char*>(
+                                   data), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                               static_cast<int>(len), 0);
+                    if (rc >= 0)
                     {
                         return true;
                     }
-                    if (send_ec != boost::asio::error::would_block &&
-                        send_ec != boost::asio::error::try_again)
+                    const int err = ::WSAGetLastError();
+                    if (err == WSAEMSGSIZE)
                     {
-                        failAll(std::make_exception_ptr(boost::system::system_error(send_ec)));
+                        return true;
+                    }
+                    if (err != WSAEWOULDBLOCK)
+                    {
+                        failAll(std::make_exception_ptr(boost::system::system_error(
+                            boost::system::error_code(err, boost::system::system_category()))));
                         return false;
                     }
+#else
+                    const ssize_t rc = ::send(fd, data, len, 0);
+                    if (rc >= 0)
+                    {
+                        return true;
+                    }
+                    const int err = errno;
+                    if (err == EMSGSIZE)
+                    {
+                        return true;
+                    }
+                    if (err != EAGAIN && err != EWOULDBLOCK)
+                    {
+                        failAll(std::make_exception_ptr(boost::system::system_error(
+                            boost::system::error_code(err, boost::system::generic_category()))));
+                        return false;
+                    }
+#endif
                 }
                 out_dgrams_.push_back(allocOutSlot(data, len));
                 write_signal_.notify();
@@ -1530,10 +1578,9 @@ namespace aria2_next::protocol::http
                     bool ok = self->processIncomingPacket(self->rx_buf_.data(), n, ts);
                     for (std::size_t i = 1U; ok && i < kRecvBatchSize && !self->closed_; ++i)
                     {
-                        boost::system::error_code nb_ec;
                         const std::size_t got =
-                            self->udp_sock_.receive(boost::asio::buffer(self->rx_buf_), 0, nb_ec);
-                        if (nb_ec || got == 0U)
+                            self->recvNonBlocking(self->rx_buf_.data(), self->rx_buf_.size());
+                        if (got == 0U)
                         {
                             break;
                         }
