@@ -99,12 +99,14 @@ namespace aria2_next::protocol::http
                            []() noexcept -> void { static_cast<void>(ngtcp2_crypto_ossl_init()); });
         }
 
-        auto nowNs() noexcept -> ngtcp2_tstamp
+        auto toNs(std::chrono::steady_clock::time_point tp) noexcept -> ngtcp2_tstamp
         {
-            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch());
+            const auto ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch());
             return static_cast<ngtcp2_tstamp>(std::max<std::int64_t>(0, ns.count()));
         }
+
+        auto nowNs() noexcept -> ngtcp2_tstamp { return toNs(std::chrono::steady_clock::now()); }
 
         struct WaitSignal
         {
@@ -115,8 +117,11 @@ namespace aria2_next::protocol::http
 
                 auto notify() noexcept -> void
                 {
-                    notified_ = true;
-                    timer_.cancel();
+                    if (!notified_)
+                    {
+                        notified_ = true;
+                        timer_.cancel();
+                    }
                 }
 
                 auto wait() -> boost::cobalt::promise<void>
@@ -254,6 +259,33 @@ namespace aria2_next::protocol::http
             }
             return ctx;
         }
+
+        auto acquireTlsClientContext(const net::TlsContextOptions& opts) -> std::shared_ptr<SSL_CTX>
+        {
+            std::string key;
+            key.reserve(4U + opts.ca_certificate_path_.size() +
+                        opts.client_certificate_path_.size() +
+                        opts.client_private_key_path_.size());
+            key.push_back(opts.check_certificate_ ? '1' : '0');
+            key.push_back('\0');
+            key.append(opts.ca_certificate_path_);
+            key.push_back('\0');
+            key.append(opts.client_certificate_path_);
+            key.push_back('\0');
+            key.append(opts.client_private_key_path_);
+
+            static std::mutex cache_mu;
+            static std::unordered_map<std::string, std::shared_ptr<SSL_CTX>> cache;
+
+            std::lock_guard<std::mutex> lock(cache_mu);
+            if (auto it = cache.find(key); it != cache.end())
+            {
+                return it->second;
+            }
+            std::shared_ptr<SSL_CTX> ctx(createTlsClientContext(opts), ::SSL_CTX_free);
+            cache.emplace(std::move(key), ctx);
+            return ctx;
+        }
     } // namespace
 
     auto parseAltSvcH3(std::string_view header_value, std::uint16_t origin_port)
@@ -377,7 +409,7 @@ namespace aria2_next::protocol::http
             std::array<std::byte, sizeof(sockaddr_storage)> remote_addr_storage_{};
             ngtcp2_path path_{};
 
-            SSL_CTX* ssl_ctx_ = nullptr;
+            std::shared_ptr<SSL_CTX> ssl_ctx_;
             SSL* ssl_ = nullptr;
             ngtcp2_crypto_ossl_ctx* ossl_ctx_ = nullptr;
             ngtcp2_crypto_conn_ref conn_ref_{};
@@ -385,6 +417,8 @@ namespace aria2_next::protocol::http
             nghttp3_conn* h3_ = nullptr;
 
             std::unordered_map<std::int64_t, std::shared_ptr<Http3StreamHandle::State>> streams_;
+            std::int64_t single_sid_ = -1;
+            Http3StreamHandle::State* single_stream_ = nullptr;
 
             std::array<DgramSlot, kRecvBatchSize> rx_slots_{};
             std::vector<std::byte> rx_fallback_;
@@ -395,6 +429,7 @@ namespace aria2_next::protocol::http
                 std::chrono::steady_clock::time_point::max();
 
             bool in_rx_burst_ = false;
+            ngtcp2_tstamp current_rx_ts_ = 0U;
             std::uint64_t pending_conn_credit_ = 0U;
             std::int64_t pending_stream_sid_ = -1;
             std::uint64_t pending_stream_credit_ = 0U;
@@ -405,6 +440,7 @@ namespace aria2_next::protocol::http
             WaitSignal handshake_signal_;
 
             bool closed_ = false;
+            bool draining_ = false;
             bool goaway_received_ = false;
             bool handshake_done_ = false;
             std::exception_ptr handshake_error_;
@@ -415,7 +451,7 @@ namespace aria2_next::protocol::http
                  std::string_view sni_host, const net::TlsContextOptions& tls_opts,
                  std::uint32_t connect_timeout_sec)
                 : executor_(ex), udp_sock_(ex), peer_ep_(peer),
-                  ssl_ctx_(createTlsClientContext(tls_opts)), pump_signal_(ex), write_signal_(ex),
+                  ssl_ctx_(acquireTlsClientContext(tls_opts)), pump_signal_(ex), write_signal_(ex),
                   handshake_signal_(ex)
             {
                 ensureNgtcp2CryptoInit();
@@ -434,7 +470,7 @@ namespace aria2_next::protocol::http
                 }
                 udp_sock_.non_blocking(true, ec);
                 boost::system::error_code buf_ec;
-                udp_sock_.set_option(boost::asio::socket_base::receive_buffer_size(2 * 1024 * 1024),
+                udp_sock_.set_option(boost::asio::socket_base::receive_buffer_size(4 * 1024 * 1024),
                                      buf_ec);
                 udp_sock_.set_option(boost::asio::socket_base::send_buffer_size(2 * 1024 * 1024),
                                      buf_ec);
@@ -515,7 +551,7 @@ namespace aria2_next::protocol::http
                 conn_ref_.get_conn = getConnFromRef;
                 conn_ref_.user_data = this;
 
-                ssl_ = ::SSL_new(ssl_ctx_);
+                ssl_ = ::SSL_new(ssl_ctx_.get());
                 if (!ssl_)
                 {
                     throw std::runtime_error(lastOpenSslError("Failed to create QUIC TLS SSL"));
@@ -574,6 +610,8 @@ namespace aria2_next::protocol::http
                     h3_ = nullptr;
                 }
                 streams_.clear();
+                single_sid_ = -1;
+                single_stream_ = nullptr;
                 // Per ngtcp2_crypto_ossl.h: detach app_data and free SSL before ngtcp2_conn.
                 if (ssl_ != nullptr)
                 {
@@ -591,13 +629,52 @@ namespace aria2_next::protocol::http
                     ngtcp2_crypto_ossl_ctx_del(ossl_ctx_);
                     ossl_ctx_ = nullptr;
                 }
-                if (ssl_ctx_ != nullptr)
-                {
-                    ::SSL_CTX_free(ssl_ctx_);
-                    ssl_ctx_ = nullptr;
-                }
+                ssl_ctx_.reset();
                 boost::system::error_code ignored;
                 udp_sock_.close(ignored);
+            }
+
+            [[nodiscard]] auto findStream(std::int64_t sid) const noexcept
+                -> Http3StreamHandle::State*
+            {
+                if (single_stream_ != nullptr && sid == single_sid_)
+                {
+                    return single_stream_;
+                }
+                if (auto it = streams_.find(sid); it != streams_.end())
+                {
+                    return it->second.get();
+                }
+                return nullptr;
+            }
+
+            auto trackSingleStream(std::int64_t sid, Http3StreamHandle::State* st) noexcept -> void
+            {
+                if (streams_.size() == 1U)
+                {
+                    single_sid_ = sid;
+                    single_stream_ = st;
+                }
+                else
+                {
+                    single_sid_ = -1;
+                    single_stream_ = nullptr;
+                }
+            }
+
+            auto untrackStream(std::int64_t sid) noexcept -> void
+            {
+                if (single_sid_ == sid)
+                {
+                    single_sid_ = -1;
+                    single_stream_ = nullptr;
+                }
+                if (streams_.size() == 1U)
+                {
+                    auto it = streams_.begin();
+                    single_sid_ = it->first;
+                    single_stream_ = it->second.get();
+                }
             }
 
             static auto getConnFromRef(ngtcp2_crypto_conn_ref* ref) noexcept -> ngtcp2_conn*
@@ -624,6 +701,8 @@ namespace aria2_next::protocol::http
                     st->data_signal_.notify();
                 }
                 streams_.clear();
+                single_sid_ = -1;
+                single_stream_ = nullptr;
                 handshake_signal_.notify();
                 pump_signal_.notify();
                 write_signal_.notify();
@@ -631,7 +710,7 @@ namespace aria2_next::protocol::http
 
             auto sendConnectionCloseBestEffort() noexcept -> void
             {
-                if (conn_ == nullptr || !udp_sock_.is_open())
+                if (draining_ || conn_ == nullptr || !udp_sock_.is_open())
                 {
                     return;
                 }
@@ -738,6 +817,7 @@ namespace aria2_next::protocol::http
             auto flushRxCredits() noexcept -> void
             {
                 in_rx_burst_ = false;
+                current_rx_ts_ = 0U;
                 if (closed_ || conn_ == nullptr)
                 {
                     pending_conn_credit_ = 0U;
@@ -930,15 +1010,15 @@ namespace aria2_next::protocol::http
                 {
                     return;
                 }
-                const ngtcp2_tstamp now = nowNs();
-                if (expiry <= now)
+                const auto now_tp = std::chrono::steady_clock::now();
+                const ngtcp2_tstamp now_ns = toNs(now_tp);
+                if (expiry <= now_ns)
                 {
                     pump_signal_.notify();
                     return;
                 }
-                const auto next_tp =
-                    std::chrono::steady_clock::now() + std::chrono::nanoseconds(expiry - now);
-                if (next_tp < armed_deadline_)
+                const auto next_tp = now_tp + std::chrono::nanoseconds(expiry - now_ns);
+                if (next_tp + std::chrono::milliseconds(1) < armed_deadline_)
                 {
                     pump_signal_.notify();
                 }
@@ -959,14 +1039,22 @@ namespace aria2_next::protocol::http
                     len, ts);
                 if (rv != 0)
                 {
-                    if (rv == NGTCP2_ERR_CRYPTO)
+                    if (rv == NGTCP2_ERR_DRAINING || rv == NGTCP2_ERR_CLOSING)
                     {
+                        draining_ = true;
+                        failAll(std::make_exception_ptr(std::runtime_error(
+                            std::string("ngtcp2 connection closed: ") + ngtcp2_strerror(rv))));
+                    }
+                    else if (rv == NGTCP2_ERR_CRYPTO)
+                    {
+                        ngtcp2_ccerr_set_liberr(&last_error_, rv, nullptr, 0U);
                         auto msg = [&]() NO_INLINE
                         { return lastOpenSslError("HTTP/3 QUIC TLS handshake failed"); }();
                         failAll(std::make_exception_ptr(std::runtime_error(msg)));
                     }
                     else
                     {
+                        ngtcp2_ccerr_set_liberr(&last_error_, rv, nullptr, 0U);
                         failAll(std::make_exception_ptr(std::runtime_error(
                             std::string("ngtcp2 read error: ") + ngtcp2_strerror(rv))));
                     }
@@ -1041,21 +1129,23 @@ namespace aria2_next::protocol::http
                     return 0;
                 }
                 const int fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0U ? 1 : 0;
+                const ngtcp2_tstamp ts =
+                    (self->current_rx_ts_ != 0U) ? self->current_rx_ts_ : nowNs();
                 const nghttp3_ssize n =
-                    nghttp3_conn_read_stream2(self->h3_, sid, data, datalen, fin, nowNs());
+                    nghttp3_conn_read_stream2(self->h3_, sid, data, datalen, fin, ts);
                 if (n < 0)
                 {
-                    if (auto it = self->streams_.find(sid); it != self->streams_.end())
+                    if (auto* st = self->findStream(sid); st != nullptr)
                     {
-                        if (!it->second->error_)
+                        if (!st->error_)
                         {
-                            it->second->error_ = std::make_exception_ptr(
+                            st->error_ = std::make_exception_ptr(
                                 std::runtime_error(std::string("HTTP/3 stream decode error: ") +
                                                    nghttp3_strerror(static_cast<int>(n))));
                         }
-                        it->second->eof_ = true;
-                        it->second->headers_signal_.notify();
-                        it->second->data_signal_.notify();
+                        st->eof_ = true;
+                        st->headers_signal_.notify();
+                        st->data_signal_.notify();
                     }
                     return NGTCP2_ERR_CALLBACK_FAILURE;
                 }
@@ -1147,9 +1237,9 @@ namespace aria2_next::protocol::http
                 -> int
             {
                 auto* self = static_cast<Impl*>(conn_ud);
-                if (auto it = self->streams_.find(sid); it != self->streams_.end())
+                if (auto* st = self->findStream(sid); st != nullptr)
                 {
-                    it->second->headers_ = {};
+                    st->headers_ = {};
                 }
                 return 0;
             }
@@ -1159,8 +1249,8 @@ namespace aria2_next::protocol::http
                                        void* conn_ud, void*) -> int
             {
                 auto* self = static_cast<Impl*>(conn_ud);
-                auto it = self->streams_.find(sid);
-                if (it == self->streams_.end())
+                auto* st = self->findStream(sid);
+                if (st == nullptr)
                 {
                     return 0;
                 }
@@ -1176,11 +1266,11 @@ namespace aria2_next::protocol::http
                     vb.len);
                 if (k == ":status")
                 {
-                    it->second->headers_.status_code_ = parseStatus(v);
+                    st->headers_.status_code_ = parseStatus(v);
                 }
                 else if (!k.empty() && k[0] != ':')
                 {
-                    it->second->headers_.headers_.emplace_back(k, v);
+                    st->headers_.headers_.emplace_back(k, v);
                 }
                 return 0;
             }
@@ -1189,21 +1279,20 @@ namespace aria2_next::protocol::http
                                        void*) -> int
             {
                 auto* self = static_cast<Impl*>(conn_ud);
-                auto it = self->streams_.find(sid);
-                if (it == self->streams_.end())
+                auto* st = self->findStream(sid);
+                if (st == nullptr)
                 {
                     return 0;
                 }
-                auto& st = *it->second;
-                if (st.headers_.status_code_ >= 200U)
+                if (st->headers_.status_code_ >= 200U)
                 {
-                    st.headers_done_ = true;
-                    st.headers_signal_.notify();
+                    st->headers_done_ = true;
+                    st->headers_signal_.notify();
                 }
                 if (fin != 0)
                 {
-                    st.eof_ = true;
-                    st.data_signal_.notify();
+                    st->eof_ = true;
+                    st->data_signal_.notify();
                 }
                 return 0;
             }
@@ -1212,32 +1301,31 @@ namespace aria2_next::protocol::http
                                      std::size_t datalen, void* conn_ud, void*) -> int
             {
                 auto* self = static_cast<Impl*>(conn_ud);
-                auto it = self->streams_.find(sid);
-                if (it == self->streams_.end() || it->second->closed_by_caller_)
+                auto* st = self->findStream(sid);
+                if (st == nullptr || st->closed_by_caller_)
                 {
                     self->extendRxCredit(sid, datalen);
                     return 0;
                 }
-                auto& st = *it->second;
                 const auto* raw = reinterpret_cast<const std::byte*>(
                     data); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
                 std::size_t offset = 0U;
-                if (!st.direct_out_.empty() && st.pendingSize() == 0U &&
-                    st.direct_written_ < st.direct_out_.size())
+                if (!st->direct_out_.empty() && st->pendingSize() == 0U &&
+                    st->direct_written_ < st->direct_out_.size())
                 {
                     const std::size_t take =
-                        std::min(datalen, st.direct_out_.size() - st.direct_written_);
-                    std::memcpy(st.direct_out_.data() + st.direct_written_, raw, take);
-                    st.direct_written_ += take;
+                        std::min(datalen, st->direct_out_.size() - st->direct_written_);
+                    std::memcpy(st->direct_out_.data() + st->direct_written_, raw, take);
+                    st->direct_written_ += take;
                     offset = take;
                 }
                 if (offset < datalen)
                 {
-                    st.appendPending(
+                    st->appendPending(
                         raw + offset, // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
                         datalen - offset);
                 }
-                if (st.pendingSize() <= kMaxStreamPendingBytes)
+                if (st->pendingSize() <= kMaxStreamPendingBytes)
                 {
                     self->extendRxCredit(sid, datalen);
                 }
@@ -1247,9 +1335,9 @@ namespace aria2_next::protocol::http
                     {
                         self->extendRxCredit(sid, offset);
                     }
-                    st.held_rx_credit_ += (datalen - offset);
+                    st->held_rx_credit_ += (datalen - offset);
                 }
-                st.data_signal_.notify();
+                st->data_signal_.notify();
                 return 0;
             }
 
@@ -1271,6 +1359,7 @@ namespace aria2_next::protocol::http
                 }
                 auto st = std::move(it->second);
                 self->streams_.erase(it);
+                self->untrackStream(sid);
                 if (app_error_code != 0U && app_error_code != kH3NoError &&
                     !st->closed_by_caller_ && !st->error_)
                 {
@@ -1307,20 +1396,20 @@ namespace aria2_next::protocol::http
                     static_cast<void>(
                         ngtcp2_conn_shutdown_stream_write(self->conn_, 0U, sid, app_error_code));
                 }
-                if (auto it = self->streams_.find(sid); it != self->streams_.end())
+                if (auto* st = self->findStream(sid); st != nullptr)
                 {
-                    if (!it->second->closed_by_caller_ && !it->second->error_)
+                    if (!st->closed_by_caller_ && !st->error_)
                     {
                         auto msg = [&]() NO_INLINE
                         {
                             return std::format("HTTP/3 stream reset with error {:#x}",
                                                app_error_code);
                         }();
-                        it->second->error_ = std::make_exception_ptr(std::runtime_error(msg));
+                        st->error_ = std::make_exception_ptr(std::runtime_error(msg));
                     }
-                    it->second->eof_ = true;
-                    it->second->headers_signal_.notify();
-                    it->second->data_signal_.notify();
+                    st->eof_ = true;
+                    st->headers_signal_.notify();
+                    st->data_signal_.notify();
                 }
                 return 0;
             }
@@ -1348,6 +1437,17 @@ namespace aria2_next::protocol::http
                         ++it;
                     }
                 }
+                if (self->streams_.size() == 1U)
+                {
+                    auto it = self->streams_.begin();
+                    self->single_sid_ = it->first;
+                    self->single_stream_ = it->second.get();
+                }
+                else
+                {
+                    self->single_sid_ = -1;
+                    self->single_stream_ = nullptr;
+                }
                 return 0;
             }
 
@@ -1355,37 +1455,15 @@ namespace aria2_next::protocol::http
                 -> boost::cobalt::task<void>
             {
                 auto* self = owner->impl_.get();
+                if (self->rx_fallback_.empty())
+                {
+                    self->rx_fallback_.resize(kMaxUdpDatagram);
+                }
+                bool large_rx_mode = false;
                 while (!self->closed_)
                 {
                     auto [ec, n] = co_await boost::cobalt::as_tuple(self->udp_sock_.async_receive(
-                        boost::asio::buffer(self->rx_slots_[0].data_), boost::cobalt::use_op));
-                    std::size_t count = 0U;
-                    if (ec == boost::asio::error::message_size)
-                    {
-                        if (self->rx_fallback_.empty())
-                        {
-                            self->rx_fallback_.resize(kMaxUdpDatagram);
-                        }
-                        auto [fb_ec, fb_n] =
-                            co_await boost::cobalt::as_tuple(self->udp_sock_.async_receive(
-                                boost::asio::buffer(self->rx_fallback_), boost::cobalt::use_op));
-                        if (fb_ec)
-                        {
-                            if (!self->closed_)
-                            {
-                                self->failAll(
-                                    std::make_exception_ptr(boost::system::system_error(fb_ec)));
-                            }
-                            break;
-                        }
-                        if (fb_n > 0U &&
-                            self->processIncomingPacket(self->rx_fallback_.data(), fb_n, nowNs()))
-                        {
-                            self->progressEgress();
-                            self->maybeNotifyTimer();
-                        }
-                        continue;
-                    }
+                        boost::asio::buffer(self->rx_fallback_), boost::cobalt::use_op));
                     if (ec)
                     {
                         if (!self->closed_)
@@ -1394,44 +1472,71 @@ namespace aria2_next::protocol::http
                         }
                         break;
                     }
-                    if (n > 0U)
+                    if (n == 0U)
                     {
-                        self->rx_slots_[0].len_ = n;
-                        count = 1U;
+                        continue;
                     }
-                    // Drain queued UDP datagrams non-blockingly in one burst.
-                    while (count < kRecvBatchSize && !self->closed_)
+                    if (n >= kDgramSlotSize)
                     {
-                        boost::system::error_code nb_ec;
-                        const std::size_t got = self->udp_sock_.receive(
-                            boost::asio::buffer(self->rx_slots_[count].data_), 0, nb_ec);
-                        if (nb_ec || got == 0U)
-                        {
-                            break;
-                        }
-                        self->rx_slots_[count].len_ = got;
-                        ++count;
+                        large_rx_mode = true;
                     }
-                    if (count > 0U)
+                    const ngtcp2_tstamp ts = nowNs();
+                    self->current_rx_ts_ = ts;
+                    self->in_rx_burst_ = true;
+                    bool ok = self->processIncomingPacket(self->rx_fallback_.data(), n, ts);
+                    if (large_rx_mode)
                     {
-                        const ngtcp2_tstamp ts = nowNs();
-                        self->in_rx_burst_ = true;
-                        bool ok = true;
-                        for (std::size_t i = 0U; i < count; ++i)
+                        for (std::size_t i = 1U; ok && i < kRecvBatchSize && !self->closed_; ++i)
                         {
-                            if (!self->processIncomingPacket(self->rx_slots_[i].data_.data(),
-                                                             self->rx_slots_[i].len_, ts))
+                            boost::system::error_code nb_ec;
+                            const std::size_t got = self->udp_sock_.receive(
+                                boost::asio::buffer(self->rx_fallback_), 0, nb_ec);
+                            if (nb_ec || got == 0U)
                             {
-                                ok = false;
                                 break;
                             }
+                            ok = self->processIncomingPacket(self->rx_fallback_.data(), got, ts);
                         }
-                        self->flushRxCredits();
-                        if (ok && !self->closed_)
+                    }
+                    else
+                    {
+                        std::size_t count = 0U;
+                        while (ok && count + 1U < kRecvBatchSize && !self->closed_)
                         {
-                            self->progressEgress();
-                            self->maybeNotifyTimer();
+                            boost::system::error_code nb_ec;
+                            const std::size_t got = self->udp_sock_.receive(
+                                boost::asio::buffer(self->rx_slots_[count].data_), 0, nb_ec);
+                            if (nb_ec)
+                            {
+                                if (nb_ec == boost::asio::error::message_size)
+                                {
+                                    large_rx_mode = true;
+                                }
+                                break;
+                            }
+                            if (got == 0U)
+                            {
+                                break;
+                            }
+                            if (got == kDgramSlotSize)
+                            {
+                                large_rx_mode = true;
+                                break;
+                            }
+                            self->rx_slots_[count].len_ = got;
+                            ++count;
                         }
+                        for (std::size_t i = 0U; ok && i < count; ++i)
+                        {
+                            ok = self->processIncomingPacket(self->rx_slots_[i].data_.data(),
+                                                             self->rx_slots_[i].len_, ts);
+                        }
+                    }
+                    self->flushRxCredits();
+                    if (ok && !self->closed_)
+                    {
+                        self->progressEgress();
+                        self->maybeNotifyTimer();
                     }
                 }
             }
@@ -1471,7 +1576,8 @@ namespace aria2_next::protocol::http
                 auto* self = owner->impl_.get();
                 while (!self->closed_)
                 {
-                    const ngtcp2_tstamp now = nowNs();
+                    const auto now_tp = std::chrono::steady_clock::now();
+                    const ngtcp2_tstamp now = toNs(now_tp);
                     const ngtcp2_tstamp expiry = ngtcp2_conn_get_expiry(self->conn_);
                     if (expiry <= now)
                     {
@@ -1492,13 +1598,13 @@ namespace aria2_next::protocol::http
                     const ngtcp2_tstamp next_expiry = ngtcp2_conn_get_expiry(self->conn_);
                     if (next_expiry != std::numeric_limits<ngtcp2_tstamp>::max())
                     {
-                        const ngtcp2_tstamp cur = nowNs();
+                        const auto cur_tp = std::chrono::steady_clock::now();
+                        const ngtcp2_tstamp cur = toNs(cur_tp);
                         if (next_expiry <= cur)
                         {
                             continue;
                         }
-                        wait_until = std::chrono::steady_clock::now() +
-                                     std::chrono::nanoseconds(next_expiry - cur);
+                        wait_until = cur_tp + std::chrono::nanoseconds(next_expiry - cur);
                     }
                     self->armed_deadline_ = wait_until;
                     co_await self->pump_signal_.waitUntil(wait_until);
@@ -1695,12 +1801,14 @@ namespace aria2_next::protocol::http
         auto state = std::make_shared<Http3StreamHandle::State>(impl_->executor_);
         state->stream_id_ = sid;
         impl_->streams_.emplace(sid, state);
+        impl_->trackSingleStream(sid, state.get());
 
         const int rc =
             nghttp3_conn_submit_request(impl_->h3_, sid, nva.data(), nva.size(), nullptr, nullptr);
         if (rc != 0)
         {
             impl_->streams_.erase(sid);
+            impl_->untrackStream(sid);
             static_cast<void>(
                 ngtcp2_conn_shutdown_stream(impl_->conn_, 0U, sid, kH3RequestCancelled));
             throw std::runtime_error(std::string("Failed to submit HTTP/3 request: ") +
@@ -1717,13 +1825,12 @@ namespace aria2_next::protocol::http
         {
             return;
         }
-        if (auto it = impl_->streams_.find(stream_id); it != impl_->streams_.end())
+        if (auto* st = impl_->findStream(stream_id); st != nullptr)
         {
-            auto& st = *it->second;
-            if (st.held_rx_credit_ > 0U && st.pendingSize() <= kMaxStreamPendingBytes / 2U)
+            if (st->held_rx_credit_ > 0U && st->pendingSize() <= kMaxStreamPendingBytes / 2U)
             {
-                const std::uint64_t credit = st.held_rx_credit_;
-                st.held_rx_credit_ = 0U;
+                const std::uint64_t credit = st->held_rx_credit_;
+                st->held_rx_credit_ = 0U;
                 impl_->extendRxCredit(stream_id, credit);
                 impl_->progressEgress();
                 impl_->maybeNotifyTimer();
@@ -1740,6 +1847,7 @@ namespace aria2_next::protocol::http
         }
         auto st = std::move(it->second);
         impl_->streams_.erase(it);
+        impl_->untrackStream(stream_id);
         if (!impl_->closed_)
         {
             if (st->held_rx_credit_ > 0U)
