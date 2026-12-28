@@ -1,5 +1,6 @@
 #include "protocol/http/Http3Session.hpp"
 #include "net/TlsContextFactory.hpp"
+#include "protocol/http/ByteRingBuffer.hpp"
 #include "util/Compiler.hpp"
 #include "util/StringUtil.hpp"
 
@@ -64,7 +65,6 @@ namespace aria2_next::protocol::http
         constexpr std::size_t kRecvBatchSize = 128U;
         constexpr std::size_t kMaxOutPoolSlots = 256U;
         constexpr std::size_t kMaxStreamPendingBytes = 4U * 1024U * 1024U;
-        constexpr std::size_t kRingInitialCap = 64U * 1024U;
         constexpr std::uint64_t kConnRxWindow = 32ULL * 1024ULL * 1024ULL;
         constexpr std::uint64_t kBidiStreamRxWindow = 16ULL * 1024ULL * 1024ULL;
         constexpr std::uint64_t kUniStreamRxWindow = 256ULL * 1024ULL;
@@ -90,88 +90,6 @@ namespace aria2_next::protocol::http
                 {
                     return overflow_.empty() ? data_.data() : overflow_.data();
                 }
-        };
-
-        class ByteRingBuffer
-        {
-            public:
-                [[nodiscard]] auto size() const noexcept -> std::size_t { return size_; }
-
-                auto append(const std::byte* src, std::size_t len) -> void
-                {
-                    if (len == 0U)
-                    {
-                        return;
-                    }
-                    ensureCapacity(size_ + len);
-                    const std::size_t cap = buf_.size();
-                    const std::size_t mask = cap - 1U;
-                    const std::size_t tail = (head_ + size_) & mask;
-                    const std::size_t first = std::min(len, cap - tail);
-                    std::memcpy(buf_.data() + tail, src, first);
-                    if (first < len)
-                    {
-                        std::memcpy(
-                            buf_.data(),
-                            src + first, // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-                            len - first);
-                    }
-                    size_ += len;
-                }
-
-                auto drain(std::span<std::byte> dst) noexcept -> std::size_t
-                {
-                    if (size_ == 0U || dst.empty())
-                    {
-                        return 0U;
-                    }
-                    const std::size_t take = std::min(size_, dst.size());
-                    const std::size_t cap = buf_.size();
-                    const std::size_t first = std::min(take, cap - head_);
-                    std::memcpy(dst.data(), buf_.data() + head_, first);
-                    if (first < take)
-                    {
-                        std::memcpy(dst.data() + first, buf_.data(), take - first);
-                    }
-                    head_ = (head_ + take) & (cap - 1U);
-                    size_ -= take;
-                    if (size_ == 0U)
-                    {
-                        head_ = 0U;
-                    }
-                    return take;
-                }
-
-            private:
-                auto ensureCapacity(std::size_t needed) -> void
-                {
-                    if (needed <= buf_.size())
-                    {
-                        return;
-                    }
-                    std::size_t new_cap = buf_.empty() ? kRingInitialCap : buf_.size();
-                    while (new_cap < needed)
-                    {
-                        new_cap *= 2U;
-                    }
-                    std::vector<std::byte> next(new_cap);
-                    if (size_ > 0U)
-                    {
-                        const std::size_t cap = buf_.size();
-                        const std::size_t first = std::min(size_, cap - head_);
-                        std::memcpy(next.data(), buf_.data() + head_, first);
-                        if (first < size_)
-                        {
-                            std::memcpy(next.data() + first, buf_.data(), size_ - first);
-                        }
-                    }
-                    buf_.swap(next);
-                    head_ = 0U;
-                }
-
-                std::vector<std::byte> buf_;
-                std::size_t head_ = 0U;
-                std::size_t size_ = 0U;
         };
 
         auto ensureNgtcp2CryptoInit() noexcept -> void
@@ -475,6 +393,12 @@ namespace aria2_next::protocol::http
             std::vector<DgramSlot> out_pool_;
             std::chrono::steady_clock::time_point armed_deadline_ =
                 std::chrono::steady_clock::time_point::max();
+
+            bool in_rx_burst_ = false;
+            std::uint64_t pending_conn_credit_ = 0U;
+            std::int64_t pending_stream_sid_ = -1;
+            std::uint64_t pending_stream_credit_ = 0U;
+            std::unordered_map<std::int64_t, std::uint64_t> pending_stream_credits_;
 
             WaitSignal pump_signal_;
             WaitSignal write_signal_;
@@ -789,8 +713,62 @@ namespace aria2_next::protocol::http
                 {
                     return;
                 }
-                ngtcp2_conn_extend_max_stream_offset(conn_, sid, bytes);
-                ngtcp2_conn_extend_max_offset(conn_, bytes);
+                if (!in_rx_burst_)
+                {
+                    ngtcp2_conn_extend_max_stream_offset(conn_, sid, bytes);
+                    ngtcp2_conn_extend_max_offset(conn_, bytes);
+                    return;
+                }
+                pending_conn_credit_ += bytes;
+                if (pending_stream_sid_ == sid)
+                {
+                    pending_stream_credit_ += bytes;
+                }
+                else if (pending_stream_sid_ == -1)
+                {
+                    pending_stream_sid_ = sid;
+                    pending_stream_credit_ = bytes;
+                }
+                else
+                {
+                    pending_stream_credits_[sid] += bytes;
+                }
+            }
+
+            auto flushRxCredits() noexcept -> void
+            {
+                in_rx_burst_ = false;
+                if (closed_ || conn_ == nullptr)
+                {
+                    pending_conn_credit_ = 0U;
+                    pending_stream_sid_ = -1;
+                    pending_stream_credit_ = 0U;
+                    pending_stream_credits_.clear();
+                    return;
+                }
+                if (pending_stream_sid_ != -1 && pending_stream_credit_ > 0U)
+                {
+                    ngtcp2_conn_extend_max_stream_offset(conn_, pending_stream_sid_,
+                                                         pending_stream_credit_);
+                }
+                pending_stream_sid_ = -1;
+                pending_stream_credit_ = 0U;
+                if (!pending_stream_credits_.empty())
+                {
+                    for (const auto& [sid, credit] : pending_stream_credits_)
+                    {
+                        if (credit > 0U)
+                        {
+                            ngtcp2_conn_extend_max_stream_offset(conn_, sid, credit);
+                        }
+                    }
+                    pending_stream_credits_.clear();
+                }
+                if (pending_conn_credit_ > 0U)
+                {
+                    ngtcp2_conn_extend_max_offset(conn_, pending_conn_credit_);
+                    pending_conn_credit_ = 0U;
+                }
             }
 
             auto initH3() -> bool
@@ -1437,6 +1415,7 @@ namespace aria2_next::protocol::http
                     if (count > 0U)
                     {
                         const ngtcp2_tstamp ts = nowNs();
+                        self->in_rx_burst_ = true;
                         bool ok = true;
                         for (std::size_t i = 0U; i < count; ++i)
                         {
@@ -1447,6 +1426,7 @@ namespace aria2_next::protocol::http
                                 break;
                             }
                         }
+                        self->flushRxCredits();
                         if (ok && !self->closed_)
                         {
                             self->progressEgress();

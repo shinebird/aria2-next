@@ -1,5 +1,6 @@
 #include "protocol/http/Http2Session.hpp"
 #include "net/AnyStream.hpp"
+#include "protocol/http/ByteRingBuffer.hpp"
 #include "util/Compiler.hpp"
 
 #include <algorithm>
@@ -105,8 +106,7 @@ namespace aria2_next::protocol::http
 
             std::span<std::byte> direct_out_;
             std::size_t direct_written_ = 0U;
-            std::vector<std::byte> pending_;
-            std::size_t pending_offset_ = 0U;
+            ByteRingBuffer pending_;
 
             WaitSignal headers_signal_;
             WaitSignal data_signal_;
@@ -118,48 +118,17 @@ namespace aria2_next::protocol::http
 
             [[nodiscard]] auto pendingSize() const noexcept -> std::size_t
             {
-                return pending_.size() - pending_offset_;
+                return pending_.size();
             }
 
             auto appendPending(const std::byte* data, std::size_t len) -> void
             {
-                if (len == 0U)
-                {
-                    return;
-                }
-                if (pending_offset_ >= pending_.size())
-                {
-                    pending_.clear();
-                    pending_offset_ = 0U;
-                }
-                else if (pending_offset_ > 0U && pending_offset_ >= pending_.size() / 2U)
-                {
-                    const std::size_t rem = pending_.size() - pending_offset_;
-                    std::memmove(pending_.data(), pending_.data() + pending_offset_, rem);
-                    pending_.resize(rem);
-                    pending_offset_ = 0U;
-                }
-                pending_.insert(pending_.end(), data,
-                                data +
-                                    len); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                pending_.append(data, len);
             }
 
             auto drainPending(std::span<std::byte> out) noexcept -> std::size_t
             {
-                const std::size_t avail = pendingSize();
-                if (avail == 0U || out.empty())
-                {
-                    return 0U;
-                }
-                const std::size_t take = std::min(avail, out.size());
-                std::memcpy(out.data(), pending_.data() + pending_offset_, take);
-                pending_offset_ += take;
-                if (pending_offset_ >= pending_.size())
-                {
-                    pending_.clear();
-                    pending_offset_ = 0U;
-                }
-                return take;
+                return pending_.drain(out);
             }
     };
 
@@ -169,6 +138,8 @@ namespace aria2_next::protocol::http
             boost::asio::any_io_executor executor_;
             nghttp2_session* session_ = nullptr;
             std::unordered_map<std::int32_t, std::shared_ptr<Http2StreamHandle::State>> streams_;
+            std::int32_t single_sid_ = -1;
+            std::shared_ptr<Http2StreamHandle::State> single_stream_;
             std::vector<std::byte> send_buf_;
             WaitSignal write_signal_;
             bool closed_ = false;
@@ -252,7 +223,54 @@ namespace aria2_next::protocol::http
                     st->data_signal_.notify();
                 }
                 streams_.clear();
+                single_sid_ = -1;
+                single_stream_.reset();
                 write_signal_.notify();
+            }
+
+            [[nodiscard]] auto findStream(std::int32_t sid) const noexcept
+                -> std::shared_ptr<Http2StreamHandle::State>
+            {
+                if (single_stream_ && sid == single_sid_)
+                {
+                    return single_stream_;
+                }
+                if (auto it = streams_.find(sid); it != streams_.end())
+                {
+                    return it->second;
+                }
+                return nullptr;
+            }
+
+            auto trackSingleStream(std::int32_t sid,
+                                   const std::shared_ptr<Http2StreamHandle::State>& st) noexcept
+                -> void
+            {
+                if (streams_.size() == 1U)
+                {
+                    single_sid_ = sid;
+                    single_stream_ = st;
+                }
+                else
+                {
+                    single_sid_ = -1;
+                    single_stream_.reset();
+                }
+            }
+
+            auto untrackStream(std::int32_t sid) noexcept -> void
+            {
+                if (streams_.size() == 1U)
+                {
+                    const auto it = streams_.begin();
+                    single_sid_ = it->first;
+                    single_stream_ = it->second;
+                }
+                else if (sid == single_sid_ || streams_.empty())
+                {
+                    single_sid_ = -1;
+                    single_stream_.reset();
+                }
             }
 
             auto wakeWriter() noexcept -> void
@@ -272,9 +290,9 @@ namespace aria2_next::protocol::http
                 {
                     return 0;
                 }
-                if (auto it = self->streams_.find(frame->hd.stream_id); it != self->streams_.end())
+                if (auto st = self->findStream(frame->hd.stream_id))
                 {
-                    it->second->headers_ = {};
+                    st->headers_ = {};
                 }
                 return 0;
             }
@@ -290,8 +308,8 @@ namespace aria2_next::protocol::http
                 {
                     return 0;
                 }
-                auto it = self->streams_.find(frame->hd.stream_id);
-                if (it == self->streams_.end())
+                auto st = self->findStream(frame->hd.stream_id);
+                if (!st)
                 {
                     return 0;
                 }
@@ -305,11 +323,11 @@ namespace aria2_next::protocol::http
                     valuelen);
                 if (k == ":status")
                 {
-                    it->second->headers_.status_code_ = parseStatus(v);
+                    st->headers_.status_code_ = parseStatus(v);
                 }
                 else if (!k.empty() && k[0] != ':')
                 {
-                    it->second->headers_.headers_.emplace_back(k, v);
+                    st->headers_.headers_.emplace_back(k, v);
                 }
                 return 0;
             }
@@ -352,24 +370,23 @@ namespace aria2_next::protocol::http
                             ++it;
                         }
                     }
+                    self->untrackStream(-1);
                     return 0;
                 }
                 if (frame->hd.type == NGHTTP2_HEADERS &&
                     frame->headers.cat == NGHTTP2_HCAT_RESPONSE)
                 {
-                    auto it = self->streams_.find(frame->hd.stream_id);
-                    if (it != self->streams_.end())
+                    if (auto st = self->findStream(frame->hd.stream_id))
                     {
-                        auto& st = *it->second;
-                        if (st.headers_.status_code_ >= 200U)
+                        if (st->headers_.status_code_ >= 200U)
                         {
-                            st.headers_done_ = true;
-                            st.headers_signal_.notify();
+                            st->headers_done_ = true;
+                            st->headers_signal_.notify();
                         }
                         if ((frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0U)
                         {
-                            st.eof_ = true;
-                            st.data_signal_.notify();
+                            st->eof_ = true;
+                            st->data_signal_.notify();
                         }
                     }
                     return 0;
@@ -377,11 +394,10 @@ namespace aria2_next::protocol::http
                 if (frame->hd.type == NGHTTP2_DATA &&
                     (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0U)
                 {
-                    auto it = self->streams_.find(frame->hd.stream_id);
-                    if (it != self->streams_.end())
+                    if (auto st = self->findStream(frame->hd.stream_id))
                     {
-                        it->second->eof_ = true;
-                        it->second->data_signal_.notify();
+                        st->eof_ = true;
+                        st->data_signal_.notify();
                     }
                 }
                 return 0;
@@ -392,13 +408,13 @@ namespace aria2_next::protocol::http
                                         std::size_t len, void* user_data) -> int
             {
                 auto* self = static_cast<Impl*>(user_data);
-                auto it = self->streams_.find(stream_id);
-                if (it == self->streams_.end() || it->second->closed_by_caller_)
+                auto found = self->findStream(stream_id);
+                if (!found || found->closed_by_caller_)
                 {
                     static_cast<void>(nghttp2_session_consume(session, stream_id, len));
                     return 0;
                 }
-                auto& st = *it->second;
+                auto& st = *found;
                 const auto* raw = reinterpret_cast<const std::byte*>(
                     data); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
                 std::size_t consumed_now = 0U;
@@ -434,6 +450,7 @@ namespace aria2_next::protocol::http
                 }
                 auto st = std::move(it->second);
                 self->streams_.erase(it);
+                self->untrackStream(stream_id);
                 if (error_code != NGHTTP2_NO_ERROR && !st->closed_by_caller_ && !st->error_)
                 {
                     auto msg = [&]() NO_INLINE
@@ -722,6 +739,7 @@ namespace aria2_next::protocol::http
         auto state = std::make_shared<Http2StreamHandle::State>(impl_->executor_);
         state->stream_id_ = stream_id;
         impl_->streams_.emplace(stream_id, state);
+        impl_->trackSingleStream(stream_id, state);
         impl_->wakeWriter();
         return std::make_shared<Http2StreamHandle>(shared_from_this(), std::move(state));
     }
@@ -752,6 +770,7 @@ namespace aria2_next::protocol::http
         it->second->headers_signal_.notify();
         it->second->data_signal_.notify();
         impl_->streams_.erase(it);
+        impl_->untrackStream(stream_id);
     }
 
     auto Http2Session::close() noexcept -> void
