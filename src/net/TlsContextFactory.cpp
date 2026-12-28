@@ -365,6 +365,24 @@ namespace aria2_next::net
         co_return &state_->context_.value();
     }
 
+    auto attachTlsSessionCache(SSL_CTX* ctx, std::shared_ptr<TlsSessionCache> shared_cache) -> void
+    {
+        if (ctx == nullptr)
+        {
+            return;
+        }
+        if (const int cidx = sessionCacheExIndex(); cidx >= 0)
+        {
+            auto* holder = new std::shared_ptr<TlsSessionCache>(
+                shared_cache ? std::move(shared_cache) : std::make_shared<TlsSessionCache>());
+            ::SSL_CTX_set_ex_data(ctx, cidx, holder);
+            ::SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT |
+                                                      SSL_SESS_CACHE_NO_INTERNAL_STORE);
+            ::SSL_CTX_sess_set_new_cb(ctx, &onNewClientSession);
+            ::SSL_CTX_sess_set_remove_cb(ctx, &onRemoveClientSession);
+        }
+    }
+
     auto setTlsSessionCacheKey(SSL* ssl, std::string key) -> void
     {
         if (ssl == nullptr || key.empty())
@@ -395,16 +413,7 @@ namespace aria2_next::net
         ctx.set_options(boost::asio::ssl::context::default_workarounds |
                         boost::asio::ssl::context::no_sslv2 | boost::asio::ssl::context::no_sslv3);
 
-        if (const int cidx = sessionCacheExIndex(); cidx >= 0)
-        {
-            auto* holder = new std::shared_ptr<TlsSessionCache>(
-                shared_cache ? std::move(shared_cache) : std::make_shared<TlsSessionCache>());
-            ::SSL_CTX_set_ex_data(ctx.native_handle(), cidx, holder);
-            ::SSL_CTX_set_session_cache_mode(
-                ctx.native_handle(), SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
-            ::SSL_CTX_sess_set_new_cb(ctx.native_handle(), &onNewClientSession);
-            ::SSL_CTX_sess_set_remove_cb(ctx.native_handle(), &onRemoveClientSession);
-        }
+        attachTlsSessionCache(ctx.native_handle(), std::move(shared_cache));
 
         const int min_ver = parseMinTlsVersion(options.min_tls_version_);
         if (SSL_CTX_set_min_proto_version(ctx.native_handle(), min_ver) != 1)

@@ -270,6 +270,9 @@ namespace
             {
                     std::string data_;
                     std::size_t offset_ = 0U;
+                    bool hold_ = false;
+                    bool released_ = false;
+                    std::size_t hold_at_ = 16384U;
             };
 
             struct ReqState
@@ -334,7 +337,7 @@ namespace
 
                         auto submitBody = [&](std::string status,
                                               std::vector<std::pair<std::string, std::string>> hdrs,
-                                              std::string body) -> void
+                                              std::string body, bool hold = false) -> void
                         {
                             std::vector<nghttp2_nv> nva;
                             nva.push_back(makeNv(":status", status));
@@ -348,6 +351,7 @@ namespace
                             }
                             auto src = std::make_unique<BodySource>();
                             src->data_ = std::move(body);
+                            src->hold_ = hold;
                             nghttp2_data_provider2 dp{};
                             dp.source.ptr = src.get();
                             dp.read_callback = [](nghttp2_session*, std::int32_t, std::uint8_t* buf,
@@ -356,7 +360,16 @@ namespace
                             {
                                 auto* b = static_cast<BodySource*>(s->ptr);
                                 const std::size_t rem = b->data_.size() - b->offset_;
-                                const std::size_t take = std::min(len, rem);
+                                if (b->hold_ && !b->released_ && b->offset_ >= b->hold_at_ &&
+                                    rem > 0U)
+                                {
+                                    return NGHTTP2_ERR_DEFERRED;
+                                }
+                                std::size_t take = std::min(len, rem);
+                                if (b->hold_ && !b->released_)
+                                {
+                                    take = std::min(take, b->hold_at_ - b->offset_);
+                                }
                                 if (take > 0U)
                                 {
                                     std::memcpy(buf, b->data_.data() + b->offset_, take);
@@ -387,6 +400,58 @@ namespace
                                        "ok");
                             nghttp2_submit_goaway(session, NGHTTP2_FLAG_NONE, sid, NGHTTP2_NO_ERROR,
                                                   nullptr, 0U);
+                            return 0;
+                        }
+                        if (req.path_ == "/slow-hold")
+                        {
+                            const auto& p = c->server_->payload_;
+                            submitBody("200",
+                                       {
+                                           {"content-length", std::to_string(p.size())}
+                            },
+                                       p, true);
+                            return 0;
+                        }
+                        if (req.path_ == "/release")
+                        {
+                            for (auto& [held_sid, src] : c->bodies_)
+                            {
+                                if (src->hold_ && !src->released_)
+                                {
+                                    src->released_ = true;
+                                    nghttp2_session_resume_data(session, held_sid);
+                                }
+                            }
+                            submitBody("200",
+                                       {
+                                           {"content-length", "2"}
+                            },
+                                       "ok");
+                            return 0;
+                        }
+                        if (req.path_ == "/goaway-first-held")
+                        {
+                            std::int32_t keep_sid = 0;
+                            for (const auto& [held_sid, src] : c->bodies_)
+                            {
+                                if (src->hold_ && !src->released_ &&
+                                    (keep_sid == 0 || held_sid < keep_sid))
+                                {
+                                    keep_sid = held_sid;
+                                }
+                            }
+                            if (keep_sid != 0)
+                            {
+                                c->bodies_[keep_sid]->released_ = true;
+                                nghttp2_session_resume_data(session, keep_sid);
+                                nghttp2_submit_goaway(session, NGHTTP2_FLAG_NONE, keep_sid,
+                                                      NGHTTP2_NO_ERROR, nullptr, 0U);
+                            }
+                            submitBody("200",
+                                       {
+                                           {"content-length", "2"}
+                            },
+                                       "ok");
                             return 0;
                         }
                         if (req.path_ == "/redir")
@@ -763,6 +828,125 @@ BOOST_AUTO_TEST_CASE(http2MultiplexEncodingAndFallbackTest)
         h2_srv.stop();
         co_await db.asyncClose();
         std::filesystem::remove_all(tmp_dir);
+    };
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(http2MultiStreamCancelAndGoawayTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        std::string payload;
+        payload.reserve(128U * 1024U);
+        for (std::size_t i = 0U; i < 2048U; ++i)
+        {
+            payload += "aria2-next HTTP/2 cancel and GOAWAY payload line #" + std::to_string(i) +
+                       " 0123456789abcdef\n";
+        }
+        const std::string expected_sha = computeSha256Hex(payload);
+
+        EmbeddedH2Server h2_srv(payload, true);
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), h2_srv.serveLoop(),
+                             [](std::exception_ptr) noexcept -> void {});
+
+        BlockingPool pool(2U);
+        DnsResolver resolver;
+        ClientTlsContext tls(pool, {.check_certificate_ = false});
+        CookieStore cookies;
+        HttpClientConfig cfg;
+        cfg.check_certificate_ = false;
+        cfg.enable_http2_ = true;
+        cfg.no_proxy_ = "127.0.0.1";
+        auto conn_pool = createHttpConnectionPool();
+        HttpClient client(resolver, tls, cookies, cfg, conn_pool);
+        const std::string base = "https://127.0.0.1:" + std::to_string(h2_srv.port());
+
+        auto readAtLeast = [](auto& st,
+                              std::size_t min_bytes) -> boost::cobalt::promise<std::string>
+        {
+            std::string out;
+            std::vector<std::byte> buf(16384U);
+            while (out.size() < min_bytes)
+            {
+                const std::size_t n = co_await st.asyncReadChunk(buf);
+                if (n == 0U)
+                {
+                    break;
+                }
+                out.append(reinterpret_cast<const char*>(buf.data()), n);
+            }
+            co_return out;
+        };
+        auto readRest = [](auto& st, std::string prefix) -> boost::cobalt::promise<std::string>
+        {
+            std::vector<std::byte> buf(16384U);
+            for (;;)
+            {
+                const std::size_t n = co_await st.asyncReadChunk(buf);
+                if (n == 0U)
+                {
+                    break;
+                }
+                prefix.append(reinterpret_cast<const char*>(buf.data()), n);
+            }
+            co_return prefix;
+        };
+
+        // 1. Multi-stream cancel: close 2 of 4 in-flight streams; survivors finish cleanly.
+        auto s0 = co_await client.asyncOpenRange(base + "/slow-hold", 0U, std::nullopt);
+        auto s1 = co_await client.asyncOpenRange(base + "/slow-hold", 0U, std::nullopt);
+        auto s2 = co_await client.asyncOpenRange(base + "/slow-hold", 0U, std::nullopt);
+        auto s3 = co_await client.asyncOpenRange(base + "/slow-hold", 0U, std::nullopt);
+        auto p0 = co_await readAtLeast(s0, 16384U);
+        static_cast<void>(co_await readAtLeast(s1, 16384U));
+        auto p2 = co_await readAtLeast(s2, 16384U);
+        static_cast<void>(co_await readAtLeast(s3, 16384U));
+        s1.close();
+        s3.close();
+
+        auto rel = co_await client.asyncOpenRange(base + "/release", 0U, std::nullopt);
+        BOOST_CHECK_EQUAL(co_await readRest(rel, {}), "ok");
+        const std::string got0 = co_await readRest(s0, std::move(p0));
+        const std::string got2 = co_await readRest(s2, std::move(p2));
+        BOOST_CHECK_EQUAL(computeSha256Hex(got0), expected_sha);
+        BOOST_CHECK_EQUAL(computeSha256Hex(got2), expected_sha);
+        BOOST_CHECK_EQUAL(h2_srv.accepted_conns_.load(), 1U);
+
+        // Single-stream fast path works after multi-stream cancel.
+        auto single = co_await client.asyncOpenRange(base + "/file.bin", 0U, std::nullopt);
+        BOOST_CHECK_EQUAL(computeSha256Hex(co_await readRest(single, {})), expected_sha);
+        BOOST_CHECK_EQUAL(h2_srv.accepted_conns_.load(), 1U);
+
+        // 2. Concurrent GOAWAY: lowest held stream finishes; higher-ID stream is rejected.
+        auto keep = co_await client.asyncOpenRange(base + "/slow-hold", 0U, std::nullopt);
+        auto victim = co_await client.asyncOpenRange(base + "/slow-hold", 0U, std::nullopt);
+        auto pkeep = co_await readAtLeast(keep, 16384U);
+        auto pvictim = co_await readAtLeast(victim, 16384U);
+        // Trigger GOAWAY(last_stream_id=keep_sid) on conn #1; HttpClient transparently retries
+        // the rejected /goaway-first-held request on a fresh conn #2.
+        auto trig = co_await client.asyncOpenRange(base + "/goaway-first-held", 0U, std::nullopt);
+        BOOST_CHECK_EQUAL(co_await readRest(trig, {}), "ok");
+        BOOST_CHECK_EQUAL(h2_srv.accepted_conns_.load(), 2U);
+
+        bool victim_threw = false;
+        try
+        {
+            static_cast<void>(co_await readRest(victim, std::move(pvictim)));
+        }
+        catch (const std::exception& ex)
+        {
+            victim_threw = std::string_view(ex.what()).find("GOAWAY") != std::string_view::npos;
+        }
+        BOOST_CHECK(victim_threw);
+        BOOST_CHECK_EQUAL(computeSha256Hex(co_await readRest(keep, std::move(pkeep))),
+                          expected_sha);
+
+        // Next request reuses conn #2 rather than the drained GOAWAY conn #1.
+        auto after = co_await client.asyncOpenRange(base + "/file.bin", 0U, std::nullopt);
+        BOOST_CHECK_EQUAL(computeSha256Hex(co_await readRest(after, {})), expected_sha);
+        BOOST_CHECK_EQUAL(h2_srv.accepted_conns_.load(), 2U);
+
+        h2_srv.stop();
     };
     boost::cobalt::run(run());
 }

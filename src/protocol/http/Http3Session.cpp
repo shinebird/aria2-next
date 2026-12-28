@@ -259,6 +259,7 @@ namespace aria2_next::protocol::http
                         lastOpenSslError("Failed to load client private key for HTTP/3"));
                 }
             }
+            net::attachTlsSessionCache(ctx);
             return ctx;
         }
 
@@ -443,6 +444,7 @@ namespace aria2_next::protocol::http
             bool draining_ = false;
             bool goaway_received_ = false;
             bool handshake_done_ = false;
+            bool session_reused_ = false;
             std::exception_ptr handshake_error_;
             std::uint64_t peer_max_streams_ = kMaxConcurrentStreams;
             ngtcp2_ccerr last_error_{};
@@ -590,6 +592,19 @@ namespace aria2_next::protocol::http
                         }
                     }
                 }
+
+                std::string cache_key = util::toLowerAscii(
+                    sni_host.empty() ? peer.address().to_string() : std::string(sni_host));
+                cache_key.push_back(':');
+                cache_key.append(std::to_string(peer.port()));
+                cache_key.append("|h3");
+                if (SSL_SESSION* cached = net::acquireCachedTlsSession(ssl_ctx_.get(), cache_key);
+                    cached != nullptr)
+                {
+                    ::SSL_set_session(ssl_, cached);
+                    ::SSL_SESSION_free(cached);
+                }
+                net::setTlsSessionCacheKey(ssl_, std::move(cache_key));
 
                 if (ngtcp2_crypto_ossl_ctx_new(&ossl_ctx_, ssl_) != 0 || ossl_ctx_ == nullptr)
                 {
@@ -1146,6 +1161,7 @@ namespace aria2_next::protocol::http
                         std::runtime_error("Failed to initialize HTTP/3 control streams"));
                     return NGTCP2_ERR_CALLBACK_FAILURE;
                 }
+                self->session_reused_ = (::SSL_session_reused(self->ssl_) == 1);
                 self->handshake_done_ = true;
                 self->handshake_signal_.notify();
                 return 0;
@@ -1768,6 +1784,11 @@ namespace aria2_next::protocol::http
     {
         return isAlive() && !impl_->goaway_received_ &&
                impl_->streams_.size() < impl_->peer_max_streams_;
+    }
+
+    auto Http3Session::sessionReused() const noexcept -> bool
+    {
+        return impl_ != nullptr && impl_->session_reused_;
     }
 
     auto Http3Session::openStream(std::string_view method, std::string_view authority,

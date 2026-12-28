@@ -265,6 +265,9 @@ namespace
             {
                     std::string data_;
                     std::size_t off_ = 0U;
+                    bool hold_ = false;
+                    bool released_ = false;
+                    std::size_t hold_at_ = 16384U;
             };
 
             auto runServer(SSL_CTX* ctx, SOCKET fd) -> void
@@ -356,11 +359,94 @@ namespace
                                     }
                                     return 0;
                                 }
+                                if (req.path_ == "/release")
+                                {
+                                    for (auto& [held_sid, bs] : cctx->bodies_)
+                                    {
+                                        if (bs->hold_ && !bs->released_)
+                                        {
+                                            bs->released_ = true;
+                                            nghttp3_conn_resume_stream(h3, held_sid);
+                                        }
+                                    }
+                                    std::string ok = "ok";
+                                    std::string len_s = std::to_string(ok.size());
+                                    std::vector<nghttp3_nv> nva{
+                                        makeNv(":status", "200"),
+                                        makeNv("content-length", len_s),
+                                    };
+                                    auto bs = std::make_unique<BodyState>();
+                                    bs->data_ = std::move(ok);
+                                    nghttp3_data_reader dr{};
+                                    dr.read_data = [](nghttp3_conn*, std::int64_t, nghttp3_vec* vec,
+                                                      std::size_t, std::uint32_t* pflags, void*,
+                                                      void* sud) -> nghttp3_ssize
+                                    {
+                                        auto* b = static_cast<BodyState*>(sud);
+                                        vec[0].base = const_cast<std::uint8_t*>(
+                                            reinterpret_cast<const std::uint8_t*>(b->data_.data()));
+                                        vec[0].len = b->data_.size();
+                                        b->off_ = b->data_.size();
+                                        *pflags |= NGHTTP3_DATA_FLAG_EOF;
+                                        return 1;
+                                    };
+                                    cctx->bodies_[sid] = std::move(bs);
+                                    nghttp3_conn_set_stream_user_data(h3, sid,
+                                                                      cctx->bodies_[sid].get());
+                                    nghttp3_conn_submit_response(h3, sid, nva.data(), nva.size(),
+                                                                 &dr);
+                                    return 0;
+                                }
+                                if (req.path_ == "/goaway")
+                                {
+                                    for (auto& [held_sid, bs] : cctx->bodies_)
+                                    {
+                                        if (bs->hold_ && !bs->released_)
+                                        {
+                                            bs->released_ = true;
+                                            nghttp3_conn_resume_stream(h3, held_sid);
+                                        }
+                                    }
+                                    static_cast<void>(nghttp3_conn_shutdown(h3));
+                                    std::string ok = "ok";
+                                    std::string len_s = std::to_string(ok.size());
+                                    std::vector<nghttp3_nv> nva{
+                                        makeNv(":status", "200"),
+                                        makeNv("content-length", len_s),
+                                    };
+                                    auto bs = std::make_unique<BodyState>();
+                                    bs->data_ = std::move(ok);
+                                    nghttp3_data_reader dr{};
+                                    dr.read_data = [](nghttp3_conn*, std::int64_t, nghttp3_vec* vec,
+                                                      std::size_t, std::uint32_t* pflags, void*,
+                                                      void* sud) -> nghttp3_ssize
+                                    {
+                                        auto* b = static_cast<BodyState*>(sud);
+                                        vec[0].base = const_cast<std::uint8_t*>(
+                                            reinterpret_cast<const std::uint8_t*>(b->data_.data()));
+                                        vec[0].len = b->data_.size();
+                                        b->off_ = b->data_.size();
+                                        *pflags |= NGHTTP3_DATA_FLAG_EOF;
+                                        return 1;
+                                    };
+                                    cctx->bodies_[sid] = std::move(bs);
+                                    nghttp3_conn_set_stream_user_data(h3, sid,
+                                                                      cctx->bodies_[sid].get());
+                                    nghttp3_conn_submit_response(h3, sid, nva.data(), nva.size(),
+                                                                 &dr);
+                                    return 0;
+                                }
                                 std::string body;
                                 std::string ce;
                                 std::string status = "200";
                                 std::string cr;
-                                if (req.path_ == "/br")
+                                bool hold = false;
+                                if (req.path_ == "/slow-hold")
+                                {
+                                    body = cctx->srv_->payload_;
+                                    hold = true;
+                                }
+                                else if (req.path_ == "/br")
                                 {
                                     body = cctx->srv_->br_payload_;
                                     ce = "br";
@@ -411,6 +497,7 @@ namespace
                                 }
                                 auto bs = std::make_unique<BodyState>();
                                 bs->data_ = std::move(body);
+                                bs->hold_ = hold;
                                 nghttp3_data_reader dr{};
                                 dr.read_data = [](nghttp3_conn*, std::int64_t, nghttp3_vec* vec,
                                                   std::size_t, std::uint32_t* pflags, void* ud2,
@@ -424,12 +511,23 @@ namespace
                                         *pflags |= NGHTTP3_DATA_FLAG_EOF;
                                         return 0;
                                     }
+                                    if (b->hold_ && !b->released_ && b->off_ >= b->hold_at_)
+                                    {
+                                        return NGHTTP3_ERR_WOULDBLOCK;
+                                    }
+                                    const std::size_t take =
+                                        (b->hold_ && !b->released_)
+                                            ? std::min(rem, b->hold_at_ - b->off_)
+                                            : rem;
                                     vec[0].base = const_cast<std::uint8_t*>(
                                         reinterpret_cast<const std::uint8_t*>(b->data_.data() +
                                                                               b->off_));
-                                    vec[0].len = rem;
-                                    b->off_ += rem;
-                                    *pflags |= NGHTTP3_DATA_FLAG_EOF;
+                                    vec[0].len = take;
+                                    b->off_ += take;
+                                    if (b->off_ >= b->data_.size())
+                                    {
+                                        *pflags |= NGHTTP3_DATA_FLAG_EOF;
+                                    }
                                     return 1;
                                 };
                                 cctx->bodies_[sid] = std::move(bs);
@@ -489,6 +587,13 @@ namespace
                                         nghttp3_conn_read_stream2(cc->h3_, sid, nullptr, 0U, 1,
                                                                   nowNs());
                                     }
+                                    else if (::SSL_get_stream_read_state(s) ==
+                                             SSL_STREAM_STATE_RESET_REMOTE)
+                                    {
+                                        nghttp3_conn_shutdown_stream_read(cc->h3_, sid);
+                                        nghttp3_conn_close_stream(cc->h3_, sid, 0x010CU);
+                                        cc->bodies_.erase(sid);
+                                    }
                                     break;
                                 }
                             }
@@ -514,6 +619,7 @@ namespace
                                 break;
                             std::size_t total = 0U;
                             bool blocked = false;
+                            bool stream_reset = false;
                             for (nghttp3_ssize i = 0; i < cnt; ++i)
                             {
                                 if (vecs[static_cast<std::size_t>(i)].len == 0U)
@@ -533,10 +639,23 @@ namespace
                                 }
                                 else
                                 {
+                                    const int ws = ::SSL_get_stream_write_state(s);
+                                    if (ws == SSL_STREAM_STATE_RESET_REMOTE ||
+                                        ws == SSL_STREAM_STATE_RESET_LOCAL ||
+                                        ws == SSL_STREAM_STATE_CONN_CLOSED)
+                                    {
+                                        nghttp3_conn_shutdown_stream_write(cc->h3_, sid);
+                                        nghttp3_conn_close_stream(cc->h3_, sid, 0x010CU);
+                                        cc->bodies_.erase(sid);
+                                        stream_reset = true;
+                                        break;
+                                    }
                                     blocked = true;
                                     break;
                                 }
                             }
+                            if (stream_reset)
+                                continue;
                             if (total > 0U)
                             {
                                 nghttp3_conn_add_write_offset(cc->h3_, sid, total);
@@ -785,6 +904,146 @@ BOOST_AUTO_TEST_CASE(http3OpenSslQuicMultiplexAndEncodingTest)
         boost::system::error_code ec;
         acc.close(ec);
         session->close();
+    };
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(http3SessionResumptionCancelAndGoawayTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        std::string payload;
+        payload.reserve(128U * 1024U);
+        for (std::size_t i = 0U; i < 2048U; ++i)
+        {
+            payload += "aria2-next HTTP/3 resumption cancel GOAWAY line #" + std::to_string(i) +
+                       " 0123456789abcdef\n";
+        }
+        const std::string expected_sha = computeSha256Hex(payload);
+
+        EmbeddedH3Server h3_srv(payload);
+        const boost::asio::ip::udp::endpoint peer(boost::asio::ip::make_address_v4("127.0.0.1"),
+                                                  h3_srv.port_);
+        const std::string authority = "127.0.0.1:" + std::to_string(h3_srv.port_);
+        TlsContextOptions tls_opts{.check_certificate_ = false};
+
+        auto readAtLeast = [](auto& st,
+                              std::size_t min_bytes) -> boost::cobalt::promise<std::string>
+        {
+            std::string out;
+            std::vector<std::byte> buf(16384U);
+            while (out.size() < min_bytes)
+            {
+                const std::size_t n = co_await st.asyncReadData(buf);
+                if (n == 0U)
+                {
+                    break;
+                }
+                out.append(reinterpret_cast<const char*>(buf.data()), n);
+            }
+            co_return out;
+        };
+        auto readRest = [](auto& st, std::string prefix) -> boost::cobalt::promise<std::string>
+        {
+            std::vector<std::byte> buf(16384U);
+            for (;;)
+            {
+                const std::size_t n = co_await st.asyncReadData(buf);
+                if (n == 0U)
+                {
+                    break;
+                }
+                prefix.append(reinterpret_cast<const char*>(buf.data()), n);
+            }
+            co_return prefix;
+        };
+
+        // 1. Cold connection receives TLS 1.3 NewSessionTicket, then verifies RST_STREAM,
+        //    multi-stream cancel, single-stream fast path, and graceful GOAWAY.
+        auto s1 = co_await Http3Session::connect(boost::cobalt::this_thread::get_executor(), peer,
+                                                 "127.0.0.1", tls_opts, 5U);
+        BOOST_REQUIRE(s1 && s1->isAlive());
+        BOOST_CHECK(!s1->sessionReused());
+
+        {
+            auto warmup = s1->openStream("GET", authority, "/f", {});
+            BOOST_CHECK_EQUAL((co_await warmup->asyncReadHeaders()).status_code_, 200U);
+            BOOST_CHECK_EQUAL(computeSha256Hex(co_await readRest(*warmup, {})), expected_sha);
+        }
+
+        // RST_STREAM must throw rather than returning empty EOF.
+        {
+            auto sr = s1->openStream("GET", authority, "/rst", {});
+            bool rst_threw = false;
+            try
+            {
+                static_cast<void>(co_await sr->asyncReadHeaders());
+            }
+            catch (const std::exception&)
+            {
+                rst_threw = true;
+            }
+            BOOST_CHECK(rst_threw);
+            BOOST_CHECK(s1->isAlive());
+        }
+
+        // Multi-stream cancel: close 2 of 4 in-flight streams; survivors complete intact.
+        {
+            auto h0 = s1->openStream("GET", authority, "/slow-hold", {});
+            auto h1 = s1->openStream("GET", authority, "/slow-hold", {});
+            auto h2 = s1->openStream("GET", authority, "/slow-hold", {});
+            auto h3 = s1->openStream("GET", authority, "/slow-hold", {});
+            BOOST_CHECK_EQUAL((co_await h0->asyncReadHeaders()).status_code_, 200U);
+            BOOST_CHECK_EQUAL((co_await h1->asyncReadHeaders()).status_code_, 200U);
+            BOOST_CHECK_EQUAL((co_await h2->asyncReadHeaders()).status_code_, 200U);
+            BOOST_CHECK_EQUAL((co_await h3->asyncReadHeaders()).status_code_, 200U);
+            auto p0 = co_await readAtLeast(*h0, 16384U);
+            static_cast<void>(co_await readAtLeast(*h1, 16384U));
+            auto p2 = co_await readAtLeast(*h2, 16384U);
+            static_cast<void>(co_await readAtLeast(*h3, 16384U));
+            h1->close();
+            h3->close();
+
+            auto rel = s1->openStream("GET", authority, "/release", {});
+            BOOST_CHECK_EQUAL((co_await rel->asyncReadHeaders()).status_code_, 200U);
+            BOOST_CHECK_EQUAL(co_await readRest(*rel, {}), "ok");
+            BOOST_CHECK_EQUAL(computeSha256Hex(co_await readRest(*h0, std::move(p0))),
+                              expected_sha);
+            BOOST_CHECK_EQUAL(computeSha256Hex(co_await readRest(*h2, std::move(p2))),
+                              expected_sha);
+            BOOST_CHECK(s1->isAlive());
+
+            // Single-stream fast path remains healthy after cancellations.
+            auto single = s1->openStream("GET", authority, "/f", {});
+            BOOST_CHECK_EQUAL((co_await single->asyncReadHeaders()).status_code_, 200U);
+            BOOST_CHECK_EQUAL(computeSha256Hex(co_await readRest(*single, {})), expected_sha);
+        }
+
+        // Graceful GOAWAY: in-flight stream finishes; session stops accepting new streams.
+        {
+            auto keep = s1->openStream("GET", authority, "/slow-hold", {});
+            BOOST_CHECK_EQUAL((co_await keep->asyncReadHeaders()).status_code_, 200U);
+            auto pkeep = co_await readAtLeast(*keep, 16384U);
+            auto trig = s1->openStream("GET", authority, "/goaway", {});
+            BOOST_CHECK_EQUAL((co_await trig->asyncReadHeaders()).status_code_, 200U);
+            BOOST_CHECK_EQUAL(co_await readRest(*trig, {}), "ok");
+            BOOST_CHECK_EQUAL(computeSha256Hex(co_await readRest(*keep, std::move(pkeep))),
+                              expected_sha);
+            BOOST_CHECK(!s1->canAcceptNewStream());
+            BOOST_CHECK_THROW(static_cast<void>(s1->openStream("GET", authority, "/f", {})),
+                              std::runtime_error);
+        }
+        s1->close();
+
+        // 2. Second connection to the same endpoint/SNI/TLS options must resume TLS 1.3 session.
+        auto s2 = co_await Http3Session::connect(boost::cobalt::this_thread::get_executor(), peer,
+                                                 "127.0.0.1", tls_opts, 5U);
+        BOOST_REQUIRE(s2 && s2->isAlive());
+        BOOST_CHECK(s2->sessionReused());
+        auto resumed_st = s2->openStream("GET", authority, "/f", {});
+        BOOST_CHECK_EQUAL((co_await resumed_st->asyncReadHeaders()).status_code_, 200U);
+        BOOST_CHECK_EQUAL(computeSha256Hex(co_await readRest(*resumed_st, {})), expected_sha);
+        s2->close();
     };
     boost::cobalt::run(run());
 }

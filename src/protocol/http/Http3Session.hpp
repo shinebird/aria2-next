@@ -81,6 +81,7 @@ namespace aria2_next::protocol::http
 
             [[nodiscard]] auto isAlive() const noexcept -> bool;
             [[nodiscard]] auto canAcceptNewStream() const noexcept -> bool;
+            [[nodiscard]] auto sessionReused() const noexcept -> bool;
             [[nodiscard]] auto
             openStream(std::string_view method, std::string_view authority, std::string_view path,
                        std::span<const std::pair<std::string, std::string>> headers)
