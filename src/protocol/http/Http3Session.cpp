@@ -1,6 +1,7 @@
 #include "protocol/http/Http3Session.hpp"
 #include "net/TlsContextFactory.hpp"
 #include "protocol/http/ByteRingBuffer.hpp"
+#include "protocol/http/DataSignal.hpp"
 #include "util/Compiler.hpp"
 #include "util/StringUtil.hpp"
 
@@ -16,7 +17,6 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -27,8 +27,6 @@
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/buffer.hpp>
-#include <boost/asio/cancellation_signal.hpp>
-#include <boost/asio/error.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/udp.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -151,67 +149,6 @@ namespace aria2_next::protocol::http
                     static_cast<void>(
                         co_await boost::cobalt::as_tuple(timer_.async_wait(boost::cobalt::use_op)));
                     notified_ = false;
-                }
-        };
-
-        using DataCompletion = boost::cobalt::completion_handler<boost::system::error_code>;
-
-        struct DataSignal
-        {
-                std::optional<DataCompletion> waiter_;
-                boost::asio::cancellation_slot slot_;
-
-                auto notifyDeferred(std::vector<DataCompletion>& out) noexcept -> void
-                {
-                    if (waiter_)
-                    {
-                        slot_.clear();
-                        out.push_back(std::move(*waiter_));
-                        waiter_.reset();
-                    }
-                }
-
-                auto notifyNow() noexcept -> void
-                {
-                    if (waiter_)
-                    {
-                        slot_.clear();
-                        auto h = std::move(*waiter_);
-                        waiter_.reset();
-                        h(boost::system::error_code{});
-                    }
-                }
-
-                auto reset() noexcept -> void
-                {
-                    slot_.clear();
-                    waiter_.reset();
-                }
-        };
-
-        struct DataWaitOp final : boost::cobalt::op<boost::system::error_code>
-        {
-                DataSignal* sig_ = nullptr;
-
-                explicit DataWaitOp(DataSignal& sig) noexcept : sig_(&sig) {}
-
-                auto initiate(DataCompletion complete) -> void override
-                {
-                    sig_->slot_ = complete.get_cancellation_slot();
-                    sig_->waiter_.emplace(std::move(complete));
-                    if (sig_->slot_.is_connected())
-                    {
-                        sig_->slot_.assign(
-                            [sig = sig_](boost::asio::cancellation_type) noexcept -> void
-                            {
-                                if (sig->waiter_)
-                                {
-                                    auto h = std::move(*sig->waiter_);
-                                    sig->waiter_.reset();
-                                    h(boost::asio::error::operation_aborted);
-                                }
-                            });
-                    }
                 }
         };
 

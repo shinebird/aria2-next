@@ -114,10 +114,14 @@ namespace aria2_next::segment
                     const bool unlimited = ctx.rate_limiter_ == nullptr ||
                                            ctx.rate_limiter_->isDownloadUnlimited(
                                                protocol_bucket, ctx.task_download_bucket_);
-                    const bool fast_bulk = borrowed && ctx.allow_large_direct_read_ && unlimited &&
-                                           ctx.options_.lowest_speed_limit_ == 0U && !measure;
+                    const bool bulk_eligible =
+                        borrowed && unlimited && ctx.options_.lowest_speed_limit_ == 0U && !measure;
+                    // Keep HTTP/1.1 conns=1 at 256 KiB (direct_n > 0); let H2/H3 (direct_n == 0)
+                    // use 1 MiB direct_out_ so large bursts stay inside the borrowed cache lane.
+                    const bool h1_direct_cap = bulk_eligible && !ctx.allow_large_direct_read_ &&
+                                               source->clampDirectRead(1U) > 0U;
                     const auto cap =
-                        fast_bulk ? 1024UZ * 1024UZ : (borrowed ? 256UZ * 1024UZ : io_buffer_size);
+                        (bulk_eligible && !h1_direct_cap) ? 1024UZ * 1024UZ : io_buffer_size;
                     const std::size_t want =
                         static_cast<std::size_t>(std::min<std::uint64_t>(cap, seg_end - cursor));
                     auto dest = borrowed ? lane.writable(want) : std::span(io_buf).first(want);
