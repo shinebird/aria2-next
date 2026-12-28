@@ -9,6 +9,7 @@
 #include "protocol/http/CookieStore.hpp"
 #include "protocol/http/Http3Session.hpp"
 #include "protocol/http/HttpClient.hpp"
+#include "storage/ResumeDatabase.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1044,6 +1045,176 @@ BOOST_AUTO_TEST_CASE(http3SessionResumptionCancelAndGoawayTest)
         BOOST_CHECK_EQUAL((co_await resumed_st->asyncReadHeaders()).status_code_, 200U);
         BOOST_CHECK_EQUAL(computeSha256Hex(co_await readRest(*resumed_st, {})), expected_sha);
         s2->close();
+    };
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(http3AltSvcPersistenceTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        std::string payload;
+        payload.reserve(64U * 1024U);
+        for (std::size_t i = 0U; i < 1024U; ++i)
+        {
+            payload += "aria2-next Alt-Svc persistence test line #" + std::to_string(i) + "\n";
+        }
+        const std::string expected_sha = computeSha256Hex(payload);
+
+        EmbeddedH3Server h3_srv(payload);
+        using tcp = boost::asio::ip::tcp;
+        using ssl_sock = boost::asio::ssl::stream<tcp::socket>;
+        boost::asio::ssl::context h1_ctx(boost::asio::ssl::context::tls_server);
+        makeSelfSignedCert(h1_ctx.native_handle());
+        tcp::acceptor acc(boost::cobalt::this_thread::get_executor(),
+                          tcp::endpoint(boost::asio::ip::make_address_v4("127.0.0.1"), 0U));
+        const std::uint16_t h1_port = acc.local_endpoint().port();
+        std::atomic<bool> stop_h1{false};
+        std::atomic<bool> send_clear{false};
+        std::atomic<std::size_t> h1_requests{0U};
+        const std::string alt_svc = "h3=\":" + std::to_string(h3_srv.port_) + "\"; ma=60";
+
+        auto serveH1 = [&]() -> boost::cobalt::task<void>
+        {
+            while (!stop_h1.load(std::memory_order_relaxed))
+            {
+                tcp::socket ts(boost::cobalt::this_thread::get_executor());
+                try
+                {
+                    co_await acc.async_accept(ts, boost::cobalt::use_op);
+                }
+                catch (...)
+                {
+                    break;
+                }
+                ssl_sock ss(std::move(ts), h1_ctx);
+                try
+                {
+                    co_await ss.async_handshake(boost::asio::ssl::stream_base::server,
+                                                boost::cobalt::use_op);
+                    boost::beast::flat_buffer buf;
+                    boost::beast::http::request<boost::beast::http::string_body> req;
+                    co_await boost::beast::http::async_read(ss, buf, req, boost::cobalt::use_op);
+                    h1_requests.fetch_add(1U, std::memory_order_relaxed);
+                    boost::beast::http::response<boost::beast::http::string_body> res;
+                    res.version(11);
+                    res.keep_alive(false);
+                    res.result(boost::beast::http::status::ok);
+                    res.set(boost::beast::http::field::alt_svc,
+                            send_clear.load(std::memory_order_relaxed) ? "clear" : alt_svc);
+                    res.set(boost::beast::http::field::content_length,
+                            std::to_string(payload.size()));
+                    if (req.method() != boost::beast::http::verb::head)
+                    {
+                        res.body() = payload;
+                    }
+                    co_await boost::beast::http::async_write(ss, res, boost::cobalt::use_op);
+                }
+                catch (...)
+                {
+                }
+            }
+        };
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), serveH1(),
+                             [](std::exception_ptr) noexcept -> void {});
+
+        BlockingPool pool(2U);
+        aria2_next::storage::ResumeDatabase db(pool);
+        co_await db.asyncOpen(":memory:");
+        DnsResolver resolver;
+        ClientTlsContext tls(pool, {.check_certificate_ = false});
+        CookieStore cookies;
+        HttpClientConfig cfg;
+        cfg.check_certificate_ = false;
+        cfg.enable_http3_ = true;
+        cfg.enable_http2_ = false;
+        cfg.no_proxy_ = "127.0.0.1";
+        const std::string h1_url = "https://127.0.0.1:" + std::to_string(h1_port) + "/f";
+
+        auto savePool =
+            [&](const std::shared_ptr<aria2_next::protocol::http::HttpConnectionPool>& cp)
+            -> boost::cobalt::promise<void>
+        {
+            auto [upserts, deletes] =
+                aria2_next::protocol::http::takeHttpConnectionPoolAltSvcChanges(*cp);
+            std::vector<aria2_next::storage::AltSvcCacheEntry> db_upserts;
+            db_upserts.reserve(upserts.size());
+            for (auto& u : upserts)
+            {
+                db_upserts.push_back({
+                    .origin_key_ = std::move(u.origin_key_),
+                    .h3_port_ = u.port_,
+                    .expires_at_unix_ = u.expires_at_unix_,
+                });
+            }
+            co_await db.asyncSaveAltSvcCache(std::move(db_upserts), std::move(deletes));
+        };
+        auto loadSeed = [&]()
+            -> boost::cobalt::promise<std::vector<aria2_next::protocol::http::PersistedAltSvc>>
+        {
+            const auto rows = co_await db.asyncLoadAltSvcCache();
+            std::vector<aria2_next::protocol::http::PersistedAltSvc> out;
+            out.reserve(rows.size());
+            for (const auto& r : rows)
+            {
+                out.push_back({r.origin_key_, r.h3_port_, r.expires_at_unix_});
+            }
+            co_return out;
+        };
+
+        // 1. pool1 discovers Alt-Svc via H1 and persists it to ResumeDatabase.
+        {
+            auto cp1 = createHttpConnectionPool();
+            HttpClient c1(resolver, tls, cookies, cfg, cp1);
+            const auto p1 = co_await c1.asyncProbe(h1_url);
+            BOOST_CHECK_EQUAL(p1.status_code_, 200U);
+            BOOST_CHECK_EQUAL(h1_requests.load(), 1U);
+            co_await savePool(cp1);
+            aria2_next::protocol::http::clearHttpConnectionPool(*cp1);
+        }
+
+        // 2. Fresh pool2 seeded from DB skips H1 discovery completely on its very first request.
+        {
+            const std::size_t h1_before = h1_requests.load();
+            const std::size_t h3_before = h3_srv.h3_requests_.load();
+            auto cp2 = createHttpConnectionPool();
+            aria2_next::protocol::http::seedHttpConnectionPoolAltSvc(*cp2, co_await loadSeed());
+            HttpClient c2(resolver, tls, cookies, cfg, cp2);
+            auto st = co_await c2.asyncOpenRange(h1_url, 0U, std::nullopt);
+            BOOST_CHECK_EQUAL(st.statusCode(), 200U);
+            std::string got;
+            std::vector<std::byte> buf(16384U);
+            for (;;)
+            {
+                const std::size_t n = co_await st.asyncReadChunk(buf);
+                if (n == 0U)
+                {
+                    break;
+                }
+                got.append(reinterpret_cast<const char*>(buf.data()), n);
+            }
+            BOOST_CHECK_EQUAL(computeSha256Hex(got), expected_sha);
+            BOOST_CHECK_EQUAL(h1_requests.load(), h1_before);
+            BOOST_CHECK(h3_srv.h3_requests_.load() > h3_before);
+            aria2_next::protocol::http::clearHttpConnectionPool(*cp2);
+        }
+
+        // 3. Alt-Svc: clear removes the persisted entry for subsequent pools.
+        {
+            send_clear.store(true, std::memory_order_relaxed);
+            auto cp_clr = createHttpConnectionPool();
+            HttpClient c_clr(resolver, tls, cookies, cfg, cp_clr);
+            const auto p_clr = co_await c_clr.asyncProbe(h1_url);
+            BOOST_CHECK_EQUAL(p_clr.status_code_, 200U);
+            co_await savePool(cp_clr);
+            aria2_next::protocol::http::clearHttpConnectionPool(*cp_clr);
+            BOOST_CHECK((co_await db.asyncLoadAltSvcCache()).empty());
+        }
+
+        stop_h1.store(true, std::memory_order_relaxed);
+        boost::system::error_code ec;
+        acc.close(ec);
+        co_await db.asyncClose();
     };
     boost::cobalt::run(run());
 }

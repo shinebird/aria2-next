@@ -143,8 +143,19 @@ namespace aria2_next::protocol::http
 
     struct HttpConnectionPool;
 
+    struct PersistedAltSvc
+    {
+            std::string origin_key_;
+            std::uint16_t port_ = 443U;
+            std::int64_t expires_at_unix_ = 0LL;
+    };
+
     [[nodiscard]] auto createHttpConnectionPool() -> std::shared_ptr<HttpConnectionPool>;
     auto clearHttpConnectionPool(HttpConnectionPool& pool) -> void;
+    auto seedHttpConnectionPoolAltSvc(HttpConnectionPool& pool,
+                                      std::span<const PersistedAltSvc> entries) -> void;
+    [[nodiscard]] auto takeHttpConnectionPoolAltSvcChanges(HttpConnectionPool& pool)
+        -> std::pair<std::vector<PersistedAltSvc>, std::vector<std::string>>;
 
     class HttpClient
     {

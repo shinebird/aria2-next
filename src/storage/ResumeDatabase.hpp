@@ -54,6 +54,13 @@ namespace aria2_next::storage
             std::string payload_json_;
     };
 
+    struct AltSvcCacheEntry
+    {
+            std::string origin_key_;
+            std::uint16_t h3_port_ = 443U;
+            std::int64_t expires_at_unix_ = 0LL;
+    };
+
     struct ResumeRecord
     {
             std::int64_t task_id_ = 0LL;
@@ -108,6 +115,12 @@ namespace aria2_next::storage
                 std::vector<std::pair<std::uint32_t, std::pair<std::string, std::string>>>
                     updated_files) -> boost::cobalt::promise<void>;
             auto asyncDeleteTask(std::int64_t task_id) -> boost::cobalt::promise<void>;
+
+            [[nodiscard]] auto asyncLoadAltSvcCache()
+                -> boost::cobalt::promise<std::vector<AltSvcCacheEntry>>;
+            auto asyncSaveAltSvcCache(std::vector<AltSvcCacheEntry> upserts,
+                                      std::vector<std::string> deletes)
+                -> boost::cobalt::promise<void>;
 
         private:
             struct Impl;

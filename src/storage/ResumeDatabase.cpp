@@ -101,6 +101,12 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
     payload_json TEXT    NOT NULL,
     PRIMARY KEY (task_id, proto_ns)
 );
+
+CREATE TABLE IF NOT EXISTS alt_svc_cache (
+    origin_key      TEXT    PRIMARY KEY,
+    h3_port         INTEGER NOT NULL,
+    expires_at_unix INTEGER NOT NULL
+);
 )sql";
 
         auto unixNowSeconds() noexcept -> std::int64_t
@@ -853,6 +859,103 @@ CREATE TABLE IF NOT EXISTS task_proto_ext (
                 const StmtGuard stmt(state->db_, "DELETE FROM tasks WHERE task_id = ?;");
                 sqlite3_bind_int64(stmt.raw(), 1, task_id);
                 stmt.execute();
+            });
+    }
+
+    auto ResumeDatabase::asyncLoadAltSvcCache()
+        -> boost::cobalt::promise<std::vector<AltSvcCacheEntry>>
+    {
+        auto state = impl_;
+        std::vector<AltSvcCacheEntry> entries;
+        co_await state->pool_->asyncRunSerial(
+            *state->queue_, [state, &entries]() -> void
+            {
+                if (state->db_ == nullptr)
+                {
+                    return;
+                }
+                const std::int64_t now_unix = unixNowSeconds();
+                const StmtGuard stmt(
+                    state->db_, "SELECT origin_key, h3_port, expires_at_unix FROM alt_svc_cache "
+                                "WHERE expires_at_unix > ?1;");
+                sqlite3_bind_int64(stmt.raw(), 1, now_unix);
+                while (sqlite3_step(stmt.raw()) == SQLITE_ROW)
+                {
+                    const std::int64_t port = sqlite3_column_int64(stmt.raw(), 1);
+                    if (port <= 0 || port > 65535)
+                    {
+                        continue;
+                    }
+                    entries.push_back(AltSvcCacheEntry{
+                        .origin_key_ = columnText(stmt.raw(), 0),
+                        .h3_port_ = static_cast<std::uint16_t>(port),
+                        .expires_at_unix_ = sqlite3_column_int64(stmt.raw(), 2),
+                    });
+                }
+            });
+        co_return entries;
+    }
+
+    auto ResumeDatabase::asyncSaveAltSvcCache(std::vector<AltSvcCacheEntry> upserts,
+                                              std::vector<std::string> deletes)
+        -> boost::cobalt::promise<void>
+    {
+        if (upserts.empty() && deletes.empty())
+        {
+            co_return;
+        }
+        auto state = impl_;
+        co_await state->pool_->asyncRunSerial(
+            *state->queue_,
+            [state, upserts = std::move(upserts), deletes = std::move(deletes)]() -> void
+            {
+                if (state->db_ == nullptr)
+                {
+                    return;
+                }
+                const std::int64_t now_unix = unixNowSeconds();
+                TxGuard tx(state->db_);
+                if (!deletes.empty())
+                {
+                    const StmtGuard del_stmt(state->db_,
+                                             "DELETE FROM alt_svc_cache WHERE origin_key = ?1;");
+                    for (const auto& key : deletes)
+                    {
+                        sqlite3_reset(del_stmt.raw());
+                        sqlite3_clear_bindings(del_stmt.raw());
+                        bindText(del_stmt.raw(), 1, key);
+                        del_stmt.execute();
+                    }
+                }
+                if (!upserts.empty())
+                {
+                    const StmtGuard up_stmt(
+                        state->db_,
+                        "INSERT INTO alt_svc_cache (origin_key, h3_port, expires_at_unix) "
+                        "VALUES (?1, ?2, ?3) "
+                        "ON CONFLICT(origin_key) DO UPDATE SET "
+                        "h3_port = excluded.h3_port, "
+                        "expires_at_unix = excluded.expires_at_unix;");
+                    for (const auto& entry : upserts)
+                    {
+                        if (entry.origin_key_.empty() || entry.h3_port_ == 0U ||
+                            entry.expires_at_unix_ <= now_unix)
+                        {
+                            continue;
+                        }
+                        sqlite3_reset(up_stmt.raw());
+                        sqlite3_clear_bindings(up_stmt.raw());
+                        bindText(up_stmt.raw(), 1, entry.origin_key_);
+                        sqlite3_bind_int64(up_stmt.raw(), 2, entry.h3_port_);
+                        sqlite3_bind_int64(up_stmt.raw(), 3, entry.expires_at_unix_);
+                        up_stmt.execute();
+                    }
+                }
+                const StmtGuard prune_stmt(
+                    state->db_, "DELETE FROM alt_svc_cache WHERE expires_at_unix <= ?1;");
+                sqlite3_bind_int64(prune_stmt.raw(), 1, now_unix);
+                prune_stmt.execute();
+                tx.commit();
             });
     }
 } // namespace aria2_next::storage

@@ -787,7 +787,10 @@ namespace aria2_next::protocol::http
         if (!impl_->closed_ && impl_->session_ != nullptr && bytes > 0U)
         {
             static_cast<void>(nghttp2_session_consume(impl_->session_, stream_id, bytes));
-            impl_->wakeWriter();
+            if (nghttp2_session_want_write(impl_->session_) != 0)
+            {
+                impl_->wakeWriter();
+            }
         }
     }
 

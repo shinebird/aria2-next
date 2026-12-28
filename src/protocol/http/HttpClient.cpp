@@ -581,6 +581,7 @@ namespace aria2_next::protocol::http
             };
             std::vector<H3Entry> h3_sessions_;
             std::unordered_map<std::string, AltSvcEntry> alt_svc_cache_;
+            std::unordered_map<std::string, std::optional<PersistedAltSvc>> dirty_alt_svc_;
 #endif
             std::atomic<std::size_t> reused_count_{0U};
 
@@ -629,21 +630,85 @@ namespace aria2_next::protocol::http
                     return;
                 }
                 const auto origin_key = makeOriginKey(parsed);
+                const std::int64_t now_unix =
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
                 std::lock_guard lock(mutex_);
                 if (hint->clear_)
                 {
                     alt_svc_cache_.erase(origin_key);
+                    dirty_alt_svc_.insert_or_assign(origin_key, std::nullopt);
                     return;
                 }
                 const auto exp =
                     std::chrono::steady_clock::now() + std::chrono::seconds(hint->max_age_sec_);
+                const std::int64_t exp_unix =
+                    now_unix + static_cast<std::int64_t>(hint->max_age_sec_);
                 auto& entry = alt_svc_cache_[origin_key];
                 if (!entry.failed_ || entry.port_ != hint->port_)
                 {
                     entry.port_ = hint->port_;
                     entry.expires_at_ = exp;
                     entry.failed_ = false;
+                    dirty_alt_svc_.insert_or_assign(
+                        origin_key, PersistedAltSvc{origin_key, hint->port_, exp_unix});
                 }
+            }
+
+            auto seedAltSvc(std::span<const PersistedAltSvc> entries) -> void
+            {
+                if (entries.empty())
+                {
+                    return;
+                }
+                const std::int64_t now_unix =
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+                const auto now_steady = std::chrono::steady_clock::now();
+                std::lock_guard lock(mutex_);
+                for (const auto& item : entries)
+                {
+                    if (item.origin_key_.empty() || item.port_ == 0U ||
+                        item.expires_at_unix_ <= now_unix)
+                    {
+                        continue;
+                    }
+                    if (alt_svc_cache_.contains(item.origin_key_))
+                    {
+                        continue;
+                    }
+                    alt_svc_cache_.emplace(
+                        item.origin_key_,
+                        AltSvcEntry{
+                            .port_ = item.port_,
+                            .expires_at_ =
+                                now_steady + std::chrono::seconds(item.expires_at_unix_ - now_unix),
+                            .failed_ = false,
+                        });
+                }
+            }
+
+            [[nodiscard]] auto takeAltSvcChanges()
+                -> std::pair<std::vector<PersistedAltSvc>, std::vector<std::string>>
+            {
+                std::vector<PersistedAltSvc> upserts;
+                std::vector<std::string> deletes;
+                std::lock_guard lock(mutex_);
+                for (auto& [key, val] : dirty_alt_svc_)
+                {
+                    if (val.has_value())
+                    {
+                        upserts.push_back(std::move(*val));
+                    }
+                    else
+                    {
+                        deletes.push_back(key);
+                    }
+                }
+                dirty_alt_svc_.clear();
+                return {std::move(upserts), std::move(deletes)};
             }
 
             [[nodiscard]] auto lookupAltSvcPort(const ParsedHttpUri& parsed)
@@ -810,6 +875,7 @@ namespace aria2_next::protocol::http
                 }
                 h3_sessions_.clear();
                 alt_svc_cache_.clear();
+                dirty_alt_svc_.clear();
 #endif
             }
 
@@ -822,6 +888,28 @@ namespace aria2_next::protocol::http
     }
 
     auto clearHttpConnectionPool(HttpConnectionPool& pool) -> void { pool.clear(); }
+
+    auto seedHttpConnectionPoolAltSvc(HttpConnectionPool& pool,
+                                      std::span<const PersistedAltSvc> entries) -> void
+    {
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+        pool.seedAltSvc(entries);
+#else
+        static_cast<void>(pool);
+        static_cast<void>(entries);
+#endif
+    }
+
+    auto takeHttpConnectionPoolAltSvcChanges(HttpConnectionPool& pool)
+        -> std::pair<std::vector<PersistedAltSvc>, std::vector<std::string>>
+    {
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+        return pool.takeAltSvcChanges();
+#else
+        static_cast<void>(pool);
+        return {};
+#endif
+    }
 
     namespace
     {
