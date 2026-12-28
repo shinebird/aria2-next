@@ -306,8 +306,13 @@ namespace aria2_next::core
                         A2_LOG_INFO("BT seed buffer guard disabled; pressure cleared");
                     return;
                 }
-                if (!has_seeding && !listener.port())
+                if (!has_seeding || !listener.port())
+                {
+                    demand.last_pressure_snap_ = {};
+                    if (monitor.reset())
+                        A2_LOG_INFO("BT seed buffer guard cleared; no active seeding");
                     return;
+                }
 
                 bt::native::SeedPressureThresholds thresholds;
                 thresholds.max_time_wait_ = static_cast<std::uint64_t>(

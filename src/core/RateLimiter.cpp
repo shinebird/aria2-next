@@ -17,16 +17,6 @@ namespace aria2_next::core
     {
         constexpr double burst_window_seconds = 0.25;
         constexpr double min_burst_bytes = 16384.0;
-
-        auto waitFor(std::chrono::nanoseconds delay) -> boost::cobalt::promise<void>
-        {
-            if (delay <= std::chrono::nanoseconds::zero())
-            {
-                co_return;
-            }
-            boost::asio::steady_timer timer(boost::cobalt::this_thread::get_executor(), delay);
-            co_await timer.async_wait(boost::cobalt::use_op);
-        }
     } // namespace
 
     TokenBucket::TokenBucket(std::uint64_t bytes_per_sec) noexcept
@@ -50,10 +40,13 @@ namespace aria2_next::core
         // Changing the split must neither mint a fresh burst nor forgive outstanding debt.
         tokens_ = previous && bytes_per_sec ? std::min(balance, burst_cap_) : burst_cap_;
         last_refill_ = now;
-        bytes_per_sec_ = bytes_per_sec;
+        bytes_per_sec_.store(bytes_per_sec, std::memory_order_relaxed);
     }
 
-    auto TokenBucket::rate() const noexcept -> std::uint64_t { return bytes_per_sec_; }
+    auto TokenBucket::rate() const noexcept -> std::uint64_t
+    {
+        return bytes_per_sec_.load(std::memory_order_relaxed);
+    }
 
     auto TokenBucket::unlimited() const noexcept -> bool
     {
@@ -74,16 +67,26 @@ namespace aria2_next::core
 
     auto TokenBucket::reserve(std::size_t bytes) noexcept -> std::chrono::nanoseconds
     {
-        if (bytes_per_sec_ == 0U || bytes == 0U)
+        if (rate() == 0U || bytes == 0U)
+        {
+            return std::chrono::nanoseconds::zero();
+        }
+        return reserve(bytes, std::chrono::steady_clock::now());
+    }
+
+    auto TokenBucket::reserve(std::size_t bytes, std::chrono::steady_clock::time_point now) noexcept
+        -> std::chrono::nanoseconds
+    {
+        const auto bps = rate();
+        if (bps == 0U || bytes == 0U)
         {
             return std::chrono::nanoseconds::zero();
         }
 
-        const auto now = std::chrono::steady_clock::now();
         const double elapsed_sec = std::chrono::duration<double>(now - last_refill_).count();
         last_refill_ = now;
 
-        const auto rate_d = static_cast<double>(bytes_per_sec_);
+        const auto rate_d = static_cast<double>(bps);
         tokens_ = std::min(burst_cap_, tokens_ + (elapsed_sec * rate_d));
         tokens_ -= static_cast<double>(bytes);
 
@@ -145,50 +148,86 @@ namespace aria2_next::core
                (!task_bucket || task_bucket->unlimited());
     }
 
+    auto RateLimiter::reserveDownload(ProtocolBucket proto,
+                                      const std::shared_ptr<TokenBucket>& task_bucket,
+                                      std::size_t bytes) noexcept -> std::chrono::nanoseconds
+    {
+        auto& proto_bucket = protocolDownloadBucket(proto);
+        const bool global_unlimited = global_download_.unlimited();
+        const bool proto_unlimited = proto_bucket.unlimited();
+        const bool task_unlimited = !task_bucket || task_bucket->unlimited();
+        if (bytes == 0U || (global_unlimited && proto_unlimited && task_unlimited))
+        {
+            return std::chrono::nanoseconds::zero();
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        auto wait_ns = std::chrono::nanoseconds::zero();
+        if (!global_unlimited || !proto_unlimited)
+        {
+            std::lock_guard lock(reservation_mutex_);
+            wait_ns =
+                std::max(global_download_.reserve(bytes, now), proto_bucket.reserve(bytes, now));
+        }
+        if (!task_unlimited)
+        {
+            wait_ns = std::max(wait_ns, task_bucket->reserve(bytes, now));
+        }
+        return wait_ns;
+    }
+
+    auto RateLimiter::reserveUpload(ProtocolBucket proto,
+                                    const std::shared_ptr<TokenBucket>& task_bucket,
+                                    std::size_t bytes) noexcept -> std::chrono::nanoseconds
+    {
+        auto& proto_bucket = protocolUploadBucket(proto);
+        const bool global_unlimited = global_upload_.unlimited();
+        const bool proto_unlimited = proto_bucket.unlimited();
+        const bool task_unlimited = !task_bucket || task_bucket->unlimited();
+        if (bytes == 0U || (global_unlimited && proto_unlimited && task_unlimited))
+        {
+            return std::chrono::nanoseconds::zero();
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        auto wait_ns = std::chrono::nanoseconds::zero();
+        if (!global_unlimited || !proto_unlimited)
+        {
+            std::lock_guard lock(reservation_mutex_);
+            wait_ns =
+                std::max(global_upload_.reserve(bytes, now), proto_bucket.reserve(bytes, now));
+        }
+        if (!task_unlimited)
+        {
+            wait_ns = std::max(wait_ns, task_bucket->reserve(bytes, now));
+        }
+        return wait_ns;
+    }
+
     auto RateLimiter::acquireDownload(ProtocolBucket proto,
                                       const std::shared_ptr<TokenBucket>& task_bucket,
                                       std::size_t bytes) -> boost::cobalt::promise<void>
     {
-        auto& proto_bucket = protocolDownloadBucket(proto);
-        const bool task_unlimited = !task_bucket || task_bucket->unlimited();
-        if (bytes == 0U ||
-            (global_download_.unlimited() && proto_bucket.unlimited() && task_unlimited))
+        const auto wait_ns = reserveDownload(proto, task_bucket, bytes);
+        if (wait_ns <= std::chrono::nanoseconds::zero())
         {
             co_return;
         }
-
-        const auto shared_delay = [&]
-        {
-            std::lock_guard lock(reservation_mutex_);
-            return std::max(global_download_.reserve(bytes), proto_bucket.reserve(bytes));
-        }();
-        const auto d_task =
-            task_bucket ? task_bucket->reserve(bytes) : std::chrono::nanoseconds::zero();
-        const auto wait_ns = std::max(shared_delay, d_task);
-        co_await waitFor(wait_ns);
+        boost::asio::steady_timer timer(boost::cobalt::this_thread::get_executor(), wait_ns);
+        co_await timer.async_wait(boost::cobalt::use_op);
     }
 
     auto RateLimiter::acquireUpload(ProtocolBucket proto,
                                     const std::shared_ptr<TokenBucket>& task_bucket,
                                     std::size_t bytes) -> boost::cobalt::promise<void>
     {
-        auto& proto_bucket = protocolUploadBucket(proto);
-        const bool task_unlimited = !task_bucket || task_bucket->unlimited();
-        if (bytes == 0U ||
-            (global_upload_.unlimited() && proto_bucket.unlimited() && task_unlimited))
+        const auto wait_ns = reserveUpload(proto, task_bucket, bytes);
+        if (wait_ns <= std::chrono::nanoseconds::zero())
         {
             co_return;
         }
-
-        const auto shared_delay = [&]
-        {
-            std::lock_guard lock(reservation_mutex_);
-            return std::max(global_upload_.reserve(bytes), proto_bucket.reserve(bytes));
-        }();
-        const auto d_task =
-            task_bucket ? task_bucket->reserve(bytes) : std::chrono::nanoseconds::zero();
-        const auto wait_ns = std::max(shared_delay, d_task);
-        co_await waitFor(wait_ns);
+        boost::asio::steady_timer timer(boost::cobalt::this_thread::get_executor(), wait_ns);
+        co_await timer.async_wait(boost::cobalt::use_op);
     }
 
     auto RateLimiter::protocolDownloadBucket(ProtocolBucket proto) noexcept -> TokenBucket&

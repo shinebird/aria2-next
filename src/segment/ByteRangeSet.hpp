@@ -39,5 +39,6 @@ namespace aria2_next::segment
 
         private:
             std::vector<ByteRange> intervals_;
+            std::uint64_t completed_bytes_ = 0ULL;
     };
 } // namespace aria2_next::segment

@@ -32,6 +32,9 @@ namespace aria2_next::core
             [[nodiscard]] auto availableIn(std::size_t bytes) const noexcept
                 -> std::chrono::nanoseconds;
             [[nodiscard]] auto reserve(std::size_t bytes) noexcept -> std::chrono::nanoseconds;
+            [[nodiscard]] auto reserve(std::size_t bytes,
+                                       std::chrono::steady_clock::time_point now) noexcept
+                -> std::chrono::nanoseconds;
 
         private:
             std::atomic<std::uint64_t> bytes_per_sec_{0};
@@ -61,6 +64,16 @@ namespace aria2_next::core
             isDownloadUnlimited(ProtocolBucket proto,
                                 const std::shared_ptr<TokenBucket>& task_bucket) const noexcept
                 -> bool;
+
+            [[nodiscard]] auto reserveDownload(ProtocolBucket proto,
+                                               const std::shared_ptr<TokenBucket>& task_bucket,
+                                               std::size_t bytes) noexcept
+                -> std::chrono::nanoseconds;
+
+            [[nodiscard]] auto reserveUpload(ProtocolBucket proto,
+                                             const std::shared_ptr<TokenBucket>& task_bucket,
+                                             std::size_t bytes) noexcept
+                -> std::chrono::nanoseconds;
 
             auto acquireDownload(ProtocolBucket proto,
                                  const std::shared_ptr<TokenBucket>& task_bucket, std::size_t bytes)

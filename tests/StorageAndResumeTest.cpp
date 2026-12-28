@@ -179,6 +179,28 @@ namespace
         BOOST_CHECK_EQUAL(overlapping.cachedBytes(), block);
         co_await overlapping.flush();
         BOOST_CHECK(overlapping.committedRanges().isComplete(block));
+        // Re-borrowing two concurrent lanes must reuse pooled buffers without reallocation.
+        {
+            storage::WriteDiskCache::Lane a;
+            storage::WriteDiskCache::Lane b;
+            BOOST_REQUIRE(a.borrow(overlapping, 0U));
+            BOOST_REQUIRE(b.borrow(overlapping, two_slots));
+            auto* ptr_a = a.writable(block).data();
+            auto* ptr_b = b.writable(block).data();
+            BOOST_REQUIRE(ptr_a != nullptr);
+            BOOST_REQUIRE(ptr_b != nullptr);
+            BOOST_CHECK(ptr_a != ptr_b);
+            a.release();
+            b.release();
+            BOOST_REQUIRE(a.borrow(overlapping, 0U));
+            BOOST_REQUIRE(b.borrow(overlapping, two_slots));
+            auto* ptr_a2 = a.writable(block).data();
+            auto* ptr_b2 = b.writable(block).data();
+            BOOST_CHECK((ptr_a2 == ptr_a && ptr_b2 == ptr_b) ||
+                        (ptr_a2 == ptr_b && ptr_b2 == ptr_a));
+            a.release();
+            b.release();
+        }
         co_await disk->flushAndClose();
         const auto result = co_await util::asyncReadFile(pool, path);
         BOOST_REQUIRE(result.has_value());
@@ -332,6 +354,36 @@ BOOST_AUTO_TEST_CASE(byteRangeSetCoalesceAndSerializeTest)
     BOOST_REQUIRE(restored.has_value());
     BOOST_CHECK_EQUAL(restored->completedBytes(), 350ULL);
     BOOST_CHECK_EQUAL(restored->intervals().size(), 2U);
+
+    // Verify in-place insert, adjacency bridge, multi-interval collapse, subtract, and clear.
+    aria2_next::segment::ByteRangeSet multi;
+    multi.add(100, 20);
+    multi.add(0, 10);
+    multi.add(50, 10);
+    multi.add(20, 10);
+    BOOST_REQUIRE_EQUAL(multi.intervals().size(), 4U);
+    BOOST_CHECK_EQUAL(multi.completedBytes(), 50ULL);
+    // Bridge [0,10) + [20,30) + [50,60) into [0,60) while keeping [100,120).
+    multi.add(10, 40);
+    BOOST_REQUIRE_EQUAL(multi.intervals().size(), 2U);
+    BOOST_CHECK_EQUAL(multi.intervals()[0].offset_, 0ULL);
+    BOOST_CHECK_EQUAL(multi.intervals()[0].length_, 60ULL);
+    BOOST_CHECK_EQUAL(multi.completedBytes(), 80ULL);
+    // Duplicate interior add must not double-count completedBytes().
+    multi.add(15, 20);
+    BOOST_CHECK_EQUAL(multi.completedBytes(), 80ULL);
+    // Tail extend and collapse with [100,120).
+    multi.add(60, 50);
+    BOOST_REQUIRE_EQUAL(multi.intervals().size(), 1U);
+    BOOST_CHECK_EQUAL(multi.intervals()[0].offset_, 0ULL);
+    BOOST_CHECK_EQUAL(multi.intervals()[0].length_, 120ULL);
+    BOOST_CHECK_EQUAL(multi.completedBytes(), 120ULL);
+    multi.subtract(40, 20);
+    BOOST_REQUIRE_EQUAL(multi.intervals().size(), 2U);
+    BOOST_CHECK_EQUAL(multi.completedBytes(), 100ULL);
+    multi.clear();
+    BOOST_CHECK(multi.empty());
+    BOOST_CHECK_EQUAL(multi.completedBytes(), 0ULL);
 }
 
 BOOST_AUTO_TEST_CASE(legacyAria2ControlFileImportTest)

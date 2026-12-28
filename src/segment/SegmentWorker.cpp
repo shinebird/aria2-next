@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <exception>
 #include <format>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -62,6 +63,8 @@ namespace aria2_next::segment
                     gate->leave(slot);
             });
         std::vector<std::byte> io_buf;
+        std::optional<boost::asio::steady_timer> rate_timer;
+        const bool check_low_speed = ctx.options_.lowest_speed_limit_ > 0U;
         std::uint32_t consecutive_errors = 0U;
 
         auto stopping = [&]
@@ -105,17 +108,21 @@ namespace aria2_next::segment
                 if (!borrowed && io_buf.empty())
                     io_buf.resize(io_buffer_size);
                 const auto protocol_bucket = source->protocolBucket();
-                auto speed_window_start = std::chrono::steady_clock::now();
+                auto speed_window_start = check_low_speed ? std::chrono::steady_clock::now()
+                                                          : std::chrono::steady_clock::time_point{};
                 std::uint64_t speed_window_bytes = 0U;
 
                 while (cursor < seg_end && !stopping())
                 {
                     const bool measure = gate && gate->measuring();
+                    const bool need_eta_now = ctx.scheduler_->etaTailSplitEnabled();
                     const bool unlimited = ctx.rate_limiter_ == nullptr ||
                                            ctx.rate_limiter_->isDownloadUnlimited(
                                                protocol_bucket, ctx.task_download_bucket_);
+                    const bool sample_after_read =
+                        measure || (unlimited && (need_eta_now || check_low_speed));
                     const bool bulk_eligible =
-                        borrowed && unlimited && ctx.options_.lowest_speed_limit_ == 0U && !measure;
+                        borrowed && unlimited && !check_low_speed && !measure;
                     // Keep HTTP/1.1 conns=1 at 256 KiB (direct_n > 0); let H2/H3 (direct_n == 0)
                     // use 1 MiB direct_out_ so large bursts stay inside the borrowed cache lane.
                     const bool h1_direct_cap = bulk_eligible && !ctx.allow_large_direct_read_ &&
@@ -139,8 +146,11 @@ namespace aria2_next::segment
                     {
                         got = co_await source->readChunk(dest);
                     }
+                    std::chrono::steady_clock::time_point now{};
+                    if (got > 0U && sample_after_read)
+                        now = std::chrono::steady_clock::now();
                     if (measure && got)
-                        gate->recordRead(ctx.slot_, HttpSegmentGate::Clock::now() - before, got);
+                        gate->recordRead(ctx.slot_, now - before, got);
                     if (got == 0U)
                     {
                         break;
@@ -152,8 +162,17 @@ namespace aria2_next::segment
                     {
                         if (!unlimited)
                         {
-                            co_await ctx.rate_limiter_->acquireDownload(
+                            const auto wait_ns = ctx.rate_limiter_->reserveDownload(
                                 protocol_bucket, ctx.task_download_bucket_, write_len);
+                            if (wait_ns > std::chrono::nanoseconds::zero())
+                            {
+                                if (!rate_timer)
+                                    rate_timer.emplace(boost::cobalt::this_thread::get_executor());
+                                rate_timer->expires_after(wait_ns);
+                                co_await rate_timer->async_wait(boost::cobalt::use_op);
+                            }
+                            if (need_eta_now || check_low_speed)
+                                now = std::chrono::steady_clock::now();
                         }
 
                         if (borrowed)
@@ -167,20 +186,22 @@ namespace aria2_next::segment
                         }
 
                         cursor += write_len;
-                        seg_end = ctx.scheduler_->reportProgress(seg_id, write_len);
-                        if (measure)
-                            gate->progress(ctx.scheduler_->completedBytes());
-                        if (ctx.live_bytes_counter_ != nullptr)
+                        seg_end = ctx.scheduler_->reportProgress(seg_id, write_len, now);
+                        if (measure || ctx.live_bytes_counter_ != nullptr)
                         {
-                            ctx.live_bytes_counter_->store(ctx.scheduler_->completedBytes(),
-                                                           std::memory_order_relaxed);
+                            const auto completed = ctx.scheduler_->completedBytes();
+                            if (measure)
+                                gate->progress(completed);
+                            if (ctx.live_bytes_counter_ != nullptr)
+                                ctx.live_bytes_counter_->store(completed,
+                                                               std::memory_order_relaxed);
                         }
                     }
 
-                    if (ctx.options_.lowest_speed_limit_ > 0U)
+                    if (check_low_speed)
                     {
                         speed_window_bytes += write_len;
-                        const auto elapsed = std::chrono::steady_clock::now() - speed_window_start;
+                        const auto elapsed = now - speed_window_start;
                         if (elapsed >= lowest_speed_window)
                         {
                             const double secs = std::chrono::duration<double>(elapsed).count();
@@ -196,7 +217,7 @@ namespace aria2_next::segment
                                 }();
                                 throw std::runtime_error(msg);
                             }
-                            speed_window_start = std::chrono::steady_clock::now();
+                            speed_window_start = now;
                             speed_window_bytes = 0U;
                         }
                     }

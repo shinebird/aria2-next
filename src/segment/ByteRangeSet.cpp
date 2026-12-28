@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <utility>
@@ -46,40 +47,35 @@ namespace aria2_next::segment
             return;
         }
         const std::uint64_t new_end = offset + length;
-
-        std::vector<ByteRange> merged;
-        merged.reserve(intervals_.size() + 1U);
-
-        std::uint64_t cur_start = offset;
-        std::uint64_t cur_end = new_end;
-        bool inserted = false;
-
-        for (const auto& iv : intervals_)
+        auto first = std::lower_bound(intervals_.begin(), intervals_.end(), offset,
+                                      [](const ByteRange& iv, std::uint64_t off)
+                                      { return iv.endOffset() < off; });
+        if (first == intervals_.end() || first->offset_ > new_end)
         {
-            if (iv.endOffset() < cur_start)
-            {
-                merged.push_back(iv);
-            }
-            else if (cur_end < iv.offset_)
-            {
-                if (!inserted)
-                {
-                    merged.push_back({.offset_ = cur_start, .length_ = cur_end - cur_start});
-                    inserted = true;
-                }
-                merged.push_back(iv);
-            }
-            else
-            {
-                cur_start = std::min(cur_start, iv.offset_);
-                cur_end = std::max(cur_end, iv.endOffset());
-            }
+            intervals_.insert(first, {.offset_ = offset, .length_ = length});
+            completed_bytes_ += length;
+            return;
         }
-        if (!inserted)
+
+        std::uint64_t cur_start = std::min(first->offset_, offset);
+        std::uint64_t cur_end = std::max(first->endOffset(), new_end);
+        std::uint64_t removed_bytes = first->length_;
+        auto last = std::next(first);
+        while (last != intervals_.end() && last->offset_ <= cur_end)
         {
-            merged.push_back({.offset_ = cur_start, .length_ = cur_end - cur_start});
+            cur_end = std::max(cur_end, last->endOffset());
+            removed_bytes += last->length_;
+            ++last;
         }
-        intervals_ = std::move(merged);
+
+        const std::uint64_t merged_len = cur_end - cur_start;
+        first->offset_ = cur_start;
+        first->length_ = merged_len;
+        completed_bytes_ = (completed_bytes_ - removed_bytes) + merged_len;
+        if (last != std::next(first))
+        {
+            intervals_.erase(std::next(first), last);
+        }
     }
 
     auto ByteRangeSet::subtract(std::uint64_t offset, std::uint64_t length) -> void
@@ -92,27 +88,38 @@ namespace aria2_next::segment
 
         std::vector<ByteRange> updated;
         updated.reserve(intervals_.size() + 1U);
+        std::uint64_t new_total = 0ULL;
         for (const auto& iv : intervals_)
         {
             const std::uint64_t iv_end = iv.endOffset();
             if (iv_end <= offset || iv.offset_ >= cut_end)
             {
                 updated.push_back(iv);
+                new_total += iv.length_;
                 continue;
             }
             if (iv.offset_ < offset)
             {
-                updated.push_back({.offset_ = iv.offset_, .length_ = offset - iv.offset_});
+                const std::uint64_t left_len = offset - iv.offset_;
+                updated.push_back({.offset_ = iv.offset_, .length_ = left_len});
+                new_total += left_len;
             }
             if (iv_end > cut_end)
             {
-                updated.push_back({.offset_ = cut_end, .length_ = iv_end - cut_end});
+                const std::uint64_t right_len = iv_end - cut_end;
+                updated.push_back({.offset_ = cut_end, .length_ = right_len});
+                new_total += right_len;
             }
         }
         intervals_ = std::move(updated);
+        completed_bytes_ = new_total;
     }
 
-    auto ByteRangeSet::clear() noexcept -> void { intervals_.clear(); }
+    auto ByteRangeSet::clear() noexcept -> void
+    {
+        intervals_.clear();
+        completed_bytes_ = 0ULL;
+    }
 
     auto ByteRangeSet::empty() const noexcept -> bool { return intervals_.empty(); }
 
@@ -121,15 +128,7 @@ namespace aria2_next::segment
         return intervals_;
     }
 
-    auto ByteRangeSet::completedBytes() const noexcept -> std::uint64_t
-    {
-        std::uint64_t total = 0ULL;
-        for (const auto& iv : intervals_)
-        {
-            total += iv.length_;
-        }
-        return total;
-    }
+    auto ByteRangeSet::completedBytes() const noexcept -> std::uint64_t { return completed_bytes_; }
 
     auto ByteRangeSet::isComplete(std::uint64_t total_length) const noexcept -> bool
     {

@@ -310,6 +310,20 @@ namespace
                                       std::chrono::steady_clock::now() - t1)
                                       .count();
         BOOST_CHECK_GE(throttled_ms, 40);
+
+        // Task-only reserveDownload path (global + protocol unlimited -> no reservation lock).
+        RateLimiter task_only_limiter;
+        auto limited_task = task_only_limiter.createTaskDownloadBucket(100000U);
+        BOOST_CHECK_EQUAL(
+            task_only_limiter.reserveDownload(ProtocolBucket::http, task_bucket, 65536U).count(),
+            0);
+        BOOST_CHECK_EQUAL(
+            task_only_limiter.reserveUpload(ProtocolBucket::http, task_bucket, 65536U).count(), 0);
+        // Burst is max(16384, 100000 * 0.25) = 25000 B; reserving 50000 B yields ~250ms deficit.
+        const auto task_wait =
+            task_only_limiter.reserveDownload(ProtocolBucket::http, limited_task, 50000U);
+        BOOST_CHECK_GE(std::chrono::duration_cast<std::chrono::milliseconds>(task_wait).count(),
+                       200);
     }
 
 #ifdef _WIN32

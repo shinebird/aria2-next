@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -17,7 +18,34 @@ namespace aria2_next::storage
 {
     class WriteDiskCache
     {
-            using BlockMap = std::map<std::uint64_t, std::vector<std::byte>>;
+            struct BlockBuffer
+            {
+                    std::unique_ptr<std::byte[]> data_;
+                    std::size_t cap_ = 0U;
+                    std::size_t size_ = 0U;
+
+                    auto ensureCapacity(std::size_t cap) -> void
+                    {
+                        if (cap_ < cap)
+                        {
+                            data_ = std::make_unique_for_overwrite<std::byte[]>(cap);
+                            cap_ = cap;
+                            size_ = 0U;
+                        }
+                    }
+
+                    [[nodiscard]] auto fullSpan() noexcept -> std::span<std::byte>
+                    {
+                        return {data_.get(), cap_};
+                    }
+
+                    [[nodiscard]] auto usedSpan() const noexcept -> std::span<const std::byte>
+                    {
+                        return {data_.get(), size_};
+                    }
+            };
+
+            using BlockMap = std::map<std::uint64_t, BlockBuffer>;
 
         public:
             // One worker owns this slot across suspended reads and writes. Returning a
@@ -58,17 +86,21 @@ namespace aria2_next::storage
             auto seedCommittedRanges(segment::ByteRangeSet existing) noexcept -> void;
 
         private:
+            auto reserveSparePool() -> void;
+            [[nodiscard]] auto takeNode(std::uint64_t offset) -> BlockMap::node_type;
+            auto recycleNode(BlockMap::node_type node) noexcept -> void;
             auto writeBlock(std::uint64_t offset, std::span<const std::byte> data)
                 -> boost::cobalt::promise<void>;
             auto flushBlock(BlockMap::iterator entry) -> boost::cobalt::promise<void>;
 
             pro::proxy<DiskAdaptorFacade>* disk_ = nullptr;
             std::size_t block_limit_ = 0U;
+            std::size_t max_slots_ = 0U;
             // Both dirty blocks and outstanding writes occupy a slot.
             std::size_t free_slots_ = 0U;
             std::size_t cached_bytes_ = 0U;
             BlockMap dirty_blocks_;
-            std::vector<std::byte> spare_;
+            std::vector<BlockMap::node_type> spare_nodes_;
             segment::ByteRangeSet committed_ranges_;
     };
 } // namespace aria2_next::storage
