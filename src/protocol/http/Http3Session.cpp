@@ -16,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -26,6 +27,8 @@
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/buffer.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/error.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/udp.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -69,6 +72,7 @@ namespace aria2_next::protocol::http
         constexpr std::uint64_t kBidiStreamRxWindow = 16ULL * 1024ULL * 1024ULL;
         constexpr std::uint64_t kUniStreamRxWindow = 256ULL * 1024ULL;
         constexpr std::uint64_t kQuicUniStreamMax = 3ULL;
+        constexpr std::size_t kQuicAckThresh = 8U;
         constexpr std::uint64_t kQuicIdleTimeoutNs = 30ULL * NGTCP2_SECONDS;
         constexpr std::uint32_t kMaxAltSvcAgeSec = 86400U;
         constexpr std::uint64_t kMaxConcurrentStreams = 100ULL;
@@ -147,6 +151,67 @@ namespace aria2_next::protocol::http
                     static_cast<void>(
                         co_await boost::cobalt::as_tuple(timer_.async_wait(boost::cobalt::use_op)));
                     notified_ = false;
+                }
+        };
+
+        using DataCompletion = boost::cobalt::completion_handler<boost::system::error_code>;
+
+        struct DataSignal
+        {
+                std::optional<DataCompletion> waiter_;
+                boost::asio::cancellation_slot slot_;
+
+                auto notifyDeferred(std::vector<DataCompletion>& out) noexcept -> void
+                {
+                    if (waiter_)
+                    {
+                        slot_.clear();
+                        out.push_back(std::move(*waiter_));
+                        waiter_.reset();
+                    }
+                }
+
+                auto notifyNow() noexcept -> void
+                {
+                    if (waiter_)
+                    {
+                        slot_.clear();
+                        auto h = std::move(*waiter_);
+                        waiter_.reset();
+                        h(boost::system::error_code{});
+                    }
+                }
+
+                auto reset() noexcept -> void
+                {
+                    slot_.clear();
+                    waiter_.reset();
+                }
+        };
+
+        struct DataWaitOp final : boost::cobalt::op<boost::system::error_code>
+        {
+                DataSignal* sig_ = nullptr;
+
+                explicit DataWaitOp(DataSignal& sig) noexcept : sig_(&sig) {}
+
+                auto initiate(DataCompletion complete) -> void override
+                {
+                    sig_->slot_ = complete.get_cancellation_slot();
+                    sig_->waiter_.emplace(std::move(complete));
+                    if (sig_->slot_.is_connected())
+                    {
+                        sig_->slot_.assign(
+                            [sig = sig_](boost::asio::cancellation_type) noexcept -> void
+                            {
+                                if (sig->waiter_)
+                                {
+                                    auto h = std::move(*sig->waiter_);
+                                    sig->waiter_.reset();
+                                    h(boost::asio::error::operation_aborted);
+                                }
+                            });
+                    }
                 }
         };
 
@@ -377,12 +442,9 @@ namespace aria2_next::protocol::http
             std::uint64_t held_rx_credit_ = 0U;
 
             WaitSignal headers_signal_;
-            WaitSignal data_signal_;
+            DataSignal data_signal_;
 
-            explicit State(const boost::asio::any_io_executor& ex)
-                : headers_signal_(ex), data_signal_(ex)
-            {
-            }
+            explicit State(const boost::asio::any_io_executor& ex) : headers_signal_(ex) {}
 
             [[nodiscard]] auto pendingSize() const noexcept -> std::size_t
             {
@@ -433,6 +495,8 @@ namespace aria2_next::protocol::http
             std::int64_t pending_stream_sid_ = -1;
             std::uint64_t pending_stream_credit_ = 0U;
             std::unordered_map<std::int64_t, std::uint64_t> pending_stream_credits_;
+            std::vector<DataCompletion> pending_data_wakes_;
+            std::vector<DataCompletion> flushing_data_wakes_;
 
             WaitSignal pump_signal_;
             WaitSignal write_signal_;
@@ -503,7 +567,7 @@ namespace aria2_next::protocol::http
                 settings.max_stream_window = 0U; // Managed explicitly via extend_max_*_offset.
                 settings.no_pmtud = 0;
                 settings.cc_algo = NGTCP2_CC_ALGO_CUBIC;
-                settings.ack_thresh = 2U;
+                settings.ack_thresh = kQuicAckThresh;
 
                 ngtcp2_transport_params params{};
                 ngtcp2_transport_params_default(&params);
@@ -681,6 +745,32 @@ namespace aria2_next::protocol::http
                 return static_cast<Impl*>(ref->user_data)->conn_;
             }
 
+            auto notifyData(Http3StreamHandle::State& st) noexcept -> void
+            {
+                if (in_rx_burst_)
+                {
+                    st.data_signal_.notifyDeferred(pending_data_wakes_);
+                }
+                else
+                {
+                    st.data_signal_.notifyNow();
+                }
+            }
+
+            auto flushDataWakes() noexcept -> void
+            {
+                if (pending_data_wakes_.empty())
+                {
+                    return;
+                }
+                flushing_data_wakes_.swap(pending_data_wakes_);
+                for (auto& h : flushing_data_wakes_)
+                {
+                    h(boost::system::error_code{});
+                }
+                flushing_data_wakes_.clear();
+            }
+
             auto failAll(std::exception_ptr err) noexcept -> void
             {
                 closed_ = true;
@@ -697,7 +787,7 @@ namespace aria2_next::protocol::http
                     }
                     st->eof_ = true;
                     st->headers_signal_.notify();
-                    st->data_signal_.notify();
+                    notifyData(*st);
                 }
                 streams_.clear();
                 single_sid_ = -1;
@@ -892,13 +982,16 @@ namespace aria2_next::protocol::http
                 return true;
             }
 
-            auto progressEgress() -> void
+            auto progressEgress(ngtcp2_tstamp ts = 0U) -> void
             {
                 if (closed_ || conn_ == nullptr)
                 {
                     return;
                 }
-                const ngtcp2_tstamp ts = nowNs();
+                if (ts == 0U)
+                {
+                    ts = nowNs();
+                }
                 const std::size_t max_pkt = std::min<std::size_t>(
                     tx_buf_.size(), ngtcp2_conn_get_max_tx_udp_payload_size(conn_));
                 const std::size_t quantum =
@@ -948,7 +1041,7 @@ namespace aria2_next::protocol::http
                         {
                             if (sent_any)
                             {
-                                ngtcp2_conn_update_pkt_tx_time(conn_, nowNs());
+                                ngtcp2_conn_update_pkt_tx_time(conn_, ts);
                             }
                             return;
                         }
@@ -994,11 +1087,12 @@ namespace aria2_next::protocol::http
                 }
                 if (sent_any && conn_ != nullptr)
                 {
-                    ngtcp2_conn_update_pkt_tx_time(conn_, nowNs());
+                    ngtcp2_conn_update_pkt_tx_time(conn_, ts);
                 }
             }
 
-            auto maybeNotifyTimer() noexcept -> void
+            auto maybeNotifyTimer(std::chrono::steady_clock::time_point now_tp = {},
+                                  ngtcp2_tstamp now_ns = 0U) noexcept -> void
             {
                 if (closed_ || conn_ == nullptr)
                 {
@@ -1009,8 +1103,11 @@ namespace aria2_next::protocol::http
                 {
                     return;
                 }
-                const auto now_tp = std::chrono::steady_clock::now();
-                const ngtcp2_tstamp now_ns = toNs(now_tp);
+                if (now_ns == 0U)
+                {
+                    now_tp = std::chrono::steady_clock::now();
+                    now_ns = toNs(now_tp);
+                }
                 if (expiry <= now_ns)
                 {
                     pump_signal_.notify();
@@ -1144,7 +1241,7 @@ namespace aria2_next::protocol::http
                         }
                         st->eof_ = true;
                         st->headers_signal_.notify();
-                        st->data_signal_.notify();
+                        self->notifyData(*st);
                     }
                     return NGTCP2_ERR_CALLBACK_FAILURE;
                 }
@@ -1291,7 +1388,7 @@ namespace aria2_next::protocol::http
                 if (fin != 0)
                 {
                     st->eof_ = true;
-                    st->data_signal_.notify();
+                    self->notifyData(*st);
                 }
                 return 0;
             }
@@ -1336,7 +1433,7 @@ namespace aria2_next::protocol::http
                     }
                     st->held_rx_credit_ += (datalen - offset);
                 }
-                st->data_signal_.notify();
+                self->notifyData(*st);
                 return 0;
             }
 
@@ -1370,7 +1467,7 @@ namespace aria2_next::protocol::http
                 }
                 st->eof_ = true;
                 st->headers_signal_.notify();
-                st->data_signal_.notify();
+                self->notifyData(*st);
                 return 0;
             }
 
@@ -1408,7 +1505,7 @@ namespace aria2_next::protocol::http
                     }
                     st->eof_ = true;
                     st->headers_signal_.notify();
-                    st->data_signal_.notify();
+                    self->notifyData(*st);
                 }
                 return 0;
             }
@@ -1428,7 +1525,7 @@ namespace aria2_next::protocol::http
                         }
                         it->second->eof_ = true;
                         it->second->headers_signal_.notify();
-                        it->second->data_signal_.notify();
+                        self->notifyData(*it->second);
                         it = self->streams_.erase(it);
                     }
                     else
@@ -1492,9 +1589,12 @@ namespace aria2_next::protocol::http
                     self->flushRxCredits();
                     if (ok && !self->closed_)
                     {
-                        self->progressEgress();
-                        self->maybeNotifyTimer();
+                        const auto end_tp = std::chrono::steady_clock::now();
+                        const ngtcp2_tstamp end_ns = toNs(end_tp);
+                        self->progressEgress(end_ns);
+                        self->maybeNotifyTimer(end_tp, end_ns);
                     }
+                    self->flushDataWakes();
                 }
             }
 
@@ -1546,7 +1646,7 @@ namespace aria2_next::protocol::http
                             break;
                         }
                     }
-                    self->progressEgress();
+                    self->progressEgress(now);
                     if (self->closed_)
                     {
                         break;
@@ -1627,7 +1727,12 @@ namespace aria2_next::protocol::http
         while (state_->direct_written_ == 0U && state_->pendingSize() == 0U && !state_->eof_ &&
                !state_->error_)
         {
-            co_await state_->data_signal_.wait();
+            auto [wait_ec] = co_await boost::cobalt::as_tuple(DataWaitOp{state_->data_signal_});
+            if (wait_ec)
+            {
+                state_->data_signal_.reset();
+                throw boost::system::system_error(wait_ec);
+            }
         }
 
         if (state_->direct_written_ > 0U)
@@ -1826,7 +1931,7 @@ namespace aria2_next::protocol::http
         }
         st->eof_ = true;
         st->headers_signal_.notify();
-        st->data_signal_.notify();
+        impl_->notifyData(*st);
     }
 
     auto Http3Session::close() noexcept -> void
