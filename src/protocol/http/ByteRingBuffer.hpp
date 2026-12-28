@@ -15,6 +15,12 @@ namespace aria2_next::protocol::http
 
             [[nodiscard]] auto size() const noexcept -> std::size_t { return size_; }
 
+            auto clear() noexcept -> void
+            {
+                head_ = 0U;
+                size_ = 0U;
+            }
+
             auto append(const std::byte* src, std::size_t len) -> void
             {
                 if (len == 0U)

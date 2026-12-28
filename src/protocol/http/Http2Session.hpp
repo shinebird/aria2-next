@@ -74,6 +74,7 @@ namespace aria2_next::protocol::http
             explicit Http2Session(net::AnyStream stream);
             auto startLoops() -> void;
             auto consumeWindow(std::int32_t stream_id, std::size_t bytes) noexcept -> void;
+            auto consumeConnectionWindow(std::size_t bytes) noexcept -> void;
             auto cancelStream(std::int32_t stream_id) noexcept -> void;
 
             std::unique_ptr<Impl> impl_;

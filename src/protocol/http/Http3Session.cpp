@@ -1764,9 +1764,18 @@ namespace aria2_next::protocol::http
         if (state_ && !state_->closed_by_caller_)
         {
             state_->closed_by_caller_ = true;
-            if (!state_->eof_ && session_)
+            if (session_)
             {
-                session_->cancelStream(state_->stream_id_);
+                if (!state_->eof_)
+                {
+                    session_->cancelStream(state_->stream_id_);
+                }
+                else if (state_->held_rx_credit_ > 0U)
+                {
+                    const std::uint64_t credit = state_->held_rx_credit_;
+                    state_->held_rx_credit_ = 0U;
+                    session_->releaseClosedStreamCredit(credit);
+                }
             }
         }
     }
@@ -1903,6 +1912,24 @@ namespace aria2_next::protocol::http
                 impl_->maybeNotifyTimer();
             }
         }
+    }
+
+    auto Http3Session::releaseClosedStreamCredit(std::uint64_t credit) noexcept -> void
+    {
+        if (!impl_ || impl_->closed_ || impl_->conn_ == nullptr || credit == 0U)
+        {
+            return;
+        }
+        if (impl_->in_rx_burst_)
+        {
+            impl_->pending_conn_credit_ += credit;
+        }
+        else
+        {
+            ngtcp2_conn_extend_max_offset(impl_->conn_, credit);
+        }
+        impl_->progressEgress();
+        impl_->maybeNotifyTimer();
     }
 
     auto Http3Session::cancelStream(std::int64_t stream_id) noexcept -> void

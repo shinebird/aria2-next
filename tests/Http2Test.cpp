@@ -187,24 +187,33 @@ namespace
             std::atomic<bool> stop_{false};
             std::atomic<std::size_t> accepted_conns_{0U};
             std::atomic<std::size_t> h2_requests_{0U};
+            std::atomic<std::size_t> h2_data_sent_{0U};
             std::string payload_;
             std::string br_payload_;
             std::string zstd_payload_;
             std::string gz_br_payload_;
 
-            explicit EmbeddedH2Server(std::string payload, bool allow_h2 = true)
+            explicit EmbeddedH2Server(std::string payload, bool allow_h2 = true,
+                                      bool compress = true)
                 : acceptor_(boost::cobalt::this_thread::get_executor(),
                             tcp::endpoint(boost::asio::ip::make_address_v4("127.0.0.1"), 0U)),
                   allow_h2_(allow_h2), payload_(std::move(payload))
             {
                 configureSelfSignedCert(ssl_ctx_);
 #ifdef ARIA2_NEXT_HAVE_BROTLI_ENC
-                br_payload_ = brCompress(payload_);
-                gz_br_payload_ = brCompress(gzipCompress(payload_));
+                if (compress)
+                {
+                    br_payload_ = brCompress(payload_);
+                    gz_br_payload_ = brCompress(gzipCompress(payload_));
+                }
 #endif
 #ifdef ARIA2_NEXT_HAVE_ZSTD
-                zstd_payload_ = zstdCompress(payload_);
+                if (compress)
+                {
+                    zstd_payload_ = zstdCompress(payload_);
+                }
 #endif
+                static_cast<void>(compress);
                 SSL_CTX_set_alpn_select_cb(
                     ssl_ctx_.native_handle(),
                     [](SSL*, const unsigned char** out, unsigned char* outlen,
@@ -356,7 +365,7 @@ namespace
                             dp.source.ptr = src.get();
                             dp.read_callback = [](nghttp2_session*, std::int32_t, std::uint8_t* buf,
                                                   std::size_t len, std::uint32_t* flags,
-                                                  nghttp2_data_source* s, void*) -> nghttp2_ssize
+                                                  nghttp2_data_source* s, void* ud) -> nghttp2_ssize
                             {
                                 auto* b = static_cast<BodySource*>(s->ptr);
                                 const std::size_t rem = b->data_.size() - b->offset_;
@@ -374,6 +383,8 @@ namespace
                                 {
                                     std::memcpy(buf, b->data_.data() + b->offset_, take);
                                     b->offset_ += take;
+                                    static_cast<SessionCtx*>(ud)->server_->h2_data_sent_.fetch_add(
+                                        take, std::memory_order_relaxed);
                                 }
                                 if (b->offset_ >= b->data_.size())
                                 {
@@ -945,6 +956,84 @@ BOOST_AUTO_TEST_CASE(http2MultiStreamCancelAndGoawayTest)
         auto after = co_await client.asyncOpenRange(base + "/file.bin", 0U, std::nullopt);
         BOOST_CHECK_EQUAL(computeSha256Hex(co_await readRest(after, {})), expected_sha);
         BOOST_CHECK_EQUAL(h2_srv.accepted_conns_.load(), 2U);
+
+        h2_srv.stop();
+    };
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(http2ClosedStreamWindowReleaseTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        constexpr std::size_t kBodySize = 12U * 1024U * 1024U;
+        std::string payload(kBodySize, '\0');
+        for (std::size_t i = 0U; i < kBodySize; ++i)
+        {
+            payload[i] = static_cast<char>((i * 13U + 5U) & 0xFFU);
+        }
+        const std::string expected_sha = computeSha256Hex(payload);
+
+        EmbeddedH2Server h2_srv(payload, true, false);
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), h2_srv.serveLoop(),
+                             [](std::exception_ptr) noexcept -> void {});
+
+        BlockingPool pool(2U);
+        DnsResolver resolver;
+        ClientTlsContext tls(pool, {.check_certificate_ = false});
+        CookieStore cookies;
+        HttpClientConfig cfg;
+        cfg.check_certificate_ = false;
+        cfg.enable_http2_ = true;
+        cfg.no_proxy_ = "127.0.0.1";
+        auto conn_pool = createHttpConnectionPool();
+        HttpClient client(resolver, tls, cookies, cfg, conn_pool);
+        const std::string base = "https://127.0.0.1:" + std::to_string(h2_srv.port());
+
+        auto waitSent = [&](std::size_t target) -> boost::cobalt::promise<void>
+        {
+            boost::asio::steady_timer timer(boost::cobalt::this_thread::get_executor());
+            for (int i = 0;
+                 i < 500 && h2_srv.h2_data_sent_.load(std::memory_order_relaxed) < target; ++i)
+            {
+                timer.expires_after(std::chrono::milliseconds(10));
+                static_cast<void>(
+                    co_await boost::cobalt::as_tuple(timer.async_wait(boost::cobalt::use_op)));
+            }
+            BOOST_REQUIRE_GE(h2_srv.h2_data_sent_.load(std::memory_order_relaxed), target);
+        };
+
+        // 1. Discard 2 x 12 MiB (24 MiB > 16 MiB WINDOW_UPDATE threshold) after server EOF.
+        auto s0 = co_await client.asyncOpenRange(base + "/file.bin", 0U, std::nullopt);
+        auto s1 = co_await client.asyncOpenRange(base + "/file.bin", 0U, std::nullopt);
+        co_await waitSent(2U * kBodySize);
+        s0.close();
+        s1.close();
+
+        // 2. Open 2 more streams and close mid-flight (18 MiB sent across 2 x 12 MiB bodies).
+        auto s2 = co_await client.asyncOpenRange(base + "/file.bin", 0U, std::nullopt);
+        auto s3 = co_await client.asyncOpenRange(base + "/file.bin", 0U, std::nullopt);
+        co_await waitSent(2U * kBodySize + 18U * 1024U * 1024U);
+        s2.close();
+        s3.close();
+
+        // 3. Total discarded > 42 MiB (> 32 MiB conn window); a fresh stream on the same H2
+        // connection must still complete without stalling.
+        auto s4 = co_await client.asyncOpenRange(base + "/file.bin", 0U, std::nullopt);
+        std::string got;
+        got.reserve(kBodySize);
+        std::vector<std::byte> buf(64U * 1024U);
+        for (;;)
+        {
+            const std::size_t n = co_await s4.asyncReadChunk(buf);
+            if (n == 0U)
+            {
+                break;
+            }
+            got.append(reinterpret_cast<const char*>(buf.data()), n);
+        }
+        BOOST_CHECK_EQUAL(computeSha256Hex(got), expected_sha);
+        BOOST_CHECK_EQUAL(h2_srv.accepted_conns_.load(), 1U);
 
         h2_srv.stop();
     };

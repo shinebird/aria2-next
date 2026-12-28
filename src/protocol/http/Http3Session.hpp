@@ -92,6 +92,7 @@ namespace aria2_next::protocol::http
             friend class Http3StreamHandle;
             explicit Http3Session(std::unique_ptr<Impl> impl);
             auto onStreamDrained(std::int64_t stream_id) noexcept -> void;
+            auto releaseClosedStreamCredit(std::uint64_t credit) noexcept -> void;
             auto cancelStream(std::int64_t stream_id) noexcept -> void;
 
             std::unique_ptr<Impl> impl_;

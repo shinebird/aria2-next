@@ -131,6 +131,13 @@ namespace aria2_next::protocol::http
             {
                 return pending_.drain(out);
             }
+
+            auto clearPending() noexcept -> std::size_t
+            {
+                const std::size_t n = pending_.size();
+                pending_.clear();
+                return n;
+            }
     };
 
     struct Http2Session::Impl
@@ -701,9 +708,16 @@ namespace aria2_next::protocol::http
         if (state_ && !state_->closed_by_caller_)
         {
             state_->closed_by_caller_ = true;
-            if (!state_->eof_ && session_)
+            if (session_)
             {
-                session_->cancelStream(state_->stream_id_);
+                if (const std::size_t unconsumed = state_->clearPending(); unconsumed > 0U)
+                {
+                    session_->consumeConnectionWindow(unconsumed);
+                }
+                if (!state_->eof_)
+                {
+                    session_->cancelStream(state_->stream_id_);
+                }
             }
         }
     }
@@ -794,6 +808,15 @@ namespace aria2_next::protocol::http
         }
     }
 
+    auto Http2Session::consumeConnectionWindow(std::size_t bytes) noexcept -> void
+    {
+        if (!impl_->closed_ && impl_->session_ != nullptr && bytes > 0U)
+        {
+            static_cast<void>(nghttp2_session_consume_connection(impl_->session_, bytes));
+            impl_->wakeWriter();
+        }
+    }
+
     auto Http2Session::cancelStream(std::int32_t stream_id) noexcept -> void
     {
         auto it = impl_->streams_.find(stream_id);
@@ -806,6 +829,10 @@ namespace aria2_next::protocol::http
         impl_->untrackStream(stream_id);
         if (!impl_->closed_ && impl_->session_ != nullptr)
         {
+            if (const std::size_t unconsumed = st->clearPending(); unconsumed > 0U)
+            {
+                static_cast<void>(nghttp2_session_consume_connection(impl_->session_, unconsumed));
+            }
             static_cast<void>(nghttp2_submit_rst_stream(impl_->session_, NGHTTP2_FLAG_NONE,
                                                         stream_id, NGHTTP2_CANCEL));
             impl_->wakeWriter();
