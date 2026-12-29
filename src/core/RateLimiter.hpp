@@ -61,6 +61,11 @@ namespace aria2_next::core
                 -> std::shared_ptr<TokenBucket>;
 
             [[nodiscard]] auto
+            effectiveDownloadLimit(ProtocolBucket proto,
+                                   const std::shared_ptr<TokenBucket>& task_bucket) const noexcept
+                -> std::uint64_t;
+
+            [[nodiscard]] auto
             isDownloadUnlimited(ProtocolBucket proto,
                                 const std::shared_ptr<TokenBucket>& task_bucket) const noexcept
                 -> bool;

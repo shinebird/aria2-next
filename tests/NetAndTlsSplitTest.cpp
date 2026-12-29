@@ -324,6 +324,24 @@ namespace
             task_only_limiter.reserveDownload(ProtocolBucket::http, limited_task, 50000U);
         BOOST_CHECK_GE(std::chrono::duration_cast<std::chrono::milliseconds>(task_wait).count(),
                        200);
+
+        // effectiveDownloadLimit returns minimum non-zero limit across global/protocol/task.
+        BOOST_CHECK_EQUAL(
+            task_only_limiter.effectiveDownloadLimit(ProtocolBucket::http, task_bucket), 0ULL);
+        BOOST_CHECK_EQUAL(
+            task_only_limiter.effectiveDownloadLimit(ProtocolBucket::http, limited_task),
+            100000ULL);
+        task_only_limiter.setProtocolDownloadLimit(ProtocolBucket::http, 500000ULL);
+        BOOST_CHECK_EQUAL(
+            task_only_limiter.effectiveDownloadLimit(ProtocolBucket::http, limited_task),
+            100000ULL);
+        BOOST_CHECK_EQUAL(
+            task_only_limiter.effectiveDownloadLimit(ProtocolBucket::http, task_bucket), 500000ULL);
+        task_only_limiter.setGlobalDownloadLimit(50000ULL);
+        BOOST_CHECK_EQUAL(
+            task_only_limiter.effectiveDownloadLimit(ProtocolBucket::http, limited_task), 50000ULL);
+        BOOST_CHECK_EQUAL(
+            task_only_limiter.effectiveDownloadLimit(ProtocolBucket::ftp, task_bucket), 50000ULL);
     }
 
 #ifdef _WIN32

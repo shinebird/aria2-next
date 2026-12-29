@@ -1634,19 +1634,25 @@ namespace aria2_next::core
 
             storage::WriteDiskCache::Lane lane;
             std::vector<std::byte> buf;
+            std::optional<boost::asio::steady_timer> rate_timer;
             std::uint64_t offset = 0U;
             const bool borrowed = lane.borrow(disk_cache, offset);
             if (!borrowed)
                 buf.resize(256U * 1024U);
             const auto bucket = source->protocolBucket();
+            constexpr std::uint64_t large_chunk_min_rate = 32ULL * 1024ULL * 1024ULL;
             std::exception_ptr read_error;
             try
             {
                 while (!stopping())
                 {
-                    const bool unlimited = rate_limiter_->isDownloadUnlimited(bucket, task_bucket);
+                    const auto eff_limit =
+                        rate_limiter_->effectiveDownloadLimit(bucket, task_bucket);
+                    const bool unlimited = (eff_limit == 0ULL);
                     const std::size_t want =
-                        (borrowed && unlimited) ? (1024UZ * 1024UZ) : (256U * 1024U);
+                        (borrowed && (unlimited || eff_limit >= large_chunk_min_rate))
+                            ? (1024UZ * 1024UZ)
+                            : (256U * 1024U);
                     auto dest = borrowed ? lane.writable(want) : std::span(buf).first(want);
                     const std::size_t got = co_await source->readChunk(dest);
                     if (got == 0U)
@@ -1654,7 +1660,17 @@ namespace aria2_next::core
                         break;
                     }
                     if (!unlimited)
-                        co_await rate_limiter_->acquireDownload(bucket, task_bucket, got);
+                    {
+                        const auto wait_ns =
+                            rate_limiter_->reserveDownload(bucket, task_bucket, got);
+                        if (wait_ns > std::chrono::nanoseconds::zero())
+                        {
+                            if (!rate_timer)
+                                rate_timer.emplace(boost::cobalt::this_thread::get_executor());
+                            rate_timer->expires_after(wait_ns);
+                            co_await rate_timer->async_wait(boost::cobalt::use_op);
+                        }
+                    }
                     if (borrowed)
                     {
                         if (!lane.tryCommit(offset, got))

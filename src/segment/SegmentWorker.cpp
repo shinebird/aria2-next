@@ -115,15 +115,19 @@ namespace aria2_next::segment
 
                 while (cursor < seg_end && !stopping())
                 {
+                    constexpr std::uint64_t large_chunk_min_rate = 32ULL * 1024ULL * 1024ULL;
                     const bool measure = gate && gate->measuring();
                     const bool need_eta_now = ctx.scheduler_->etaTailSplitEnabled();
-                    const bool unlimited = ctx.rate_limiter_ == nullptr ||
-                                           ctx.rate_limiter_->isDownloadUnlimited(
-                                               protocol_bucket, ctx.task_download_bucket_);
+                    const auto eff_limit = ctx.rate_limiter_ == nullptr
+                                               ? 0ULL
+                                               : ctx.rate_limiter_->effectiveDownloadLimit(
+                                                     protocol_bucket, ctx.task_download_bucket_);
+                    const bool unlimited = (eff_limit == 0ULL);
                     const bool sample_after_read =
                         measure || (unlimited && (need_eta_now || check_low_speed));
-                    const bool bulk_eligible =
-                        borrowed && unlimited && !check_low_speed && !measure;
+                    const bool bulk_eligible = borrowed &&
+                                               (unlimited || eff_limit >= large_chunk_min_rate) &&
+                                               !check_low_speed && !measure;
                     // Keep HTTP/1.1 conns=1 at 256 KiB (direct_n > 0); let H2/H3 (direct_n == 0)
                     // use 1 MiB direct_out_ so large bursts stay inside the borrowed cache lane.
                     const bool h1_direct_cap = bulk_eligible && !ctx.allow_large_direct_read_ &&

@@ -138,14 +138,32 @@ namespace aria2_next::core
         return std::make_shared<TokenBucket>(bytes_per_sec);
     }
 
+    auto RateLimiter::effectiveDownloadLimit(
+        ProtocolBucket proto, const std::shared_ptr<TokenBucket>& task_bucket) const noexcept
+        -> std::uint64_t
+    {
+        std::uint64_t lim = global_download_.rate();
+        const auto fold = [&](std::uint64_t v) noexcept
+        {
+            if (v > 0U && (lim == 0U || v < lim))
+            {
+                lim = v;
+            }
+        };
+        fold(const_cast<RateLimiter*>(this)->protocolDownloadBucket(proto).rate());
+        if (task_bucket)
+        {
+            fold(task_bucket->rate());
+        }
+        return lim;
+    }
+
     auto
     RateLimiter::isDownloadUnlimited(ProtocolBucket proto,
                                      const std::shared_ptr<TokenBucket>& task_bucket) const noexcept
         -> bool
     {
-        const auto& proto_bucket = const_cast<RateLimiter*>(this)->protocolDownloadBucket(proto);
-        return global_download_.unlimited() && proto_bucket.unlimited() &&
-               (!task_bucket || task_bucket->unlimited());
+        return effectiveDownloadLimit(proto, task_bucket) == 0U;
     }
 
     auto RateLimiter::reserveDownload(ProtocolBucket proto,
