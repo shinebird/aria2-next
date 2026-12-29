@@ -22,8 +22,13 @@ namespace aria2_next::bt::native
             void allocate(const VerifiedPieces& verified,
                           std::span<const std::uint32_t> priority = {});
             void setRarestFirst(bool enabled) noexcept { rarest_first_ = enabled; }
+            void setEndgameEnabled(bool enabled) noexcept { endgame_enabled_ = enabled; }
             void setPiecePriorities(std::span<const std::uint8_t> weights);
+            void initAvailability(std::size_t piece_count);
             void updateAvailability(std::span<const std::uint16_t> counts);
+            void incrementAvailability(std::uint32_t piece) noexcept;
+            void decrementAvailability(std::uint32_t piece) noexcept;
+            void decrementAvailabilityBits(std::span<const std::byte> bits) noexcept;
             [[nodiscard]] auto canSupply(std::span<const std::byte> available) const -> bool;
             auto pick(std::uint8_t peer, std::span<const std::byte> available,
                       std::span<const std::uint32_t> allowed_pieces = {},
@@ -74,13 +79,17 @@ namespace aria2_next::bt::native
                     std::vector<std::uint8_t> owners_;
                     std::vector<std::uint64_t> contributors_;
                     std::uint32_t index_{}, next_{}, remaining_{}, direct_readers_{};
+                    std::uint32_t missing_count_{}, inflight_count_{};
                     auto request(std::uint32_t index, std::uint32_t block) const -> BlockRequest;
             };
+            void clearSlotCounts(Piece& slot) noexcept;
             void fill(Piece& slot);
             void reset(Piece& slot, std::uint32_t index);
             const V1Payload& file_;
             const VerifiedPieces* verified_{};
             std::uint32_t size_, count_, head_{}, next_{};
+            std::uint32_t total_missing_blocks_{}, total_inflight_blocks_{};
+            std::uint32_t remaining_unplaced_pieces_{};
             mutable std::size_t last_slot_{};
             std::size_t priority_pos_{};
             std::vector<std::uint32_t> priority_;
@@ -89,6 +98,7 @@ namespace aria2_next::bt::native
             std::vector<std::uint16_t> availability_;
             std::vector<Piece> slots_;
             bool rarest_first_{false};
+            bool endgame_enabled_{true};
             [[nodiscard]] auto activePiece(std::uint32_t piece) const noexcept -> bool;
     };
 

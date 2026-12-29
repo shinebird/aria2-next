@@ -273,6 +273,40 @@ BOOST_AUTO_TEST_CASE(pieceWindowRarestFirstPromoteReadyEndgameAndBep6Hints)
     const auto hint_pick = bw.pick(0, three_bits, {}, suggested);
     BOOST_REQUIRE(hint_pick.has_value());
     BOOST_CHECK_EQUAL(hint_pick->piece_, 1U);
+
+    // 4. Incremental isEndgame() + setEndgameEnabled() + O(1) availability mutators.
+    PieceWindow inc(bf, block_size * 3);
+    inc.setRarestFirst(true);
+    inc.initAvailability(3);
+    inc.incrementAvailability(0);
+    inc.incrementAvailability(0);
+    inc.incrementAvailability(1);
+    inc.incrementAvailability(1);
+    inc.incrementAvailability(2);
+    // Piece 2 is rarest (count=1); decrement piece 0 -> count=1, drop bits for piece 2 -> 0.
+    inc.decrementAvailability(0);
+    const std::array<std::byte, 1> drop_bits{std::byte{0x20}}; // piece 2 (MSB-first)
+    inc.decrementAvailabilityBits(drop_bits);
+    inc.allocate(bv);
+    // All 3 pieces placed; pick 2 blocks -> not endgame yet.
+    BOOST_REQUIRE(inc.pick(0, three_bits).has_value());
+    BOOST_REQUIRE(inc.pick(0, three_bits).has_value());
+    BOOST_CHECK(!inc.isEndgame());
+    const auto last_b = inc.pick(1, three_bits);
+    BOOST_REQUIRE(last_b.has_value());
+    BOOST_CHECK(inc.isEndgame());
+    inc.setEndgameEnabled(false);
+    BOOST_CHECK(!inc.isEndgame());
+    inc.setEndgameEnabled(true);
+    BOOST_CHECK(inc.isEndgame());
+    BOOST_REQUIRE(inc.release(1, *last_b));
+    BOOST_CHECK(!inc.isEndgame());
+    const auto repicked = inc.pick(2, three_bits);
+    BOOST_REQUIRE(repicked.has_value());
+    BOOST_CHECK(inc.isEndgame());
+    const auto done_msg = make_piece_msg(repicked->piece_, repicked->offset_, block_size);
+    BOOST_CHECK_EQUAL(inc.accept(2, {MessageId::piece, done_msg}), block_size);
+    BOOST_CHECK(inc.isEndgame()); // 2 blocks still inflight
 }
 
 BOOST_AUTO_TEST_CASE(trackerScrapeDerivationAndDecoding)

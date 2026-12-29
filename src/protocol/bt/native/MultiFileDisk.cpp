@@ -81,24 +81,40 @@ namespace aria2_next::bt::native
 
     auto MultiFileDisk::member(std::uint64_t offset) const -> std::size_t
     {
-        if (disk_ && offset >= layout_.begin(current_) && offset < layout_.end(current_))
-            return current_;
+        if (!open_files_.empty())
+        {
+            const auto current = open_files_.front().index_;
+            if (offset >= layout_.begin(current) && offset < layout_.end(current))
+                return current;
+        }
         return layout_.locate(offset);
     }
 
     auto MultiFileDisk::select(std::size_t index) -> co::promise<void>
     {
-        if (disk_ && index == current_)
+        if (!open_files_.empty() && open_files_.front().index_ == index)
             co_return;
-        co_await flushAndClose();
+        for (auto it = open_files_.begin(); it != open_files_.end(); ++it)
+        {
+            if (it->index_ == index)
+            {
+                open_files_.splice(open_files_.begin(), open_files_, it);
+                co_return;
+            }
+        }
         if (cancelled_())
             throw boost::system::system_error(boost::asio::error::operation_aborted);
+        if (open_files_.size() >= max_open_files_)
+        {
+            auto victim = std::move(open_files_.back());
+            open_files_.pop_back();
+            co_await victim.disk_.flushAndClose();
+        }
         const auto& file = files_[index];
         storage::SingleFileDiskAdaptor next(root_ / util::pathFromUtf8(file.path_), pool_);
         co_await next.openOrCreate(file.length_, truncate_[index]);
         truncate_[index] = false;
-        disk_.emplace(std::move(next));
-        current_ = index;
+        open_files_.push_front({index, std::move(next), false});
     }
 
     auto MultiFileDisk::readAt(std::uint64_t offset, std::span<std::byte> buffer)
@@ -113,10 +129,11 @@ namespace aria2_next::bt::native
             {
                 if (!files_[i].selected_)
                     break;
-                if (!disk_ || i != current_)
+                if (open_files_.empty() || i != open_files_.front().index_)
                     co_await select(i);
                 const auto length = std::min<std::uint64_t>(buffer.size(), layout_.end(i) - offset);
-                n = co_await disk_->readAt(offset - layout_.begin(i), buffer.first(length));
+                n = co_await open_files_.front().disk_.readAt(offset - layout_.begin(i),
+                                                              buffer.first(length));
             }
             if (!n)
                 break;
@@ -141,9 +158,10 @@ namespace aria2_next::bt::native
                 std::min<std::uint64_t>(data.size(), (padding ? start : layout_.end(i)) - offset);
             if (!padding && files_[i].selected_)
             {
-                if (!disk_ || i != current_)
+                if (open_files_.empty() || i != open_files_.front().index_)
                     co_await select(i);
-                co_await disk_->writeAt(offset - start, data.first(length));
+                open_files_.front().dirty_ = true;
+                co_await open_files_.front().disk_.writeAt(offset - start, data.first(length));
             }
             data = data.subspan(length);
             offset += length;
@@ -152,17 +170,24 @@ namespace aria2_next::bt::native
 
     auto MultiFileDisk::flushAndClose() -> co::promise<void>
     {
-        if (disk_)
+        while (!open_files_.empty())
         {
-            co_await disk_->flushAndClose();
-            disk_.reset();
+            auto entry = std::move(open_files_.front());
+            open_files_.pop_front();
+            co_await entry.disk_.flushAndClose();
         }
     }
 
     auto MultiFileDisk::syncData() -> co::promise<void>
     {
-        if (disk_)
-            co_await disk_->syncData();
+        for (auto& entry : open_files_)
+        {
+            if (entry.dirty_)
+            {
+                co_await entry.disk_.syncData();
+                entry.dirty_ = false;
+            }
+        }
     }
 
     auto MultiFileDisk::allocateSpace(storage::FileAllocMode mode, std::uint64_t)

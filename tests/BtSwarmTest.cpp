@@ -350,6 +350,40 @@ namespace
         co_await interrupted.flushAndClose();
         BOOST_CHECK_EQUAL(std::filesystem::file_size(root / "first"), 3U);
         BOOST_CHECK(!std::filesystem::exists(root / "second"));
+
+        // LRU cache (> 16 files): write, sync, random reads across evictions, overwrite, verify.
+        std::vector<aria2_next::bt::File> many;
+        std::string many_data;
+        constexpr std::size_t many_count = 20U;
+        constexpr std::size_t file_len = 7U;
+        for (std::size_t i = 0U; i < many_count; ++i)
+        {
+            many.push_back({static_cast<int>(i), "lru/f" + std::to_string(i),
+                            static_cast<std::int64_t>(file_len), 0, true});
+            for (std::size_t j = 0U; j < file_len; ++j)
+            {
+                many_data.push_back(static_cast<char>('a' + ((i + j) % 26U)));
+            }
+        }
+        MultiFileDisk lru_disk(root, many, pool, [] { return false; });
+        co_await lru_disk.openOrCreate(many_count * file_len, true);
+        co_await lru_disk.writeAt(0U, std::as_bytes(std::span(many_data)));
+        co_await lru_disk.syncData();
+        // Overwrite file 0 (evicted) and file 19 (MRU) to exercise both miss+evict and hit paths.
+        constexpr std::string_view patch = "XYZ";
+        co_await lru_disk.writeAt(0U, std::as_bytes(std::span(patch)));
+        many_data.replace(0U, patch.size(), patch);
+        co_await lru_disk.writeAt((many_count - 1U) * file_len, std::as_bytes(std::span(patch)));
+        many_data.replace((many_count - 1U) * file_len, patch.size(), patch);
+        std::array<std::byte, file_len> fbuf{};
+        for (const std::size_t idx : {19U, 0U, 10U, 3U, 17U, 1U, 18U, 5U, 0U, 19U})
+        {
+            const auto got = co_await lru_disk.readAt(idx * file_len, fbuf);
+            BOOST_REQUIRE_EQUAL(got, file_len);
+            BOOST_CHECK_EQUAL(std::string_view(reinterpret_cast<const char*>(fbuf.data()), got),
+                              std::string_view(many_data).substr(idx * file_len, file_len));
+        }
+        co_await lru_disk.flushAndClose();
     }
 
     auto exercise(int argc, char** argv) -> co::task<void>
@@ -1238,6 +1272,30 @@ BOOST_AUTO_TEST_CASE(mseHandshakeLoopback)
             while (rpos < received.size())
                 rpos += co_await server_res.stream_.readSome(std::span(received).subspan(rpos));
             co_await write_p;
+            BOOST_CHECK(received == payload);
+
+            // Coalesced pair write (writeAll(first, second)) on both encrypted and plaintext paths.
+            const std::size_t mid = payload.size() / 2U;
+            const auto full_span = std::span<const std::byte>(payload);
+            std::ranges::fill(received, std::byte{});
+            auto pair_p = client_enc.writeAll(full_span.first(mid), full_span.subspan(mid));
+            rpos = 0;
+            while (rpos < received.size())
+                rpos += co_await server_res.stream_.readSome(std::span(received).subspan(rpos));
+            co_await pair_p;
+            BOOST_CHECK(received == payload);
+
+            // Coalesced scatter-gather write (writeAllVec) across 4 slices.
+            const std::size_t q = payload.size() / 4U;
+            const std::array<std::span<const std::byte>, 4> vec{
+                full_span.subspan(0U, q), full_span.subspan(q, q), full_span.subspan(q * 2U, q),
+                full_span.subspan(q * 3U)};
+            std::ranges::fill(received, std::byte{});
+            auto vec_p = client_enc.writeAllVec(vec);
+            rpos = 0;
+            while (rpos < received.size())
+                rpos += co_await server_res.stream_.readSome(std::span(received).subspan(rpos));
+            co_await vec_p;
             BOOST_CHECK(received == payload);
         };
         co::run(run());

@@ -330,6 +330,49 @@ namespace aria2_next::net
         }
     }
 
+    auto AnyStream::asyncWritePairDirect(std::span<const std::byte> first,
+                                         std::span<const std::byte> second,
+                                         IoCompletionHandler handler) -> void
+    {
+        impl_->asyncWritePair(boost::asio::buffer(first.data(), first.size()),
+                              boost::asio::buffer(second.data(), second.size()),
+                              std::move(handler));
+    }
+
+    auto AnyStream::asyncWriteVecDirect(std::span<const std::span<const std::byte>> buffers,
+                                        IoCompletionHandler handler) -> void
+    {
+        std::array<boost::asio::const_buffer, 16> stack_bufs{};
+        std::vector<boost::asio::const_buffer> heap_bufs;
+        boost::asio::const_buffer* ptr = stack_bufs.data();
+        std::size_t count = 0U;
+        if (buffers.size() > stack_bufs.size())
+        {
+            heap_bufs.reserve(buffers.size());
+            for (const auto& s : buffers)
+            {
+                if (!s.empty())
+                {
+                    heap_bufs.push_back(boost::asio::buffer(s.data(), s.size()));
+                }
+            }
+            ptr = heap_bufs.data();
+            count = heap_bufs.size();
+        }
+        else
+        {
+            for (const auto& s : buffers)
+            {
+                if (!s.empty())
+                {
+                    stack_bufs[count++] = boost::asio::buffer(s.data(), s.size());
+                }
+            }
+        }
+        impl_->asyncWriteVec(std::span<const boost::asio::const_buffer>(ptr, count),
+                             std::move(handler));
+    }
+
     auto AnyStream::asyncReadErased(pro::proxy_view<const MutableBufferSeqFacade> buffers,
                                     IoCompletionHandler handler) -> void
     {

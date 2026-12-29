@@ -3,6 +3,7 @@
 #include "protocol/bt/native/VerifiedPieces.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <stdexcept>
 
@@ -49,9 +50,22 @@ namespace aria2_next::bt::native
                 in_priority_.clear();
         }
         slots_.resize(count_);
-        const auto empty_index = static_cast<std::uint32_t>(file_.pieceCount());
+        total_missing_blocks_ = 0U;
+        total_inflight_blocks_ = 0U;
+        remaining_unplaced_pieces_ = 0U;
+        const auto total = static_cast<std::uint32_t>(file_.pieceCount());
+        for (std::uint32_t i = 0U; i < total; ++i)
+        {
+            if (!verified.has(i) && (!file_.selection_ || file_.selection_->wanted_[i]))
+                ++remaining_unplaced_pieces_;
+        }
+        const auto empty_index = total;
         for (auto& slot : slots_)
+        {
             slot.index_ = empty_index;
+            slot.missing_count_ = 0U;
+            slot.inflight_count_ = 0U;
+        }
         for (auto& slot : slots_)
             fill(slot);
     }
@@ -61,9 +75,59 @@ namespace aria2_next::bt::native
         piece_weights_.assign(weights.begin(), weights.end());
     }
 
+    void PieceWindow::initAvailability(std::size_t piece_count)
+    {
+        availability_.assign(piece_count, 0U);
+    }
+
     void PieceWindow::updateAvailability(std::span<const std::uint16_t> counts)
     {
         availability_.assign(counts.begin(), counts.end());
+    }
+
+    void PieceWindow::incrementAvailability(std::uint32_t piece) noexcept
+    {
+        if (piece < availability_.size() &&
+            availability_[piece] < std::numeric_limits<std::uint16_t>::max())
+        {
+            ++availability_[piece];
+        }
+    }
+
+    void PieceWindow::decrementAvailability(std::uint32_t piece) noexcept
+    {
+        if (piece < availability_.size() && availability_[piece] > 0U)
+        {
+            --availability_[piece];
+        }
+    }
+
+    void PieceWindow::decrementAvailabilityBits(std::span<const std::byte> bits) noexcept
+    {
+        if (availability_.empty())
+            return;
+        const std::size_t total = availability_.size();
+        const std::size_t nbytes = std::min(bits.size(), (total + 7U) / 8U);
+        for (std::size_t byte_idx = 0U; byte_idx < nbytes; ++byte_idx)
+        {
+            auto v = std::to_integer<std::uint8_t>(bits[byte_idx]);
+            while (v != 0U)
+            {
+                const auto bit = static_cast<unsigned>(std::countl_zero(v));
+                const std::size_t idx = byte_idx * 8U + bit;
+                if (idx < total && availability_[idx] > 0U)
+                    --availability_[idx];
+                v = static_cast<std::uint8_t>(v & ~(0x80U >> bit));
+            }
+        }
+    }
+
+    void PieceWindow::clearSlotCounts(Piece& slot) noexcept
+    {
+        total_missing_blocks_ -= slot.missing_count_;
+        total_inflight_blocks_ -= slot.inflight_count_;
+        slot.missing_count_ = 0U;
+        slot.inflight_count_ = 0U;
     }
 
     auto PieceWindow::activePiece(std::uint32_t piece) const noexcept -> bool
@@ -129,6 +193,7 @@ namespace aria2_next::bt::native
             ++next_;
         if (next_ == file_.pieceCount())
         {
+            clearSlotCounts(slot);
             slot.index_ = next_;
             slot.owners_.clear();
             return;
@@ -137,6 +202,8 @@ namespace aria2_next::bt::native
     }
     void PieceWindow::reset(Piece& slot, std::uint32_t index)
     {
+        const bool is_new_piece = (slot.index_ != index);
+        clearSlotCounts(slot);
         slot.index_ = index;
         const auto offset = std::uint64_t(index) * file_.piece_size_;
         const auto length =
@@ -160,6 +227,13 @@ namespace aria2_next::bt::native
                 slot.owners_[b] = complete;
                 --slot.remaining_;
             }
+        }
+        slot.missing_count_ = slot.remaining_;
+        slot.inflight_count_ = 0U;
+        total_missing_blocks_ += slot.missing_count_;
+        if (is_new_piece && remaining_unplaced_pieces_ > 0U)
+        {
+            --remaining_unplaced_pieces_;
         }
     }
     auto PieceWindow::Piece::request(std::uint32_t index, std::uint32_t block) const -> BlockRequest
@@ -207,6 +281,10 @@ namespace aria2_next::bt::native
                 if (slot.owners_[b] != missing)
                     continue;
                 slot.owners_[b] = peer;
+                --slot.missing_count_;
+                --total_missing_blocks_;
+                ++slot.inflight_count_;
+                ++total_inflight_blocks_;
                 return slot.request(i, b);
             }
             return std::nullopt;
@@ -241,34 +319,8 @@ namespace aria2_next::bt::native
 
     auto PieceWindow::isEndgame() const noexcept -> bool
     {
-        if (!verified_)
-            return false;
-        // Every remaining unverified, wanted piece must already be in slots_ with zero missing
-        // blocks and at least one in-flight block.
-        const auto total = static_cast<std::uint32_t>(file_.pieceCount());
-        bool has_inflight = false;
-        for (const auto& slot : slots_)
-        {
-            if (slot.index_ >= total)
-                continue;
-            for (const auto owner : slot.owners_)
-            {
-                if (owner == missing)
-                    return false;
-                if (owner != complete)
-                    has_inflight = true;
-            }
-        }
-        if (!has_inflight)
-            return false;
-        for (std::uint32_t i = 0; i < total; ++i)
-        {
-            if (verified_->has(i) || (file_.selection_ && !file_.selection_->wanted_[i]))
-                continue;
-            if (!activePiece(i))
-                return false;
-        }
-        return true;
+        return verified_ != nullptr && endgame_enabled_ && remaining_unplaced_pieces_ == 0U &&
+               total_missing_blocks_ == 0U && total_inflight_blocks_ > 0U;
     }
 
     auto PieceWindow::pickEndgame(std::uint8_t peer, std::span<const std::byte> available,
@@ -347,6 +399,16 @@ namespace aria2_next::bt::native
             return 0;
         if (prev_owner)
             *prev_owner = owner;
+        if (owner == missing)
+        {
+            --slot.missing_count_;
+            --total_missing_blocks_;
+        }
+        else
+        {
+            --slot.inflight_count_;
+            --total_inflight_blocks_;
+        }
         std::ranges::copy(bytes, slot.data_.begin() + offset);
         slot.contributors_[b] = contributor;
         owner = complete;
@@ -358,7 +420,8 @@ namespace aria2_next::bt::native
                                           std::uint32_t length, const BlockRequest* unsent,
                                           bool allow_endgame) -> std::span<std::byte>
     {
-        if (allow_endgame || isEndgame() || !length || length > block_size || offset % block_size)
+        if (allow_endgame || (endgame_enabled_ && isEndgame()) || !length || length > block_size ||
+            offset % block_size)
             return {};
         if (in_priority_.empty() && !rarest_first_ && piece_weights_.empty())
         {
@@ -438,6 +501,8 @@ namespace aria2_next::bt::native
             *prev_owner = owner;
         slot.contributors_[b] = contributor;
         owner = complete;
+        --slot.inflight_count_;
+        --total_inflight_blocks_;
         --slot.remaining_;
         return length;
     }
@@ -467,7 +532,13 @@ namespace aria2_next::bt::native
             return false;
         it->owners_[b] = next.value_or(missing);
         if (!next)
+        {
+            --it->inflight_count_;
+            --total_inflight_blocks_;
+            ++it->missing_count_;
+            ++total_missing_blocks_;
             it->next_ = std::min(it->next_, b);
+        }
         return true;
     }
     auto PieceWindow::reclaim(std::uint8_t peer) -> std::uint32_t
@@ -480,6 +551,10 @@ namespace aria2_next::bt::native
                 if (slot.owners_[i] != peer)
                     continue;
                 slot.owners_[i] = missing;
+                --slot.inflight_count_;
+                --total_inflight_blocks_;
+                ++slot.missing_count_;
+                ++total_missing_blocks_;
                 slot.next_ = std::min(slot.next_, i);
                 ++released;
             }
@@ -528,6 +603,8 @@ namespace aria2_next::bt::native
             blocks > slot.owners_.size() - slot.next_)
             throw std::logic_error("Invalid piece range");
         std::fill_n(slot.owners_.begin() + slot.next_, blocks, complete);
+        slot.missing_count_ -= blocks;
+        total_missing_blocks_ -= blocks;
         slot.remaining_ -= blocks;
         slot.next_ += blocks;
     }

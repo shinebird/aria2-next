@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/post.hpp>
@@ -314,29 +315,122 @@ namespace aria2_next::bt::native
                 auto asyncWritePair(asio::const_buffer first, asio::const_buffer second,
                                     net::IoCompletionHandler handler) -> void
                 {
-                    if (first.size() > 0U)
-                    {
-                        asyncWriteSome(first, std::move(handler));
-                    }
-                    else
+                    if (first.size() == 0U)
                     {
                         asyncWriteSome(second, std::move(handler));
+                        return;
                     }
+                    if (second.size() == 0U)
+                    {
+                        asyncWriteSome(first, std::move(handler));
+                        return;
+                    }
+                    if (!encrypt_out_)
+                    {
+                        inner_.asyncWritePairDirect(
+                            {static_cast<const std::byte*>(first.data()), first.size()},
+                            {static_cast<const std::byte*>(second.data()), second.size()},
+                            std::move(handler));
+                        return;
+                    }
+                    const std::array<asio::const_buffer, 2> pair{first, second};
+                    asyncWriteVec(pair, std::move(handler));
                 }
 
                 auto asyncWriteVec(std::span<const asio::const_buffer> buffers,
                                    net::IoCompletionHandler handler) -> void
                 {
-                    for (const auto& b : buffers)
+                    if (!encrypt_out_)
                     {
-                        if (b.size() > 0U)
+                        std::array<std::span<const std::byte>, 16> stack_spans{};
+                        std::vector<std::span<const std::byte>> heap_spans;
+                        std::span<const std::byte>* ptr = stack_spans.data();
+                        std::size_t count = 0U;
+                        if (buffers.size() > stack_spans.size())
                         {
-                            asyncWriteSome(b, std::move(handler));
+                            heap_spans.reserve(buffers.size());
+                            for (const auto& b : buffers)
+                            {
+                                if (b.size() > 0U)
+                                    heap_spans.emplace_back(static_cast<const std::byte*>(b.data()),
+                                                            b.size());
+                            }
+                            ptr = heap_spans.data();
+                            count = heap_spans.size();
+                        }
+                        else
+                        {
+                            for (const auto& b : buffers)
+                            {
+                                if (b.size() > 0U)
+                                    stack_spans[count++] = {static_cast<const std::byte*>(b.data()),
+                                                            b.size()};
+                            }
+                        }
+                        if (count == 0U)
+                        {
+                            asio::post(inner_.getExecutor(),
+                                       [h = std::move(handler)]() mutable -> void
+                                       { std::move(h)(boost::system::error_code{}, 0U); });
                             return;
                         }
+                        inner_.asyncWriteVecDirect(
+                            std::span<const std::span<const std::byte>>(ptr, count),
+                            std::move(handler));
+                        return;
                     }
-                    asio::post(inner_.getExecutor(), [h = std::move(handler)]() mutable -> void
-                               { std::move(h)(boost::system::error_code{}, 0U); });
+
+                    std::size_t total_bytes = 0U;
+                    for (const auto& b : buffers)
+                        total_bytes += b.size();
+                    if (total_bytes == 0U)
+                    {
+                        asio::post(inner_.getExecutor(), [h = std::move(handler)]() mutable -> void
+                                   { std::move(h)(boost::system::error_code{}, 0U); });
+                        return;
+                    }
+                    // Retain encrypted bytes across short writes so RC4 never shifts on retry.
+                    if (out_offset_ == out_len_)
+                    {
+                        if (out_buf_.size() < total_bytes)
+                            out_buf_.resize(total_bytes);
+                        std::size_t pos = 0U;
+                        for (const auto& b : buffers)
+                        {
+                            if (b.size() == 0U)
+                                continue;
+                            out_.applyCopy({static_cast<const std::byte*>(b.data()), b.size()},
+                                           {out_buf_.data() + pos, b.size()});
+                            pos += b.size();
+                        }
+                        out_offset_ = 0U;
+                        out_len_ = total_bytes;
+                    }
+                    const auto remaining = out_len_ - out_offset_;
+                    const auto send_len = std::min(total_bytes, remaining);
+                    std::size_t* offset = &out_offset_;
+                    std::size_t* total = &out_len_;
+                    net::IoCompletionHandler wrapped(
+                        [h = std::move(handler), offset, total](boost::system::error_code ec,
+                                                                std::size_t n) mutable
+                        {
+                            if (!ec)
+                            {
+                                *offset += n;
+                                if (*offset >= *total)
+                                    *offset = *total = 0U;
+                            }
+                            h(ec, n);
+                        });
+                    struct SingleConst
+                    {
+                            asio::const_buffer b_;
+                            auto firstConst() const noexcept -> asio::const_buffer { return b_; }
+                    };
+                    SingleConst single{asio::buffer(out_buf_.data() + out_offset_, send_len)};
+                    inner_.asyncWriteErased(
+                        pro::make_proxy_view<const net::ConstBufferSeqFacade>(single),
+                        std::move(wrapped));
                 }
 
                 auto asyncWriteSome(asio::const_buffer buffer, net::IoCompletionHandler handler)

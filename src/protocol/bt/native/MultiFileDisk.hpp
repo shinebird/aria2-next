@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <optional>
+#include <list>
 #include <span>
 #include <vector>
 
@@ -61,6 +61,15 @@ namespace aria2_next::bt::native
             void applyRemoteTime(std::chrono::system_clock::time_point) {}
 
         private:
+            static constexpr std::size_t max_open_files_ = 16U;
+
+            struct OpenEntry
+            {
+                    std::size_t index_{};
+                    storage::SingleFileDiskAdaptor disk_;
+                    bool dirty_ = false;
+            };
+
             auto select(std::size_t index) -> boost::cobalt::promise<void>;
             auto member(std::uint64_t offset) const -> std::size_t;
 
@@ -69,8 +78,7 @@ namespace aria2_next::bt::native
             FileLayout layout_;
             core::BlockingPool& pool_;
             std::function<bool()> cancelled_;
-            std::optional<storage::SingleFileDiskAdaptor> disk_;
-            std::size_t current_{};
+            std::list<OpenEntry> open_files_;
             std::vector<bool> truncate_;
     };
 } // namespace aria2_next::bt::native
