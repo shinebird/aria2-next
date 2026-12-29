@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -29,9 +31,26 @@ namespace aria2_next::net
 
     struct TlsSessionCache;
 
+    struct SharedClientTlsContext
+    {
+            TlsContextOptions options_;
+            std::shared_ptr<TlsSessionCache> shared_cache_;
+            std::once_flag once_;
+            std::atomic<bool> ready_{false};
+            std::optional<boost::asio::ssl::context> context_;
+
+            SharedClientTlsContext(TlsContextOptions options,
+                                   std::shared_ptr<TlsSessionCache> shared_cache)
+                : options_(std::move(options)), shared_cache_(std::move(shared_cache))
+            {
+            }
+    };
+
     class TlsSessionCacheRegistry
     {
         public:
+            static constexpr std::chrono::seconds kSystemRootTtl{60};
+
             TlsSessionCacheRegistry();
             ~TlsSessionCacheRegistry();
 
@@ -40,6 +59,8 @@ namespace aria2_next::net
 
             [[nodiscard]] auto getOrCreate(const TlsContextOptions& options)
                 -> std::shared_ptr<TlsSessionCache>;
+            [[nodiscard]] auto getOrCreateContext(const TlsContextOptions& options)
+                -> std::shared_ptr<SharedClientTlsContext>;
 
         private:
             struct Impl;
@@ -64,24 +85,13 @@ namespace aria2_next::net
         public:
             ClientTlsContext(core::BlockingPool& pool, TlsContextOptions options,
                              std::shared_ptr<TlsSessionCache> shared_cache = nullptr);
+            ClientTlsContext(core::BlockingPool& pool, const TlsContextOptions& options,
+                             TlsSessionCacheRegistry& registry);
             [[nodiscard]] auto asyncGet() -> boost::cobalt::promise<boost::asio::ssl::context*>;
 
         private:
-            struct State
-            {
-                    TlsContextOptions options_;
-                    std::shared_ptr<TlsSessionCache> shared_cache_;
-                    std::once_flag once_;
-                    std::optional<boost::asio::ssl::context> context_;
-
-                    State(TlsContextOptions options, std::shared_ptr<TlsSessionCache> shared_cache)
-                        : options_(std::move(options)), shared_cache_(std::move(shared_cache))
-                    {
-                    }
-            };
-
             core::BlockingPool* pool_;
-            std::shared_ptr<State> state_;
+            std::shared_ptr<SharedClientTlsContext> state_;
             bool ready_ = false;
     };
 } // namespace aria2_next::net

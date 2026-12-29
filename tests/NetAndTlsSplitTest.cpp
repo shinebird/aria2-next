@@ -410,6 +410,39 @@ namespace
 #endif
 
     BOOST_AUTO_TEST_CASE(LazyTlsContextsAreTaskLocal) { boost::cobalt::run(runLazyTlsContexts()); }
+
+    BOOST_AUTO_TEST_CASE(SharedTlsContextRegistryReusesAndIsolates)
+    {
+        auto run = []() -> boost::cobalt::task<void>
+        {
+            aria2_next::core::BlockingPool pool(2U);
+            aria2_next::net::TlsSessionCacheRegistry registry;
+            const TlsContextOptions opts_a{.check_certificate_ = false,
+                                           .min_tls_version_ = "TLSv1.2"};
+            const TlsContextOptions opts_b{.check_certificate_ = false,
+                                           .min_tls_version_ = "TLSv1.3"};
+            aria2_next::net::ClientTlsContext c1(pool, opts_a, registry);
+            aria2_next::net::ClientTlsContext c2(pool, opts_a, registry);
+            aria2_next::net::ClientTlsContext c3(pool, opts_b, registry);
+            auto* ctx1 = co_await c1.asyncGet();
+            auto* ctx2 = co_await c2.asyncGet();
+            auto* ctx3 = co_await c3.asyncGet();
+            BOOST_REQUIRE(ctx1 != nullptr);
+            BOOST_REQUIRE(ctx2 != nullptr);
+            BOOST_REQUIRE(ctx3 != nullptr);
+            BOOST_CHECK_EQUAL(ctx1->native_handle(), ctx2->native_handle());
+            BOOST_CHECK_NE(ctx1->native_handle(), ctx3->native_handle());
+            // Same registry session cache is attached to both shared context lookups.
+            BOOST_CHECK_EQUAL(registry.getOrCreateContext(opts_a)->shared_cache_.get(),
+                              registry.getOrCreate(opts_a).get());
+            // Unregistered contexts remain isolated.
+            aria2_next::net::ClientTlsContext standalone(pool, opts_a);
+            auto* ctx4 = co_await standalone.asyncGet();
+            BOOST_REQUIRE(ctx4 != nullptr);
+            BOOST_CHECK_NE(ctx1->native_handle(), ctx4->native_handle());
+        };
+        boost::cobalt::run(run());
+    }
 } // namespace
 
 BOOST_AUTO_TEST_CASE(reframeTlsClientHelloRecordsTest)

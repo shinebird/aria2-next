@@ -359,8 +359,15 @@ namespace aria2_next::net
                     }
             };
 
+            struct Entry
+            {
+                    std::shared_ptr<TlsSessionCache> session_cache_;
+                    std::shared_ptr<SharedClientTlsContext> context_;
+                    std::chrono::steady_clock::time_point created_at_{};
+            };
+
             std::mutex mutex_;
-            std::unordered_map<ConfigKey, std::shared_ptr<TlsSessionCache>, ConfigKeyHash> caches_;
+            std::unordered_map<ConfigKey, Entry, ConfigKeyHash> entries_;
     };
 
     TlsSessionCacheRegistry::TlsSessionCacheRegistry() : impl_(std::make_unique<Impl>()) {}
@@ -373,37 +380,70 @@ namespace aria2_next::net
                             options.ca_certificate_path_, options.client_certificate_path_,
                             options.client_private_key_path_};
         std::lock_guard lock(impl_->mutex_);
-        auto& slot = impl_->caches_[std::move(key)];
-        if (!slot)
+        auto& slot = impl_->entries_[std::move(key)];
+        if (!slot.session_cache_)
         {
-            slot = std::make_shared<TlsSessionCache>();
+            slot.session_cache_ = std::make_shared<TlsSessionCache>();
         }
-        return slot;
+        return slot.session_cache_;
+    }
+
+    auto TlsSessionCacheRegistry::getOrCreateContext(const TlsContextOptions& options)
+        -> std::shared_ptr<SharedClientTlsContext>
+    {
+        Impl::ConfigKey key{options.check_certificate_, options.min_tls_version_,
+                            options.ca_certificate_path_, options.client_certificate_path_,
+                            options.client_private_key_path_};
+        const bool uses_system_roots =
+            options.check_certificate_ && options.ca_certificate_path_.empty();
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard lock(impl_->mutex_);
+        auto& slot = impl_->entries_[std::move(key)];
+        if (!slot.session_cache_)
+        {
+            slot.session_cache_ = std::make_shared<TlsSessionCache>();
+        }
+        if (!slot.context_ || (uses_system_roots && (now - slot.created_at_ >= kSystemRootTtl)))
+        {
+            slot.context_ = std::make_shared<SharedClientTlsContext>(options, slot.session_cache_);
+            slot.created_at_ = now;
+        }
+        return slot.context_;
     }
 
     ClientTlsContext::ClientTlsContext(core::BlockingPool& pool, TlsContextOptions options,
                                        std::shared_ptr<TlsSessionCache> shared_cache)
-        : pool_(&pool), state_(std::make_shared<State>(std::move(options), std::move(shared_cache)))
+        : pool_(&pool), state_(std::make_shared<SharedClientTlsContext>(std::move(options),
+                                                                        std::move(shared_cache)))
+    {
+    }
+
+    ClientTlsContext::ClientTlsContext(core::BlockingPool& pool, const TlsContextOptions& options,
+                                       TlsSessionCacheRegistry& registry)
+        : pool_(&pool), state_(registry.getOrCreateContext(options))
     {
     }
 
     auto ClientTlsContext::asyncGet() -> boost::cobalt::promise<boost::asio::ssl::context*>
     {
-        // Only the task executor accesses ready_. Concurrent first requests may
-        // reach different blocking workers before the first completion returns.
+        // Only the task executor accesses ready_. Shared contexts skip BlockingPool once ready.
         if (!ready_)
         {
-            auto state = state_;
-            co_await pool_->asyncRun(
-                [state = std::move(state)]
-                {
-                    std::call_once(state->once_,
-                                   [&state]
-                                   {
-                                       state->context_.emplace(createClientTlsContext(
-                                           state->options_, state->shared_cache_));
-                                   });
-                });
+            if (!state_->ready_.load(std::memory_order_acquire))
+            {
+                auto state = state_;
+                co_await pool_->asyncRun(
+                    [state = std::move(state)]
+                    {
+                        std::call_once(state->once_,
+                                       [&state]
+                                       {
+                                           state->context_.emplace(createClientTlsContext(
+                                               state->options_, state->shared_cache_));
+                                           state->ready_.store(true, std::memory_order_release);
+                                       });
+                    });
+            }
             ready_ = true;
         }
         co_return &state_->context_.value();

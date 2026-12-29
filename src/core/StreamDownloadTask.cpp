@@ -751,11 +751,10 @@ namespace aria2_next::core
         sftp_cfg.no_proxy_ = no_proxy;
         sftp_cfg.socket_recv_buffer_size_ = socket_recv_buffer_size;
 
-        auto shared_tls_sessions = runtime_ && runtime_->tls_sessions_
-                                       ? runtime_->tls_sessions_->getOrCreate(tls_opts)
-                                       : nullptr;
-        net::ClientTlsContext tls_context(*blocking_pool_, std::move(tls_opts),
-                                          std::move(shared_tls_sessions));
+        net::ClientTlsContext tls_context =
+            (runtime_ && runtime_->tls_sessions_)
+                ? net::ClientTlsContext(*blocking_pool_, tls_opts, *runtime_->tls_sessions_)
+                : net::ClientTlsContext(*blocking_pool_, std::move(tls_opts));
         protocol::http::HttpClient http_client(dns_resolver, tls_context, cookie_store, http_cfg,
                                                runtime_ ? runtime_->http_pool_ : nullptr);
         protocol::ftp::FtpClient ftp_client(dns_resolver, tls_context, ftp_cfg);
