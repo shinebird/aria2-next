@@ -22,6 +22,8 @@ option(ARIA2_NEXT_ENABLE_BROTLI "Enable Brotli HTTP Content-Encoding decompressi
 set(ARIA2_NEXT_BROTLI_ROOT "" CACHE PATH "Path to Brotli install prefix")
 option(ARIA2_NEXT_ENABLE_ZSTD "Enable Zstd HTTP Content-Encoding decompression" ON)
 set(ARIA2_NEXT_ZSTD_ROOT "" CACHE PATH "Path to Zstd install prefix")
+option(ARIA2_NEXT_ENABLE_EVE "Enable EVE SIMD acceleration for string helpers when available" ON)
+set(ARIA2_NEXT_EVE_ROOT "" CACHE PATH "Path to EVE install prefix")
 option(ARIA2_NEXT_ENABLE_HTTP2 "Enable HTTP/2 support via nghttp2" ON)
 set(ARIA2_NEXT_NGHTTP2_ROOT "" CACHE PATH "Path to nghttp2 install prefix")
 option(ARIA2_NEXT_ENABLE_HTTP3 "Enable HTTP/3 support via ngtcp2, OpenSSL and nghttp3" ON)
@@ -101,6 +103,24 @@ if(ARIA2_NEXT_ENABLE_ZSTD)
         message(FATAL_ERROR
             "ARIA2_NEXT_ENABLE_ZSTD is ON but Zstd CMake package was not found. "
             "Set ARIA2_NEXT_ZSTD_ROOT or pass -DARIA2_NEXT_ENABLE_ZSTD=OFF.")
+    endif()
+endif()
+
+set(ARIA2_NEXT_EVE_FOUND OFF)
+set(ARIA2_NEXT_EVE_INCLUDE_DIR "")
+if(ARIA2_NEXT_ENABLE_EVE)
+    if(ARIA2_NEXT_EVE_ROOT)
+        find_package(eve CONFIG QUIET
+                     HINTS "${ARIA2_NEXT_EVE_ROOT}/lib/eve" "${ARIA2_NEXT_EVE_ROOT}/lib/cmake/eve"
+                     NO_DEFAULT_PATH)
+    else()
+        find_package(eve CONFIG QUIET)
+    endif()
+    if(TARGET eve::eve)
+        get_target_property(ARIA2_NEXT_EVE_INCLUDE_DIR eve::eve INTERFACE_INCLUDE_DIRECTORIES)
+        set(ARIA2_NEXT_EVE_FOUND ON)
+    else()
+        message(STATUS "EVE not found; using scalar StringUtil implementations")
     endif()
 endif()
 
@@ -254,6 +274,11 @@ endif()
 if(ARIA2_NEXT_ENABLE_ZSTD)
     target_link_libraries(aria2next_core PRIVATE ${ARIA2_NEXT_ZSTD_TARGET})
     target_compile_definitions(aria2next_core PUBLIC ARIA2_NEXT_HAVE_ZSTD=1)
+endif()
+
+if(ARIA2_NEXT_EVE_FOUND)
+    target_include_directories(aria2next_core SYSTEM PRIVATE ${ARIA2_NEXT_EVE_INCLUDE_DIR})
+    target_compile_definitions(aria2next_core PRIVATE ARIA2_NEXT_HAVE_EVE=1)
 endif()
 
 if(ARIA2_NEXT_ENABLE_HTTP2)

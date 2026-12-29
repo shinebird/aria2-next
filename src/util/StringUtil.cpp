@@ -4,30 +4,44 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
+#include <ostream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#if defined(ARIA2_NEXT_HAVE_EVE)
+    #include <eve/eve.hpp>
+    #include <eve/module/algo.hpp>
+    #include <eve/module/core.hpp>
+#endif
+
 namespace aria2_next::util
 {
     namespace
     {
         constexpr std::string_view whitespace_chars = " \t\r\n";
+        constexpr std::size_t trim_std_find_threshold = 256UZ;
+#if defined(ARIA2_NEXT_HAVE_EVE)
+        constexpr std::size_t eve_string_threshold = 32UZ;
+#endif
         constexpr std::int64_t kib_factor = 1024LL;
         constexpr std::int64_t mib_factor = 1024LL * 1024LL;
         constexpr std::int64_t gib_factor = 1024LL * 1024LL * 1024LL;
 
+        constexpr auto isWsChar(char ch) noexcept -> bool
+        {
+            return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+        }
+
         constexpr auto toLowerChar(char ch) noexcept -> char
         {
-            if (ch >= 'A' && ch <= 'Z')
-            {
-                return static_cast<char>(ch + ('a' - 'A'));
-            }
-            return ch;
+            const auto uc = static_cast<unsigned char>(ch);
+            return (uc >= 'A' && uc <= 'Z') ? static_cast<char>(uc + 0x20U) : ch;
         }
 
         constexpr auto isHexChar(char ch) noexcept -> bool
@@ -38,22 +52,41 @@ namespace aria2_next::util
 
     auto trimLeft(std::string_view text) noexcept -> std::string_view
     {
-        const auto first = text.find_first_not_of(whitespace_chars);
-        if (first == std::string_view::npos)
+        if (text.empty() || !isWsChar(text.front()))
         {
-            return {};
+            return text;
         }
-        return text.substr(first);
+        if (text.size() >= trim_std_find_threshold)
+        {
+            const auto first = text.find_first_not_of(whitespace_chars);
+            return first == std::string_view::npos ? std::string_view{} : text.substr(first);
+        }
+        std::size_t idx = 1UZ;
+        while (idx < text.size() && isWsChar(text[idx]))
+        {
+            ++idx;
+        }
+        return text.substr(idx);
     }
 
     auto trimRight(std::string_view text) noexcept -> std::string_view
     {
-        const auto last = text.find_last_not_of(whitespace_chars);
-        if (last == std::string_view::npos)
+        if (text.empty() || !isWsChar(text.back()))
         {
-            return {};
+            return text;
         }
-        return text.substr(0, last + 1);
+        if (text.size() >= trim_std_find_threshold)
+        {
+            const auto last = text.find_last_not_of(whitespace_chars);
+            return last == std::string_view::npos ? std::string_view{}
+                                                  : text.substr(0UZ, last + 1U);
+        }
+        std::size_t len = text.size() - 1UZ;
+        while (len > 0UZ && isWsChar(text[len - 1UZ]))
+        {
+            --len;
+        }
+        return text.substr(0UZ, len);
     }
 
     auto trim(std::string_view text) noexcept -> std::string_view
@@ -63,8 +96,18 @@ namespace aria2_next::util
 
     auto toLowerAscii(std::string_view text) -> std::string
     {
-        std::string result(text.size(), '\0');
-        std::ranges::transform(text, result.begin(), toLowerChar);
+        // Zen5 clang-cl auto-vectorization matches manual eve::wide<uint8_t> here;
+        // resize_and_overwrite skips the redundant zero-fill before transformation.
+        std::string result;
+        result.resize_and_overwrite(text.size(),
+                                    [text](char* buf, std::size_t n) noexcept -> std::size_t
+                                    {
+                                        for (std::size_t idx = 0UZ; idx < n; ++idx)
+                                        {
+                                            buf[idx] = toLowerChar(text[idx]);
+                                        }
+                                        return n;
+                                    });
         return result;
     }
 
@@ -74,9 +117,27 @@ namespace aria2_next::util
         {
             return false;
         }
-        for (std::size_t idx = 0; idx < lhs.size(); ++idx)
+#if defined(ARIA2_NEXT_HAVE_EVE)
+        if (lhs.size() >= eve_string_threshold)
         {
-            if (toLowerChar(lhs.at(idx)) != toLowerChar(rhs.at(idx)))
+            return eve::algo::equal(lhs, rhs,
+                                    [](auto ca, auto cb)
+                                    {
+                                        const auto ua = eve::convert(ca, eve::as<std::uint8_t>{});
+                                        const auto ub = eve::convert(cb, eve::as<std::uint8_t>{});
+                                        const auto la = eve::if_else((ua >= std::uint8_t{'A'}) &&
+                                                                         (ua <= std::uint8_t{'Z'}),
+                                                                     ua + std::uint8_t{0x20U}, ua);
+                                        const auto lb = eve::if_else((ub >= std::uint8_t{'A'}) &&
+                                                                         (ub <= std::uint8_t{'Z'}),
+                                                                     ub + std::uint8_t{0x20U}, ub);
+                                        return la == lb;
+                                    });
+        }
+#endif
+        for (std::size_t idx = 0UZ; idx < lhs.size(); ++idx)
+        {
+            if (toLowerChar(lhs[idx]) != toLowerChar(rhs[idx]))
             {
                 return false;
             }
@@ -90,6 +151,23 @@ namespace aria2_next::util
         {
             return false;
         }
+#if defined(ARIA2_NEXT_HAVE_EVE)
+        if (text.size() >= eve_string_threshold)
+        {
+            const auto bad = eve::algo::find_if_not(
+                text,
+                [](auto c)
+                {
+                    const auto u = eve::convert(c, eve::as<std::uint8_t>{});
+                    const auto is_dig = (u >= std::uint8_t{'0'}) && (u <= std::uint8_t{'9'});
+                    const auto lower = u | std::uint8_t{0x20U};
+                    const auto is_alpha =
+                        (lower >= std::uint8_t{'a'}) && (lower <= std::uint8_t{'f'});
+                    return is_dig || is_alpha;
+                });
+            return bad == text.end();
+        }
+#endif
         return std::ranges::all_of(text, isHexChar);
     }
 

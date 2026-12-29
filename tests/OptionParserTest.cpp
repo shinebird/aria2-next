@@ -6,6 +6,7 @@
 #include "option/OptionStore.hpp"
 #include "option/PrefId.hpp"
 #include "option/UriExpander.hpp"
+#include "util/StringUtil.hpp"
 
 #include <memory>
 #include <sstream>
@@ -410,4 +411,75 @@ BOOST_AUTO_TEST_CASE(mergeConfigFileUpdatesPreservesFormattingAndRejectsInjectio
                                                                    {"", "1"}
     })),
                       std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(stringUtilEveAndScalarTest)
+{
+    using aria2_next::util::iequalsAscii;
+    using aria2_next::util::isValidHex;
+    using aria2_next::util::toLowerAscii;
+    using aria2_next::util::trim;
+    using aria2_next::util::trimLeft;
+    using aria2_next::util::trimRight;
+
+    // trim / trimLeft / trimRight across empty, all-ws, no-ws, short, and >=256 B paths.
+    BOOST_CHECK_EQUAL(trim(""), "");
+    BOOST_CHECK_EQUAL(trim("   \t\r\n  "), "");
+    BOOST_CHECK_EQUAL(trim("abc"), "abc");
+    BOOST_CHECK_EQUAL(trim(" \t hello world \r\n"), "hello world");
+    BOOST_CHECK_EQUAL(trimLeft("  \tabc  "), "abc  ");
+    BOOST_CHECK_EQUAL(trimRight("  abc\r\n "), "  abc");
+    const std::string long_ws = std::string(140U, ' ') + "payload" + std::string(140U, '\t');
+    BOOST_CHECK_EQUAL(trim(long_ws), "payload");
+    const std::string long_all_ws(300U, ' ');
+    BOOST_CHECK_EQUAL(trim(long_all_ws), "");
+
+    // toLowerAscii (scalar + resize_and_overwrite) preserves non-ASCII bytes.
+    BOOST_CHECK_EQUAL(toLowerAscii(""), "");
+    BOOST_CHECK_EQUAL(toLowerAscii("AbC-123_XYZ!"), "abc-123_xyz!");
+    const std::string utf8 = "HTTP/\xC3\xA9"
+                             "XYZ";
+    BOOST_CHECK_EQUAL(toLowerAscii(utf8), "http/\xC3\xA9xyz");
+
+    // iequalsAscii below and above the 32 B EVE threshold, including tail mismatches.
+    BOOST_CHECK(iequalsAscii("", ""));
+    BOOST_CHECK(iequalsAscii("HostName", "hostname"));
+    BOOST_CHECK(!iequalsAscii("HostName", "hostnamx"));
+    BOOST_CHECK(!iequalsAscii("abc", "abcd"));
+    for (const std::size_t len : {31U, 32U, 33U, 64U, 128U, 257U})
+    {
+        std::string a(len, 'a');
+        std::string b(len, 'a');
+        for (std::size_t i = 0U; i < len; ++i)
+        {
+            const char ch = static_cast<char>('a' + (i % 26U));
+            a[i] = ch;
+            b[i] = (i % 3U == 0U) ? static_cast<char>(ch - 32) : ch;
+        }
+        BOOST_CHECK(iequalsAscii(a, b));
+        b.back() = (b.back() == 'Z' || b.back() == 'z') ? 'a' : 'z';
+        BOOST_CHECK(!iequalsAscii(a, b));
+    }
+
+    // isValidHex below and above the 32 B EVE threshold (SHA-1=40, SHA-256=64, SHA-512=128).
+    BOOST_CHECK(!isValidHex(""));
+    BOOST_CHECK(!isValidHex("abc"));
+    BOOST_CHECK(isValidHex("0123456789abcdefABCDEF"));
+    BOOST_CHECK(!isValidHex("0123456789abcdeg"));
+    for (const std::size_t len : {30U, 32U, 40U, 64U, 96U, 128U})
+    {
+        std::string h(len, '0');
+        for (std::size_t i = 0U; i < len; ++i)
+        {
+            static constexpr char kHex[] = "0123456789abcdefABCDEF";
+            h[i] = kHex[i % 22U];
+        }
+        BOOST_CHECK(isValidHex(h));
+        h.back() = 'g';
+        BOOST_CHECK(!isValidHex(h));
+        h.back() = '@'; // 0x40: right below 'A', must reject
+        BOOST_CHECK(!isValidHex(h));
+        h.back() = static_cast<char>(0xE1); // high-bit byte: must reject
+        BOOST_CHECK(!isValidHex(h));
+    }
 }

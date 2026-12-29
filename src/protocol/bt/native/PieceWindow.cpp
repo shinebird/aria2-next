@@ -1,6 +1,6 @@
 #include "protocol/bt/native/PieceWindow.hpp"
-
 #include "protocol/bt/native/VerifiedPieces.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -622,14 +622,7 @@ namespace aria2_next::bt::native
         std::vector<std::uint8_t> priorities(file_count, 1U); // default = normal
         if (spec.empty() || !file_count)
             return priorities;
-        auto trim = [](std::string_view s) noexcept -> std::string_view
-        {
-            while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
-                s.remove_prefix(1);
-            while (!s.empty() && (s.back() == ' ' || s.back() == '\t'))
-                s.remove_suffix(1);
-            return s;
-        };
+        auto trim = [](std::string_view s) noexcept -> std::string_view { return util::trim(s); };
         auto parse_level = [](std::string_view v) -> std::uint8_t
         {
             if (v == "0" || v == "low")

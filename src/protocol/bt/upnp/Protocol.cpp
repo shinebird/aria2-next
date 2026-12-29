@@ -1,4 +1,5 @@
 #include "protocol/bt/upnp/Protocol.hpp"
+#include "util/StringUtil.hpp"
 
 #include <array>
 #include <charconv>
@@ -29,13 +30,7 @@ namespace aria2_next::bt::upnp
                 throw std::runtime_error("Invalid gateway response");
         }
 
-        auto trim(std::string_view value) -> std::string_view
-        {
-            auto first = value.find_first_not_of(" \t\r\n");
-            return first == value.npos
-                       ? std::string_view{}
-                       : value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
-        }
+        auto trim(std::string_view value) -> std::string_view { return util::trim(value); }
 
         auto number(std::string_view value) -> unsigned
         {
