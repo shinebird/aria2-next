@@ -13,6 +13,9 @@
 #include "pal/HookProcess.hpp"
 #include "pal/Platform.hpp"
 #include "protocol/bt/BtSession.hpp"
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+    #include "protocol/http/AltSvcCache.hpp"
+#endif
 #include "protocol/http/HttpClient.hpp"
 #include "util/AsyncFile.hpp"
 #include "util/Log.hpp"
@@ -64,6 +67,114 @@ namespace aria2_next::core
         using Clock = std::chrono::steady_clock;
         using State = DownloadState;
         using Item = DownloadItem;
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+        // Only this control-executor coroutine writes snapshots. Worker notifications
+        // never retain an executor-local coroutine frame or touch its timer directly.
+        class AltSvcWriter
+        {
+            public:
+                AltSvcWriter(protocol::http::AltSvcCache& cache, storage::ResumeDatabase& db)
+                    : cache_(cache), db_(db)
+                {
+                }
+
+                auto start() -> boost::cobalt::promise<void>
+                {
+                    try
+                    {
+                        for (const auto& entry : co_await db_.asyncLoadAltSvcCache())
+                            cache_.seed(entry.origin_key_, entry.h3_port_, entry.expires_at_unix_);
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        A2_LOG_WARN("Failed to load persisted Alt-Svc cache: {}", ex.what());
+                    }
+
+                    const auto ex = boost::cobalt::this_thread::get_executor();
+                    timer_ = std::make_shared<boost::asio::steady_timer>(ex);
+                    cache_.setWake(
+                        [ex, weak = std::weak_ptr(timer_)]
+                        {
+                            boost::asio::post(ex,
+                                              [weak]
+                                              {
+                                                  if (auto timer = weak.lock();
+                                                      timer &&
+                                                      timer->expiry() == Clock::time_point::max())
+                                                      timer->cancel();
+                                              });
+                        });
+                    job_.emplace(run());
+                }
+
+                auto finish() -> boost::cobalt::promise<void>
+                {
+                    stopping_ = true;
+                    cache_.setWake({});
+                    if (job_)
+                    {
+                        timer_->cancel();
+                        co_await std::move(*job_);
+                    }
+                    for (int attempt = 0; cache_.pending() != 0 && attempt < 2; ++attempt)
+                        co_await flush();
+                    if (const auto n = cache_.pending(); n != 0)
+                        A2_LOG_WARN("Unsaved Alt-Svc changes: {}", n);
+                }
+
+            private:
+                auto run() -> boost::cobalt::promise<void>
+                {
+                    while (!stopping_)
+                    {
+                        const bool dirty = cache_.pending() != 0;
+                        timer_->expires_at(dirty ? Clock::now() + std::chrono::seconds(30)
+                                                 : Clock::time_point::max());
+                        auto [ec] = co_await boost::cobalt::as_tuple(
+                            timer_->async_wait(boost::cobalt::use_op));
+                        if (!ec && !stopping_)
+                            co_await flush();
+                    }
+                }
+
+                auto flush() -> boost::cobalt::promise<void>
+                {
+                    try
+                    {
+                        auto remaining = cache_.pending();
+                        while (remaining != 0)
+                        {
+                            const auto batch =
+                                cache_.snapshot(std::min<std::size_t>(remaining, 256U));
+                            std::vector<storage::AltSvcCacheEntry> rows;
+                            std::vector<std::string> deletes;
+                            rows.reserve(batch.size());
+                            for (const auto& entry : batch)
+                            {
+                                if (entry.port_ != 0)
+                                    rows.push_back(
+                                        {entry.origin_, entry.port_, entry.expires_unix_});
+                                else
+                                    deletes.push_back(entry.origin_);
+                            }
+                            co_await db_.asyncSaveAltSvcCache(std::move(rows), std::move(deletes));
+                            cache_.acknowledge(batch);
+                            remaining -= batch.size();
+                        }
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        A2_LOG_WARN("Failed to persist Alt-Svc cache: {}", ex.what());
+                    }
+                }
+                protocol::http::AltSvcCache& cache_;
+                storage::ResumeDatabase& db_;
+                std::shared_ptr<boost::asio::steady_timer> timer_;
+                std::optional<boost::cobalt::promise<void>> job_;
+                bool stopping_ = false;
+        };
+#endif
+
         void interrupt(Item& item)
         {
             if (auto& task = item.request_.torrent_)
@@ -1473,9 +1584,11 @@ namespace aria2_next::core
             std::max<std::int64_t>(1, opts.getInt64(PrefId::max_concurrent_downloads)));
         DownloadIoPool io_pool(static_cast<std::size_t>(opts.getInt64(PrefId::io_threads)), limit);
         std::vector<std::shared_ptr<protocol::http::HttpConnectionPool>> http_pools;
-        std::vector<bool> http_pool_alt_svc_seeded;
-        std::vector<protocol::http::PersistedAltSvc> alt_svc_seed;
+        auto http_resources = std::make_shared<protocol::http::HttpPoolResources>();
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+        AltSvcWriter alt_writer(*http_resources->alt_svc_, db);
         bool alt_svc_loaded = false;
+#endif
         auto tls_sessions = std::make_shared<net::TlsSessionCacheRegistry>();
         auto target = limit;
 
@@ -2065,41 +2178,19 @@ namespace aria2_next::core
                     item->executor_ = io_pool.executor(thread_index);
                     if (!item->request_.torrent_)
                     {
+#ifdef ARIA2_NEXT_HAVE_HTTP3
                         if (!alt_svc_loaded &&
                             item->request_.options_.getBool(PrefId::enable_http3))
                         {
                             alt_svc_loaded = true;
-                            try
-                            {
-                                const auto loaded = co_await impl_->db.asyncLoadAltSvcCache();
-                                alt_svc_seed.reserve(loaded.size());
-                                for (const auto& entry : loaded)
-                                {
-                                    alt_svc_seed.push_back(protocol::http::PersistedAltSvc{
-                                        entry.origin_key_, entry.h3_port_, entry.expires_at_unix_});
-                                }
-                            }
-                            catch (const std::exception& ex)
-                            {
-                                A2_LOG_WARN("Failed to load persisted Alt-Svc cache: {}",
-                                            ex.what());
-                            }
+                            co_await alt_writer.start();
                         }
+#endif
                         if (http_pools.size() <= thread_index)
-                        {
                             http_pools.resize(thread_index + 1);
-                            http_pool_alt_svc_seeded.resize(thread_index + 1, false);
-                        }
                         if (!http_pools[thread_index])
-                        {
-                            http_pools[thread_index] = protocol::http::createHttpConnectionPool();
-                        }
-                        if (alt_svc_loaded && !http_pool_alt_svc_seeded[thread_index])
-                        {
-                            protocol::http::seedHttpConnectionPoolAltSvc(*http_pools[thread_index],
-                                                                         alt_svc_seed);
-                            http_pool_alt_svc_seeded[thread_index] = true;
-                        }
+                            http_pools[thread_index] =
+                                protocol::http::createHttpConnectionPool(http_resources);
                         item->runtime_.http_pool_ = http_pools[thread_index];
                         item->runtime_.tls_sessions_ = tls_sessions;
                     }
@@ -2244,47 +2335,9 @@ namespace aria2_next::core
         for (auto& item : items)
             if (item.job_)
                 co_await std::move(*item.job_);
-        std::unordered_map<std::string, std::optional<protocol::http::PersistedAltSvc>>
-            merged_alt_svc;
-        for (const auto& pool_ptr : http_pools)
-        {
-            if (!pool_ptr)
-                continue;
-            auto [upserts, deletes] =
-                protocol::http::takeHttpConnectionPoolAltSvcChanges(*pool_ptr);
-            for (auto& key : deletes)
-                merged_alt_svc.insert_or_assign(std::move(key), std::nullopt);
-            for (auto& entry : upserts)
-                merged_alt_svc.insert_or_assign(entry.origin_key_, std::move(entry));
-        }
-        if (!merged_alt_svc.empty())
-        {
-            std::vector<storage::AltSvcCacheEntry> upserts;
-            std::vector<std::string> deletes;
-            for (auto& [key, val] : merged_alt_svc)
-            {
-                if (val.has_value())
-                {
-                    upserts.push_back(storage::AltSvcCacheEntry{
-                        .origin_key_ = std::move(val->origin_key_),
-                        .h3_port_ = val->port_,
-                        .expires_at_unix_ = val->expires_at_unix_,
-                    });
-                }
-                else
-                {
-                    deletes.push_back(key);
-                }
-            }
-            try
-            {
-                co_await impl_->db.asyncSaveAltSvcCache(std::move(upserts), std::move(deletes));
-            }
-            catch (const std::exception& ex)
-            {
-                A2_LOG_WARN("Failed to persist Alt-Svc cache: {}", ex.what());
-            }
-        }
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+        co_await alt_writer.finish();
+#endif
         for (std::size_t i = 0; i < http_pools.size(); ++i)
         {
             auto pool_ptr = std::move(http_pools[i]);

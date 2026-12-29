@@ -64,8 +64,10 @@ namespace aria2_next::protocol::http
                     while (!notified_)
                     {
                         timer_.expires_at(std::chrono::steady_clock::time_point::max());
-                        static_cast<void>(co_await boost::cobalt::as_tuple(
-                            timer_.async_wait(boost::cobalt::use_op)));
+                        auto [ec] = co_await boost::cobalt::as_tuple(
+                            timer_.async_wait(boost::cobalt::use_op));
+                        if (ec && !notified_)
+                            throw boost::system::system_error(ec);
                     }
                     notified_ = false;
                 }
@@ -156,6 +158,17 @@ namespace aria2_next::protocol::http
             bool closed_ = false;
             bool goaway_received_ = false;
             bool loops_started_ = false;
+            std::size_t handles_ = 0;
+            bool pool_dirty_ = false;
+            std::function<void()> changed_;
+
+            // Do not close a session or resume a waiter inside an nghttp2 callback.
+            void notifyPool() noexcept
+            {
+                pool_dirty_ = false;
+                if (changed_)
+                    changed_();
+            }
             std::int32_t last_stream_id_ = 0;
             std::uint32_t peer_max_concurrent_streams_ = kMaxConcurrentStreams;
 
@@ -263,6 +276,7 @@ namespace aria2_next::protocol::http
                 single_sid_ = -1;
                 single_stream_ = nullptr;
                 write_signal_.notify();
+                notifyPool();
             }
 
             [[nodiscard]] auto findStream(std::int32_t sid) const noexcept
@@ -374,17 +388,15 @@ namespace aria2_next::protocol::http
                 if (frame->hd.type == NGHTTP2_SETTINGS &&
                     (frame->hd.flags & NGHTTP2_FLAG_ACK) == 0U)
                 {
-                    const auto peer_max = nghttp2_session_get_remote_settings(
+                    self->peer_max_concurrent_streams_ = nghttp2_session_get_remote_settings(
                         session, NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
-                    if (peer_max > 0U)
-                    {
-                        self->peer_max_concurrent_streams_ = peer_max;
-                    }
+                    self->pool_dirty_ = true;
                     return 0;
                 }
                 if (frame->hd.type == NGHTTP2_GOAWAY)
                 {
                     self->goaway_received_ = true;
+                    self->pool_dirty_ = true;
                     self->last_stream_id_ = frame->goaway.last_stream_id;
                     for (auto it = self->streams_.begin(); it != self->streams_.end();)
                     {
@@ -485,6 +497,7 @@ namespace aria2_next::protocol::http
                 auto st = std::move(it->second);
                 self->streams_.erase(it);
                 self->untrackStream(stream_id);
+                self->pool_dirty_ = true;
                 if (error_code != NGHTTP2_NO_ERROR && !st->closed_by_caller_ && !st->error_)
                 {
                     auto msg = [&]() NO_INLINE
@@ -514,6 +527,7 @@ namespace aria2_next::protocol::http
                         {
                             self->failAll(std::make_exception_ptr(
                                 std::runtime_error("HTTP/2 connection closed by peer")));
+                            self->stream_.close();
                             break;
                         }
                         self->in_rx_burst_ = true;
@@ -536,6 +550,8 @@ namespace aria2_next::protocol::http
                             break;
                         }
                         self->wakeWriter();
+                        if (self->pool_dirty_)
+                            self->notifyPool();
                         self->flushDataWakes();
                         if (nghttp2_session_want_read(self->session_) == 0 &&
                             nghttp2_session_want_write(self->session_) == 0)
@@ -590,6 +606,10 @@ namespace aria2_next::protocol::http
                                 self->send_buf_.end(), raw,
                                 raw + n); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
                         }
+                        if (self->pool_dirty_)
+                            self->notifyPool();
+                        if (self->closed_)
+                            break;
                         if (!self->send_buf_.empty())
                         {
                             co_await self->stream_.writeAll(self->send_buf_);
@@ -618,6 +638,18 @@ namespace aria2_next::protocol::http
                                          std::shared_ptr<State> state) noexcept
         : session_(std::move(session)), state_(std::move(state))
     {
+        ++session_->impl_->handles_;
+    }
+
+    auto Http2StreamHandle::operator=(Http2StreamHandle&& other) noexcept -> Http2StreamHandle&
+    {
+        if (this != &other)
+        {
+            close();
+            session_ = std::move(other.session_);
+            state_ = std::move(other.state_);
+        }
+        return *this;
     }
 
     Http2StreamHandle::~Http2StreamHandle() { close(); }
@@ -718,6 +750,9 @@ namespace aria2_next::protocol::http
                 {
                     session_->cancelStream(state_->stream_id_);
                 }
+                --session_->impl_->handles_;
+                if (!session_->impl_->closed_)
+                    session_->impl_->notifyPool();
             }
         }
     }
@@ -753,6 +788,24 @@ namespace aria2_next::protocol::http
     auto Http2Session::isAlive() const noexcept -> bool
     {
         return impl_ != nullptr && !impl_->closed_ && impl_->session_ != nullptr;
+    }
+
+    auto Http2Session::activeStreams() const noexcept -> std::size_t
+    {
+        return impl_->streams_.size();
+    }
+    auto Http2Session::inUse() const noexcept -> bool
+    {
+        return impl_->handles_ != 0 || !impl_->streams_.empty();
+    }
+    auto Http2Session::draining() const noexcept -> bool { return impl_->goaway_received_; }
+    auto Http2Session::paused() const noexcept -> bool
+    {
+        return impl_->peer_max_concurrent_streams_ == 0;
+    }
+    void Http2Session::observe(std::function<void()> changed)
+    {
+        impl_->changed_ = std::move(changed);
     }
 
     auto Http2Session::canAcceptNewStream() const noexcept -> bool

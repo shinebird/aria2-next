@@ -5,6 +5,7 @@
 #include "core/RateLimiter.hpp"
 #include "net/DnsResolver.hpp"
 #include "net/TlsContextFactory.hpp"
+#include "protocol/http/AltSvcCache.hpp"
 #include "protocol/http/ContentDecoder.hpp"
 #include "protocol/http/CookieStore.hpp"
 #include "protocol/http/Http3Session.hpp"
@@ -18,6 +19,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -46,6 +49,7 @@
 #include <boost/cobalt/spawn.hpp>
 #include <boost/cobalt/task.hpp>
 #include <boost/cobalt/this_thread.hpp>
+#include <boost/scope/scope_exit.hpp>
 #include <boost/test/unit_test.hpp>
 
 #ifndef NGHTTP3_NO_SSIZE_T
@@ -56,6 +60,7 @@
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/quic.h>
 #include <openssl/rsa.h>
 #include <openssl/ssl.h>
@@ -736,8 +741,11 @@ BOOST_AUTO_TEST_CASE(http3OpenSslQuicMultiplexAndEncodingTest)
         const boost::asio::ip::udp::endpoint peer(boost::asio::ip::make_address_v4("127.0.0.1"),
                                                   h3_srv.port_);
         TlsContextOptions tls_opts{.check_certificate_ = false};
+        BlockingPool tls_workers(2U);
+        ClientTlsContext factory(tls_workers, tls_opts);
+        auto h3_tls = co_await factory.asyncGetHttp3(tls_opts);
         auto session = co_await Http3Session::connect(boost::cobalt::this_thread::get_executor(),
-                                                      peer, "127.0.0.1", tls_opts, 5U);
+                                                      peer, "127.0.0.1", h3_tls, 5U);
         BOOST_REQUIRE(session && session->isAlive());
 
         const std::string authority = "127.0.0.1:" + std::to_string(h3_srv.port_);
@@ -927,6 +935,9 @@ BOOST_AUTO_TEST_CASE(http3SessionResumptionCancelAndGoawayTest)
                                                   h3_srv.port_);
         const std::string authority = "127.0.0.1:" + std::to_string(h3_srv.port_);
         TlsContextOptions tls_opts{.check_certificate_ = false};
+        BlockingPool tls_workers(2U);
+        ClientTlsContext factory(tls_workers, tls_opts);
+        auto h3_tls = co_await factory.asyncGetHttp3(tls_opts);
 
         auto readAtLeast = [](auto& st,
                               std::size_t min_bytes) -> boost::cobalt::promise<std::string>
@@ -962,7 +973,7 @@ BOOST_AUTO_TEST_CASE(http3SessionResumptionCancelAndGoawayTest)
         // 1. Cold connection receives TLS 1.3 NewSessionTicket, then verifies RST_STREAM,
         //    multi-stream cancel, single-stream fast path, and graceful GOAWAY.
         auto s1 = co_await Http3Session::connect(boost::cobalt::this_thread::get_executor(), peer,
-                                                 "127.0.0.1", tls_opts, 5U);
+                                                 "127.0.0.1", h3_tls, 5U);
         BOOST_REQUIRE(s1 && s1->isAlive());
         BOOST_CHECK(!s1->sessionReused());
 
@@ -1038,7 +1049,7 @@ BOOST_AUTO_TEST_CASE(http3SessionResumptionCancelAndGoawayTest)
 
         // 2. Second connection to the same endpoint/SNI/TLS options must resume TLS 1.3 session.
         auto s2 = co_await Http3Session::connect(boost::cobalt::this_thread::get_executor(), peer,
-                                                 "127.0.0.1", tls_opts, 5U);
+                                                 "127.0.0.1", h3_tls, 5U);
         BOOST_REQUIRE(s2 && s2->isAlive());
         BOOST_CHECK(s2->sessionReused());
         auto resumed_st = s2->openStream("GET", authority, "/f", {});
@@ -1131,45 +1142,30 @@ BOOST_AUTO_TEST_CASE(http3AltSvcPersistenceTest)
         cfg.no_proxy_ = "127.0.0.1";
         const std::string h1_url = "https://127.0.0.1:" + std::to_string(h1_port) + "/f";
 
-        auto savePool =
-            [&](const std::shared_ptr<aria2_next::protocol::http::HttpConnectionPool>& cp)
-            -> boost::cobalt::promise<void>
+        using aria2_next::protocol::http::HttpPoolResources;
+        auto savePool = [&](const HttpPoolResources& resources) -> boost::cobalt::promise<void>
         {
-            auto [upserts, deletes] =
-                aria2_next::protocol::http::takeHttpConnectionPoolAltSvcChanges(*cp);
-            std::vector<aria2_next::storage::AltSvcCacheEntry> db_upserts;
-            db_upserts.reserve(upserts.size());
-            for (auto& u : upserts)
-            {
-                db_upserts.push_back({
-                    .origin_key_ = std::move(u.origin_key_),
-                    .h3_port_ = u.port_,
-                    .expires_at_unix_ = u.expires_at_unix_,
-                });
-            }
-            co_await db.asyncSaveAltSvcCache(std::move(db_upserts), std::move(deletes));
-        };
-        auto loadSeed = [&]()
-            -> boost::cobalt::promise<std::vector<aria2_next::protocol::http::PersistedAltSvc>>
-        {
-            const auto rows = co_await db.asyncLoadAltSvcCache();
-            std::vector<aria2_next::protocol::http::PersistedAltSvc> out;
-            out.reserve(rows.size());
-            for (const auto& r : rows)
-            {
-                out.push_back({r.origin_key_, r.h3_port_, r.expires_at_unix_});
-            }
-            co_return out;
+            const auto batch = resources.alt_svc_->snapshot(256U);
+            std::vector<aria2_next::storage::AltSvcCacheEntry> rows;
+            std::vector<std::string> deletes;
+            for (const auto& change : batch)
+                if (change.port_)
+                    rows.push_back({change.origin_, change.port_, change.expires_unix_});
+                else
+                    deletes.push_back(change.origin_);
+            co_await db.asyncSaveAltSvcCache(std::move(rows), std::move(deletes));
+            resources.alt_svc_->acknowledge(batch);
         };
 
         // 1. pool1 discovers Alt-Svc via H1 and persists it to ResumeDatabase.
         {
-            auto cp1 = createHttpConnectionPool();
+            auto first = std::make_shared<HttpPoolResources>();
+            auto cp1 = createHttpConnectionPool(first);
             HttpClient c1(resolver, tls, cookies, cfg, cp1);
             const auto p1 = co_await c1.asyncProbe(h1_url);
             BOOST_CHECK_EQUAL(p1.status_code_, 200U);
             BOOST_CHECK_EQUAL(h1_requests.load(), 1U);
-            co_await savePool(cp1);
+            co_await savePool(*first);
             aria2_next::protocol::http::clearHttpConnectionPool(*cp1);
         }
 
@@ -1177,8 +1173,10 @@ BOOST_AUTO_TEST_CASE(http3AltSvcPersistenceTest)
         {
             const std::size_t h1_before = h1_requests.load();
             const std::size_t h3_before = h3_srv.h3_requests_.load();
-            auto cp2 = createHttpConnectionPool();
-            aria2_next::protocol::http::seedHttpConnectionPoolAltSvc(*cp2, co_await loadSeed());
+            auto shared = std::make_shared<HttpPoolResources>();
+            for (const auto& row : co_await db.asyncLoadAltSvcCache())
+                shared->alt_svc_->seed(row.origin_key_, row.h3_port_, row.expires_at_unix_);
+            auto cp2 = createHttpConnectionPool(shared);
             HttpClient c2(resolver, tls, cookies, cfg, cp2);
             auto st = co_await c2.asyncOpenRange(h1_url, 0U, std::nullopt);
             BOOST_CHECK_EQUAL(st.statusCode(), 200U);
@@ -1196,18 +1194,35 @@ BOOST_AUTO_TEST_CASE(http3AltSvcPersistenceTest)
             BOOST_CHECK_EQUAL(computeSha256Hex(got), expected_sha);
             BOOST_CHECK_EQUAL(h1_requests.load(), h1_before);
             BOOST_CHECK(h3_srv.h3_requests_.load() > h3_before);
-            aria2_next::protocol::http::clearHttpConnectionPool(*cp2);
-        }
 
-        // 3. Alt-Svc: clear removes the persisted entry for subsequent pools.
-        {
+            // Another pool changes ports while the original QUIC connection is still reusable.
+            EmbeddedH3Server replacement(payload);
+            const auto origin = "127.0.0.1:" + std::to_string(h1_port);
+            const auto changed = "h3=\":" + std::to_string(replacement.port_) + "\"; ma=60";
+            std::jthread updater([&] { shared->alt_svc_->record(origin, h1_port, changed); });
+            updater.join();
+            auto next = co_await c2.asyncOpenRange(h1_url, 0U, std::nullopt);
+            BOOST_CHECK_EQUAL(next.statusCode(), 200U);
+            BOOST_CHECK_EQUAL(replacement.h3_requests_.load(), 1U);
+            // Clear from H1 on a different pool. Neither pool may resurrect an old route.
             send_clear.store(true, std::memory_order_relaxed);
-            auto cp_clr = createHttpConnectionPool();
-            HttpClient c_clr(resolver, tls, cookies, cfg, cp_clr);
+            auto cp_clr = createHttpConnectionPool(shared);
+            auto direct = cfg;
+            direct.enable_http3_ = false;
+            HttpClient c_clr(resolver, tls, cookies, direct, cp_clr);
             const auto p_clr = co_await c_clr.asyncProbe(h1_url);
             BOOST_CHECK_EQUAL(p_clr.status_code_, 200U);
-            co_await savePool(cp_clr);
             aria2_next::protocol::http::clearHttpConnectionPool(*cp_clr);
+            const auto before = h1_requests.load();
+            BOOST_CHECK_EQUAL((co_await c2.asyncProbe(h1_url)).status_code_, 200U);
+            BOOST_CHECK_EQUAL(h1_requests.load(), before + 1);
+            BOOST_CHECK_EQUAL(replacement.h3_requests_.load(), 1U);
+            std::string rest;
+            while (const auto n = co_await next.asyncReadChunk(buf))
+                rest.append(reinterpret_cast<const char*>(buf.data()), n);
+            BOOST_CHECK_EQUAL(computeSha256Hex(rest), expected_sha);
+            co_await savePool(*shared);
+            aria2_next::protocol::http::clearHttpConnectionPool(*cp2);
             BOOST_CHECK((co_await db.asyncLoadAltSvcCache()).empty());
         }
 
@@ -1216,5 +1231,222 @@ BOOST_AUTO_TEST_CASE(http3AltSvcPersistenceTest)
         acc.close(ec);
         co_await db.asyncClose();
     };
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(altSvcRevisionAndBackoff)
+{
+    using aria2_next::protocol::http::AltSvcCache;
+    AltSvcCache cache;
+    const std::string key = "example.org:443";
+    const auto now = AltSvcCache::Clock::now();
+    unsigned wakes = 0;
+    cache.setWake([&] { ++wakes; });
+    cache.record(key, 443, "clear", now);
+    cache.seed(key, 1234, 4102444800LL);
+    BOOST_CHECK(!cache.lookup(key, now));
+    auto first = cache.snapshot(1);
+    cache.record(key, 443, "h3=\":55443\"; ma=600", now);
+    const auto route = cache.lookup(key, now).value();
+    cache.acknowledge(first);
+    BOOST_CHECK_EQUAL(cache.pending(), 1U);
+    BOOST_CHECK_EQUAL(wakes, 1U);
+    cache.markFailed(key, route, now);
+    cache.record(key, 443, "h3=\":55443\"; ma=600", now);
+    BOOST_CHECK(!cache.lookup(key, now + std::chrono::seconds(299)));
+    BOOST_CHECK_EQUAL(cache.lookup(key, now + std::chrono::seconds(300))->route_id_,
+                      route.route_id_);
+    cache.record(key, 443, "h3=\":55442\"; ma=60", now);
+    cache.markFailed(key, route, now);
+    BOOST_CHECK_EQUAL(cache.lookup(key, now)->port_, 55442U);
+    BOOST_CHECK(!cache.lookup(key, now + std::chrono::seconds(60)));
+    cache.record(key, 443, "h3=\":55442\"; ma=0", now);
+    cache.markFailed(key, route, now);
+    BOOST_CHECK(!cache.lookup(key, now));
+    cache.record(key, 443, "h3=\":55443\"; ma=600", now);
+    BOOST_CHECK_NE(cache.lookup(key, now)->route_id_, route.route_id_);
+    for (unsigned i = 0; i < 300; ++i)
+        cache.record(std::to_string(i), 443, "clear", now);
+    auto batch = cache.snapshot(256);
+    BOOST_REQUIRE_EQUAL(batch.size(), 256U);
+    cache.record(key, 443, "clear", now);
+    cache.acknowledge(batch);
+    BOOST_CHECK_EQUAL(cache.pending(), 46U);
+    auto tail = cache.snapshot(256);
+    BOOST_REQUIRE_EQUAL(tail.back().origin_, key);
+    BOOST_CHECK_EQUAL(tail.back().port_, 0U);
+    cache.acknowledge(tail);
+    BOOST_CHECK_EQUAL(cache.pending(), 0U);
+    cache.record(key, 443, "clear", now);
+    BOOST_CHECK_EQUAL(wakes, 2U);
+}
+
+BOOST_AUTO_TEST_CASE(http3CustomFilesRevalidated)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        EmbeddedH3Server server("hello");
+        const boost::asio::ip::udp::endpoint peer(boost::asio::ip::address_v4::loopback(),
+                                                  server.port_);
+        const auto path = std::filesystem::temp_directory_path() /
+                          ("m71-client-" + std::to_string(server.port_) + ".pem");
+        boost::scope::scope_exit cleanup(
+            [&]
+            {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            });
+        boost::asio::ssl::context identity(boost::asio::ssl::context::tls_server);
+        makeSelfSignedCert(identity.native_handle());
+        auto* bio = BIO_new(BIO_s_mem());
+        BOOST_REQUIRE(bio);
+        BOOST_REQUIRE(PEM_write_bio_X509(bio, SSL_CTX_get0_certificate(identity.native_handle())));
+        BOOST_REQUIRE(PEM_write_bio_PrivateKey(bio,
+                                               SSL_CTX_get0_privatekey(identity.native_handle()),
+                                               nullptr, nullptr, 0, nullptr, nullptr));
+        const char* bytes = nullptr;
+        const auto length = BIO_get_mem_data(bio, &bytes);
+        std::ofstream(path, std::ios::binary).write(bytes, length);
+        BIO_free(bio);
+        TlsContextOptions opts{.check_certificate_ = false,
+                               .client_certificate_path_ = path.string()};
+        BlockingPool workers(2U);
+        ClientTlsContext factory(workers, opts);
+        auto connect = [&]() -> boost::cobalt::promise<std::shared_ptr<Http3Session>>
+        {
+            auto prepared = co_await factory.asyncGetHttp3(opts);
+            co_return co_await Http3Session::connect(boost::cobalt::this_thread::get_executor(),
+                                                     peer, "127.0.0.1", prepared, 5U);
+        };
+        auto checkHandshake = [&](Http3Session& session) -> boost::cobalt::promise<void>
+        {
+            auto st = session.openStream("GET", "127.0.0.1", "/f", {});
+            BOOST_CHECK_EQUAL((co_await st->asyncReadHeaders()).status_code_, 200U);
+            std::array<std::byte, 32> data{};
+            while ((co_await st->asyncReadData(data)) != 0U)
+            {
+            }
+            st->close();
+            session.close();
+        };
+        auto first = co_await connect();
+        co_await checkHandshake(*first);
+        std::ofstream(path, std::ios::binary) << std::string(static_cast<std::size_t>(length), 'x');
+        bool rejected = false;
+        try
+        {
+            auto second = co_await connect();
+            co_await checkHandshake(*second);
+        }
+        catch (const std::exception& ex)
+        {
+            rejected = std::string_view(ex.what()).find("certificate") != std::string_view::npos;
+        }
+        BOOST_CHECK(rejected);
+
+        // Split the identity and replace the private key independently. Keep the
+        // previously verified context alive so allocator address reuse cannot mask a hit.
+        auto key_path = path;
+        key_path += ".key";
+        boost::scope::scope_exit clean_key(
+            [&]
+            {
+                std::error_code ec;
+                std::filesystem::remove(key_path, ec);
+            });
+        auto writeIdentity = [&]
+        {
+            auto write = [](const std::filesystem::path& file, const std::string& pem)
+            { std::ofstream(file, std::ios::binary) << pem; };
+            auto* ctx = identity.native_handle();
+            std::unique_ptr<BIO, decltype(&BIO_free)> output(BIO_new(BIO_s_mem()), &BIO_free);
+            BOOST_REQUIRE(PEM_write_bio_X509(output.get(), SSL_CTX_get0_certificate(ctx)));
+            char* pem = nullptr;
+            auto size = BIO_get_mem_data(output.get(), &pem);
+            write(path, std::string(pem, static_cast<std::size_t>(size)));
+            BIO_reset(output.get());
+            BOOST_REQUIRE(PEM_write_bio_PrivateKey(output.get(), SSL_CTX_get0_privatekey(ctx),
+                                                   nullptr, nullptr, 0, nullptr, nullptr));
+            size = BIO_get_mem_data(output.get(), &pem);
+            write(key_path, std::string(pem, static_cast<std::size_t>(size)));
+        };
+        opts.client_private_key_path_ = key_path.string();
+        writeIdentity();
+        auto previous = co_await factory.asyncGetHttp3(opts);
+        // Force HTTP/3 via a seeded route. A new client must validate its identity even
+        // with a healthy QUIC session available in the same pool.
+        auto shared = std::make_shared<aria2_next::protocol::http::HttpPoolResources>();
+        shared->alt_svc_->seed("127.0.0.1:443", server.port_, 4102444800LL);
+        auto connections = createHttpConnectionPool(shared);
+        DnsResolver resolver;
+        CookieStore cookies;
+        HttpClientConfig cfg;
+        cfg.check_certificate_ = false;
+        cfg.tls_options_ = opts;
+        cfg.enable_http2_ = false;
+        cfg.no_proxy_ = "127.0.0.1";
+        HttpClient initial(resolver, factory, cookies, cfg, connections);
+        const std::string url = "https://127.0.0.1/f";
+        auto readVerified = [&](HttpClient& client) -> boost::cobalt::promise<void>
+        {
+            auto stream = co_await client.asyncOpenRange(url, 0U, std::nullopt);
+            std::array<std::byte, 32> buffer{};
+            std::string data;
+            while (const auto n = co_await stream.asyncReadChunk(buffer))
+                data.append(reinterpret_cast<const char*>(buffer.data()), n);
+            BOOST_CHECK_EQUAL(data, "hello");
+            stream.close();
+        };
+        co_await readVerified(initial);
+        const auto requests = server.h3_requests_.load();
+        std::ofstream(key_path, std::ios::binary) << "invalid";
+        HttpClient invalid(resolver, factory, cookies, cfg, connections);
+        BOOST_CHECK_THROW(static_cast<void>(co_await readVerified(invalid)), std::exception);
+        BOOST_CHECK_EQUAL(server.h3_requests_.load(), requests);
+        BOOST_CHECK(shared->alt_svc_->lookup("127.0.0.1:443").has_value());
+        BOOST_CHECK_THROW(static_cast<void>(co_await factory.asyncGetHttp3(opts)), std::exception);
+        makeSelfSignedCert(identity.native_handle());
+        writeIdentity();
+        auto changed = co_await factory.asyncGetHttp3(opts);
+        BOOST_CHECK(!previous->current());
+        BOOST_CHECK_NE(previous.get(), changed.get());
+        BOOST_CHECK_EQUAL(X509_cmp(SSL_CTX_get0_certificate(changed->ctx_.get()),
+                                   SSL_CTX_get0_certificate(identity.native_handle())),
+                          0);
+        auto renewed = co_await connect();
+        BOOST_CHECK(!renewed->sessionReused());
+        co_await checkHandshake(*renewed);
+        HttpClient replacement(resolver, factory, cookies, cfg, connections);
+        co_await readVerified(replacement);
+        BOOST_CHECK_EQUAL(server.h3_requests_.load(), requests + 2U);
+        BOOST_CHECK_EQUAL(replacement.reusedConnectionCount(), 0U);
+        aria2_next::protocol::http::clearHttpConnectionPool(*connections);
+    };
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(http3SilentPeerReleasesReceiveLoop)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        using boost::asio::ip::udp;
+        const auto executor = boost::cobalt::this_thread::get_executor();
+        udp::socket silent(executor, udp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+        BlockingPool pool(1U);
+        const TlsContextOptions opts{.check_certificate_ = false};
+        ClientTlsContext factory(pool, opts);
+        const auto tls = co_await factory.asyncGetHttp3(opts);
+        const auto peer = silent.local_endpoint();
+        const auto start = std::chrono::steady_clock::now();
+        BOOST_CHECK_THROW(
+            static_cast<void>(co_await Http3Session::connect(executor, peer, "127.0.0.1", tls, 1U)),
+            std::exception);
+        BOOST_CHECK(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(900));
+        BOOST_CHECK_GT(silent.available(), 0U);
+        auto pending = Http3Session::connect(executor, peer, "127.0.0.1", tls, 5U);
+        pending.cancel();
+        BOOST_CHECK_THROW(static_cast<void>(co_await std::move(pending)), std::exception);
+    };
+    // run() also has to drain the spawned receiver, writer and timer on both exits.
     boost::cobalt::run(run());
 }

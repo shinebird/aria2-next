@@ -604,3 +604,27 @@ BOOST_AUTO_TEST_CASE(resumeDatabaseReplaceSourcesAndRelocateTest)
 
     boost::cobalt::run(run_coro());
 }
+
+BOOST_AUTO_TEST_CASE(expiredReplacementRemovesPreviousAltSvc)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        aria2_next::core::BlockingPool pool(2);
+        aria2_next::storage::ResumeDatabase db(pool);
+        co_await db.asyncOpen(":memory:");
+        co_await db.asyncSaveAltSvcCache(
+            {
+                {"localhost:443", 55443, 4102444800LL}
+        },
+            {});
+        BOOST_REQUIRE_EQUAL((co_await db.asyncLoadAltSvcCache()).size(), 1U);
+        co_await db.asyncSaveAltSvcCache(
+            {
+                {"localhost:443", 55442, 1}
+        },
+            {});
+        BOOST_CHECK((co_await db.asyncLoadAltSvcCache()).empty());
+        co_await db.asyncClose();
+    };
+    boost::cobalt::run(run());
+}

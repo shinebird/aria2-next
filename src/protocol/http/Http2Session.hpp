@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -33,7 +34,7 @@ namespace aria2_next::protocol::http
             ~Http2StreamHandle();
 
             Http2StreamHandle(Http2StreamHandle&&) noexcept = default;
-            auto operator=(Http2StreamHandle&&) noexcept -> Http2StreamHandle& = default;
+            auto operator=(Http2StreamHandle&& other) noexcept -> Http2StreamHandle&;
 
             Http2StreamHandle(const Http2StreamHandle&) = delete;
             auto operator=(const Http2StreamHandle&) -> Http2StreamHandle& = delete;
@@ -61,6 +62,11 @@ namespace aria2_next::protocol::http
             auto operator=(const Http2Session&) -> Http2Session& = delete;
 
             [[nodiscard]] auto isAlive() const noexcept -> bool;
+            [[nodiscard]] auto activeStreams() const noexcept -> std::size_t;
+            [[nodiscard]] auto inUse() const noexcept -> bool;
+            [[nodiscard]] auto draining() const noexcept -> bool;
+            [[nodiscard]] auto paused() const noexcept -> bool;
+            void observe(std::function<void()> changed);
             [[nodiscard]] auto canAcceptNewStream() const noexcept -> bool;
             [[nodiscard]] auto
             openStream(std::string_view method, std::string_view scheme, std::string_view authority,

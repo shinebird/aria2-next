@@ -421,6 +421,49 @@ namespace aria2_next::net
             }
             return digest;
         }
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+        auto createHttp3Context(const TlsContextOptions& options)
+            -> std::shared_ptr<Http3TlsContext>
+        {
+            auto state = std::make_shared<Http3TlsContext>();
+            state->ctx_.reset(::SSL_CTX_new(::TLS_client_method()), ::SSL_CTX_free);
+            auto* ctx = state->ctx_.get();
+            if (ctx == nullptr || SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1)
+                throw std::runtime_error("Failed to prepare HTTP/3 TLS 1.3 context");
+
+            state->check_certificate_ = options.check_certificate_;
+            ::SSL_CTX_set_verify(
+                ctx, options.check_certificate_ ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
+            if (usesCustomCa(options))
+            {
+                if (::SSL_CTX_load_verify_locations(ctx, options.ca_certificate_path_.c_str(),
+                                                    nullptr) != 1)
+                    throw std::runtime_error("Failed to load HTTP/3 CA certificate");
+            }
+            else if (options.check_certificate_)
+            {
+                if (::SSL_CTX_set_default_verify_paths(ctx) != 1)
+                    throw std::runtime_error("Failed to load HTTP/3 root certificates");
+                state->expires_ =
+                    std::chrono::steady_clock::now() + TlsSessionCacheRegistry::kSystemRootTtl;
+            }
+            const auto& cert = options.client_certificate_path_;
+            if (!cert.empty())
+            {
+                if (::SSL_CTX_use_certificate_chain_file(ctx, cert.c_str()) != 1)
+                    throw std::runtime_error("Failed to load HTTP/3 client certificate");
+                const auto& key = options.client_private_key_path_.empty()
+                                      ? cert
+                                      : options.client_private_key_path_;
+                if (::SSL_CTX_use_PrivateKey_file(ctx, key.c_str(), SSL_FILETYPE_PEM) != 1 ||
+                    ::SSL_CTX_check_private_key(ctx) != 1)
+                    throw std::runtime_error("Invalid HTTP/3 client private key");
+            }
+            // A replacement must never inherit tickets issued for an older identity.
+            attachTlsSessionCache(ctx);
+            return state;
+        }
+#endif
     } // namespace
 
     struct TlsSessionCacheRegistry::Impl
@@ -473,6 +516,60 @@ namespace aria2_next::net
 
             std::mutex mutex_;
             std::unordered_map<ConfigKey, Entry, ConfigKeyHash> entries_;
+
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            struct Http3Slot
+            {
+                    std::shared_ptr<Http3TlsContext> state_;
+                    std::optional<DigestBytes> digest_;
+            };
+            std::unordered_map<ConfigKey, Http3Slot, ConfigKeyHash> http3_;
+
+            auto lookupHttp3(const ConfigKey& key) -> Http3Slot
+            {
+                std::lock_guard lock(mutex_);
+                auto it = http3_.find(key);
+                return it == http3_.end() ? Http3Slot{} : it->second;
+            }
+
+            auto resolveHttp3(const TlsContextOptions& options) -> std::shared_ptr<Http3TlsContext>
+            {
+                const auto key = makeConfigKey(options);
+                const bool custom = hasCustomTlsFiles(options);
+                for (int attempt = 0; attempt < 3; ++attempt)
+                {
+                    const auto before = lookupHttp3(key);
+                    const auto digest = custom ? hashCustomTlsFiles(options) : std::nullopt;
+                    if ((!custom || digest) && before.state_ && before.digest_ == digest &&
+                        before.state_->current())
+                        return before.state_;
+
+                    auto candidate = createHttp3Context(options);
+                    if (custom && !digest)
+                    {
+                        candidate->cacheable_ = false;
+                        return candidate;
+                    }
+                    if (custom && hashCustomTlsFiles(options) != digest)
+                        continue;
+
+                    std::lock_guard lock(mutex_);
+                    auto& slot = http3_[key];
+                    // Concurrent builds may complete out of order. Re-read on a conflict.
+                    if (slot.state_ != before.state_)
+                    {
+                        if (slot.digest_ == digest && slot.state_->current())
+                            return slot.state_;
+                        continue;
+                    }
+                    if (slot.state_)
+                        slot.state_->current_.store(false, std::memory_order_release);
+                    slot = {candidate, digest};
+                    return candidate;
+                }
+                throw std::runtime_error("HTTP/3 TLS configuration changed during loading");
+            }
+#endif
 
             static auto resolveContext(Impl& impl, const TlsContextOptions& options)
                 -> std::shared_ptr<SharedClientTlsContext>
@@ -550,11 +647,10 @@ namespace aria2_next::net
 
     ClientTlsContext::ClientTlsContext(core::BlockingPool& pool, const TlsContextOptions& options,
                                        TlsSessionCacheRegistry& registry)
-        : pool_(&pool)
+        : pool_(&pool), registry_impl_(registry.impl_)
     {
         if (hasCustomTlsFiles(options))
         {
-            registry_impl_ = registry.impl_;
             pending_options_ = options;
         }
         else
@@ -562,6 +658,27 @@ namespace aria2_next::net
             state_ = registry.getOrCreateContext(options);
         }
     }
+
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+    auto ClientTlsContext::asyncGetHttp3(TlsContextOptions options)
+        -> boost::cobalt::promise<std::shared_ptr<Http3TlsContext>>
+    {
+        using Registry = TlsSessionCacheRegistry::Impl;
+        if (!registry_impl_)
+            registry_impl_ = std::make_shared<Registry>();
+        if (!hasCustomTlsFiles(options))
+        {
+            const auto slot = registry_impl_->lookupHttp3(Registry::makeConfigKey(options));
+            if (slot.state_ && slot.state_->current())
+                co_return slot.state_;
+        }
+
+        auto result = std::make_shared<std::shared_ptr<Http3TlsContext>>();
+        co_await pool_->asyncRun([registry = registry_impl_, result, options = std::move(options)]
+                                 { *result = registry->resolveHttp3(options); });
+        co_return std::move(*result);
+    }
+#endif
 
     auto ClientTlsContext::asyncGet() -> boost::cobalt::promise<boost::asio::ssl::context*>
     {
@@ -590,7 +707,6 @@ namespace aria2_next::net
                 {
                     state_ = std::move(*out);
                     pending_options_.reset();
-                    registry_impl_.reset();
                 }
             }
             else if (!state_->ready_.load(std::memory_order_acquire))

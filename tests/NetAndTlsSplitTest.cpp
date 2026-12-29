@@ -503,6 +503,13 @@ namespace
             BOOST_REQUIRE(ctx2 != nullptr);
             BOOST_CHECK_EQUAL(ctx1->native_handle(), ctx2->native_handle());
 
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            auto first = co_await c1.asyncGetHttp3(ca_opts);
+            BOOST_CHECK_EQUAL(first.get(), (co_await c2.asyncGetHttp3(ca_opts)).get());
+            BOOST_CHECK_NE(first->ctx_.get(), ctx1->native_handle());
+            const auto original_time = std::filesystem::last_write_time(ca_path);
+#endif
+
             // Overwriting with another valid cert invalidates the cached SSL_CTX.
             writeText(pem_b);
             aria2_next::net::ClientTlsContext c3(pool, ca_opts, registry);
@@ -510,11 +517,22 @@ namespace
             BOOST_REQUIRE(ctx3 != nullptr);
             BOOST_CHECK_NE(ctx1->native_handle(), ctx3->native_handle());
 
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            std::filesystem::last_write_time(ca_path, original_time);
+            auto second = co_await c3.asyncGetHttp3(ca_opts);
+            BOOST_CHECK_NE(first->ctx_.get(), second->ctx_.get());
+            BOOST_CHECK(!first->current());
+            BOOST_CHECK(second->current());
+#endif
             // Same-size overwrite with invalid PEM must miss cache and fail.
             writeText(std::string(pem_b.size(), 'X'));
             aria2_next::net::ClientTlsContext c_bad(pool, ca_opts, registry);
             BOOST_CHECK_THROW(static_cast<void>(co_await c_bad.asyncGet()), std::exception);
 
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            BOOST_CHECK_THROW(static_cast<void>(co_await c_bad.asyncGetHttp3(ca_opts)),
+                              std::exception);
+#endif
             // Restoring a valid cert recovers cleanly.
             writeText(pem_a);
             aria2_next::net::ClientTlsContext c_ok(pool, ca_opts, registry);
@@ -531,6 +549,34 @@ namespace
             auto* nv_ctx1 = co_await nv1.asyncGet();
             auto* nv_ctx2 = co_await nv2.asyncGet();
             BOOST_CHECK_EQUAL(nv_ctx1->native_handle(), nv_ctx2->native_handle());
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            auto plain = co_await nv1.asyncGetHttp3(noverify_plain);
+            BOOST_CHECK_EQUAL(plain.get(), (co_await nv2.asyncGetHttp3(noverify_with_ca)).get());
+            auto restored = co_await c_ok.asyncGetHttp3(ca_opts);
+            BOOST_CHECK_NE(second.get(), restored.get());
+
+            // Independent tasks publishing the same replacement converge on one context.
+            writeText(pem_b);
+            auto pending1 = c1.asyncGetHttp3(ca_opts);
+            auto pending2 = c2.asyncGetHttp3(ca_opts);
+            auto published = co_await std::move(pending1);
+            BOOST_CHECK_EQUAL(published.get(), (co_await std::move(pending2)).get());
+            BOOST_CHECK(!restored->current());
+
+            // Exercise the real size cut-off. Valid PEM followed by whitespace is loadable
+            // even when its digest is unavailable, but must never enter the reusable cache.
+            writeText(pem_a + std::string(16U * 1024U * 1024U, ' '));
+            auto large = co_await c1.asyncGetHttp3(ca_opts);
+            BOOST_CHECK(!large->cacheable_);
+            BOOST_CHECK_NE(large.get(), (co_await c2.asyncGetHttp3(ca_opts)).get());
+            writeText(pem_a);
+
+            auto roots = co_await c1.asyncGetHttp3({});
+            BOOST_CHECK(roots->current());
+            roots->expires_ = std::chrono::steady_clock::now();
+            BOOST_CHECK(!roots->current());
+            BOOST_CHECK_NE(roots.get(), (co_await c1.asyncGetHttp3({})).get());
+#endif
         };
         boost::cobalt::run(run());
     }
@@ -897,6 +943,12 @@ BOOST_AUTO_TEST_CASE(blockingPoolLazyCancellationAndTlsRaceTest)
             };
             static_cast<void>(co_await boost::cobalt::race(tls->asyncGet(), short_sleep()));
             tls.reset();
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            auto quic =
+                std::make_unique<aria2_next::net::ClientTlsContext>(pool2, TlsContextOptions{});
+            static_cast<void>(co_await boost::cobalt::race(quic->asyncGetHttp3({}), short_sleep()));
+            quic.reset();
+#endif
         }
         pool2.stop();
     };

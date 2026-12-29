@@ -48,7 +48,7 @@ namespace aria2_next::protocol::http
             ~Http3StreamHandle();
 
             Http3StreamHandle(Http3StreamHandle&&) noexcept = default;
-            auto operator=(Http3StreamHandle&&) noexcept -> Http3StreamHandle& = default;
+            auto operator=(Http3StreamHandle&& other) noexcept -> Http3StreamHandle&;
 
             Http3StreamHandle(const Http3StreamHandle&) = delete;
             auto operator=(const Http3StreamHandle&) -> Http3StreamHandle& = delete;
@@ -72,7 +72,7 @@ namespace aria2_next::protocol::http
             [[nodiscard]] static auto
             connect(const boost::asio::any_io_executor& ex,
                     const boost::asio::ip::udp::endpoint& peer, std::string_view sni_host,
-                    const net::TlsContextOptions& tls_opts, std::uint32_t connect_timeout_sec)
+                    std::shared_ptr<net::Http3TlsContext> tls, std::uint32_t connect_timeout_sec)
                 -> boost::cobalt::promise<std::shared_ptr<Http3Session>>;
             ~Http3Session();
 
@@ -87,9 +87,11 @@ namespace aria2_next::protocol::http
                        std::span<const std::pair<std::string, std::string>> headers)
                 -> std::shared_ptr<Http3StreamHandle>;
             auto close() noexcept -> void;
+            void retire() noexcept;
 
         private:
             friend class Http3StreamHandle;
+            void releaseHandle() noexcept;
             explicit Http3Session(std::unique_ptr<Impl> impl);
             auto onStreamDrained(std::int64_t stream_id) noexcept -> void;
             auto releaseClosedStreamCredit(std::uint64_t credit) noexcept -> void;

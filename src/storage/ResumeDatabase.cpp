@@ -2,6 +2,7 @@
 #include "core/BlockingPool.hpp"
 #include "segment/ByteRangeSet.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -911,21 +912,28 @@ CREATE TABLE IF NOT EXISTS alt_svc_cache (
             {
                 if (state->db_ == nullptr)
                 {
-                    return;
+                    throw std::runtime_error("Alt-Svc database is not open");
                 }
                 const std::int64_t now_unix = unixNowSeconds();
                 TxGuard tx(state->db_);
-                if (!deletes.empty())
+                if (!deletes.empty() ||
+                    std::ranges::any_of(upserts, [now_unix](const auto& item)
+                                        { return item.expires_at_unix_ <= now_unix; }))
                 {
                     const StmtGuard del_stmt(state->db_,
                                              "DELETE FROM alt_svc_cache WHERE origin_key = ?1;");
-                    for (const auto& key : deletes)
+                    auto remove = [&](const std::string& key)
                     {
                         sqlite3_reset(del_stmt.raw());
                         sqlite3_clear_bindings(del_stmt.raw());
                         bindText(del_stmt.raw(), 1, key);
                         del_stmt.execute();
-                    }
+                    };
+                    for (const auto& key : deletes)
+                        remove(key);
+                    for (const auto& item : upserts)
+                        if (item.expires_at_unix_ <= now_unix)
+                            remove(item.origin_key_);
                 }
                 if (!upserts.empty())
                 {

@@ -9,6 +9,7 @@
 #include "protocol/http/CookieStore.hpp"
 #include "util/Netrc.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -143,19 +144,39 @@ namespace aria2_next::protocol::http
 
     struct HttpConnectionPool;
 
-    struct PersistedAltSvc
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+    struct Http2Limits
     {
-            std::string origin_key_;
-            std::uint16_t port_ = 443U;
-            std::int64_t expires_at_unix_ = 0LL;
+            std::size_t max_idle_ = 64;
+            std::size_t per_origin_ = 16;
+            std::chrono::milliseconds ttl_{60000};
+    };
+    struct Http2PoolStats
+    {
+            std::size_t created_{}, active_streams_{}, idle_{}, peak_idle_{}, waiting_{};
+            std::size_t expired_{}, overflow_{}, drained_{}, disconnected_{};
+            std::size_t fresh_{}, reused_{}, retries_{};
+    };
+    struct Http2IdleBudget;
+    [[nodiscard]] auto http2PoolStats(const HttpConnectionPool& pool) -> Http2PoolStats;
+#endif
+
+    class AltSvcCache;
+    struct HttpPoolResources
+    {
+            HttpPoolResources();
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+            explicit HttpPoolResources(Http2Limits limits);
+            std::shared_ptr<Http2IdleBudget> h2_budget_;
+#endif
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            std::shared_ptr<AltSvcCache> alt_svc_;
+#endif
     };
 
-    [[nodiscard]] auto createHttpConnectionPool() -> std::shared_ptr<HttpConnectionPool>;
+    [[nodiscard]] auto createHttpConnectionPool(std::shared_ptr<HttpPoolResources> shared = {})
+        -> std::shared_ptr<HttpConnectionPool>;
     auto clearHttpConnectionPool(HttpConnectionPool& pool) -> void;
-    auto seedHttpConnectionPoolAltSvc(HttpConnectionPool& pool,
-                                      std::span<const PersistedAltSvc> entries) -> void;
-    [[nodiscard]] auto takeHttpConnectionPoolAltSvcChanges(HttpConnectionPool& pool)
-        -> std::pair<std::vector<PersistedAltSvc>, std::vector<std::string>>;
 
     class HttpClient
     {
@@ -189,6 +210,9 @@ namespace aria2_next::protocol::http
             net::ClientTlsContext* tls_context_ = nullptr;
             CookieStore* cookie_store_ = nullptr;
             HttpClientConfig config_;
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            std::shared_ptr<net::Http3TlsContext> h3_tls_;
+#endif
             std::shared_ptr<HttpConnectionPool> pool_;
     };
 } // namespace aria2_next::protocol::http

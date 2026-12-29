@@ -6,12 +6,15 @@
 #include "protocol/http/ContentDecoder.hpp"
 #include "protocol/http/ContentDisposition.hpp"
 #ifdef ARIA2_NEXT_HAVE_HTTP2
+    #include "protocol/http/Http2Pool.hpp"
     #include "protocol/http/Http2Session.hpp"
 #endif
 #ifdef ARIA2_NEXT_HAVE_HTTP3
+    #include "protocol/http/AltSvcCache.hpp"
     #include "protocol/http/Http3Session.hpp"
 #endif
 #include "protocol/http/HttpAuth.hpp"
+#include "protocol/http/PoolKey.hpp"
 #include "util/Compiler.hpp"
 #include "util/StringUtil.hpp"
 
@@ -497,17 +500,6 @@ namespace aria2_next::protocol::http
             }
             co_return std::move(boost::variant2::get<0>(outcome));
         }
-        struct PoolKey
-        {
-                bool is_https_ = false;
-                std::string host_;
-                std::uint16_t port_ = 80U;
-                std::string proxy_key_;
-                std::string tls_key_;
-
-                auto operator==(const PoolKey&) const -> bool = default;
-        };
-
         auto makePoolKey(const ParsedHttpUri& parsed, const net::ProxyConfig& proxy,
                          const HttpClientConfig& cfg) -> PoolKey
         {
@@ -544,8 +536,31 @@ namespace aria2_next::protocol::http
         }
     } // namespace
 
+    HttpPoolResources::HttpPoolResources()
+    {
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+        alt_svc_ = std::make_shared<AltSvcCache>();
+#endif
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+        h2_budget_ = makeHttp2Budget({});
+#endif
+    }
+
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+    HttpPoolResources::HttpPoolResources(Http2Limits limits) : HttpPoolResources()
+    {
+        h2_budget_ = makeHttp2Budget(limits);
+    }
+#endif
+
     struct HttpConnectionPool
     {
+            explicit HttpConnectionPool(std::shared_ptr<HttpPoolResources> shared)
+                : shared_(shared ? std::move(shared) : std::make_shared<HttpPoolResources>())
+            {
+            }
+            std::shared_ptr<HttpPoolResources> shared_;
+
             static constexpr std::size_t max_per_key = 16U;
             static constexpr std::size_t max_total = 64U;
             static constexpr auto idle_ttl = std::chrono::seconds(60);
@@ -560,28 +575,17 @@ namespace aria2_next::protocol::http
             std::mutex mutex_;
             std::vector<Entry> entries_;
 #ifdef ARIA2_NEXT_HAVE_HTTP2
-            struct H2Entry
-            {
-                    PoolKey key_;
-                    std::shared_ptr<Http2Session> session_;
-            };
-            std::vector<H2Entry> h2_sessions_;
+            std::shared_ptr<Http2Pool> h2_ = std::make_shared<Http2Pool>(shared_->h2_budget_);
 #endif
 #ifdef ARIA2_NEXT_HAVE_HTTP3
             struct H3Entry
             {
                     PoolKey key_;
                     std::shared_ptr<Http3Session> session_;
-            };
-            struct AltSvcEntry
-            {
-                    std::uint16_t port_ = 443U;
-                    std::chrono::steady_clock::time_point expires_at_{};
-                    bool failed_ = false;
+                    std::uint64_t route_id_;
+                    std::shared_ptr<net::Http3TlsContext> tls_;
             };
             std::vector<H3Entry> h3_sessions_;
-            std::unordered_map<std::string, AltSvcEntry> alt_svc_cache_;
-            std::unordered_map<std::string, std::optional<PersistedAltSvc>> dirty_alt_svc_;
 #endif
             std::atomic<std::size_t> reused_count_{0U};
 
@@ -591,191 +595,35 @@ namespace aria2_next::protocol::http
                 return util::toLowerAscii(parsed.host_) + ':' + std::to_string(parsed.port_);
             }
 
-            [[nodiscard]] auto takeH3(const PoolKey& key) -> std::shared_ptr<Http3Session>
+            auto takeH3(const PoolKey& key, std::uint64_t route_id, const net::Http3TlsContext* tls)
+                -> std::shared_ptr<Http3Session>
             {
-                std::lock_guard lock(mutex_);
-                std::erase_if(h3_sessions_, [](const H3Entry& e) noexcept -> bool
-                              { return !e.session_ || !e.session_->isAlive(); });
-                for (auto it = h3_sessions_.rbegin(); it != h3_sessions_.rend(); ++it)
-                {
-                    if (it->key_ == key && it->session_->canAcceptNewStream())
-                    {
-                        return it->session_;
-                    }
-                }
-                return {};
+                // Sessions are confined to this executor. Retire stale routes without
+                // interrupting streams which already have a response in progress.
+                std::shared_ptr<Http3Session> result;
+                std::erase_if(h3_sessions_,
+                              [&](const H3Entry& e)
+                              {
+                                  if (!e.session_->isAlive())
+                                      return true;
+                                  if (e.key_ != key)
+                                      return false;
+                                  if (e.route_id_ != route_id || !e.tls_->current())
+                                  {
+                                      e.session_->retire();
+                                      return true;
+                                  }
+                                  if (e.tls_.get() == tls && e.session_->canAcceptNewStream())
+                                      result = e.session_;
+                                  return false;
+                              });
+                return result;
             }
 
-            auto putH3(PoolKey key, std::shared_ptr<Http3Session> session) -> void
+            void recordAltSvc(const ParsedHttpUri& parsed, std::string_view header) const
             {
-                if (!session || !session->isAlive())
-                {
-                    return;
-                }
-                std::lock_guard lock(mutex_);
-                std::erase_if(h3_sessions_, [](const H3Entry& e) noexcept -> bool
-                              { return !e.session_ || !e.session_->isAlive(); });
-                h3_sessions_.push_back(H3Entry{std::move(key), std::move(session)});
-            }
-
-            auto recordAltSvc(const ParsedHttpUri& parsed, std::string_view header_value) -> void
-            {
-                if (!parsed.is_https_)
-                {
-                    return;
-                }
-                const auto hint = parseAltSvcH3(header_value, parsed.port_);
-                if (!hint)
-                {
-                    return;
-                }
-                const auto origin_key = makeOriginKey(parsed);
-                const std::int64_t now_unix =
-                    std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::system_clock::now().time_since_epoch())
-                        .count();
-                std::lock_guard lock(mutex_);
-                if (hint->clear_)
-                {
-                    alt_svc_cache_.erase(origin_key);
-                    dirty_alt_svc_.insert_or_assign(origin_key, std::nullopt);
-                    return;
-                }
-                const auto exp =
-                    std::chrono::steady_clock::now() + std::chrono::seconds(hint->max_age_sec_);
-                const std::int64_t exp_unix =
-                    now_unix + static_cast<std::int64_t>(hint->max_age_sec_);
-                auto& entry = alt_svc_cache_[origin_key];
-                if (!entry.failed_ || entry.port_ != hint->port_)
-                {
-                    entry.port_ = hint->port_;
-                    entry.expires_at_ = exp;
-                    entry.failed_ = false;
-                    dirty_alt_svc_.insert_or_assign(
-                        origin_key, PersistedAltSvc{origin_key, hint->port_, exp_unix});
-                }
-            }
-
-            auto seedAltSvc(std::span<const PersistedAltSvc> entries) -> void
-            {
-                if (entries.empty())
-                {
-                    return;
-                }
-                const std::int64_t now_unix =
-                    std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::system_clock::now().time_since_epoch())
-                        .count();
-                const auto now_steady = std::chrono::steady_clock::now();
-                std::lock_guard lock(mutex_);
-                for (const auto& item : entries)
-                {
-                    if (item.origin_key_.empty() || item.port_ == 0U ||
-                        item.expires_at_unix_ <= now_unix)
-                    {
-                        continue;
-                    }
-                    if (alt_svc_cache_.contains(item.origin_key_))
-                    {
-                        continue;
-                    }
-                    alt_svc_cache_.emplace(
-                        item.origin_key_,
-                        AltSvcEntry{
-                            .port_ = item.port_,
-                            .expires_at_ =
-                                now_steady + std::chrono::seconds(item.expires_at_unix_ - now_unix),
-                            .failed_ = false,
-                        });
-                }
-            }
-
-            [[nodiscard]] auto takeAltSvcChanges()
-                -> std::pair<std::vector<PersistedAltSvc>, std::vector<std::string>>
-            {
-                std::vector<PersistedAltSvc> upserts;
-                std::vector<std::string> deletes;
-                std::lock_guard lock(mutex_);
-                for (auto& [key, val] : dirty_alt_svc_)
-                {
-                    if (val.has_value())
-                    {
-                        upserts.push_back(std::move(*val));
-                    }
-                    else
-                    {
-                        deletes.push_back(key);
-                    }
-                }
-                dirty_alt_svc_.clear();
-                return {std::move(upserts), std::move(deletes)};
-            }
-
-            [[nodiscard]] auto lookupAltSvcPort(const ParsedHttpUri& parsed)
-                -> std::optional<std::uint16_t>
-            {
-                if (!parsed.is_https_)
-                {
-                    return std::nullopt;
-                }
-                const auto origin_key = makeOriginKey(parsed);
-                const auto now = std::chrono::steady_clock::now();
-                std::lock_guard lock(mutex_);
-                auto it = alt_svc_cache_.find(origin_key);
-                if (it == alt_svc_cache_.end())
-                {
-                    return std::nullopt;
-                }
-                if (now >= it->second.expires_at_)
-                {
-                    alt_svc_cache_.erase(it);
-                    return std::nullopt;
-                }
-                if (it->second.failed_)
-                {
-                    return std::nullopt;
-                }
-                return it->second.port_;
-            }
-
-            auto markAltSvcFailed(const ParsedHttpUri& parsed) -> void
-            {
-                const auto origin_key = makeOriginKey(parsed);
-                const auto exp = std::chrono::steady_clock::now() + std::chrono::minutes(5);
-                std::lock_guard lock(mutex_);
-                auto& entry = alt_svc_cache_[origin_key];
-                entry.port_ = parsed.port_;
-                entry.expires_at_ = exp;
-                entry.failed_ = true;
-            }
-#endif
-
-#ifdef ARIA2_NEXT_HAVE_HTTP2
-            [[nodiscard]] auto takeH2(const PoolKey& key) -> std::shared_ptr<Http2Session>
-            {
-                std::lock_guard lock(mutex_);
-                std::erase_if(h2_sessions_, [](const H2Entry& e) noexcept -> bool
-                              { return !e.session_ || !e.session_->isAlive(); });
-                for (auto it = h2_sessions_.rbegin(); it != h2_sessions_.rend(); ++it)
-                {
-                    if (it->key_ == key && it->session_->canAcceptNewStream())
-                    {
-                        return it->session_;
-                    }
-                }
-                return {};
-            }
-
-            auto putH2(PoolKey key, std::shared_ptr<Http2Session> session) -> void
-            {
-                if (!session || !session->isAlive())
-                {
-                    return;
-                }
-                std::lock_guard lock(mutex_);
-                std::erase_if(h2_sessions_, [](const H2Entry& e) noexcept -> bool
-                              { return !e.session_ || !e.session_->isAlive(); });
-                h2_sessions_.push_back(H2Entry{std::move(key), std::move(session)});
+                if (parsed.is_https_)
+                    shared_->alt_svc_->record(makeOriginKey(parsed), parsed.port_, header);
             }
 #endif
 
@@ -849,21 +697,14 @@ namespace aria2_next::protocol::http
 
             auto clear() noexcept -> void
             {
-                std::lock_guard lock(mutex_);
-                for (auto& e : entries_)
                 {
-                    e.stream_.close();
+                    std::lock_guard lock(mutex_);
+                    for (auto& e : entries_)
+                        e.stream_.close();
+                    entries_.clear();
                 }
-                entries_.clear();
 #ifdef ARIA2_NEXT_HAVE_HTTP2
-                for (auto& e : h2_sessions_)
-                {
-                    if (e.session_)
-                    {
-                        e.session_->close();
-                    }
-                }
-                h2_sessions_.clear();
+                h2_->clear();
 #endif
 #ifdef ARIA2_NEXT_HAVE_HTTP3
                 for (auto& e : h3_sessions_)
@@ -874,42 +715,26 @@ namespace aria2_next::protocol::http
                     }
                 }
                 h3_sessions_.clear();
-                alt_svc_cache_.clear();
-                dirty_alt_svc_.clear();
 #endif
             }
 
             ~HttpConnectionPool() { clear(); }
     };
 
-    auto createHttpConnectionPool() -> std::shared_ptr<HttpConnectionPool>
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+    auto http2PoolStats(const HttpConnectionPool& pool) -> Http2PoolStats
     {
-        return std::make_shared<HttpConnectionPool>();
+        return pool.h2_->stats();
+    }
+#endif
+
+    auto createHttpConnectionPool(std::shared_ptr<HttpPoolResources> shared)
+        -> std::shared_ptr<HttpConnectionPool>
+    {
+        return std::make_shared<HttpConnectionPool>(std::move(shared));
     }
 
     auto clearHttpConnectionPool(HttpConnectionPool& pool) -> void { pool.clear(); }
-
-    auto seedHttpConnectionPoolAltSvc(HttpConnectionPool& pool,
-                                      std::span<const PersistedAltSvc> entries) -> void
-    {
-#ifdef ARIA2_NEXT_HAVE_HTTP3
-        pool.seedAltSvc(entries);
-#else
-        static_cast<void>(pool);
-        static_cast<void>(entries);
-#endif
-    }
-
-    auto takeHttpConnectionPoolAltSvcChanges(HttpConnectionPool& pool)
-        -> std::pair<std::vector<PersistedAltSvc>, std::vector<std::string>>
-    {
-#ifdef ARIA2_NEXT_HAVE_HTTP3
-        return pool.takeAltSvcChanges();
-#else
-        static_cast<void>(pool);
-        return {};
-#endif
-    }
 
     namespace
     {
@@ -950,7 +775,10 @@ namespace aria2_next::protocol::http
             return combined;
         }
 
-        auto buildH2Headers(
+#endif
+
+#if defined(ARIA2_NEXT_HAVE_HTTP2) || defined(ARIA2_NEXT_HAVE_HTTP3)
+        auto buildH2OrH3Headers(
             const ParsedHttpUri& parsed, const HttpClientConfig& cfg,
             const CookieStore& cookie_store,
             const std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>& range,
@@ -1036,21 +864,107 @@ namespace aria2_next::protocol::http
             return headers;
         }
 
-        auto awaitH2Headers(Http2StreamHandle& stream, std::uint32_t timeout_sec)
+#endif
+
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+        auto waitUntil(Http2Pool::Clock::time_point deadline) -> boost::cobalt::promise<void>
+        {
+            boost::asio::steady_timer timer(boost::cobalt::this_thread::get_executor(), deadline);
+            static_cast<void>(
+                co_await boost::cobalt::as_tuple(timer.async_wait(boost::cobalt::use_op)));
+        }
+
+        auto awaitH2Headers(Http2StreamHandle& stream, Http2Pool::Clock::time_point deadline)
             -> boost::cobalt::promise<Http2ResponseHeaders>
         {
-            if (timeout_sec == 0U)
-            {
+            if (deadline == Http2Pool::Clock::time_point::max())
                 co_return co_await stream.asyncReadHeaders();
-            }
             auto outcome =
-                co_await boost::cobalt::race(stream.asyncReadHeaders(), sleepTimeout(timeout_sec));
+                co_await boost::cobalt::race(stream.asyncReadHeaders(), waitUntil(deadline));
             if (outcome.index() == 1U)
-            {
-                stream.close();
-                throw std::runtime_error("HTTP/2 header read timed out");
-            }
+                throw boost::system::system_error(boost::asio::error::timed_out);
             co_return std::move(boost::variant2::get<0>(outcome));
+        }
+
+        struct H2Response
+        {
+                std::shared_ptr<Http2StreamHandle> stream_;
+                Http2ResponseHeaders headers_;
+        };
+
+        // All three request paths share admission, ALPN fallback and the single stale-session
+        // retry.
+        auto asyncH2Request(HttpConnectionPool& pool, const PoolKey& key,
+                            net::DnsResolver& resolver, net::ClientTlsContext& tls,
+                            const HttpClientConfig& cfg, const ParsedHttpUri& parsed,
+                            const net::ProxyConfig& proxy, std::string_view method,
+                            std::span<const std::pair<std::string, std::string>> headers,
+                            net::AnyStream& transport, bool& reused)
+            -> boost::cobalt::promise<H2Response>
+        {
+            auto deadline = Http2Pool::Clock::time_point::max();
+            auto handle =
+                co_await pool.h2_->asyncOpen(key, method, parsed.host_header_, parsed.target_,
+                                             headers, cfg.io_timeout_sec_, deadline);
+            if (!handle && cfg.keep_alive_)
+            {
+                transport = pool.take(key);
+                if (transport.valid())
+                {
+                    reused = true;
+                    co_return H2Response{};
+                }
+            }
+
+            for (;;)
+            {
+                const bool pooled = static_cast<bool>(handle);
+                if (!pooled)
+                {
+                    std::string alpn;
+                    transport =
+                        co_await openTransportStream(resolver, tls, cfg, parsed, proxy, &alpn);
+                    if (alpn != "h2")
+                        co_return H2Response{};
+                    auto session = Http2Session::create(std::move(transport));
+                    transport = {};
+                    try
+                    {
+                        handle = session->openStream(method, "https", parsed.host_header_,
+                                                     parsed.target_, headers);
+                        pool.h2_->put(key, session);
+                    }
+                    catch (...)
+                    {
+                        session->close();
+                        throw;
+                    }
+                }
+                try
+                {
+                    if (cfg.io_timeout_sec_ && deadline == Http2Pool::Clock::time_point::max())
+                        deadline =
+                            Http2Pool::Clock::now() + std::chrono::seconds(cfg.io_timeout_sec_);
+                    auto response = co_await awaitH2Headers(*handle, deadline);
+                    if (pooled)
+                        pool.reused_count_.fetch_add(1U, std::memory_order_relaxed);
+                    pool.h2_->received(pooled);
+                    co_return H2Response{std::move(handle), std::move(response)};
+                }
+                catch (const boost::system::system_error& ex)
+                {
+                    if (!pooled || ex.code() == boost::asio::error::operation_aborted ||
+                        ex.code() == boost::asio::error::timed_out)
+                        throw;
+                }
+                catch (...)
+                {
+                    if (!pooled)
+                        throw;
+                }
+                handle.reset();
+                pool.h2_->retry();
+            }
         }
 
         auto populateProbeFromH2Headers(HttpProbeResult& out, const std::string& current_uri,
@@ -1186,51 +1100,139 @@ namespace aria2_next::protocol::http
             }
         }
 
-        auto tryAcquireH3Session(net::DnsResolver& resolver, const HttpClientConfig& cfg,
+        struct H3Attempt
+        {
+                std::shared_ptr<Http3Session> session_;
+                std::string origin_;
+                AltSvcRoute route_{};
+                std::shared_ptr<net::Http3TlsContext> tls_;
+                bool reused_ = false;
+
+                H3Attempt() = default;
+                H3Attempt(H3Attempt&&) noexcept = default;
+                H3Attempt(const H3Attempt&) = delete;
+                auto operator=(const H3Attempt&) -> H3Attempt& = delete;
+                auto operator=(H3Attempt&&) -> H3Attempt& = delete;
+                ~H3Attempt()
+                {
+                    // A one-shot connection has no pool owner on early return or cancellation.
+                    if (session_ && !tls_->cacheable_)
+                        session_->retire();
+                }
+
+                bool valid(AltSvcCache& cache) const
+                {
+                    const auto current = cache.lookup(origin_);
+                    return current && current->route_id_ == route_.route_id_ && tls_->current();
+                }
+
+                auto open(std::string_view method, const ParsedHttpUri& parsed,
+                          std::span<const std::pair<std::string, std::string>> headers) const
+                    -> std::shared_ptr<Http3StreamHandle>
+                {
+                    return session_->openStream(method, parsed.host_header_, parsed.target_,
+                                                headers);
+                }
+                void failed(AltSvcCache& cache) const
+                {
+                    try
+                    {
+                        throw;
+                    }
+                    catch (const boost::system::system_error& ex)
+                    {
+                        if (ex.code() == boost::asio::error::operation_aborted)
+                            throw;
+                    }
+                    catch (...)
+                    {
+                        // QUIC and response errors may also arrive as runtime_error.
+                    }
+                    cache.markFailed(origin_, route_);
+                }
+        };
+
+        auto tryAcquireH3Session(net::DnsResolver& resolver, net::ClientTlsContext& factory,
+                                 std::shared_ptr<net::Http3TlsContext>& validated,
+                                 const HttpClientConfig& cfg,
                                  const std::shared_ptr<HttpConnectionPool>& pool,
                                  const PoolKey& pool_key, const ParsedHttpUri& parsed,
-                                 const net::ProxyConfig& proxy)
-            -> boost::cobalt::promise<std::pair<std::shared_ptr<Http3Session>, bool>>
+                                 const net::ProxyConfig& proxy) -> boost::cobalt::promise<H3Attempt>
         {
-            if (!cfg.enable_http3_ || !parsed.is_https_ || proxy.kind_ != net::ProxyKind::none ||
-                !pool)
+            if (!cfg.enable_http3_ || !parsed.is_https_ || proxy.kind_ != net::ProxyKind::none)
+                co_return H3Attempt{};
+
+            auto& cache = *pool->shared_->alt_svc_;
+            H3Attempt attempt;
+            attempt.origin_ = HttpConnectionPool::makeOriginKey(parsed);
+            const auto route = cache.lookup(attempt.origin_);
+            if (!route)
             {
-                co_return std::pair<std::shared_ptr<Http3Session>, bool>{nullptr, false};
+                if (!pool->h3_sessions_.empty())
+                    pool->takeH3(pool_key, 0, nullptr);
+                co_return H3Attempt{};
             }
-            if (auto existing = pool->takeH3(pool_key))
+            attempt.route_ = *route;
+            if (validated && validated->current())
             {
-                co_return std::pair{std::move(existing), true};
+                if (auto session = pool->takeH3(pool_key, route->route_id_, validated.get()))
+                {
+                    attempt.session_ = std::move(session);
+                    attempt.tls_ = validated;
+                    attempt.reused_ = true;
+                    co_return attempt;
+                }
             }
-            // Only upgrade to HTTP/3 when advertised via Alt-Svc (no blind UDP 443 probing).
-            const auto alt_port = pool->lookupAltSvcPort(parsed);
-            if (!alt_port)
+            // Verify custom files on the first use by this download and each new handshake.
+            // Configuration errors propagate without marking the origin as unreachable.
+            auto options = cfg.tls_options_;
+            options.check_certificate_ = cfg.check_certificate_;
+            attempt.tls_ = co_await factory.asyncGetHttp3(std::move(options));
+            if (!attempt.valid(cache))
+                co_return H3Attempt{};
+            if (attempt.tls_->cacheable_)
             {
-                co_return std::pair<std::shared_ptr<Http3Session>, bool>{nullptr, false};
+                validated = attempt.tls_;
+                if (auto session = pool->takeH3(pool_key, route->route_id_, validated.get()))
+                {
+                    attempt.session_ = std::move(session);
+                    attempt.reused_ = true;
+                    co_return attempt;
+                }
             }
             try
             {
-                const auto tcp_eps = co_await resolver.asyncResolve(parsed.host_, *alt_port);
+                const auto tcp_eps = co_await resolver.asyncResolve(parsed.host_, route->port_);
                 if (tcp_eps.empty())
                 {
-                    pool->markAltSvcFailed(parsed);
-                    co_return std::pair<std::shared_ptr<Http3Session>, bool>{nullptr, false};
+                    cache.markFailed(attempt.origin_, *route);
+                    co_return H3Attempt{};
                 }
-                const boost::asio::ip::udp::endpoint udp_ep(tcp_eps.front().address(), *alt_port);
-                auto tls_opts = cfg.tls_options_;
-                tls_opts.check_certificate_ = cfg.check_certificate_;
+                if (!attempt.valid(cache))
+                    co_return H3Attempt{};
+                const boost::asio::ip::udp::endpoint udp_ep(tcp_eps.front().address(),
+                                                            route->port_);
                 const std::uint32_t hs_timeout =
-                    (cfg.connect_timeout_sec_ > 0U) ? std::min(cfg.connect_timeout_sec_, 5U) : 5U;
-                auto session =
+                    cfg.connect_timeout_sec_ ? std::min(cfg.connect_timeout_sec_, 5U) : 5U;
+                attempt.session_ =
                     co_await Http3Session::connect(boost::cobalt::this_thread::get_executor(),
-                                                   udp_ep, parsed.host_, tls_opts, hs_timeout);
-                pool->putH3(pool_key, session);
-                co_return std::pair{std::move(session), false};
+                                                   udp_ep, parsed.host_, attempt.tls_, hs_timeout);
+                if (!attempt.valid(cache))
+                {
+                    attempt.session_->close();
+                    co_return H3Attempt{};
+                }
+                if (attempt.tls_->cacheable_)
+                    pool->h3_sessions_.push_back(
+                        {pool_key, attempt.session_, route->route_id_, attempt.tls_});
+                co_return attempt;
             }
             catch (...)
             {
-                // Transparent fallback to HTTP/2 or HTTP/1.1 with negative cache.
-                pool->markAltSvcFailed(parsed);
-                co_return std::pair<std::shared_ptr<Http3Session>, bool>{nullptr, false};
+                if (attempt.session_)
+                    attempt.session_->close();
+                attempt.failed(cache);
+                co_return H3Attempt{};
             }
         }
 #endif
@@ -2023,8 +2025,7 @@ namespace aria2_next::protocol::http
                            CookieStore& cookie_store, HttpClientConfig config,
                            std::shared_ptr<HttpConnectionPool> pool)
         : resolver_(&resolver), tls_context_(&tls_context), cookie_store_(&cookie_store),
-          config_(std::move(config)),
-          pool_(pool ? std::move(pool) : std::make_shared<HttpConnectionPool>())
+          config_(std::move(config)), pool_(pool ? std::move(pool) : createHttpConnectionPool())
     {
     }
 
@@ -2065,9 +2066,9 @@ namespace aria2_next::protocol::http
             net::AnyStream stream;
             bool reused = false;
 #ifdef ARIA2_NEXT_HAVE_HTTP3
-            if (auto [h3_session, h3_reused] = co_await tryAcquireH3Session(
-                    *resolver_, config_, pool_, pool_key, parsed, proxy);
-                h3_session)
+            if (auto h3 = co_await tryAcquireH3Session(*resolver_, *tls_context_, h3_tls_, config_,
+                                                       pool_, pool_key, parsed, proxy);
+                h3.session_ && h3.valid(*pool_->shared_->alt_svc_))
             {
                 const auto verb_str =
                     use_get_probe ? std::string_view("GET") : std::string_view("HEAD");
@@ -2076,17 +2077,16 @@ namespace aria2_next::protocol::http
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {0U, 0U})
                         : std::nullopt;
-                const auto h3_hdrs = buildH2Headers(parsed, config_, *cookie_store_, range, {},
-                                                    false, send_auth, ims_copy);
+                const auto h3_hdrs = buildH2OrH3Headers(parsed, config_, *cookie_store_, range, {},
+                                                        false, send_auth, ims_copy);
                 std::shared_ptr<Http3StreamHandle> h3_stream;
                 Http3ResponseHeaders h3_resp;
                 bool ok_h3 = false;
                 try
                 {
-                    h3_stream = h3_session->openStream(verb_str, parsed.host_header_,
-                                                       parsed.target_, h3_hdrs);
+                    h3_stream = h3.open(verb_str, parsed, h3_hdrs);
                     h3_resp = co_await awaitH3Headers(*h3_stream, config_.io_timeout_sec_);
-                    if (h3_reused && pool_)
+                    if (h3.reused_)
                     {
                         pool_->reused_count_.fetch_add(1U, std::memory_order_relaxed);
                     }
@@ -2098,7 +2098,7 @@ namespace aria2_next::protocol::http
                     {
                         h3_stream->close();
                     }
-                    pool_->markAltSvcFailed(parsed);
+                    h3.failed(*pool_->shared_->alt_svc_);
                 }
                 if (ok_h3)
                 {
@@ -2157,9 +2157,6 @@ namespace aria2_next::protocol::http
             }
 #endif
 #ifdef ARIA2_NEXT_HAVE_HTTP2
-            bool handled_h2 = false;
-            std::shared_ptr<Http2StreamHandle> h2_stream;
-            Http2ResponseHeaders h2_resp;
             if (parsed.is_https_ && config_.enable_http2_)
             {
                 const auto verb_str =
@@ -2169,68 +2166,12 @@ namespace aria2_next::protocol::http
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {0U, 0U})
                         : std::nullopt;
-                const auto h2_hdrs = buildH2Headers(parsed, config_, *cookie_store_, range, {},
-                                                    false, send_auth, ims_copy);
-                for (int attempt = 0; attempt < 2; ++attempt)
-                {
-                    std::shared_ptr<Http2Session> h2_session;
-                    bool from_pool = false;
-                    if (attempt == 0 && pool_)
-                    {
-                        h2_session = pool_->takeH2(pool_key);
-                        from_pool = static_cast<bool>(h2_session);
-                    }
-                    if (!h2_session && attempt == 0 && config_.keep_alive_ && pool_)
-                    {
-                        stream = pool_->take(pool_key);
-                        if (stream.valid())
-                        {
-                            reused = true;
-                            break;
-                        }
-                    }
-                    if (!h2_session)
-                    {
-                        std::string alpn;
-                        stream = co_await openTransportStream(*resolver_, *tls_context_, config_,
-                                                              parsed, proxy, &alpn);
-                        if (alpn != "h2")
-                        {
-                            break;
-                        }
-                        h2_session = Http2Session::create(std::move(stream));
-                        stream = {};
-                        if (pool_)
-                        {
-                            pool_->putH2(pool_key, h2_session);
-                        }
-                    }
-                    try
-                    {
-                        h2_stream = h2_session->openStream(verb_str, "https", parsed.host_header_,
-                                                           parsed.target_, h2_hdrs);
-                        h2_resp = co_await awaitH2Headers(*h2_stream, config_.io_timeout_sec_);
-                        if (from_pool && pool_)
-                        {
-                            pool_->reused_count_.fetch_add(1U, std::memory_order_relaxed);
-                        }
-                        handled_h2 = true;
-                        break;
-                    }
-                    catch (...)
-                    {
-                        if (h2_stream)
-                        {
-                            h2_stream->close();
-                            h2_stream.reset();
-                        }
-                        if (!from_pool)
-                        {
-                            throw;
-                        }
-                    }
-                }
-                if (handled_h2)
+                const auto h2_hdrs = buildH2OrH3Headers(parsed, config_, *cookie_store_, range, {},
+                                                        false, send_auth, ims_copy);
+                auto [h2_stream, h2_resp] =
+                    co_await asyncH2Request(*pool_, pool_key, *resolver_, *tls_context_, config_,
+                                            parsed, proxy, verb_str, h2_hdrs, stream, reused);
+                if (h2_stream)
                 {
                     for (const auto& [k, v] : h2_resp.headers_)
                     {
@@ -2477,26 +2418,25 @@ namespace aria2_next::protocol::http
 
             bool reused = false;
 #ifdef ARIA2_NEXT_HAVE_HTTP3
-            if (auto [h3_session, h3_reused] = co_await tryAcquireH3Session(
-                    *resolver_, config_, pool_, pool_key, parsed, proxy);
-                h3_session)
+            if (auto h3 = co_await tryAcquireH3Session(*resolver_, *tls_context_, h3_tls_, config_,
+                                                       pool_, pool_key, parsed, proxy);
+                h3.session_ && h3.valid(*pool_->shared_->alt_svc_))
             {
                 const auto range_opt =
                     want_range
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {*resume_offset, std::nullopt})
                         : std::nullopt;
-                const auto h3_hdrs = buildH2Headers(parsed, config_, *cookie_store_, range_opt, {},
-                                                    !want_range, send_auth, ims_copy);
+                const auto h3_hdrs = buildH2OrH3Headers(parsed, config_, *cookie_store_, range_opt,
+                                                        {}, !want_range, send_auth, ims_copy);
                 std::shared_ptr<Http3StreamHandle> h3_stream;
                 Http3ResponseHeaders h3_resp;
                 bool ok_h3 = false;
                 try
                 {
-                    h3_stream =
-                        h3_session->openStream("GET", parsed.host_header_, parsed.target_, h3_hdrs);
+                    h3_stream = h3.open("GET", parsed, h3_hdrs);
                     h3_resp = co_await awaitH3Headers(*h3_stream, config_.io_timeout_sec_);
-                    if (h3_reused && pool_)
+                    if (h3.reused_)
                     {
                         pool_->reused_count_.fetch_add(1U, std::memory_order_relaxed);
                     }
@@ -2508,7 +2448,7 @@ namespace aria2_next::protocol::http
                     {
                         h3_stream->close();
                     }
-                    pool_->markAltSvcFailed(parsed);
+                    h3.failed(*pool_->shared_->alt_svc_);
                 }
                 if (ok_h3)
                 {
@@ -2601,71 +2541,12 @@ namespace aria2_next::protocol::http
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {*resume_offset, std::nullopt})
                         : std::nullopt;
-                const auto h2_hdrs = buildH2Headers(parsed, config_, *cookie_store_, range_opt, {},
-                                                    !want_range, send_auth, ims_copy);
-                std::shared_ptr<Http2StreamHandle> h2_stream;
-                Http2ResponseHeaders h2_resp;
-                bool handled_h2 = false;
-                for (int attempt = 0; attempt < 2; ++attempt)
-                {
-                    std::shared_ptr<Http2Session> h2_session;
-                    bool from_pool = false;
-                    if (attempt == 0 && pool_)
-                    {
-                        h2_session = pool_->takeH2(pool_key);
-                        from_pool = static_cast<bool>(h2_session);
-                    }
-                    if (!h2_session && attempt == 0 && config_.keep_alive_ && pool_)
-                    {
-                        impl->stream_ = pool_->take(pool_key);
-                        if (impl->stream_.valid())
-                        {
-                            reused = true;
-                            break;
-                        }
-                    }
-                    if (!h2_session)
-                    {
-                        std::string alpn;
-                        impl->stream_ = co_await openTransportStream(*resolver_, *tls_context_,
-                                                                     config_, parsed, proxy, &alpn);
-                        if (alpn != "h2")
-                        {
-                            break;
-                        }
-                        h2_session = Http2Session::create(std::move(impl->stream_));
-                        impl->stream_ = {};
-                        if (pool_)
-                        {
-                            pool_->putH2(pool_key, h2_session);
-                        }
-                    }
-                    try
-                    {
-                        h2_stream = h2_session->openStream("GET", "https", parsed.host_header_,
-                                                           parsed.target_, h2_hdrs);
-                        h2_resp = co_await awaitH2Headers(*h2_stream, config_.io_timeout_sec_);
-                        if (from_pool && pool_)
-                        {
-                            pool_->reused_count_.fetch_add(1U, std::memory_order_relaxed);
-                        }
-                        handled_h2 = true;
-                        break;
-                    }
-                    catch (...)
-                    {
-                        if (h2_stream)
-                        {
-                            h2_stream->close();
-                            h2_stream.reset();
-                        }
-                        if (!from_pool)
-                        {
-                            throw;
-                        }
-                    }
-                }
-                if (handled_h2)
+                const auto h2_hdrs = buildH2OrH3Headers(parsed, config_, *cookie_store_, range_opt,
+                                                        {}, !want_range, send_auth, ims_copy);
+                auto [h2_stream, h2_resp] =
+                    co_await asyncH2Request(*pool_, pool_key, *resolver_, *tls_context_, config_,
+                                            parsed, proxy, "GET", h2_hdrs, impl->stream_, reused);
+                if (h2_stream)
                 {
                     for (const auto& [k, v] : h2_resp.headers_)
                     {
@@ -2959,26 +2840,25 @@ namespace aria2_next::protocol::http
 
             bool reused = false;
 #ifdef ARIA2_NEXT_HAVE_HTTP3
-            if (auto [h3_session, h3_reused] = co_await tryAcquireH3Session(
-                    *resolver_, config_, pool_, pool_key, parsed, proxy);
-                h3_session)
+            if (auto h3 = co_await tryAcquireH3Session(*resolver_, *tls_context_, h3_tls_, config_,
+                                                       pool_, pool_key, parsed, proxy);
+                h3.session_ && h3.valid(*pool_->shared_->alt_svc_))
             {
                 const auto range_opt =
                     want_range
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {range_start, range_end_inclusive})
                         : std::nullopt;
-                const auto h3_hdrs = buildH2Headers(parsed, config_, *cookie_store_, range_opt,
-                                                    if_range, !want_range, send_auth, {});
+                const auto h3_hdrs = buildH2OrH3Headers(parsed, config_, *cookie_store_, range_opt,
+                                                        if_range, !want_range, send_auth, {});
                 std::shared_ptr<Http3StreamHandle> h3_stream;
                 Http3ResponseHeaders h3_resp;
                 bool ok_h3 = false;
                 try
                 {
-                    h3_stream =
-                        h3_session->openStream("GET", parsed.host_header_, parsed.target_, h3_hdrs);
+                    h3_stream = h3.open("GET", parsed, h3_hdrs);
                     h3_resp = co_await awaitH3Headers(*h3_stream, config_.io_timeout_sec_);
-                    if (h3_reused && pool_)
+                    if (h3.reused_)
                     {
                         pool_->reused_count_.fetch_add(1U, std::memory_order_relaxed);
                     }
@@ -2990,7 +2870,7 @@ namespace aria2_next::protocol::http
                     {
                         h3_stream->close();
                     }
-                    pool_->markAltSvcFailed(parsed);
+                    h3.failed(*pool_->shared_->alt_svc_);
                 }
                 if (ok_h3)
                 {
@@ -3088,71 +2968,12 @@ namespace aria2_next::protocol::http
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {range_start, range_end_inclusive})
                         : std::nullopt;
-                const auto h2_hdrs = buildH2Headers(parsed, config_, *cookie_store_, range_opt,
-                                                    if_range, !want_range, send_auth, {});
-                std::shared_ptr<Http2StreamHandle> h2_stream;
-                Http2ResponseHeaders h2_resp;
-                bool handled_h2 = false;
-                for (int attempt = 0; attempt < 2; ++attempt)
-                {
-                    std::shared_ptr<Http2Session> h2_session;
-                    bool from_pool = false;
-                    if (attempt == 0 && pool_)
-                    {
-                        h2_session = pool_->takeH2(pool_key);
-                        from_pool = static_cast<bool>(h2_session);
-                    }
-                    if (!h2_session && attempt == 0 && config_.keep_alive_ && pool_)
-                    {
-                        impl->stream_ = pool_->take(pool_key);
-                        if (impl->stream_.valid())
-                        {
-                            reused = true;
-                            break;
-                        }
-                    }
-                    if (!h2_session)
-                    {
-                        std::string alpn;
-                        impl->stream_ = co_await openTransportStream(*resolver_, *tls_context_,
-                                                                     config_, parsed, proxy, &alpn);
-                        if (alpn != "h2")
-                        {
-                            break;
-                        }
-                        h2_session = Http2Session::create(std::move(impl->stream_));
-                        impl->stream_ = {};
-                        if (pool_)
-                        {
-                            pool_->putH2(pool_key, h2_session);
-                        }
-                    }
-                    try
-                    {
-                        h2_stream = h2_session->openStream("GET", "https", parsed.host_header_,
-                                                           parsed.target_, h2_hdrs);
-                        h2_resp = co_await awaitH2Headers(*h2_stream, config_.io_timeout_sec_);
-                        if (from_pool && pool_)
-                        {
-                            pool_->reused_count_.fetch_add(1U, std::memory_order_relaxed);
-                        }
-                        handled_h2 = true;
-                        break;
-                    }
-                    catch (...)
-                    {
-                        if (h2_stream)
-                        {
-                            h2_stream->close();
-                            h2_stream.reset();
-                        }
-                        if (!from_pool)
-                        {
-                            throw;
-                        }
-                    }
-                }
-                if (handled_h2)
+                const auto h2_hdrs = buildH2OrH3Headers(parsed, config_, *cookie_store_, range_opt,
+                                                        if_range, !want_range, send_auth, {});
+                auto [h2_stream, h2_resp] =
+                    co_await asyncH2Request(*pool_, pool_key, *resolver_, *tls_context_, config_,
+                                            parsed, proxy, "GET", h2_hdrs, impl->stream_, reused);
+                if (h2_stream)
                 {
                     for (const auto& [k, v] : h2_resp.headers_)
                     {

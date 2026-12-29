@@ -34,6 +34,7 @@
 #include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/spawn.hpp>
 #include <boost/cobalt/task.hpp>
+#include <boost/scope/scope_exit.hpp>
 
 #ifndef NGHTTP3_NO_SSIZE_T
     #define NGHTTP3_NO_SSIZE_T
@@ -133,8 +134,10 @@ namespace aria2_next::protocol::http
                     while (!notified_)
                     {
                         timer_.expires_at(std::chrono::steady_clock::time_point::max());
-                        static_cast<void>(co_await boost::cobalt::as_tuple(
-                            timer_.async_wait(boost::cobalt::use_op)));
+                        auto [ec] = co_await boost::cobalt::as_tuple(
+                            timer_.async_wait(boost::cobalt::use_op));
+                        if (ec && !notified_)
+                            throw boost::system::system_error(ec);
                     }
                     notified_ = false;
                 }
@@ -148,8 +151,10 @@ namespace aria2_next::protocol::http
                         co_return;
                     }
                     timer_.expires_at(deadline);
-                    static_cast<void>(
-                        co_await boost::cobalt::as_tuple(timer_.async_wait(boost::cobalt::use_op)));
+                    auto [ec] =
+                        co_await boost::cobalt::as_tuple(timer_.async_wait(boost::cobalt::use_op));
+                    if (ec && !notified_)
+                        throw boost::system::system_error(ec);
                     notified_ = false;
                 }
         };
@@ -208,89 +213,6 @@ namespace aria2_next::protocol::http
             return std::string(prefix) + ": " + buf.data();
         }
 
-        auto createTlsClientContext(const net::TlsContextOptions& opts) -> SSL_CTX*
-        {
-            SSL_CTX* ctx = ::SSL_CTX_new(::TLS_client_method());
-            if (!ctx)
-            {
-                throw std::runtime_error(lastOpenSslError("Failed to create OpenSSL TLS SSL_CTX"));
-            }
-            if (::SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1)
-            {
-                ::SSL_CTX_free(ctx);
-                throw std::runtime_error(lastOpenSslError("Failed to enforce TLS 1.3 for HTTP/3"));
-            }
-            if (opts.check_certificate_)
-            {
-                ::SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
-                if (!opts.ca_certificate_path_.empty())
-                {
-                    if (::SSL_CTX_load_verify_locations(ctx, opts.ca_certificate_path_.c_str(),
-                                                        nullptr) != 1)
-                    {
-                        ::SSL_CTX_free(ctx);
-                        throw std::runtime_error(
-                            lastOpenSslError("Failed to load CA certificate for HTTP/3"));
-                    }
-                }
-                else
-                {
-                    ::SSL_CTX_set_default_verify_paths(ctx);
-                }
-            }
-            else
-            {
-                ::SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
-            }
-            if (!opts.client_certificate_path_.empty())
-            {
-                if (::SSL_CTX_use_certificate_chain_file(
-                        ctx, opts.client_certificate_path_.c_str()) != 1)
-                {
-                    ::SSL_CTX_free(ctx);
-                    throw std::runtime_error(
-                        lastOpenSslError("Failed to load client certificate for HTTP/3"));
-                }
-                const auto& key_path = opts.client_private_key_path_.empty()
-                                           ? opts.client_certificate_path_
-                                           : opts.client_private_key_path_;
-                if (::SSL_CTX_use_PrivateKey_file(ctx, key_path.c_str(), SSL_FILETYPE_PEM) != 1)
-                {
-                    ::SSL_CTX_free(ctx);
-                    throw std::runtime_error(
-                        lastOpenSslError("Failed to load client private key for HTTP/3"));
-                }
-            }
-            net::attachTlsSessionCache(ctx);
-            return ctx;
-        }
-
-        auto acquireTlsClientContext(const net::TlsContextOptions& opts) -> std::shared_ptr<SSL_CTX>
-        {
-            std::string key;
-            key.reserve(4U + opts.ca_certificate_path_.size() +
-                        opts.client_certificate_path_.size() +
-                        opts.client_private_key_path_.size());
-            key.push_back(opts.check_certificate_ ? '1' : '0');
-            key.push_back('\0');
-            key.append(opts.ca_certificate_path_);
-            key.push_back('\0');
-            key.append(opts.client_certificate_path_);
-            key.push_back('\0');
-            key.append(opts.client_private_key_path_);
-
-            static std::mutex cache_mu;
-            static std::unordered_map<std::string, std::shared_ptr<SSL_CTX>> cache;
-
-            std::lock_guard<std::mutex> lock(cache_mu);
-            if (auto it = cache.find(key); it != cache.end())
-            {
-                return it->second;
-            }
-            std::shared_ptr<SSL_CTX> ctx(createTlsClientContext(opts), ::SSL_CTX_free);
-            cache.emplace(std::move(key), ctx);
-            return ctx;
-        }
     } // namespace
 
     auto parseAltSvcH3(std::string_view header_value, std::uint16_t origin_port)
@@ -443,6 +365,8 @@ namespace aria2_next::protocol::http
             WaitSignal handshake_signal_;
 
             bool closed_ = false;
+            bool retired_ = false;
+            std::size_t handles_ = 0;
             bool draining_ = false;
             bool goaway_received_ = false;
             bool handshake_done_ = false;
@@ -452,11 +376,10 @@ namespace aria2_next::protocol::http
             ngtcp2_ccerr last_error_{};
 
             Impl(const boost::asio::any_io_executor& ex, const boost::asio::ip::udp::endpoint& peer,
-                 std::string_view sni_host, const net::TlsContextOptions& tls_opts,
+                 std::string_view sni_host, const net::Http3TlsContext& tls,
                  std::uint32_t connect_timeout_sec)
-                : executor_(ex), udp_sock_(ex), peer_ep_(peer),
-                  ssl_ctx_(acquireTlsClientContext(tls_opts)), pump_signal_(ex), write_signal_(ex),
-                  handshake_signal_(ex)
+                : executor_(ex), udp_sock_(ex), peer_ep_(peer), ssl_ctx_(tls.ctx_),
+                  pump_signal_(ex), write_signal_(ex), handshake_signal_(ex)
             {
                 ensureNgtcp2CryptoInit();
                 ngtcp2_ccerr_default(&last_error_);
@@ -582,7 +505,7 @@ namespace aria2_next::protocol::http
                             throw std::runtime_error("Failed to set SNI host for HTTP/3");
                         }
                     }
-                    if (tls_opts.check_certificate_)
+                    if (tls.check_certificate_)
                     {
                         X509_VERIFY_PARAM* param = ::SSL_get0_param(ssl_);
                         if (ip_ec)
@@ -729,6 +652,10 @@ namespace aria2_next::protocol::http
             auto failAll(std::exception_ptr err) noexcept -> void
             {
                 closed_ = true;
+                // A timer or writer can fail while the receive loop still owns the
+                // session. Closing here releases that pending async_receive as well.
+                boost::system::error_code ignored;
+                udp_sock_.close(ignored);
                 if (!handshake_done_ && !handshake_error_)
                 {
                     handshake_error_ = err;
@@ -1695,6 +1622,18 @@ namespace aria2_next::protocol::http
                                          std::shared_ptr<State> state) noexcept
         : session_(std::move(session)), state_(std::move(state))
     {
+        ++session_->impl_->handles_;
+    }
+
+    auto Http3StreamHandle::operator=(Http3StreamHandle&& other) noexcept -> Http3StreamHandle&
+    {
+        if (this != &other)
+        {
+            close();
+            session_ = std::move(other.session_);
+            state_ = std::move(other.state_);
+        }
+        return *this;
     }
 
     Http3StreamHandle::~Http3StreamHandle() { close(); }
@@ -1813,20 +1752,22 @@ namespace aria2_next::protocol::http
                     state_->held_rx_credit_ = 0U;
                     session_->releaseClosedStreamCredit(credit);
                 }
+                session_->releaseHandle();
             }
         }
     }
 
     auto Http3Session::connect(const boost::asio::any_io_executor& ex,
                                const boost::asio::ip::udp::endpoint& peer,
-                               std::string_view sni_host, const net::TlsContextOptions& tls_opts,
+                               std::string_view sni_host, std::shared_ptr<net::Http3TlsContext> tls,
                                std::uint32_t connect_timeout_sec)
         -> boost::cobalt::promise<std::shared_ptr<Http3Session>>
     {
-        auto impl = std::make_unique<Impl>(ex, peer, sni_host, tls_opts, connect_timeout_sec);
+        auto impl = std::make_unique<Impl>(ex, peer, sni_host, *tls, connect_timeout_sec);
         std::shared_ptr<Http3Session> session(new Http3Session(std::move(impl)));
         auto* self = session->impl_.get();
 
+        boost::scope::scope_exit on_failure([&] { session->close(); });
         // Kick off Initial packet before spawning loops.
         self->progressEgress();
         boost::cobalt::spawn(self->executor_, Impl::runRecvLoop(session),
@@ -1845,17 +1786,16 @@ namespace aria2_next::protocol::http
         {
             if (std::chrono::steady_clock::now() >= deadline)
             {
-                session->close();
                 throw std::runtime_error("HTTP/3 QUIC handshake timed out");
             }
             co_await self->handshake_signal_.waitUntil(deadline);
         }
         if (self->handshake_done_ && !self->closed_)
         {
+            on_failure.set_active(false);
             co_return session;
         }
         auto err = self->handshake_error_;
-        session->close();
         if (err)
         {
             std::rethrow_exception(err);
@@ -1875,7 +1815,7 @@ namespace aria2_next::protocol::http
 
     auto Http3Session::canAcceptNewStream() const noexcept -> bool
     {
-        return isAlive() && !impl_->goaway_received_ &&
+        return isAlive() && !impl_->retired_ && !impl_->goaway_received_ &&
                impl_->streams_.size() < impl_->peer_max_streams_;
     }
 
@@ -2003,14 +1943,25 @@ namespace aria2_next::protocol::http
         impl_->notifyData(*st);
     }
 
+    void Http3Session::retire() noexcept
+    {
+        impl_->retired_ = true;
+        if (impl_->handles_ == 0)
+            close();
+    }
+
+    void Http3Session::releaseHandle() noexcept
+    {
+        if (--impl_->handles_ == 0 && impl_->retired_)
+            close();
+    }
+
     auto Http3Session::close() noexcept -> void
     {
         if (impl_ && !impl_->closed_)
         {
             impl_->sendConnectionCloseBestEffort();
             impl_->failAll(std::make_exception_ptr(std::runtime_error("HTTP/3 session closed")));
-            boost::system::error_code ignored;
-            impl_->udp_sock_.close(ignored);
         }
     }
 } // namespace aria2_next::protocol::http

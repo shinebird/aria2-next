@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -36,6 +37,7 @@
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/ssl/stream_base.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http/field.hpp>
@@ -183,6 +185,9 @@ namespace
 
             boost::asio::ssl::context ssl_ctx_{boost::asio::ssl::context::tls_server};
             tcp::acceptor acceptor_;
+            boost::asio::steady_timer resume_{boost::cobalt::this_thread::get_executor()};
+            std::shared_ptr<std::size_t> closed_ = std::make_shared<std::size_t>();
+            std::vector<std::string> resumed_paths_;
             bool allow_h2_ = true;
             std::atomic<bool> stop_{false};
             std::atomic<std::size_t> accepted_conns_{0U};
@@ -294,12 +299,14 @@ namespace
 
             auto handleH2(std::shared_ptr<ssl_sock> sock) -> boost::cobalt::task<void>
             {
+                const auto closed = closed_;
                 struct SessionCtx
                 {
                         EmbeddedH2Server* server_;
+                        bool paused_ = false;
                         std::unordered_map<std::int32_t, ReqState> reqs_;
                         std::unordered_map<std::int32_t, std::unique_ptr<BodySource>> bodies_;
-                } ctx{this, {}, {}};
+                } ctx{this, false, {}, {}};
 
                 nghttp2_session_callbacks* cbs = nullptr;
                 nghttp2_session_callbacks_new(&cbs);
@@ -396,6 +403,21 @@ namespace
                             nghttp2_submit_response2(session, sid, nva.data(), nva.size(), &dp);
                         };
 
+                        if (req.path_.starts_with("/queued"))
+                            c->server_->resumed_paths_.push_back(req.path_);
+                        if (req.path_ == "/pause")
+                        {
+                            const nghttp2_settings_entry limit{
+                                NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 0};
+                            nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, &limit, 1);
+                            c->paused_ = true;
+                            submitBody("200",
+                                       {
+                                           {"content-length", "2"}
+                            },
+                                       "ok");
+                            return 0;
+                        }
                         if (req.path_ == "/rst")
                         {
                             nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, sid,
@@ -607,12 +629,30 @@ namespace
                             break;
                         }
                         co_await flush();
+                        if (ctx.paused_)
+                        {
+                            resume_.expires_after(std::chrono::seconds(4));
+                            static_cast<void>(co_await boost::cobalt::as_tuple(
+                                resume_.async_wait(boost::cobalt::use_op)));
+                            ctx.paused_ = false;
+                            const nghttp2_settings_entry limit{
+                                NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 1};
+                            nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, &limit, 1);
+                            for (auto& [sid, body] : ctx.bodies_)
+                                if (body->hold_ && !body->released_)
+                                {
+                                    body->released_ = true;
+                                    nghttp2_session_resume_data(session, sid);
+                                }
+                            co_await flush();
+                        }
                     }
                 }
                 catch (...)
                 {
                 }
                 nghttp2_session_del(session);
+                ++*closed;
             }
 
             auto handleH1(std::shared_ptr<ssl_sock> sock) -> boost::cobalt::task<void>
@@ -1036,6 +1076,114 @@ BOOST_AUTO_TEST_CASE(http2ClosedStreamWindowReleaseTest)
         BOOST_CHECK_EQUAL(h2_srv.accepted_conns_.load(), 1U);
 
         h2_srv.stop();
+    };
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(http2ZeroCapacityAndIdleBudget)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        using namespace aria2_next::protocol::http;
+        using namespace std::chrono_literals;
+        const auto executor = boost::cobalt::this_thread::get_executor();
+        const std::string payload(65536, 'H');
+        EmbeddedH2Server server(payload, true, false);
+        boost::cobalt::spawn(executor, server.serveLoop(), [](std::exception_ptr) noexcept {});
+        BlockingPool workers(2U);
+        DnsResolver resolver;
+        ClientTlsContext tls(workers, {.check_certificate_ = false});
+        CookieStore cookies;
+        HttpClientConfig cfg;
+        cfg.check_certificate_ = false;
+        cfg.no_proxy_ = "127.0.0.1";
+        cfg.io_timeout_sec_ = 5;
+        auto shared = std::make_shared<HttpPoolResources>(Http2Limits{2, 1, 120ms});
+        auto pool = createHttpConnectionPool(shared);
+        HttpClient client(resolver, tls, cookies, cfg, pool);
+        const auto base = "https://127.0.0.1:" + std::to_string(server.port());
+        auto delay = [&](std::chrono::milliseconds duration) -> boost::cobalt::promise<void>
+        {
+            boost::asio::steady_timer timer(executor, duration);
+            co_await timer.async_wait(boost::cobalt::use_op);
+        };
+        auto slow = co_await client.asyncOpenRange(base + "/slow-hold", 0, std::nullopt);
+        BOOST_REQUIRE_EQUAL((co_await client.asyncProbe(base + "/pause")).status_code_, 200U);
+        auto cancelled = client.asyncProbe(base + "/file.bin");
+        cancelled.cancel();
+        BOOST_CHECK_THROW(static_cast<void>(co_await std::move(cancelled)), std::exception);
+        auto short_cfg = cfg;
+        short_cfg.io_timeout_sec_ = 1;
+        HttpClient short_client(resolver, tls, cookies, short_cfg, pool);
+        BOOST_CHECK_THROW(static_cast<void>(co_await short_client.asyncProbe(base + "/file.bin")),
+                          std::exception);
+        BOOST_CHECK_EQUAL(http2PoolStats(*pool).waiting_, 0U);
+        auto one = client.asyncProbe(base + "/queued-one");
+        auto two = client.asyncProbe(base + "/queued-two");
+        auto three = client.asyncProbe(base + "/queued-three");
+        co_await delay(20ms);
+        auto stats = http2PoolStats(*pool);
+        BOOST_CHECK_EQUAL(stats.waiting_, 3U);
+        BOOST_CHECK_EQUAL(stats.active_streams_, 1U);
+        BOOST_CHECK_EQUAL(stats.idle_, 0U);
+        BOOST_CHECK_EQUAL(server.h2_requests_.load(), 2U);
+        BOOST_CHECK_EQUAL(server.accepted_conns_.load(), 1U);
+        server.resume_.cancel();
+        BOOST_CHECK_EQUAL((co_await std::move(one)).status_code_, 200U);
+        BOOST_CHECK_EQUAL((co_await std::move(two)).status_code_, 200U);
+        BOOST_CHECK_EQUAL((co_await std::move(three)).status_code_, 200U);
+        BOOST_CHECK_EQUAL(server.accepted_conns_.load(), 1U);
+        const std::vector<std::string> expected{"/queued-one", "/queued-two", "/queued-three"};
+        BOOST_CHECK_EQUAL_COLLECTIONS(server.resumed_paths_.begin(), server.resumed_paths_.end(),
+                                      expected.begin(), expected.end());
+        co_await delay(175ms);
+        BOOST_CHECK_EQUAL(http2PoolStats(*pool).idle_, 0U);
+        std::string received;
+        std::array<std::byte, 4096> buf{};
+        while (const auto n = co_await slow.asyncReadChunk(buf))
+            received.append(reinterpret_cast<const char*>(buf.data()), n);
+        BOOST_CHECK_EQUAL(computeSha256Hex(received), computeSha256Hex(payload));
+        slow.close();
+        stats = http2PoolStats(*pool);
+        BOOST_CHECK_EQUAL(stats.waiting_, 0U);
+        BOOST_CHECK_EQUAL(stats.idle_, 1U);
+        BOOST_CHECK_EQUAL(stats.reused_, 4U);
+        BOOST_CHECK_EQUAL(stats.fresh_, 1U);
+
+        auto other = createHttpConnectionPool(shared);
+        auto other_cfg = cfg;
+        other_cfg.tls_policy_key_ = "second-policy";
+        HttpClient other_client(resolver, tls, cookies, other_cfg, other);
+        BOOST_CHECK_EQUAL((co_await other_client.asyncProbe(base + "/file.bin")).status_code_,
+                          200U);
+        BOOST_CHECK_EQUAL(http2PoolStats(*other).overflow_, 1U);
+        BOOST_CHECK_EQUAL(http2PoolStats(*other).idle_, 0U);
+        co_await delay(180ms);
+        BOOST_CHECK_EQUAL(http2PoolStats(*pool).expired_, 1U);
+        BOOST_CHECK_EQUAL(http2PoolStats(*pool).idle_, 0U);
+        BOOST_CHECK_EQUAL(*server.closed_, 2U);
+        BOOST_CHECK_EQUAL((co_await other_client.asyncProbe(base + "/file.bin")).status_code_,
+                          200U);
+        BOOST_CHECK_EQUAL(http2PoolStats(*other).idle_, 1U);
+        // An idle connection used again must not expire on its original deadline.
+        co_await delay(75ms);
+        const auto accepted = server.accepted_conns_.load();
+        BOOST_REQUIRE_EQUAL((co_await other_client.asyncProbe(base + "/file.bin")).status_code_,
+                            200U);
+        co_await delay(75ms);
+        BOOST_CHECK_EQUAL(http2PoolStats(*other).idle_, 1U);
+        BOOST_CHECK_EQUAL(server.accepted_conns_.load(), accepted);
+        // A second pause must not strand a waiter during explicit shutdown.
+        BOOST_REQUIRE_EQUAL((co_await other_client.asyncProbe(base + "/pause")).status_code_, 200U);
+        auto pending = other_client.asyncProbe(base + "/file.bin");
+        BOOST_CHECK_EQUAL(http2PoolStats(*other).waiting_, 1U);
+        clearHttpConnectionPool(*other);
+        BOOST_CHECK_THROW(static_cast<void>(co_await std::move(pending)), std::exception);
+        BOOST_CHECK_EQUAL(http2PoolStats(*other).waiting_, 0U);
+        server.resume_.cancel();
+        clearHttpConnectionPool(*pool);
+        co_await delay(10ms);
+        server.stop();
     };
     boost::cobalt::run(run());
 }

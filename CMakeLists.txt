@@ -235,7 +235,9 @@ add_library(
     src/protocol/http/ContentDecoder.cpp
     src/protocol/http/GzipDecoder.cpp
     src/protocol/http/HttpClient.cpp
+    $<$<BOOL:${ARIA2_NEXT_ENABLE_HTTP2}>:src/protocol/http/Http2Pool.cpp>
     $<$<BOOL:${ARIA2_NEXT_ENABLE_HTTP2}>:src/protocol/http/Http2Session.cpp>
+    $<$<BOOL:${ARIA2_NEXT_ENABLE_HTTP3}>:src/protocol/http/AltSvcCache.cpp>
     $<$<BOOL:${ARIA2_NEXT_ENABLE_HTTP3}>:src/protocol/http/Http3Session.cpp>
     src/protocol/ftp/FtpReply.cpp
     src/protocol/ftp/FtpClient.cpp

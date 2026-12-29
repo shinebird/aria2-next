@@ -80,6 +80,25 @@ namespace aria2_next::net
     [[nodiscard]] auto acquireCachedTlsSession(SSL_CTX* ctx, std::string_view key) noexcept
         -> SSL_SESSION*;
 
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+    struct Http3TlsContext
+    {
+            std::shared_ptr<SSL_CTX> ctx_;
+            bool check_certificate_ = true;
+            bool cacheable_ = true;
+            std::atomic<bool> current_{true};
+            std::chrono::steady_clock::time_point expires_ =
+                std::chrono::steady_clock::time_point::max();
+
+            [[nodiscard]] bool current() const noexcept
+            {
+                return current_.load(std::memory_order_acquire) &&
+                       (expires_ == std::chrono::steady_clock::time_point::max() ||
+                        std::chrono::steady_clock::now() < expires_);
+            }
+    };
+#endif
+
     // Owned by one download. Its HTTP and FTP segments run on the same I/O executor.
     class ClientTlsContext
     {
@@ -88,6 +107,10 @@ namespace aria2_next::net
                              std::shared_ptr<TlsSessionCache> shared_cache = nullptr);
             ClientTlsContext(core::BlockingPool& pool, const TlsContextOptions& options,
                              TlsSessionCacheRegistry& registry);
+#ifdef ARIA2_NEXT_HAVE_HTTP3
+            [[nodiscard]] auto asyncGetHttp3(TlsContextOptions options)
+                -> boost::cobalt::promise<std::shared_ptr<Http3TlsContext>>;
+#endif
             [[nodiscard]] auto asyncGet() -> boost::cobalt::promise<boost::asio::ssl::context*>;
 
         private:
