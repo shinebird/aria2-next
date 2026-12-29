@@ -104,7 +104,8 @@ namespace aria2_next::segment
                         gate->bypass();
                     gate->begin();
                 }
-                const bool borrowed = direct && lane.borrow(*ctx.disk_cache_, cursor);
+                const bool can_borrow = direct || ctx.allow_lane_borrow_;
+                const bool borrowed = can_borrow && lane.borrow(*ctx.disk_cache_, cursor);
                 if (!borrowed && io_buf.empty())
                     io_buf.resize(io_buffer_size);
                 const auto protocol_bucket = source->protocolBucket();
@@ -224,12 +225,26 @@ namespace aria2_next::segment
                 }
 
                 lane.release();
-                source->close();
                 if (cursor >= seg_end)
                 {
+                    if (!stopping())
+                    {
+                        try
+                        {
+                            co_await source->finishClean();
+                        }
+                        catch (...)
+                        {
+                        }
+                    }
+                    source->close();
                     ctx.scheduler_->finishSegment(seg_id);
                     consecutive_errors = 0U;
                     succeeded = true;
+                }
+                else
+                {
+                    source->close();
                 }
             }
             catch (const NoAvailableUriError&)

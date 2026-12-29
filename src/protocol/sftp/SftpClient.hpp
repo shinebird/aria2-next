@@ -51,6 +51,7 @@ namespace aria2_next::protocol::sftp
 
             [[nodiscard]] auto asyncReadChunk(std::span<std::byte> out)
                 -> boost::cobalt::promise<std::size_t>;
+            auto asyncFinish() -> boost::cobalt::promise<void>;
             auto close() noexcept -> void;
 
         private:
@@ -77,7 +78,8 @@ namespace aria2_next::protocol::sftp
                 -> boost::cobalt::promise<SftpRangeStream>;
 
         private:
-            net::DnsResolver* resolver_ = nullptr;
-            SftpClientConfig config_;
+            friend class SftpRangeStream;
+            struct Impl;
+            std::shared_ptr<Impl> impl_;
     };
 } // namespace aria2_next::protocol::sftp

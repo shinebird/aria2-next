@@ -28,6 +28,7 @@
 
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/error.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
@@ -289,15 +290,18 @@ namespace aria2_next::protocol::sftp
         struct SshStreamBio
         {
                 static constexpr std::size_t max_tx_stage = 262144U;
+                static constexpr std::size_t rx_buf_capacity = 262144U;
                 std::vector<std::byte> tx_buf_;
-                std::vector<std::byte> rx_buf_;
+                std::unique_ptr<std::byte[]> rx_buf_ =
+                    std::make_unique_for_overwrite<std::byte[]>(rx_buf_capacity);
                 std::size_t rx_offset_ = 0U;
+                std::size_t rx_size_ = 0U;
                 bool rx_eof_ = false;
                 std::string kbdint_password_;
 
                 [[nodiscard]] auto rxAvailable() const noexcept -> std::size_t
                 {
-                    return rx_buf_.size() - rx_offset_;
+                    return rx_size_ - rx_offset_;
                 }
         };
 
@@ -336,14 +340,16 @@ namespace aria2_next::protocol::sftp
                 return bio->rx_eof_ ? 0 : -EAGAIN;
             }
             const std::size_t take = std::min(length, avail);
-            const auto src =
-                std::span<const std::byte>(bio->rx_buf_).subspan(bio->rx_offset_, take);
-            std::ranges::copy(src, static_cast<std::byte*>(buffer));
+            std::memcpy(
+                buffer,
+                bio->rx_buf_.get() +
+                    bio->rx_offset_, // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                take);
             bio->rx_offset_ += take;
-            if (bio->rx_offset_ == bio->rx_buf_.size())
+            if (bio->rx_offset_ == bio->rx_size_)
             {
-                bio->rx_buf_.clear();
                 bio->rx_offset_ = 0U;
+                bio->rx_size_ = 0U;
             }
             return static_cast<ssize_t>(take);
         }
@@ -388,13 +394,15 @@ namespace aria2_next::protocol::sftp
             if ((dirs & LIBSSH2_SESSION_BLOCK_INBOUND) != 0 && bio.rxAvailable() == 0U &&
                 !bio.rx_eof_)
             {
-                std::array<std::byte, 65536> temp{};
+                bio.rx_offset_ = 0U;
+                bio.rx_size_ = 0U;
                 boost::system::error_code ec;
                 std::size_t n = 0U;
                 try
                 {
-                    n = co_await socket.async_read_some(boost::asio::buffer(temp),
-                                                        boost::cobalt::use_op);
+                    n = co_await socket.async_read_some(
+                        boost::asio::buffer(bio.rx_buf_.get(), SshStreamBio::rx_buf_capacity),
+                        boost::cobalt::use_op);
                 }
                 catch (const boost::system::system_error& se)
                 {
@@ -411,14 +419,46 @@ namespace aria2_next::protocol::sftp
                 }
                 else
                 {
-                    bio.rx_buf_.insert(bio.rx_buf_.end(), temp.begin(),
-                                       temp.begin() + static_cast<std::ptrdiff_t>(n));
+                    bio.rx_size_ = n;
                 }
             }
         }
 
+        struct SftpSessionKey
+        {
+                std::string host_;
+                std::uint16_t port_ = 22U;
+                std::string user_;
+                std::string password_;
+                net::ProxyKind proxy_kind_ = net::ProxyKind::none;
+                std::string proxy_host_;
+                std::uint16_t proxy_port_ = 0U;
+
+                [[nodiscard]] auto operator==(const SftpSessionKey&) const noexcept
+                    -> bool = default;
+        };
+
+        auto makeSessionKey(const SftpClientConfig& cfg, const ParsedSftpUri& uri) -> SftpSessionKey
+        {
+            const auto [user, password] = resolveCredentials(uri, cfg);
+            const auto proxy = selectProxy(cfg, uri.host_);
+            return SftpSessionKey{
+                .host_ = util::toLowerAscii(uri.host_),
+                .port_ = uri.port_,
+                .user_ = user,
+                .password_ = password,
+                .proxy_kind_ = proxy.kind_,
+                .proxy_host_ = proxy.kind_ == net::ProxyKind::none
+                                   ? std::string{}
+                                   : util::toLowerAscii(proxy.host_),
+                .proxy_port_ =
+                    proxy.kind_ == net::ProxyKind::none ? std::uint16_t{0U} : proxy.port_,
+            };
+        }
+
         struct SftpSessionBox
         {
+                SftpSessionKey key_;
                 net::CobaltTcpSocket socket_;
                 std::unique_ptr<SshStreamBio> bio_;
                 LIBSSH2_SESSION* session_ = nullptr;
@@ -503,10 +543,16 @@ namespace aria2_next::protocol::sftp
             const auto proxy = selectProxy(cfg, uri.host_);
             auto tcp_sock = co_await net::connectThroughProxy(resolver, proxy, uri.host_, uri.port_,
                                                               cfg.socket_recv_buffer_size_);
+            if (proxy.kind_ == net::ProxyKind::none)
+            {
+                boost::system::error_code nodelay_ec;
+                tcp_sock.set_option(boost::asio::ip::tcp::no_delay(true), nodelay_ec);
+            }
             boost::system::error_code nb_ec;
             tcp_sock.non_blocking(true, nb_ec);
 
             auto box = std::make_unique<SftpSessionBox>(std::move(tcp_sock));
+            box->key_ = makeSessionKey(cfg, uri);
             box->session_ = libssh2_session_init_ex(nullptr, nullptr, nullptr, box->bio_.get());
             if (box->session_ == nullptr)
             {
@@ -697,11 +743,50 @@ namespace aria2_next::protocol::sftp
         }
     } // namespace
 
+    struct SftpClient::Impl
+    {
+            static constexpr std::size_t max_idle_sessions = 8U;
+
+            net::DnsResolver* resolver_ = nullptr;
+            SftpClientConfig config_;
+            std::vector<std::unique_ptr<SftpSessionBox>> idle_sessions_;
+
+            auto takeIdleSession(const SftpSessionKey& key) -> std::unique_ptr<SftpSessionBox>
+            {
+                for (auto it = idle_sessions_.begin(); it != idle_sessions_.end(); ++it)
+                {
+                    if ((*it)->key_ == key)
+                    {
+                        auto box = std::move(*it);
+                        idle_sessions_.erase(it);
+                        return box;
+                    }
+                }
+                return nullptr;
+            }
+
+            auto returnIdleSession(std::unique_ptr<SftpSessionBox> box) -> void
+            {
+                if (!box || box->handle_ != nullptr || box->sftp_ == nullptr ||
+                    box->session_ == nullptr || !box->socket_.is_open() || box->bio_->rx_eof_)
+                {
+                    return;
+                }
+                if (idle_sessions_.size() >= max_idle_sessions)
+                {
+                    idle_sessions_.erase(idle_sessions_.begin());
+                }
+                idle_sessions_.push_back(std::move(box));
+            }
+    };
+
     struct SftpRangeStream::Impl
     {
+            std::shared_ptr<SftpClient::Impl> client_impl_;
             std::unique_ptr<SftpSessionBox> box_;
             std::optional<std::uint64_t> max_bytes_;
             std::uint64_t bytes_read_ = 0U;
+            bool reached_eof_ = false;
     };
 
     SftpRangeStream::SftpRangeStream() noexcept = default;
@@ -715,7 +800,8 @@ namespace aria2_next::protocol::sftp
     auto SftpRangeStream::asyncReadChunk(std::span<std::byte> out)
         -> boost::cobalt::promise<std::size_t>
     {
-        if (!impl_ || !impl_->box_ || impl_->box_->handle_ == nullptr || out.empty())
+        if (!impl_ || !impl_->box_ || impl_->box_->handle_ == nullptr || out.empty() ||
+            impl_->reached_eof_)
         {
             co_return 0U;
         }
@@ -731,25 +817,33 @@ namespace aria2_next::protocol::sftp
                 std::min<std::uint64_t>(want, *impl_->max_bytes_ - impl_->bytes_read_));
         }
 
-        while (true)
+        std::size_t total = 0U;
+        while (total < want)
         {
             const ssize_t rc = libssh2_sftp_read(
                 impl_->box_->handle_,
                 reinterpret_cast<char*>(
-                    out.data()), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-                want);
+                    out.data() + total), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast,
+                                         // cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                want - total);
             if (rc > 0)
             {
                 const auto got = static_cast<std::size_t>(rc);
+                total += got;
                 impl_->bytes_read_ += got;
-                co_return got;
+                continue;
             }
             if (rc == 0)
             {
-                co_return 0U;
+                impl_->reached_eof_ = true;
+                co_return total;
             }
             if (rc == LIBSSH2_ERROR_EAGAIN)
             {
+                if (total > 0U)
+                {
+                    co_return total;
+                }
                 co_await pumpSshIo(impl_->box_->socket_, impl_->box_->session_, *impl_->box_->bio_);
                 continue;
             }
@@ -759,6 +853,47 @@ namespace aria2_next::protocol::sftp
             }();
             throw std::runtime_error(msg);
         }
+        co_return total;
+    }
+
+    auto SftpRangeStream::asyncFinish() -> boost::cobalt::promise<void>
+    {
+        if (!impl_ || !impl_->box_)
+        {
+            co_return;
+        }
+        auto box = std::move(impl_->box_);
+        if (box->handle_ != nullptr && box->session_ != nullptr && box->sftp_ != nullptr &&
+            impl_->client_impl_ != nullptr)
+        {
+            try
+            {
+                while (true)
+                {
+                    const int rc = libssh2_sftp_close_handle(box->handle_);
+                    if (rc == 0)
+                    {
+                        box->handle_ = nullptr;
+                        break;
+                    }
+                    if (rc == LIBSSH2_ERROR_EAGAIN)
+                    {
+                        co_await pumpSshIo(box->socket_, box->session_, *box->bio_);
+                        continue;
+                    }
+                    box->handle_ = nullptr;
+                    box->closeAll();
+                    co_return;
+                }
+                impl_->client_impl_->returnIdleSession(std::move(box));
+                co_return;
+            }
+            catch (...)
+            {
+                box->handle_ = nullptr;
+            }
+        }
+        box->closeAll();
     }
 
     auto SftpRangeStream::close() noexcept -> void
@@ -771,8 +906,10 @@ namespace aria2_next::protocol::sftp
     }
 
     SftpClient::SftpClient(net::DnsResolver& resolver, SftpClientConfig config)
-        : resolver_(&resolver), config_(std::move(config))
+        : impl_(std::make_shared<Impl>())
     {
+        impl_->resolver_ = &resolver;
+        impl_->config_ = std::move(config);
     }
 
     SftpClient::~SftpClient() = default;
@@ -780,30 +917,64 @@ namespace aria2_next::protocol::sftp
     auto SftpClient::asyncProbe(std::string uri) -> boost::cobalt::promise<SftpProbeResult>
     {
         const auto parsed = parseSftpUri(uri);
-        auto box = co_await connectAndAuthenticateSftp(*resolver_, config_, parsed);
+        const auto key = makeSessionKey(impl_->config_, parsed);
+        auto box = impl_->takeIdleSession(key);
+        const bool reused = (box != nullptr);
+        if (!box)
+        {
+            box = co_await connectAndAuthenticateSftp(*impl_->resolver_, impl_->config_, parsed);
+        }
 
         LIBSSH2_SFTP_ATTRIBUTES attrs{};
-        while (true)
+        auto runStat = [&](bool allow_stale_retry) -> boost::cobalt::promise<bool>
         {
-            const int rc = libssh2_sftp_stat_ex(
-                box->sftp_, parsed.remote_path_.c_str(),
-                static_cast<unsigned int>(parsed.remote_path_.size()), LIBSSH2_SFTP_STAT, &attrs);
-            if (rc == 0)
+            while (true)
             {
-                break;
+                const int rc =
+                    libssh2_sftp_stat_ex(box->sftp_, parsed.remote_path_.c_str(),
+                                         static_cast<unsigned int>(parsed.remote_path_.size()),
+                                         LIBSSH2_SFTP_STAT, &attrs);
+                if (rc == 0)
+                {
+                    co_return true;
+                }
+                if (rc == LIBSSH2_ERROR_EAGAIN)
+                {
+                    co_await pumpSshIo(box->socket_, box->session_, *box->bio_);
+                    continue;
+                }
+                if (allow_stale_retry && rc != LIBSSH2_ERROR_SFTP_PROTOCOL)
+                {
+                    co_return false;
+                }
+                const unsigned long fx_err = libssh2_sftp_last_error(box->sftp_);
+                auto msg = [&]() NO_INLINE
+                {
+                    return std::format("SFTP stat '{}' failed (rc={}, fx_err={})",
+                                       parsed.remote_path_, rc, fx_err);
+                }();
+                throw std::runtime_error(msg);
             }
-            if (rc == LIBSSH2_ERROR_EAGAIN)
+        };
+
+        bool stated = false;
+        try
+        {
+            stated = co_await runStat(reused);
+        }
+        catch (...)
+        {
+            if (!reused)
             {
-                co_await pumpSshIo(box->socket_, box->session_, *box->bio_);
-                continue;
+                throw;
             }
-            const unsigned long fx_err = libssh2_sftp_last_error(box->sftp_);
-            auto msg = [&]() NO_INLINE
-            {
-                return std::format("SFTP stat '{}' failed (rc={}, fx_err={})", parsed.remote_path_,
-                                   rc, fx_err);
-            }();
-            throw std::runtime_error(msg);
+            stated = false;
+        }
+        if (!stated)
+        {
+            box->closeAll();
+            box = co_await connectAndAuthenticateSftp(*impl_->resolver_, impl_->config_, parsed);
+            (void)co_await runStat(false);
         }
 
         SftpProbeResult out;
@@ -818,7 +989,7 @@ namespace aria2_next::protocol::sftp
             out.remote_mtime_ =
                 std::chrono::system_clock::time_point(std::chrono::seconds(attrs.mtime));
         }
-        box->closeAll();
+        impl_->returnIdleSession(std::move(box));
         co_return out;
     }
 
@@ -827,31 +998,87 @@ namespace aria2_next::protocol::sftp
         -> boost::cobalt::promise<SftpRangeStream>
     {
         const auto parsed = parseSftpUri(uri);
-        auto box = co_await connectAndAuthenticateSftp(*resolver_, config_, parsed);
-
-        while (true)
+        const auto key = makeSessionKey(impl_->config_, parsed);
+        auto box = impl_->takeIdleSession(key);
+        const bool reused = (box != nullptr);
+        if (!box)
         {
-            box->handle_ =
-                libssh2_sftp_open_ex(box->sftp_, parsed.remote_path_.c_str(),
-                                     static_cast<unsigned int>(parsed.remote_path_.size()),
-                                     LIBSSH2_FXF_READ, 0L, LIBSSH2_SFTP_OPENFILE);
-            if (box->handle_ != nullptr)
+            box = co_await connectAndAuthenticateSftp(*impl_->resolver_, impl_->config_, parsed);
+        }
+
+        auto openHandle = [&]() -> boost::cobalt::promise<bool>
+        {
+            while (true)
             {
-                break;
+                box->handle_ =
+                    libssh2_sftp_open_ex(box->sftp_, parsed.remote_path_.c_str(),
+                                         static_cast<unsigned int>(parsed.remote_path_.size()),
+                                         LIBSSH2_FXF_READ, 0L, LIBSSH2_SFTP_OPENFILE);
+                if (box->handle_ != nullptr)
+                {
+                    co_return true;
+                }
+                const int rc = libssh2_session_last_errno(box->session_);
+                if (rc == LIBSSH2_ERROR_EAGAIN)
+                {
+                    co_await pumpSshIo(box->socket_, box->session_, *box->bio_);
+                    continue;
+                }
+                if (reused && rc != LIBSSH2_ERROR_SFTP_PROTOCOL)
+                {
+                    co_return false;
+                }
+                const unsigned long fx_err = libssh2_sftp_last_error(box->sftp_);
+                auto msg = [&]() NO_INLINE
+                {
+                    return std::format("SFTP open '{}' failed (rc={}, fx_err={})",
+                                       parsed.remote_path_, rc, fx_err);
+                }();
+                throw std::runtime_error(msg);
             }
-            const int rc = libssh2_session_last_errno(box->session_);
-            if (rc == LIBSSH2_ERROR_EAGAIN)
+        };
+
+        bool opened = false;
+        try
+        {
+            opened = co_await openHandle();
+        }
+        catch (...)
+        {
+            if (!reused)
             {
-                co_await pumpSshIo(box->socket_, box->session_, *box->bio_);
-                continue;
+                throw;
             }
-            const unsigned long fx_err = libssh2_sftp_last_error(box->sftp_);
-            auto msg = [&]() NO_INLINE
+            opened = false;
+        }
+        if (!opened)
+        {
+            box->closeAll();
+            box = co_await connectAndAuthenticateSftp(*impl_->resolver_, impl_->config_, parsed);
+            while (true)
             {
-                return std::format("SFTP open '{}' failed (rc={}, fx_err={})", parsed.remote_path_,
-                                   rc, fx_err);
-            }();
-            throw std::runtime_error(msg);
+                box->handle_ =
+                    libssh2_sftp_open_ex(box->sftp_, parsed.remote_path_.c_str(),
+                                         static_cast<unsigned int>(parsed.remote_path_.size()),
+                                         LIBSSH2_FXF_READ, 0L, LIBSSH2_SFTP_OPENFILE);
+                if (box->handle_ != nullptr)
+                {
+                    break;
+                }
+                const int rc = libssh2_session_last_errno(box->session_);
+                if (rc == LIBSSH2_ERROR_EAGAIN)
+                {
+                    co_await pumpSshIo(box->socket_, box->session_, *box->bio_);
+                    continue;
+                }
+                const unsigned long fx_err = libssh2_sftp_last_error(box->sftp_);
+                auto msg = [&]() NO_INLINE
+                {
+                    return std::format("SFTP open '{}' failed (rc={}, fx_err={})",
+                                       parsed.remote_path_, rc, fx_err);
+                }();
+                throw std::runtime_error(msg);
+            }
         }
 
         if (range_start > 0U)
@@ -860,6 +1087,7 @@ namespace aria2_next::protocol::sftp
         }
 
         auto stream_impl = std::make_unique<SftpRangeStream::Impl>();
+        stream_impl->client_impl_ = impl_;
         stream_impl->box_ = std::move(box);
         if (range_end_inclusive.has_value() && *range_end_inclusive >= range_start)
         {

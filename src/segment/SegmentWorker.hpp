@@ -41,6 +41,7 @@ namespace aria2_next::segment
             // Set by openRange for this worker, including on retries.
             const bool* direct_read_ = nullptr;
             bool allow_large_direct_read_ = false;
+            bool allow_lane_borrow_ = false;
     };
 
     // Shared non-template coroutine worker loop driven by any Proxy RangeSourceFacade.

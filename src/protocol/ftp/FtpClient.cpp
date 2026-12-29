@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -282,8 +283,15 @@ namespace aria2_next::protocol::ftp
             net::ClientTlsContext* tls_context_ = nullptr;
             FtpClientConfig config_;
             std::vector<std::unique_ptr<FtpControlSession>> idle_sessions_;
+            std::unordered_set<std::string> no_epsv_hosts_;
 
-            auto takeIdleSession(const FtpSessionKey& key) -> std::unique_ptr<FtpControlSession>
+            [[nodiscard]] static auto makeHostPortKey(const ParsedFtpUri& uri) -> std::string
+            {
+                return util::toLowerAscii(uri.host_) + ":" + std::to_string(uri.port_);
+            }
+
+            auto takeIdleSession(const FtpSessionKey& key, bool require_initial_pwd)
+                -> std::unique_ptr<FtpControlSession>
             {
                 if (!config_.reuse_connection_)
                 {
@@ -291,7 +299,10 @@ namespace aria2_next::protocol::ftp
                 }
                 for (auto it = idle_sessions_.begin(); it != idle_sessions_.end(); ++it)
                 {
-                    if ((*it)->key_ == key)
+                    const auto& s = *it;
+                    const bool pwd_ok = !require_initial_pwd || !s->initial_pwd_.empty() ||
+                                        (!s->current_is_root_ && s->current_dir_segments_.empty());
+                    if (s->key_ == key && pwd_ok)
                     {
                         auto sess = std::move(*it);
                         idle_sessions_.erase(it);
@@ -320,6 +331,11 @@ namespace aria2_next::protocol::ftp
                                     : co_await tls_context_->asyncGet();
                 auto tcp_sock =
                     co_await net::connectThroughProxy(*resolver_, proxy, uri.host_, uri.port_);
+                if (proxy.kind_ == net::ProxyKind::none)
+                {
+                    boost::system::error_code nodelay_ec;
+                    tcp_sock.set_option(boost::asio::ip::tcp::no_delay(true), nodelay_ec);
+                }
 
                 auto sess = std::make_unique<FtpControlSession>();
                 sess->key_ = FtpSessionKey{uri.host_, uri.port_, user, uri.security_, xfer_type};
@@ -345,6 +361,7 @@ namespace aria2_next::protocol::ftp
                     hs.split_mode_ = config_.tls_split_mode_;
                     hs.session_slot_ = &sess->tls_session_slot_;
                     hs.bind_control_session_ = true;
+                    hs.session_cache_key_ = makeHostPortKey(uri) + "|ftps";
                     return hs;
                 };
 
@@ -483,13 +500,17 @@ namespace aria2_next::protocol::ftp
                     throw std::runtime_error(msg);
                 }
 
-                // Record initial PWD so reused sessions can navigate back cleanly
-                const auto pwd_rep = co_await sess->sendCommand("PWD");
-                if (pwd_rep.code_ == 257U)
+                // Record initial PWD only when session reuse may need to return from a relative
+                // dir.
+                if (config_.reuse_connection_ && !uri.is_absolute_root_)
                 {
-                    if (const auto pwd = parsePwdReply(pwd_rep.message_))
+                    const auto pwd_rep = co_await sess->sendCommand("PWD");
+                    if (pwd_rep.code_ == 257U)
                     {
-                        sess->initial_pwd_ = *pwd;
+                        if (const auto pwd = parsePwdReply(pwd_rep.message_))
+                        {
+                            sess->initial_pwd_ = *pwd;
+                        }
                     }
                 }
 
@@ -501,7 +522,7 @@ namespace aria2_next::protocol::ftp
             {
                 const auto [user, _] = resolveCredentials(uri, config_);
                 const FtpSessionKey key{uri.host_, uri.port_, user, uri.security_, xfer_type};
-                if (auto pooled = takeIdleSession(key))
+                if (auto pooled = takeIdleSession(key, !uri.is_absolute_root_))
                 {
                     try
                     {
@@ -606,8 +627,20 @@ namespace aria2_next::protocol::ftp
                     }
                     else if (abor_rep.code_ == 226U || abor_rep.code_ == 225U)
                     {
-                        impl_->client_impl_->returnIdleSession(std::move(impl_->session_));
-                        co_return;
+                        // Guard against the server having emitted 226 Transfer complete before
+                        // seeing ABOR, leaving a second 226/225 reply queued on the control stream.
+                        auto sync_rep = co_await impl_->session_->sendCommand("NOOP");
+                        if (sync_rep.code_ == 226U || sync_rep.code_ == 225U ||
+                            sync_rep.code_ == 426U)
+                        {
+                            sync_rep = co_await impl_->session_->readReply();
+                        }
+                        if (sync_rep.code_ == 200U || sync_rep.code_ == 500U ||
+                            sync_rep.code_ == 502U)
+                        {
+                            impl_->client_impl_->returnIdleSession(std::move(impl_->session_));
+                            co_return;
+                        }
                     }
                 }
                 catch (...)
@@ -615,6 +648,7 @@ namespace aria2_next::protocol::ftp
                 }
             }
             impl_->session_->close();
+            impl_->session_.reset();
         }
     }
 
@@ -644,7 +678,8 @@ namespace aria2_next::protocol::ftp
 
     FtpClient::~FtpClient() = default;
 
-    auto FtpClient::asyncProbe(std::string uri) -> boost::cobalt::promise<FtpProbeResult>
+    auto FtpClient::asyncProbe(std::string uri, FtpProbeOptions options)
+        -> boost::cobalt::promise<FtpProbeResult>
     {
         const auto parsed = parseFtpUri(uri, impl_->config_.default_security_);
         const FtpTransferType xfer_type =
@@ -657,12 +692,15 @@ namespace aria2_next::protocol::ftp
         out.is_ftps_ = (parsed.security_ != FtpSecurityMode::none);
 
         // Optional MDTM for --remote-time
-        const auto mdtm_cmd = [&]() NO_INLINE
-        { return std::format("MDTM {}", parsed.filename_); }();
-        const auto mdtm_rep = co_await sess->sendCommand(mdtm_cmd);
-        if (mdtm_rep.code_ == 213U)
+        if (options.need_mtime_)
         {
-            out.remote_mtime_ = parseMdtmReply(mdtm_rep.message_);
+            const auto mdtm_cmd = [&]() NO_INLINE
+            { return std::format("MDTM {}", parsed.filename_); }();
+            const auto mdtm_rep = co_await sess->sendCommand(mdtm_cmd);
+            if (mdtm_rep.code_ == 213U)
+            {
+                out.remote_mtime_ = parseMdtmReply(mdtm_rep.message_);
+            }
         }
 
         // SIZE for total length
@@ -685,8 +723,8 @@ namespace aria2_next::protocol::ftp
         }
 
         // Verify REST support (binary mode only per RFC 3659)
-        if (xfer_type == FtpTransferType::binary && out.total_length_.has_value() &&
-            *out.total_length_ > 0U)
+        if (options.need_rest_probe_ && xfer_type == FtpTransferType::binary &&
+            out.total_length_.has_value() && *out.total_length_ > 0U)
         {
             const auto rest1 = co_await sess->sendCommand("REST 1");
             if (rest1.code_ == 350U)
@@ -718,7 +756,8 @@ namespace aria2_next::protocol::ftp
         if (impl_->config_.pasv_ || proxy.kind_ != net::ProxyKind::none)
         {
             std::optional<PasvEndpoint> pasv_ep;
-            if (sess->epsv_supported_)
+            const auto host_port_key = FtpClient::Impl::makeHostPortKey(parsed);
+            if (sess->epsv_supported_ && !impl_->no_epsv_hosts_.contains(host_port_key))
             {
                 const auto epsv_rep = co_await sess->sendCommand("EPSV");
                 if (epsv_rep.code_ == 229U)
@@ -728,6 +767,7 @@ namespace aria2_next::protocol::ftp
                 else
                 {
                     sess->epsv_supported_ = false;
+                    impl_->no_epsv_hosts_.insert(host_port_key);
                 }
             }
 
@@ -899,7 +939,7 @@ namespace aria2_next::protocol::ftp
             data_hs.split_mode_ = impl_->config_.tls_split_mode_;
             data_hs.session_slot_ = &sess->tls_session_slot_;
             data_hs.reuse_control_session_ = true;
-            data_hs.input_buffer_size_ = 65536U;
+            data_hs.input_buffer_size_ = 256U * 1024U;
             auto* ssl_ctx = co_await impl_->tls_context_->asyncGet();
             data_stream = co_await net::upgradeToTlsStream(std::move(data_tcp), *ssl_ctx, data_hs);
         }

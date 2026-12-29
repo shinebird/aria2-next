@@ -4,9 +4,13 @@
 #include "core/ExitCode.hpp"
 #include "core/RateLimiter.hpp"
 #include "core/StreamDownloadTask.hpp"
+#include "net/DnsResolver.hpp"
+#include "net/TlsContextFactory.hpp"
 #include "option/OptionStore.hpp"
 #include "option/PrefId.hpp"
+#include "protocol/ftp/FtpClient.hpp"
 #include "protocol/ftp/FtpReply.hpp"
+#include "protocol/sftp/SftpClient.hpp"
 #include "storage/ResumeDatabase.hpp"
 #include "util/TimeParse.hpp"
 
@@ -140,10 +144,18 @@ namespace
             boost::asio::ip::tcp::acceptor acceptor_;
             boost::asio::ssl::context* tls_ctx_ = nullptr;
             bool implicit_tls_ = false;
+            bool reject_epsv_ = false;
             std::string payload_;
             std::atomic<bool> stop_{false};
+            std::atomic<std::uint32_t> connections_{0U};
             std::atomic<std::uint32_t> retr_count_{0U};
+            std::atomic<std::uint32_t> mdtm_count_{0U};
+            std::atomic<std::uint32_t> rest_count_{0U};
+            std::atomic<std::uint32_t> pwd_count_{0U};
+            std::atomic<std::uint32_t> epsv_count_{0U};
+            std::atomic<std::uint32_t> abor_count_{0U};
             std::atomic<std::uint32_t> data_tls_reused_{0U};
+            std::atomic<std::uint32_t> ctrl_tls_reused_{0U};
 
             EmbeddedFtpServer(std::string payload, boost::asio::ssl::context* tls_ctx = nullptr,
                               bool implicit_tls = false)
@@ -161,6 +173,7 @@ namespace
 
             auto handleClient(boost::asio::ip::tcp::socket raw_sock) -> boost::cobalt::task<void>
             {
+                connections_.fetch_add(1U, std::memory_order_relaxed);
                 try
                 {
                     using SslSock = boost::asio::ssl::stream<boost::asio::ip::tcp::socket>;
@@ -175,6 +188,10 @@ namespace
                         tls_ctrl = std::make_unique<SslSock>(std::move(raw_sock), *tls_ctx_);
                         co_await tls_ctrl->async_handshake(boost::asio::ssl::stream_base::server,
                                                            boost::cobalt::use_op);
+                        if (SSL_session_reused(tls_ctrl->native_handle()) == 1)
+                        {
+                            ctrl_tls_reused_.fetch_add(1U, std::memory_order_relaxed);
+                        }
                         ctrl_is_tls = true;
                     }
                     else
@@ -237,6 +254,10 @@ namespace
                             plain_ctrl.reset();
                             co_await tls_ctrl->async_handshake(
                                 boost::asio::ssl::stream_base::server, boost::cobalt::use_op);
+                            if (SSL_session_reused(tls_ctrl->native_handle()) == 1)
+                            {
+                                ctrl_tls_reused_.fetch_add(1U, std::memory_order_relaxed);
+                            }
                             ctrl_is_tls = true;
                         }
                         else if (cmd == "USER")
@@ -262,6 +283,7 @@ namespace
                         }
                         else if (cmd == "PWD")
                         {
+                            pwd_count_.fetch_add(1U, std::memory_order_relaxed);
                             co_await writeCtrl("257 \"/\" is current directory\r\n");
                         }
                         else if (cmd == "CWD")
@@ -270,6 +292,7 @@ namespace
                         }
                         else if (cmd == "MDTM")
                         {
+                            mdtm_count_.fetch_add(1U, std::memory_order_relaxed);
                             co_await writeCtrl("213 20260115123045\r\n");
                         }
                         else if (cmd == "SIZE")
@@ -286,11 +309,18 @@ namespace
                         }
                         else if (cmd == "REST")
                         {
+                            rest_count_.fetch_add(1U, std::memory_order_relaxed);
                             rest_offset = std::stoull(arg);
                             co_await writeCtrl("350 Restarting at " + arg + "\r\n");
                         }
                         else if (cmd == "EPSV")
                         {
+                            epsv_count_.fetch_add(1U, std::memory_order_relaxed);
+                            if (reject_epsv_)
+                            {
+                                co_await writeCtrl("502 EPSV not supported\r\n");
+                                continue;
+                            }
                             active_ep.reset();
                             pasv_acceptor = std::make_unique<boost::asio::ip::tcp::acceptor>(
                                 boost::cobalt::this_thread::get_executor(),
@@ -299,6 +329,18 @@ namespace
                             const auto p = pasv_acceptor->local_endpoint().port();
                             co_await writeCtrl("229 Entering Extended Passive Mode (|||" +
                                                std::to_string(p) + "|)\r\n");
+                        }
+                        else if (cmd == "PASV")
+                        {
+                            active_ep.reset();
+                            pasv_acceptor = std::make_unique<boost::asio::ip::tcp::acceptor>(
+                                boost::cobalt::this_thread::get_executor(),
+                                boost::asio::ip::tcp::endpoint(
+                                    boost::asio::ip::make_address_v4("127.0.0.1"), 0U));
+                            const auto p = pasv_acceptor->local_endpoint().port();
+                            co_await writeCtrl("227 Entering Passive Mode (127,0,0,1," +
+                                               std::to_string((p >> 8U) & 0xFFU) + "," +
+                                               std::to_string(p & 0xFFU) + ").\r\n");
                         }
                         else if (cmd == "EPRT")
                         {
@@ -386,6 +428,7 @@ namespace
                         }
                         else if (cmd == "ABOR")
                         {
+                            abor_count_.fetch_add(1U, std::memory_order_relaxed);
                             co_await writeCtrl("226 ABOR complete\r\n");
                         }
                         else if (cmd == "QUIT")
@@ -696,6 +739,8 @@ namespace
             std::vector<std::uint8_t> host_key_blob_;
             std::string host_key_sha256_hex_;
             std::atomic<bool> stop_{false};
+            std::atomic<std::uint32_t> connections_{0U};
+            std::atomic<std::uint32_t> close_handle_count_{0U};
 
             explicit EmbeddedSftpServer(std::string payload)
                 : acceptor_(boost::cobalt::this_thread::get_executor(),
@@ -722,6 +767,7 @@ namespace
 
             auto handleSession(boost::asio::ip::tcp::socket sock) -> boost::cobalt::task<void>
             {
+                connections_.fetch_add(1U, std::memory_order_relaxed);
                 try
                 {
                     // 1. Banner exchange
@@ -1102,6 +1148,7 @@ namespace
                                 }
                                 else if (fx_type == 4U) // SSH_FXP_CLOSE
                                 {
+                                    close_handle_count_.fetch_add(1U, std::memory_order_relaxed);
                                     const std::uint32_t req_id =
                                         ssh_mock::readU32(frame.data() + 1U);
                                     fx_rep.push_back(101U); // SSH_FXP_STATUS
@@ -1565,6 +1612,186 @@ namespace
         http_srv.stop();
         std::filesystem::remove_all(tmp_dir);
     }
+    auto runBatch3OptimizationTests() -> boost::cobalt::task<void>
+    {
+        const std::string payload = makePayload(2U * 1024U * 1024U);
+        const std::string expected_sha = sha256Hex(payload);
+        const std::string small_payload = makePayload(256U * 1024U);
+        const std::string small_sha = sha256Hex(small_payload);
+        auto tls_ctx = createSelfSignedTlsServerCtx();
+
+        EmbeddedFtpServer ftp_srv(payload, nullptr, false);
+        EmbeddedFtpServer no_epsv_srv(small_payload, nullptr, false);
+        no_epsv_srv.reject_epsv_ = true;
+        EmbeddedFtpServer ftpes_srv(payload, &tls_ctx, false);
+        EmbeddedSftpServer sftp_srv(small_payload);
+
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), ftp_srv.serveLoop(),
+                             [](std::exception_ptr) -> void {});
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), no_epsv_srv.serveLoop(),
+                             [](std::exception_ptr) -> void {});
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), ftpes_srv.serveLoop(),
+                             [](std::exception_ptr) -> void {});
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), sftp_srv.serveLoop(),
+                             [](std::exception_ptr) -> void {});
+
+        BlockingPool pool(2U);
+        aria2_next::net::DnsResolver resolver;
+        aria2_next::net::TlsContextOptions tls_opts;
+        tls_opts.check_certificate_ = false;
+        aria2_next::net::ClientTlsContext client_tls(pool, tls_opts);
+
+        // 1. FTP probe option skips MDTM/REST/PWD + asyncFinishOrAbort() reuses control session
+        {
+            aria2_next::protocol::ftp::FtpClientConfig cfg;
+            cfg.reuse_connection_ = true;
+            aria2_next::protocol::ftp::FtpClient client(resolver, client_tls, cfg);
+            const std::string url =
+                "ftp://127.0.0.1:" + std::to_string(ftp_srv.port()) + "/%2Fpub/payload.bin";
+
+            const auto probe = co_await client.asyncProbe(url, {false, false});
+            BOOST_REQUIRE(probe.total_length_.has_value());
+            BOOST_CHECK_EQUAL(*probe.total_length_, payload.size());
+            BOOST_CHECK(!probe.remote_mtime_.has_value());
+            BOOST_CHECK(!probe.accept_ranges_);
+            BOOST_CHECK_EQUAL(ftp_srv.mdtm_count_.load(), 0U);
+            BOOST_CHECK_EQUAL(ftp_srv.rest_count_.load(), 0U);
+            BOOST_CHECK_EQUAL(ftp_srv.pwd_count_.load(), 0U);
+            BOOST_CHECK_EQUAL(ftp_srv.connections_.load(), 1U);
+
+            auto readExactRange = [&](std::uint64_t start,
+                                      std::size_t len) -> boost::cobalt::promise<std::string>
+            {
+                auto stream = co_await client.asyncOpenRange(url, start, start + len - 1U);
+                std::string out(len, '\0');
+                std::size_t off = 0U;
+                while (off < len)
+                {
+                    const auto got = co_await stream.asyncReadChunk(
+                        std::as_writable_bytes(std::span<char>(out).subspan(off)));
+                    BOOST_REQUIRE_GT(got, 0U);
+                    off += got;
+                }
+                co_await stream.asyncFinishOrAbort();
+                co_return out;
+            };
+
+            const auto s1 = co_await readExactRange(0U, 64U * 1024U);
+            const auto s2 = co_await readExactRange(64U * 1024U, 64U * 1024U);
+            BOOST_CHECK_EQUAL(ftp_srv.connections_.load(), 1U);
+            BOOST_CHECK_EQUAL(ftp_srv.abor_count_.load(), 2U);
+            BOOST_CHECK(s1 == payload.substr(0U, 64U * 1024U));
+            BOOST_CHECK(s2 == payload.substr(64U * 1024U, 64U * 1024U));
+        }
+
+        // 2. Host-level EPSV unsupported cache persists across separate control sessions
+        {
+            aria2_next::protocol::ftp::FtpClientConfig cfg;
+            cfg.reuse_connection_ = false;
+            aria2_next::protocol::ftp::FtpClient client(resolver, client_tls, cfg);
+            const std::string url =
+                "ftp://127.0.0.1:" + std::to_string(no_epsv_srv.port()) + "/%2Fpub/payload.bin";
+
+            for (int i = 0; i < 2; ++i)
+            {
+                auto stream = co_await client.asyncOpenRange(url, 0U, std::nullopt);
+                std::string out;
+                std::array<std::byte, 65536> buf{};
+                while (true)
+                {
+                    const auto got = co_await stream.asyncReadChunk(buf);
+                    if (got == 0U)
+                    {
+                        break;
+                    }
+                    out.append(reinterpret_cast<const char*>(buf.data()), got);
+                }
+                BOOST_CHECK_EQUAL(sha256Hex(out), small_sha);
+            }
+            BOOST_CHECK_EQUAL(no_epsv_srv.connections_.load(), 2U);
+            BOOST_CHECK_EQUAL(no_epsv_srv.epsv_count_.load(), 1U);
+        }
+
+        // 3. FTPS control TLS session_cache_key_ reuse + 256 KiB BulkTls BIO over 2 MiB payload
+        {
+            aria2_next::protocol::ftp::FtpClientConfig cfg;
+            cfg.reuse_connection_ = false;
+            cfg.check_certificate_ = false;
+            aria2_next::protocol::ftp::FtpClient client(resolver, client_tls, cfg);
+            const std::string url =
+                "ftpes://127.0.0.1:" + std::to_string(ftpes_srv.port()) + "/%2Fpub/payload.bin";
+
+            for (int i = 0; i < 2; ++i)
+            {
+                auto stream = co_await client.asyncOpenRange(url, 0U, std::nullopt);
+                std::string out;
+                out.reserve(payload.size());
+                std::vector<std::byte> buf(256U * 1024U);
+                while (true)
+                {
+                    const auto got = co_await stream.asyncReadChunk(buf);
+                    if (got == 0U)
+                    {
+                        break;
+                    }
+                    out.append(reinterpret_cast<const char*>(buf.data()), got);
+                }
+                BOOST_CHECK_EQUAL(sha256Hex(out), expected_sha);
+            }
+            BOOST_CHECK_EQUAL(ftpes_srv.connections_.load(), 2U);
+            BOOST_CHECK_GE(ftpes_srv.ctrl_tls_reused_.load(), 1U);
+        }
+
+        // 4. SFTP idle session reuse (probe -> open -> finish -> open -> finish) + read-ahead drain
+        {
+            aria2_next::protocol::sftp::SftpClientConfig cfg;
+            cfg.expected_host_key_md_ = "sha-256=" + sftp_srv.host_key_sha256_hex_;
+            aria2_next::protocol::sftp::SftpClient client(resolver, cfg);
+            const std::string url =
+                "sftp://alice:secret@127.0.0.1:" + std::to_string(sftp_srv.port()) +
+                "/pub/payload.bin";
+
+            const auto probe = co_await client.asyncProbe(url);
+            BOOST_CHECK_EQUAL(probe.total_length_, small_payload.size());
+            BOOST_CHECK_EQUAL(sftp_srv.connections_.load(), 1U);
+
+            auto s1 = co_await client.asyncOpenRange(url, 0U, 128U * 1024U - 1U);
+            std::string part1(128U * 1024U, '\0');
+            std::size_t off1 = 0U;
+            std::size_t calls1 = 0U;
+            while (off1 < part1.size())
+            {
+                const auto got = co_await s1.asyncReadChunk(
+                    std::as_writable_bytes(std::span<char>(part1).subspan(off1)));
+                BOOST_REQUIRE_GT(got, 0U);
+                off1 += got;
+                ++calls1;
+            }
+            co_await s1.asyncFinish();
+
+            auto s2 = co_await client.asyncOpenRange(url, 128U * 1024U, small_payload.size() - 1U);
+            std::string part2(128U * 1024U, '\0');
+            std::size_t off2 = 0U;
+            while (off2 < part2.size())
+            {
+                const auto got = co_await s2.asyncReadChunk(
+                    std::as_writable_bytes(std::span<char>(part2).subspan(off2)));
+                BOOST_REQUIRE_GT(got, 0U);
+                off2 += got;
+            }
+            co_await s2.asyncFinish();
+
+            BOOST_CHECK_EQUAL(sftp_srv.connections_.load(), 1U);
+            BOOST_CHECK_EQUAL(sftp_srv.close_handle_count_.load(), 2U);
+            BOOST_CHECK_LE(calls1, 5U);
+            BOOST_CHECK_EQUAL(sha256Hex(part1 + part2), small_sha);
+        }
+
+        ftp_srv.stop();
+        no_epsv_srv.stop();
+        ftpes_srv.stop();
+        sftp_srv.stop();
+    }
 } // namespace
 
 BOOST_AUTO_TEST_CASE(ftpReplyAndTimeParseUnitTest)
@@ -1617,4 +1844,9 @@ BOOST_AUTO_TEST_CASE(ftpFtpsAndSocks5LoopbackIntegrationTest)
 BOOST_AUTO_TEST_CASE(sftpAndCrossProtocolMirrorIntegrationTest)
 {
     boost::cobalt::run(runSftpAndCrossMirrorTests());
+}
+
+BOOST_AUTO_TEST_CASE(ftpAndSftpBatch3OptimizationsTest)
+{
+    boost::cobalt::run(runBatch3OptimizationTests());
 }

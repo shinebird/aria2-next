@@ -3,6 +3,7 @@
 #include "util/StringUtil.hpp"
 
 #include <cstddef>
+#include <deque>
 #include <format>
 #include <functional>
 #include <map>
@@ -33,17 +34,21 @@ namespace aria2_next::net
     struct TlsSessionCache
     {
             static constexpr std::size_t max_entries = 128U;
+            static constexpr std::size_t max_tickets_per_key = 4U;
 
             std::mutex mutex_;
-            std::unordered_map<std::string, SSL_SESSION*> by_key_;
+            std::unordered_map<std::string, std::deque<SSL_SESSION*>> by_key_;
             std::unordered_map<SSL_SESSION*, std::string> by_ptr_;
 
             ~TlsSessionCache()
             {
                 std::lock_guard lock(mutex_);
-                for (auto& [k, s] : by_key_)
+                for (auto& [k, queue] : by_key_)
                 {
-                    ::SSL_SESSION_free(s);
+                    for (SSL_SESSION* s : queue)
+                    {
+                        ::SSL_SESSION_free(s);
+                    }
                 }
                 by_key_.clear();
                 by_ptr_.clear();
@@ -56,23 +61,34 @@ namespace aria2_next::net
                     return false;
                 }
                 std::lock_guard lock(mutex_);
-                if (auto it = by_key_.find(key); it != by_key_.end())
+                if (by_ptr_.contains(session))
                 {
-                    by_ptr_.erase(it->second);
-                    ::SSL_SESSION_free(it->second);
-                    it->second = session;
+                    return false;
                 }
-                else
+                auto it = by_key_.find(key);
+                if (it == by_key_.end())
                 {
                     if (by_key_.size() >= max_entries)
                     {
                         auto victim = by_key_.begin();
-                        by_ptr_.erase(victim->second);
-                        ::SSL_SESSION_free(victim->second);
+                        for (SSL_SESSION* s : victim->second)
+                        {
+                            by_ptr_.erase(s);
+                            ::SSL_SESSION_free(s);
+                        }
                         by_key_.erase(victim);
                     }
-                    by_key_.emplace(key, session);
+                    it = by_key_.emplace(key, std::deque<SSL_SESSION*>{}).first;
                 }
+                auto& queue = it->second;
+                if (queue.size() >= max_tickets_per_key)
+                {
+                    SSL_SESSION* oldest = queue.front();
+                    queue.pop_front();
+                    by_ptr_.erase(oldest);
+                    ::SSL_SESSION_free(oldest);
+                }
+                queue.push_back(session);
                 by_ptr_.insert_or_assign(session, key);
                 return true;
             }
@@ -89,10 +105,13 @@ namespace aria2_next::net
                 {
                     return;
                 }
-                if (const auto key_it = by_key_.find(ptr_it->second);
-                    key_it != by_key_.end() && key_it->second == session)
+                if (const auto key_it = by_key_.find(ptr_it->second); key_it != by_key_.end())
                 {
-                    by_key_.erase(key_it);
+                    std::erase(key_it->second, session);
+                    if (key_it->second.empty())
+                    {
+                        by_key_.erase(key_it);
+                    }
                 }
                 by_ptr_.erase(ptr_it);
                 ::SSL_SESSION_free(session);
@@ -106,16 +125,41 @@ namespace aria2_next::net
                 }
                 std::lock_guard lock(mutex_);
                 const auto it = by_key_.find(std::string(key));
-                if (it == by_key_.end() || it->second == nullptr)
+                if (it == by_key_.end())
                 {
                     return nullptr;
                 }
-                if (::SSL_SESSION_is_resumable(it->second) != 1)
+                auto& queue = it->second;
+                while (!queue.empty())
                 {
-                    return nullptr;
+                    SSL_SESSION* cand = queue.front();
+                    if (cand == nullptr || ::SSL_SESSION_is_resumable(cand) != 1)
+                    {
+                        queue.pop_front();
+                        if (cand != nullptr)
+                        {
+                            by_ptr_.erase(cand);
+                            ::SSL_SESSION_free(cand);
+                        }
+                        continue;
+                    }
+                    // Consume oldest TLS 1.3 ticket (RFC 8446 single-use) so concurrent handshakes
+                    // and FTPS control->data reuse do not collide on the same ticket.
+                    if (::SSL_SESSION_get_protocol_version(cand) >= TLS1_3_VERSION)
+                    {
+                        queue.pop_front();
+                        by_ptr_.erase(cand);
+                        if (queue.empty())
+                        {
+                            by_key_.erase(it);
+                        }
+                        return cand;
+                    }
+                    ::SSL_SESSION_up_ref(cand);
+                    return cand;
                 }
-                ::SSL_SESSION_up_ref(it->second);
-                return it->second;
+                by_key_.erase(it);
+                return nullptr;
             }
     };
 

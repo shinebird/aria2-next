@@ -261,6 +261,7 @@ namespace aria2_next::core
                     selected_ = selector_->pick(uri_idx_);
                     uri_idx_ = *selected_ + 1;
                     bytes_ = 0;
+                    stream_end_offset_ = start;
                     failed_ = false;
                     started_ = std::chrono::steady_clock::now();
                     const auto& uri = uris_.at(*selected_);
@@ -330,7 +331,8 @@ namespace aria2_next::core
                             if (proto == UriProtocol::sftp)
                                 size = (co_await sftp_client_->asyncProbe(uri)).total_length_;
                             else
-                                size = (co_await ftp_client_->asyncProbe(uri)).total_length_;
+                                size = (co_await ftp_client_->asyncProbe(uri, {false, false}))
+                                           .total_length_;
                             if (size != expected_length_)
                                 throw std::runtime_error(
                                     "Mirror size does not match primary source");
@@ -421,6 +423,7 @@ namespace aria2_next::core
                         {
                             auto n = co_await fs->asyncReadChunk(out);
                             bytes_ += n;
+                            stream_end_offset_ += n;
                             if (active_server_ && n)
                                 active_server_->bytes_.fetch_add(n, std::memory_order_relaxed);
                             if (runtime_)
@@ -432,6 +435,7 @@ namespace aria2_next::core
                         {
                             auto n = co_await ss->asyncReadChunk(out);
                             bytes_ += n;
+                            stream_end_offset_ += n;
                             if (active_server_ && n)
                                 active_server_->bytes_.fetch_add(n, std::memory_order_relaxed);
                             if (runtime_)
@@ -446,6 +450,42 @@ namespace aria2_next::core
                         throw;
                     }
                     co_return 0U;
+                }
+
+                auto finishClean() -> boost::cobalt::promise<void>
+                {
+                    if (auto* fs = std::get_if<protocol::ftp::FtpRangeStream>(&active_stream_))
+                    {
+                        try
+                        {
+                            if (expected_length_.has_value() &&
+                                stream_end_offset_ >= *expected_length_)
+                            {
+                                std::array<std::byte, 64> drain{};
+                                if ((co_await fs->asyncReadChunk(drain)) == 0U)
+                                {
+                                    co_return;
+                                }
+                            }
+                            co_await fs->asyncFinishOrAbort();
+                        }
+                        catch (...)
+                        {
+                            fs->close();
+                        }
+                    }
+                    else if (auto* ss =
+                                 std::get_if<protocol::sftp::SftpRangeStream>(&active_stream_))
+                    {
+                        try
+                        {
+                            co_await ss->asyncFinish();
+                        }
+                        catch (...)
+                        {
+                            ss->close();
+                        }
+                    }
                 }
 
                 auto close() noexcept -> void
@@ -503,6 +543,7 @@ namespace aria2_next::core
                 std::shared_ptr<ActiveServer> active_server_;
                 std::chrono::steady_clock::time_point started_;
                 std::uint64_t bytes_ = 0;
+                std::uint64_t stream_end_offset_ = 0U;
                 bool failed_ = false;
                 ProtocolBucket active_bucket_ = ProtocolBucket::http;
                 std::variant<std::monostate, protocol::http::HttpRangeStream,
@@ -957,7 +998,13 @@ namespace aria2_next::core
                 else if (probe.protocol_ == UriProtocol::ftp ||
                          probe.protocol_ == UriProtocol::ftps)
                 {
-                    const auto fp = co_await ftp_client.asyncProbe(uri);
+                    protocol::ftp::FtpProbeOptions ftp_probe_opts;
+                    ftp_probe_opts.need_mtime_ = opts.getBool(PrefId::remote_time);
+                    const auto split_for_probe = static_cast<std::size_t>(
+                        std::max<std::int64_t>(1, opts.getInt64(PrefId::split)));
+                    ftp_probe_opts.need_rest_probe_ = (split_for_probe > 1U) || continue_opt ||
+                                                      preprobe_resume_offset.has_value();
+                    const auto fp = co_await ftp_client.asyncProbe(uri, ftp_probe_opts);
                     if (fp.is_ftps_)
                     {
                         probe.protocol_ = UriProtocol::ftps;
@@ -1414,6 +1461,11 @@ namespace aria2_next::core
                                 probe.final_uri_ == uris_.front() && cache_bytes == 16 * mib &&
                                 min_split >= mib && worker_count > 0 &&
                                 worker_count <= segment::HttpSegmentGate::max_workers;
+            const bool non_http_lane_borrow =
+                !resumed && cache_bytes >= mib && worker_count > 0 &&
+                worker_count <= segment::HttpSegmentGate::max_workers &&
+                (probe.protocol_ == UriProtocol::ftp || probe.protocol_ == UriProtocol::ftps ||
+                 probe.protocol_ == UriProtocol::sftp);
             if (!direct)
                 ticket.release();
             std::optional<segment::HttpSegmentGate> gate;
@@ -1426,6 +1478,7 @@ namespace aria2_next::core
             segment::WorkerContext worker_ctx;
             worker_ctx.gate_ = gate ? &*gate : nullptr;
             worker_ctx.allow_large_direct_read_ = (worker_count > 1U);
+            worker_ctx.allow_lane_borrow_ = non_http_lane_borrow;
             worker_ctx.scheduler_ = &scheduler;
             worker_ctx.disk_cache_ = &disk_cache;
             worker_ctx.rate_limiter_ = rate_limiter_;

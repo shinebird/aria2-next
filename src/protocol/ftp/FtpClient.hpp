@@ -45,6 +45,12 @@ namespace aria2_next::protocol::ftp
             bool is_ftps_ = false;
     };
 
+    struct FtpProbeOptions
+    {
+            bool need_mtime_ = true;
+            bool need_rest_probe_ = true;
+    };
+
     class FtpRangeStream
     {
         public:
@@ -80,7 +86,7 @@ namespace aria2_next::protocol::ftp
             FtpClient(const FtpClient&) = delete;
             auto operator=(const FtpClient&) -> FtpClient& = delete;
 
-            [[nodiscard]] auto asyncProbe(std::string uri)
+            [[nodiscard]] auto asyncProbe(std::string uri, FtpProbeOptions options = {})
                 -> boost::cobalt::promise<FtpProbeResult>;
 
             [[nodiscard]] auto asyncOpenRange(std::string uri, std::uint64_t range_start,
