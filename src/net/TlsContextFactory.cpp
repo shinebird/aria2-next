@@ -1,14 +1,19 @@
 #include "net/TlsContextFactory.hpp"
 #include "core/BlockingPool.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -19,6 +24,7 @@
 #include <boost/asio/ssl/verify_mode.hpp>
 
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
@@ -326,6 +332,95 @@ namespace aria2_next::net
             throw std::invalid_argument(
                 std::format("Unsupported min TLS version: '{}'", version_str));
         }
+        using DigestBytes = std::array<unsigned char, 32>;
+        constexpr std::uint64_t kMaxHashedTlsFileBytes = 16ULL * 1024ULL * 1024ULL;
+
+        auto usesCustomCa(const TlsContextOptions& options) noexcept -> bool
+        {
+            return options.check_certificate_ && !options.ca_certificate_path_.empty();
+        }
+
+        auto hasCustomTlsFiles(const TlsContextOptions& options) noexcept -> bool
+        {
+            return usesCustomCa(options) || !options.client_certificate_path_.empty() ||
+                   !options.client_private_key_path_.empty();
+        }
+
+        auto hashCustomTlsFiles(const TlsContextOptions& options) -> std::optional<DigestBytes>
+        {
+            using MdCtxPtr = std::unique_ptr<EVP_MD_CTX, decltype(&::EVP_MD_CTX_free)>;
+            MdCtxPtr ctx(::EVP_MD_CTX_new(), &::EVP_MD_CTX_free);
+            if (!ctx || ::EVP_DigestInit_ex(ctx.get(), ::EVP_sha256(), nullptr) != 1)
+            {
+                return std::nullopt;
+            }
+
+            std::array<char, 16384> buf{};
+            std::uint64_t total = 0;
+            auto feedFile = [&](unsigned char tag, const std::string& utf8_path) -> bool
+            {
+                if (utf8_path.empty())
+                {
+                    return true;
+                }
+                std::ifstream in(util::pathFromUtf8(utf8_path), std::ios::binary | std::ios::ate);
+                if (!in.is_open())
+                {
+                    return false;
+                }
+                const auto end = in.tellg();
+                if (end < 0)
+                {
+                    return false;
+                }
+                const auto size = static_cast<std::uint64_t>(end);
+                if (size > kMaxHashedTlsFileBytes || total > kMaxHashedTlsFileBytes - size)
+                {
+                    return false;
+                }
+                total += size;
+                in.seekg(0);
+
+                std::array<unsigned char, 9> header{};
+                header[0] = tag;
+                for (std::size_t i = 0; i < 8; ++i)
+                {
+                    header[1 + i] = static_cast<unsigned char>((size >> (i * 8U)) & 0xFFU);
+                }
+                if (::EVP_DigestUpdate(ctx.get(), header.data(), header.size()) != 1)
+                {
+                    return false;
+                }
+
+                while (in)
+                {
+                    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+                    const auto n = in.gcount();
+                    if (n > 0 &&
+                        ::EVP_DigestUpdate(ctx.get(), buf.data(), static_cast<std::size_t>(n)) != 1)
+                    {
+                        return false;
+                    }
+                }
+                return !in.bad();
+            };
+
+            if ((usesCustomCa(options) && !feedFile('C', options.ca_certificate_path_)) ||
+                !feedFile('T', options.client_certificate_path_) ||
+                !feedFile('K', options.client_private_key_path_))
+            {
+                return std::nullopt;
+            }
+
+            DigestBytes digest{};
+            unsigned int out_len = 0;
+            if (::EVP_DigestFinal_ex(ctx.get(), digest.data(), &out_len) != 1 ||
+                out_len != digest.size())
+            {
+                return std::nullopt;
+            }
+            return digest;
+        }
     } // namespace
 
     struct TlsSessionCacheRegistry::Impl
@@ -340,6 +435,14 @@ namespace aria2_next::net
 
                     auto operator==(const ConfigKey&) const -> bool = default;
             };
+
+            static auto makeConfigKey(const TlsContextOptions& options) -> ConfigKey
+            {
+                return ConfigKey{
+                    options.check_certificate_, options.min_tls_version_,
+                    usesCustomCa(options) ? options.ca_certificate_path_ : std::string{},
+                    options.client_certificate_path_, options.client_private_key_path_};
+            }
 
             struct ConfigKeyHash
             {
@@ -364,23 +467,67 @@ namespace aria2_next::net
                     std::shared_ptr<TlsSessionCache> session_cache_;
                     std::shared_ptr<SharedClientTlsContext> context_;
                     std::chrono::steady_clock::time_point created_at_{};
+                    DigestBytes content_digest_{};
+                    bool has_content_digest_ = false;
             };
 
             std::mutex mutex_;
             std::unordered_map<ConfigKey, Entry, ConfigKeyHash> entries_;
+
+            static auto resolveContext(Impl& impl, const TlsContextOptions& options)
+                -> std::shared_ptr<SharedClientTlsContext>
+            {
+                const bool custom = hasCustomTlsFiles(options);
+                const std::optional<DigestBytes> digest =
+                    custom ? hashCustomTlsFiles(options) : std::nullopt;
+                const bool uses_system_roots =
+                    options.check_certificate_ && options.ca_certificate_path_.empty();
+                const auto now = std::chrono::steady_clock::now();
+
+                std::lock_guard lock(impl.mutex_);
+                auto& slot = impl.entries_[makeConfigKey(options)];
+                if (!slot.session_cache_)
+                {
+                    slot.session_cache_ = std::make_shared<TlsSessionCache>();
+                }
+                if (custom)
+                {
+                    if (!digest)
+                    {
+                        return std::make_shared<SharedClientTlsContext>(options,
+                                                                        slot.session_cache_);
+                    }
+                    if (!slot.context_ || !slot.has_content_digest_ ||
+                        slot.content_digest_ != *digest)
+                    {
+                        slot.context_ =
+                            std::make_shared<SharedClientTlsContext>(options, slot.session_cache_);
+                        slot.content_digest_ = *digest;
+                        slot.has_content_digest_ = true;
+                        slot.created_at_ = now;
+                    }
+                    return slot.context_;
+                }
+                if (!slot.context_ ||
+                    (uses_system_roots &&
+                     (now - slot.created_at_ >= TlsSessionCacheRegistry::kSystemRootTtl)))
+                {
+                    slot.context_ =
+                        std::make_shared<SharedClientTlsContext>(options, slot.session_cache_);
+                    slot.created_at_ = now;
+                }
+                return slot.context_;
+            }
     };
 
-    TlsSessionCacheRegistry::TlsSessionCacheRegistry() : impl_(std::make_unique<Impl>()) {}
+    TlsSessionCacheRegistry::TlsSessionCacheRegistry() : impl_(std::make_shared<Impl>()) {}
     TlsSessionCacheRegistry::~TlsSessionCacheRegistry() = default;
 
     auto TlsSessionCacheRegistry::getOrCreate(const TlsContextOptions& options)
         -> std::shared_ptr<TlsSessionCache>
     {
-        Impl::ConfigKey key{options.check_certificate_, options.min_tls_version_,
-                            options.ca_certificate_path_, options.client_certificate_path_,
-                            options.client_private_key_path_};
         std::lock_guard lock(impl_->mutex_);
-        auto& slot = impl_->entries_[std::move(key)];
+        auto& slot = impl_->entries_[Impl::makeConfigKey(options)];
         if (!slot.session_cache_)
         {
             slot.session_cache_ = std::make_shared<TlsSessionCache>();
@@ -391,24 +538,7 @@ namespace aria2_next::net
     auto TlsSessionCacheRegistry::getOrCreateContext(const TlsContextOptions& options)
         -> std::shared_ptr<SharedClientTlsContext>
     {
-        Impl::ConfigKey key{options.check_certificate_, options.min_tls_version_,
-                            options.ca_certificate_path_, options.client_certificate_path_,
-                            options.client_private_key_path_};
-        const bool uses_system_roots =
-            options.check_certificate_ && options.ca_certificate_path_.empty();
-        const auto now = std::chrono::steady_clock::now();
-        std::lock_guard lock(impl_->mutex_);
-        auto& slot = impl_->entries_[std::move(key)];
-        if (!slot.session_cache_)
-        {
-            slot.session_cache_ = std::make_shared<TlsSessionCache>();
-        }
-        if (!slot.context_ || (uses_system_roots && (now - slot.created_at_ >= kSystemRootTtl)))
-        {
-            slot.context_ = std::make_shared<SharedClientTlsContext>(options, slot.session_cache_);
-            slot.created_at_ = now;
-        }
-        return slot.context_;
+        return Impl::resolveContext(*impl_, options);
     }
 
     ClientTlsContext::ClientTlsContext(core::BlockingPool& pool, TlsContextOptions options,
@@ -420,8 +550,17 @@ namespace aria2_next::net
 
     ClientTlsContext::ClientTlsContext(core::BlockingPool& pool, const TlsContextOptions& options,
                                        TlsSessionCacheRegistry& registry)
-        : pool_(&pool), state_(registry.getOrCreateContext(options))
+        : pool_(&pool)
     {
+        if (hasCustomTlsFiles(options))
+        {
+            registry_impl_ = registry.impl_;
+            pending_options_ = options;
+        }
+        else
+        {
+            state_ = registry.getOrCreateContext(options);
+        }
     }
 
     auto ClientTlsContext::asyncGet() -> boost::cobalt::promise<boost::asio::ssl::context*>
@@ -429,7 +568,32 @@ namespace aria2_next::net
         // Only the task executor accesses ready_. Shared contexts skip BlockingPool once ready.
         if (!ready_)
         {
-            if (!state_->ready_.load(std::memory_order_acquire))
+            if (!state_)
+            {
+                auto out = std::make_shared<std::shared_ptr<SharedClientTlsContext>>();
+                auto impl = registry_impl_;
+                auto opts = *pending_options_;
+                co_await pool_->asyncRun(
+                    [out, impl = std::move(impl), opts = std::move(opts)]
+                    {
+                        auto ctx_state = TlsSessionCacheRegistry::Impl::resolveContext(*impl, opts);
+                        std::call_once(ctx_state->once_,
+                                       [&ctx_state]
+                                       {
+                                           ctx_state->context_.emplace(createClientTlsContext(
+                                               ctx_state->options_, ctx_state->shared_cache_));
+                                           ctx_state->ready_.store(true, std::memory_order_release);
+                                       });
+                        *out = std::move(ctx_state);
+                    });
+                if (!state_)
+                {
+                    state_ = std::move(*out);
+                    pending_options_.reset();
+                    registry_impl_.reset();
+                }
+            }
+            else if (!state_->ready_.load(std::memory_order_acquire))
             {
                 auto state = state_;
                 co_await pool_->asyncRun(

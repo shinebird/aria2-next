@@ -16,6 +16,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -440,6 +442,95 @@ namespace
             auto* ctx4 = co_await standalone.asyncGet();
             BOOST_REQUIRE(ctx4 != nullptr);
             BOOST_CHECK_NE(ctx1->native_handle(), ctx4->native_handle());
+        };
+        boost::cobalt::run(run());
+    }
+
+    BOOST_AUTO_TEST_CASE(SharedTlsContextRegistryHashesCustomCaFiles)
+    {
+        auto serializeCert = []() -> std::string
+        {
+            auto server = createSelfSignedServerContext();
+            auto* cert = SSL_CTX_get0_certificate(server.native_handle());
+            BOOST_REQUIRE(cert != nullptr);
+            std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()), &BIO_free);
+            BOOST_REQUIRE(bio != nullptr);
+            BOOST_REQUIRE_EQUAL(PEM_write_bio_X509(bio.get(), cert), 1);
+            char* data = nullptr;
+            const long len = BIO_get_mem_data(bio.get(), &data);
+            BOOST_REQUIRE_GT(len, 0);
+            return std::string(data, static_cast<std::size_t>(len));
+        };
+
+        const auto ca_path =
+            std::filesystem::temp_directory_path() / "aria2_next_custom_ca_hash_test.pem";
+        struct Cleanup
+        {
+                std::filesystem::path path_;
+                ~Cleanup()
+                {
+                    std::error_code ec;
+                    std::filesystem::remove(path_, ec);
+                }
+        } cleanup{ca_path};
+
+        const auto writeText = [&](const std::string& text)
+        {
+            std::ofstream out(ca_path, std::ios::binary | std::ios::trunc);
+            BOOST_REQUIRE(out.is_open());
+            out.write(text.data(), static_cast<std::streamsize>(text.size()));
+            out.close();
+        };
+
+        const std::string pem_a = serializeCert();
+        const std::string pem_b = serializeCert();
+        BOOST_REQUIRE_NE(pem_a, pem_b);
+
+        auto run = [&]() -> boost::cobalt::task<void>
+        {
+            aria2_next::core::BlockingPool pool(2U);
+            aria2_next::net::TlsSessionCacheRegistry registry;
+            const auto ca_u8 = ca_path.generic_u8string();
+            const std::string ca_str(ca_u8.begin(), ca_u8.end());
+
+            TlsContextOptions ca_opts{.check_certificate_ = true, .ca_certificate_path_ = ca_str};
+            writeText(pem_a);
+            aria2_next::net::ClientTlsContext c1(pool, ca_opts, registry);
+            aria2_next::net::ClientTlsContext c2(pool, ca_opts, registry);
+            auto* ctx1 = co_await c1.asyncGet();
+            auto* ctx2 = co_await c2.asyncGet();
+            BOOST_REQUIRE(ctx1 != nullptr);
+            BOOST_REQUIRE(ctx2 != nullptr);
+            BOOST_CHECK_EQUAL(ctx1->native_handle(), ctx2->native_handle());
+
+            // Overwriting with another valid cert invalidates the cached SSL_CTX.
+            writeText(pem_b);
+            aria2_next::net::ClientTlsContext c3(pool, ca_opts, registry);
+            auto* ctx3 = co_await c3.asyncGet();
+            BOOST_REQUIRE(ctx3 != nullptr);
+            BOOST_CHECK_NE(ctx1->native_handle(), ctx3->native_handle());
+
+            // Same-size overwrite with invalid PEM must miss cache and fail.
+            writeText(std::string(pem_b.size(), 'X'));
+            aria2_next::net::ClientTlsContext c_bad(pool, ca_opts, registry);
+            BOOST_CHECK_THROW(static_cast<void>(co_await c_bad.asyncGet()), std::exception);
+
+            // Restoring a valid cert recovers cleanly.
+            writeText(pem_a);
+            aria2_next::net::ClientTlsContext c_ok(pool, ca_opts, registry);
+            auto* ctx_ok = co_await c_ok.asyncGet();
+            BOOST_REQUIRE(ctx_ok != nullptr);
+
+            // Disabled verification ignores ca_certificate_path_ and shares the verify_none
+            // context.
+            const TlsContextOptions noverify_plain{.check_certificate_ = false};
+            const TlsContextOptions noverify_with_ca{.check_certificate_ = false,
+                                                     .ca_certificate_path_ = ca_str};
+            aria2_next::net::ClientTlsContext nv1(pool, noverify_plain, registry);
+            aria2_next::net::ClientTlsContext nv2(pool, noverify_with_ca, registry);
+            auto* nv_ctx1 = co_await nv1.asyncGet();
+            auto* nv_ctx2 = co_await nv2.asyncGet();
+            BOOST_CHECK_EQUAL(nv_ctx1->native_handle(), nv_ctx2->native_handle());
         };
         boost::cobalt::run(run());
     }

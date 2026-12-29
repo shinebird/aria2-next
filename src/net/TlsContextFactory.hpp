@@ -63,8 +63,9 @@ namespace aria2_next::net
                 -> std::shared_ptr<SharedClientTlsContext>;
 
         private:
+            friend class ClientTlsContext;
             struct Impl;
-            std::unique_ptr<Impl> impl_;
+            std::shared_ptr<Impl> impl_;
     };
 
     [[nodiscard]] auto
@@ -92,6 +93,8 @@ namespace aria2_next::net
         private:
             core::BlockingPool* pool_;
             std::shared_ptr<SharedClientTlsContext> state_;
+            std::shared_ptr<TlsSessionCacheRegistry::Impl> registry_impl_;
+            std::optional<TlsContextOptions> pending_options_;
             bool ready_ = false;
     };
 } // namespace aria2_next::net
