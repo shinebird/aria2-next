@@ -60,6 +60,7 @@
 #include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/race.hpp>
 #include <boost/cobalt/this_thread.hpp>
+#include <boost/scope/scope_exit.hpp>
 #include <boost/system/error_code.hpp>
 #include <boost/system/system_error.hpp>
 #include <boost/url/parse.hpp>
@@ -1497,6 +1498,60 @@ namespace aria2_next::protocol::http
             bool keep_alive_eligible_ = false;
             bool body_eof_ = false;
             bool pool_returned_ = false;
+            bool bulk_chunked_ = false;
+
+            auto prepareBody(bool plain_get) -> void
+            {
+                namespace bh = boost::beast::http;
+                const auto& msg = parser_->get();
+                constexpr int http11 = 11;
+                if (plain_get && msg.result() == bh::status::ok && msg.version() == http11 &&
+                    !content_decoder_ && parser_->chunked() &&
+                    msg.count(bh::field::transfer_encoding) == 1U &&
+                    util::iequalsAscii(msg.at(bh::field::transfer_encoding), "chunked") &&
+                    !msg.contains(bh::field::content_range))
+                {
+                    bulk_chunked_ = true;
+                    // Parse buffered frames together. Beast still checks all framing and trailers.
+                    parser_->eager(true);
+                    return;
+                }
+
+                // Beast sizes reads from flat_buffer capacity. Avoid 512-byte body reads.
+                constexpr std::uint64_t bulk_read_size = 64ULL * 1024ULL;
+                read_buf_.reserve(static_cast<std::size_t>(
+                    std::min(bulk_read_size, content_length_.value_or(bulk_read_size))));
+            }
+
+            auto parseBufferedChunks(std::span<std::byte> out) -> std::size_t
+            {
+                namespace bh = boost::beast::http;
+                auto& body = parser_->get().body();
+                body.data = out.data();
+                body.size = out.size();
+                // The caller may commit or reuse its cache lane as soon as we return.
+                const boost::scope::scope_exit detach([&body] { body.data = nullptr; });
+                boost::system::error_code error;
+                const auto used = parser_->put(read_buf_.data(), error);
+                read_buf_.consume(used);
+                const auto produced = out.size() - body.size;
+                if (error && error != bh::error::need_more &&
+                    (error != bh::error::need_buffer || produced == 0U))
+                {
+                    throw boost::system::system_error(error);
+                }
+                if (!error && used == 0U && !parser_->is_done())
+                {
+                    throw boost::system::system_error(bh::error::bad_chunk);
+                }
+                if (parser_->is_done())
+                {
+                    body_eof_ = read_buf_.size() == 0U;
+                }
+                return produced;
+            }
+
+            auto readChunked(std::span<std::byte> out) -> boost::cobalt::promise<std::size_t>;
 
             struct TimeoutState : std::enable_shared_from_this<TimeoutState>
             {
@@ -1707,6 +1762,63 @@ namespace aria2_next::protocol::http
             impl_->body_eof_ = true;
         }
         return got;
+    }
+
+    auto HttpRangeStream::Impl::readChunked(std::span<std::byte> out)
+        -> boost::cobalt::promise<std::size_t>
+    {
+        namespace bh = boost::beast::http;
+        while (!parser_->is_done())
+        {
+            if (read_buf_.size() != 0U)
+            {
+                const auto produced = parseBufferedChunks(out);
+                // Return available payload before waiting for another frame or a trailer.
+                if (produced != 0U || parser_->is_done())
+                {
+                    co_return produced;
+                }
+            }
+
+            // A fragmented size line or trailer must be retained and extended.
+            constexpr std::size_t chunk_read_size = 64UZ * 1024U;
+            if (read_buf_.size() >= chunk_read_size)
+            {
+                throw boost::system::system_error(bh::error::buffer_overflow);
+            }
+            const auto space = read_buf_.prepare(chunk_read_size - read_buf_.size());
+            const std::span dest(static_cast<std::byte*>(space.data()), space.size());
+            touchReadDeadline();
+            std::size_t got = 0U;
+            try
+            {
+                got = co_await stream_.readSome(dest);
+            }
+            catch (const boost::system::system_error& err)
+            {
+                if (readTimedOut())
+                {
+                    throw std::runtime_error("HTTP read timed out");
+                }
+                if (err.code() != boost::asio::error::eof)
+                {
+                    throw;
+                }
+            }
+            if (got == 0U)
+            {
+                boost::system::error_code error;
+                parser_->put_eof(error);
+                throw boost::system::system_error(
+                    error ? error : bh::make_error_code(bh::error::partial_message));
+            }
+            if (got > dest.size())
+            {
+                throw boost::system::system_error(bh::error::buffer_overflow);
+            }
+            read_buf_.commit(got);
+        }
+        co_return 0U;
     }
 
     auto HttpRangeStream::asyncReadChunk(std::span<std::byte> out)
@@ -1965,6 +2077,11 @@ namespace aria2_next::protocol::http
                     co_return 0U;
                 }
             }
+        }
+
+        if (impl_->bulk_chunked_)
+        {
+            co_return co_await impl_->readChunked(out);
         }
 
         auto& body = impl_->parser_->get().body();
@@ -2806,9 +2923,8 @@ namespace aria2_next::protocol::http
                 co_return result;
             }
 
-            constexpr std::uint64_t bulk_read_size = 64ULL * 1024ULL;
-            impl->read_buf_.reserve(static_cast<std::size_t>(
-                std::min(bulk_read_size, impl->content_length_.value_or(bulk_read_size))));
+            impl->prepareBody(!want_range && hop == 0U && !parsed.is_ftp_ &&
+                              proxy.kind_ == net::ProxyKind::none);
 
             result.stream_.emplace(HttpRangeStream(std::move(impl)));
             co_return result;
@@ -3231,11 +3347,8 @@ namespace aria2_next::protocol::http
                 co_return HttpRangeStream(std::move(impl));
             }
 
-            // Beast sizes reads from flat_buffer capacity. Short headers otherwise
-            // leave the body on 512-byte reads. Match the 64 KiB read/gzip buffers.
-            constexpr std::uint64_t bulk_read_size = 64ULL * 1024ULL;
-            impl->read_buf_.reserve(static_cast<std::size_t>(
-                std::min(bulk_read_size, impl->content_length_.value_or(bulk_read_size))));
+            impl->prepareBody(!want_range && hop == 0U && !parsed.is_ftp_ &&
+                              proxy.kind_ == net::ProxyKind::none);
             co_return HttpRangeStream(std::move(impl));
         }
 

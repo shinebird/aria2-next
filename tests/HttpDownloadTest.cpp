@@ -20,6 +20,7 @@
 #include "segment/UriSelector.hpp"
 #include "storage/ResumeDatabase.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -50,6 +51,7 @@
 #include <boost/cobalt/spawn.hpp>
 #include <boost/cobalt/task.hpp>
 #include <boost/cobalt/this_thread.hpp>
+#include <boost/system/system_error.hpp>
 #include <boost/test/unit_test.hpp>
 
 #include <zlib.h>
@@ -79,6 +81,15 @@ namespace
     using aria2_next::storage::PersistedTaskState;
     using aria2_next::storage::ResumeDatabase;
     using aria2_next::storage::ResumeRecord;
+
+    constexpr auto invalid_frames = std::to_array<std::pair<std::string_view, std::string_view>>({
+        {     "/frames/bad-size",               "xyz\r\n"},
+        {     "/frames/bad-crlf",     "1\r\nx!!0\r\n\r\n"},
+        {"/frames/bad-extension", "1;=\r\nx\r\n0\r\n\r\n"},
+        {  "/frames/bad-trailer",  "0\r\ninvalid\r\n\r\n"},
+        {    "/frames/truncated",           "100000\r\nx"},
+        {  "/frames/missing-end",            "1\r\nx\r\n"},
+    });
 
     auto makeTestPayload(std::size_t size) -> std::string
     {
@@ -413,6 +424,55 @@ namespace
                                 res.body() = "ok";
                                 res.prepare_payload();
                             }
+                        }
+                        else if (target.starts_with("/frames/"))
+                        {
+                            std::string wire =
+                                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+                            if (target == "/frames/split")
+                            {
+                                wire +=
+                                    "3;foo=\"bar\"\r\nabc\r\n2\r\nde\r\n0\r\nX-End: yes\r\n\r\n";
+                                for (const char& byte : wire)
+                                {
+                                    co_await boost::asio::async_write(
+                                        sock, boost::asio::buffer(&byte, 1U),
+                                        boost::cobalt::use_op);
+                                }
+                                continue;
+                            }
+                            if (target == "/frames/large")
+                            {
+                                wire += "100000\r\n";
+                                co_await boost::asio::async_write(sock, boost::asio::buffer(wire),
+                                                                  boost::cobalt::use_op);
+                                wire = payload_ + "\r\n1\r\n!\r\n0\r\n\r\n";
+                            }
+                            else if (target == "/frames/empty")
+                            {
+                                wire += "0\r\n\r\n";
+                            }
+                            else if (target == "/frames/valid")
+                            {
+                                wire += "1\r\na\r\n2\r\nbc\r\n2\r\nde\r\n0\r\nX-End: yes\r\n\r\n";
+                            }
+                            else
+                            {
+                                for (const auto& [path, bytes] : invalid_frames)
+                                {
+                                    if (path == target)
+                                    {
+                                        wire += bytes;
+                                        break;
+                                    }
+                                }
+                                co_await boost::asio::async_write(sock, boost::asio::buffer(wire),
+                                                                  boost::cobalt::use_op);
+                                co_return;
+                            }
+                            co_await boost::asio::async_write(sock, boost::asio::buffer(wire),
+                                                              boost::cobalt::use_op);
+                            continue;
                         }
                         else if (target == "/slow-chunked")
                         {
@@ -1025,6 +1085,75 @@ BOOST_AUTO_TEST_CASE(httpM71SemanticsTest)
         co_await db.asyncClose();
         server.stop();
         std::filesystem::remove_all(tmp_dir);
+    };
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(httpChunkedFramingTest)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        const std::string payload = makeTestPayload(1024UZ * 1024U);
+        EmbeddedHttpServer server(payload, {});
+        boost::cobalt::spawn(boost::cobalt::this_thread::get_executor(), server.serveLoop(),
+                             [](const std::exception_ptr&) -> void {});
+        BlockingPool pool(2U);
+        aria2_next::net::DnsResolver resolver;
+        aria2_next::net::ClientTlsContext tls(pool, {});
+        CookieStore cookies;
+        aria2_next::protocol::http::HttpClientConfig cfg;
+        cfg.use_head_ = false;
+        cfg.io_timeout_sec_ = 3U;
+        aria2_next::protocol::http::HttpClient client(resolver, tls, cookies, cfg);
+        const auto base = "http://127.0.0.1:" + std::to_string(server.port());
+        constexpr std::size_t odd_capacity = (128UZ * 1024U) - 1U;
+        std::vector<char> storage(odd_capacity);
+        const auto buf = std::as_writable_bytes(std::span(storage));
+        const auto cases = std::to_array<std::pair<std::string_view, std::string>>({
+            {"valid",       "abcde"},
+            {"empty",            ""},
+            {"split",       "abcde"},
+            {"large", payload + "!"},
+        });
+        for (const auto& [path, expected] : cases)
+        {
+            auto opened = co_await client.asyncProbeOrOpen(base + "/frames/" + std::string(path));
+            BOOST_REQUIRE(opened.stream_);
+            auto& stream = *opened.stream_;
+            std::string got;
+            const auto dest = buf.first(path == "large" ? buf.size() : 2U);
+            while (const auto count = co_await stream.asyncReadChunk(dest))
+            {
+                BOOST_REQUIRE_LE(count, dest.size());
+                got.append(storage.data(), count);
+            }
+            const auto eof = co_await stream.asyncReadChunk(dest);
+            BOOST_CHECK_EQUAL(eof, 0U);
+            stream.close();
+            BOOST_CHECK(got == expected);
+        }
+        BOOST_CHECK_EQUAL(client.reusedConnectionCount(), 3U);
+
+        for (const auto& frame : invalid_frames)
+        {
+            auto stream =
+                co_await client.asyncOpenRange(base + std::string(frame.first), 0U, std::nullopt);
+            bool failed = false;
+            try
+            {
+                while (co_await stream.asyncReadChunk(buf) > 0U)
+                {
+                }
+            }
+            catch (const boost::system::system_error&)
+            {
+                failed = true;
+            }
+            stream.close();
+            BOOST_CHECK_MESSAGE(failed, frame.first);
+        }
+        BOOST_CHECK_EQUAL(client.reusedConnectionCount(), 4U);
+        server.stop();
     };
     boost::cobalt::run(run());
 }
