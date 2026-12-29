@@ -875,6 +875,22 @@ namespace aria2_next::protocol::http
                 return true;
             }
 
+            auto extendConnCredit(std::uint64_t bytes) noexcept -> void
+            {
+                if (closed_ || conn_ == nullptr || bytes == 0U)
+                {
+                    return;
+                }
+                if (in_rx_burst_)
+                {
+                    pending_conn_credit_ += bytes;
+                }
+                else
+                {
+                    ngtcp2_conn_extend_max_offset(conn_, bytes);
+                }
+            }
+
             auto extendRxCredit(std::int64_t sid, std::uint64_t bytes) noexcept -> void
             {
                 if (closed_ || conn_ == nullptr || bytes == 0U)
@@ -1467,6 +1483,12 @@ namespace aria2_next::protocol::http
                     st->error_ = std::make_exception_ptr(std::runtime_error(msg));
                 }
                 st->eof_ = true;
+                // The stream is already erased from streams_, so return any held credit
+                // to the connection window once pending data is at or below the threshold.
+                if (st->held_rx_credit_ > 0U && st->pendingSize() <= kMaxStreamPendingBytes / 2U)
+                {
+                    self->extendConnCredit(std::exchange(st->held_rx_credit_, 0U));
+                }
                 st->headers_signal_.notify();
                 self->notifyData(*st);
                 return 0;
@@ -1701,9 +1723,22 @@ namespace aria2_next::protocol::http
         {
             co_return 0U;
         }
+        auto releaseDrainedCredit = [&]() noexcept -> void
+        {
+            if (state_->eof_)
+            {
+                if (state_->held_rx_credit_ > 0U &&
+                    state_->pendingSize() <= kMaxStreamPendingBytes / 2U)
+                {
+                    session_->releaseClosedStreamCredit(std::exchange(state_->held_rx_credit_, 0U));
+                }
+                return;
+            }
+            session_->onStreamDrained(state_->stream_id_);
+        };
         if (const std::size_t drained = state_->drainPending(out); drained > 0U)
         {
-            session_->onStreamDrained(state_->stream_id_);
+            releaseDrainedCredit();
             co_return drained;
         }
         if (state_->error_)
@@ -1712,6 +1747,7 @@ namespace aria2_next::protocol::http
         }
         if (state_->eof_)
         {
+            releaseDrainedCredit();
             co_return 0U;
         }
 
@@ -1739,18 +1775,19 @@ namespace aria2_next::protocol::http
         {
             const std::size_t got = state_->direct_written_;
             state_->direct_written_ = 0U;
-            session_->onStreamDrained(state_->stream_id_);
+            releaseDrainedCredit();
             co_return got;
         }
         if (const std::size_t drained = state_->drainPending(out); drained > 0U)
         {
-            session_->onStreamDrained(state_->stream_id_);
+            releaseDrainedCredit();
             co_return drained;
         }
         if (state_->error_)
         {
             std::rethrow_exception(state_->error_);
         }
+        releaseDrainedCredit();
         co_return 0U;
     }
 
