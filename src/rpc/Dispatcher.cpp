@@ -1,4 +1,5 @@
 #include "core/StreamDownloadTask.hpp"
+#include "option/HelpTags.hpp"
 #include "option/OptionValidator.hpp"
 #include "protocol/bt/BtSession.hpp"
 #include "rpc/Rpc.hpp"
@@ -10,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <stdexcept>
 
@@ -64,7 +66,8 @@ namespace aria2_next::rpc
                                               "aria2.shutdown",
                                               "aria2.forceShutdown",
                                               "aria2next.relocate",
-                                              "aria2next.getSeedPressure"
+                                              "aria2next.getSeedPressure",
+                                              "aria2next.listOptions"
 #if defined(ARIA2_NEXT_ENABLE_BT)
                                               ,
                                               "aria2next.addTracker",
@@ -113,6 +116,46 @@ namespace aria2_next::rpc
                     opts.isDefined(s.id_))
                     out[s.name_] = opts.getView(s.id_);
             return out;
+        }
+        std::string_view validatorName(option::ValidatorKind kind) noexcept
+        {
+            using V = option::ValidatorKind;
+            switch (kind)
+            {
+            case V::string_any:
+                return "string";
+            case V::string_non_empty:
+                return "string_non_empty";
+            case V::boolean:
+                return "boolean";
+            case V::integer:
+                return "integer";
+            case V::unit_number:
+                return "unit_number";
+            case V::float_number:
+                return "float_number";
+            case V::enumeration:
+                return "enumeration";
+            case V::int_range_segments:
+                return "int_range_segments";
+            case V::local_file_path:
+                return "local_file_path";
+            case V::host_port:
+                return "host_port";
+            case V::http_or_socks_proxy:
+                return "http_or_socks_proxy";
+            case V::socks_proxy:
+                return "socks_proxy";
+            case V::checksum:
+                return "checksum";
+            case V::index_out:
+                return "index_out";
+            case V::prioritize_piece:
+                return "prioritize_piece";
+            case V::optimize_concurrent:
+                return "optimize_concurrent";
+            }
+            return "string";
         }
         void apply(option::OptionStore& opts, const json::object& values, unsigned permissions)
         {
@@ -358,6 +401,58 @@ namespace aria2_next::rpc
                 {    "availPhysBytes",     std::to_string(sp.avail_phys_bytes_)},
                 {    "totalPhysBytes",     std::to_string(sp.total_phys_bytes_)},
             };
+        }
+        if (method == "aria2next.listOptions")
+        {
+            constexpr std::uint16_t mutable_mask =
+                option::perm::initial | option::perm::change_global |
+                option::perm::change_reserved | option::perm::change_active;
+            for (const auto& s : option::allOptionSpecs())
+            {
+                if (s.isHidden() ||
+                    (s.flags_ & (option::perm::deprecated | option::perm::deprecated_noop)) != 0U ||
+                    s.name_ == "version" || s.name_ == "help")
+                    continue;
+                const bool erase_argv = (s.flags_ & option::perm::erase_argv) != 0U;
+                if (erase_argv && (s.flags_ & mutable_mask) == 0U)
+                    continue;
+
+                json::array allowed;
+                for (auto v : s.allowed_values_)
+                    allowed.emplace_back(v);
+
+                json::array tags;
+                for (const auto& t : option::all_help_tags)
+                    if ((s.help_tags_ & t.bit_) != 0U)
+                        tags.emplace_back(t.name_);
+
+                const bool sensitive =
+                    erase_argv && (s.name_.ends_with("-passwd") || s.name_.ends_with("-password") ||
+                                   s.name_.ends_with("-secret"));
+
+                out.emplace_back(json::object{
+                    {"name", s.name_},
+                    {"shortName", s.short_name_ ? std::string(1, s.short_name_) : std::string{}},
+                    {"validator", validatorName(s.validator_)},
+                    {"defaultValue", option::resolveDefaultValue(s)},
+                    {"allowedValues", std::move(allowed)},
+                    {"minInt", s.min_int_},
+                    {"maxInt", s.max_int_},
+                    {"minFloat", s.min_float_},
+                    {"maxFloat", s.max_float_},
+                    {"tags", std::move(tags)},
+                    {"valueHint", s.value_hint_},
+                    {"description", s.description_},
+                    {"initial", (s.flags_ & option::perm::initial) != 0U},
+                    {"mutableGlobal", (s.flags_ & option::perm::change_global) != 0U},
+                    {"mutableActive", (s.flags_ & option::perm::change_active) != 0U},
+                    {"mutableReserved", (s.flags_ & option::perm::change_reserved) != 0U},
+                    {"cumulative", s.isCumulative()},
+                    {"writeOnly", erase_argv},
+                    {"sensitive", sensitive},
+                });
+            }
+            co_return out;
         }
         if (method == "aria2next.relocate")
         {

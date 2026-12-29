@@ -80,3 +80,47 @@ export interface UpnpStatus {
   enabled: boolean
   mappings: UpnpMapping[]
 }
+
+export interface OptionDescriptor {
+  name: string
+  shortName: string
+  validator: string
+  defaultValue: string
+  allowedValues: string[]
+  minInt: number
+  maxInt: number
+  minFloat: number
+  maxFloat: number
+  tags: string[]
+  valueHint: string
+  description: string
+  initial: boolean
+  mutableGlobal: boolean
+  mutableActive: boolean
+  mutableReserved: boolean
+  cumulative: boolean
+  writeOnly: boolean
+  sensitive: boolean
+}
+
+export interface TaskPeer {
+  peerId: string
+  ip: string
+  port: string
+  downloadSpeed: string
+  uploadSpeed: string
+  seeder: string
+  amChoking: string
+  peerChoking: string
+}
+
+export interface TaskServerEntry {
+  uri: string
+  currentUri: string
+  downloadSpeed: string
+}
+
+export interface TaskServerGroup {
+  index: string
+  servers: TaskServerEntry[]
+}

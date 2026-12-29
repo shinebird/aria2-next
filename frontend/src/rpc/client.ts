@@ -1,6 +1,10 @@
 import type {
   GlobalStat,
+  OptionDescriptor,
   SeedPressureStatus,
+  TaskFile,
+  TaskPeer,
+  TaskServerGroup,
   TaskStatus,
   UpnpStatus,
   UriEntry,
@@ -179,6 +183,22 @@ export class RpcClient {
     return this.call('aria2.changeGlobalOption', [options])
   }
 
+  listOptions(): Promise<OptionDescriptor[]> {
+    return this.call('aria2next.listOptions')
+  }
+
+  getOption(gid: string): Promise<Record<string, string>> {
+    return this.call('aria2.getOption', [gid])
+  }
+
+  changeOption(gid: string, options: Record<string, string>): Promise<string> {
+    return this.call('aria2.changeOption', [gid, options])
+  }
+
+  tellStatus(gid: string, keys?: string[]): Promise<TaskStatus> {
+    return this.call('aria2.tellStatus', keys ? [gid, keys] : [gid])
+  }
+
   tellActive(): Promise<TaskStatus[]> {
     return this.call('aria2.tellActive')
   }
@@ -189,6 +209,18 @@ export class RpcClient {
 
   tellStopped(offset = 0, num = 100): Promise<TaskStatus[]> {
     return this.call('aria2.tellStopped', [offset, num])
+  }
+
+  getFiles(gid: string): Promise<TaskFile[]> {
+    return this.call('aria2.getFiles', [gid])
+  }
+
+  getPeers(gid: string): Promise<TaskPeer[]> {
+    return this.call('aria2.getPeers', [gid])
+  }
+
+  getServers(gid: string): Promise<TaskServerGroup[]> {
+    return this.call('aria2.getServers', [gid])
   }
 
   getUris(gid: string): Promise<UriEntry[]> {
@@ -203,8 +235,20 @@ export class RpcClient {
     return this.call('aria2.addTorrent', [base64, [], options])
   }
 
+  addMetalink(base64: string, options: Record<string, string> = {}): Promise<string[]> {
+    return this.call('aria2.addMetalink', [base64, options])
+  }
+
+  changePosition(gid: string, pos: number, how: 'POS_SET' | 'POS_CUR' | 'POS_END'): Promise<number> {
+    return this.call('aria2.changePosition', [gid, pos, how])
+  }
+
   pause(gid: string): Promise<string> {
     return this.call('aria2.pause', [gid])
+  }
+
+  forcePause(gid: string): Promise<string> {
+    return this.call('aria2.forcePause', [gid])
   }
 
   unpause(gid: string): Promise<string> {
@@ -215,12 +259,20 @@ export class RpcClient {
     return this.call('aria2.remove', [gid])
   }
 
+  forceRemove(gid: string): Promise<string> {
+    return this.call('aria2.forceRemove', [gid])
+  }
+
   removeDownloadResult(gid: string): Promise<string> {
     return this.call('aria2.removeDownloadResult', [gid])
   }
 
   pauseAll(): Promise<string> {
     return this.call('aria2.pauseAll')
+  }
+
+  forcePauseAll(): Promise<string> {
+    return this.call('aria2.forcePauseAll')
   }
 
   unpauseAll(): Promise<string> {
@@ -233,6 +285,14 @@ export class RpcClient {
 
   saveSession(): Promise<string> {
     return this.call('aria2.saveSession')
+  }
+
+  shutdown(): Promise<string> {
+    return this.call('aria2.shutdown')
+  }
+
+  forceShutdown(): Promise<string> {
+    return this.call('aria2.forceShutdown')
   }
 
   changeUri(gid: string, delUris: string[], addUris: string[], pos = 0): Promise<[number, number]> {

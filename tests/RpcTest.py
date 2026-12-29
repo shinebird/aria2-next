@@ -533,6 +533,23 @@ def exercise(root, port, origin, tls, redirect, exit_case):
     assert "aria2.getServers" in batch[0]["result"]
     assert "aria2next.relocate" in batch[0]["result"]
     assert "aria2next.getSeedPressure" in batch[0]["result"]
+    assert "aria2next.listOptions" in batch[0]["result"]
+    assert "error" in post(request("aria2next.listOptions"))
+    opt_meta_res = post(request("aria2next.listOptions", "token:test"))
+    opt_meta = opt_meta_res.get("result")
+    assert isinstance(opt_meta, list) and len(opt_meta) > 100, opt_meta_res
+    opt_by_name = {item["name"]: item for item in opt_meta}
+    for excluded in ("rpc-secret", "rpc-user", "rpc-passwd", "version", "help"):
+        assert excluded not in opt_by_name, excluded
+    for required in ("dir", "split", "enable-http2", "enable-http3", "disk-cache",
+                     "http-passwd", "header"):
+        assert required in opt_by_name, required
+    assert opt_by_name["split"]["validator"] == "integer"
+    assert opt_by_name["split"]["mutableGlobal"] is True
+    assert opt_by_name["disk-cache"]["mutableGlobal"] is False
+    assert opt_by_name["http-passwd"]["writeOnly"] is True
+    assert opt_by_name["http-passwd"]["sensitive"] is True
+    assert opt_by_name["header"]["cumulative"] is True
     sp_res = post(request("aria2next.getSeedPressure", "token:test"))
     sp = sp_res.get("result")
     assert isinstance(sp, dict), sp_res

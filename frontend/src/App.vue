@@ -1,8 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import SettingsView from './components/SettingsView.vue'
+import TaskDetailModal from './components/TaskDetailModal.vue'
 import TaskModal, { type ModalMode } from './components/TaskModal.vue'
 import { rpc } from './rpc/client'
-import type { GlobalStat, SeedPressureStatus, TaskStatus, UpnpStatus, VersionInfo } from './types'
+import type {
+  GlobalStat,
+  OptionDescriptor,
+  SeedPressureStatus,
+  TaskStatus,
+  UpnpStatus,
+  VersionInfo
+} from './types'
 import { formatBytes, formatEta, formatSpeed, progressPercent, taskDisplayName } from './utils/format'
 import {
   hasDesktopShell,
@@ -30,47 +39,21 @@ const activeTasks = ref<TaskStatus[]>([])
 const waitingTasks = ref<TaskStatus[]>([])
 const stoppedTasks = ref<TaskStatus[]>([])
 const globalOpts = ref<Record<string, string>>({})
-const settingsDir = ref('')
-const settingsMaxConcurrent = ref('')
-const settingsDownLimit = ref('')
-const settingsUpLimit = ref('')
-const settingsEtaSplit = ref('true')
-const settingsSuperSeeding = ref('false')
-const settingsPeerPriority = ref('true')
-const settingsSmartBan = ref('true')
-const settingsFastExt = ref('true')
-const settingsTitForTat = ref('true')
-const settingsSequential = ref('false')
-const settingsEndgame = ref('true')
-const settingsMaxGlobalUnchoked = ref('16')
-const settingsIpFilter = ref('')
-const settingsSeedCacheSize = ref('16M')
-const settingsSeedChoking = ref('round_robin')
-const settingsHolepunch = ref('true')
-const settingsDhtBep42 = ref('false')
-const createTorrentPath = ref('')
-const createTorrentOutput = ref('')
-const createTorrentTrackers = ref('')
-const createTorrentPrivate = ref(false)
-const createTorrentResult = ref('')
+const optionSpecs = ref<OptionDescriptor[]>([])
+const metaError = ref('')
+const upnpStatus = ref<UpnpStatus | null>(null)
+const seedPressure = ref<SeedPressureStatus | null>(null)
+
 const trackerPanelGid = ref<string | null>(null)
 const newTrackerUrl = ref('')
 const newTrackerTier = ref('0')
-const settingsSeedGuard = ref('true')
-const settingsMaxTimeWait = ref('12000')
-const settingsMaxNonpaged = ref('0')
-const settingsMaxTcpFail = ref('0')
-const settingsMinAvailMem = ref('0')
-const seedPressure = ref<SeedPressureStatus | null>(null)
-const hasSeedGuardOpts = ref(false)
-const hasBtSchedOpts = ref(false)
-const upnpStatus = ref<UpnpStatus | null>(null)
 
 const modalMode = ref<ModalMode | null>(null)
 const modalGid = ref('')
 const modalDir = ref('')
 const modalOut = ref('')
 const modalUris = ref<string[]>([])
+const detailGid = ref<string | null>(null)
 const pickedDir = ref('')
 let prevActiveGids = new Map<string, string>()
 let stopDesktopListener: (() => void) | null = null
@@ -88,6 +71,16 @@ const visibleTasks = computed(() => {
   if (tab.value === 'paused') return pausedTasks.value
   if (tab.value === 'stopped') return stoppedTasks.value
   return []
+})
+
+const detailTask = computed(() => {
+  if (!detailGid.value) return null
+  return (
+    activeTasks.value.find((t) => t.gid === detailGid.value) ??
+    waitingTasks.value.find((t) => t.gid === detailGid.value) ??
+    stoppedTasks.value.find((t) => t.gid === detailGid.value) ??
+    null
+  )
 })
 
 const seedPressureLabel = computed(() => {
@@ -120,6 +113,16 @@ function showToast(msg: string, error = false): void {
   toastTimer = window.setTimeout(() => {
     toast.value = null
   }, 3000)
+}
+
+async function ensureOptionSpecs(): Promise<void> {
+  if (optionSpecs.value.length > 0) return
+  try {
+    optionSpecs.value = await rpc.listOptions()
+    metaError.value = ''
+  } catch (err) {
+    metaError.value = err instanceof Error ? err.message : String(err)
+  }
 }
 
 async function refresh(): Promise<void> {
@@ -162,54 +165,13 @@ async function loadSettings(): Promise<void> {
   try {
     const [opts, upnp] = await Promise.all([
       rpc.getGlobalOption(),
-      rpc.getUpnpStatus().catch(() => null)
+      rpc.getUpnpStatus().catch(() => null),
+      ensureOptionSpecs()
     ])
     globalOpts.value = opts
     upnpStatus.value = upnp
-    settingsDir.value = opts.dir ?? ''
-    settingsMaxConcurrent.value = opts['max-concurrent-downloads'] ?? ''
-    settingsDownLimit.value = opts['max-overall-download-limit'] ?? ''
-    settingsUpLimit.value = opts['max-overall-upload-limit'] ?? ''
-    settingsEtaSplit.value = opts['enable-eta-tail-split'] ?? 'true'
-    hasBtSchedOpts.value =
-      'bt-super-seeding' in opts ||
-      'bt-enable-peer-priority' in opts ||
-      'bt-enable-smart-ban' in opts ||
-      'bt-enable-fast-ext' in opts ||
-      'bt-enable-tit-for-tat' in opts ||
-      'bt-sequential-download' in opts ||
-      'bt-enable-endgame' in opts ||
-      'bt-max-global-unchoked' in opts ||
-      'bt-ip-filter' in opts ||
-      'bt-seed-cache-size' in opts ||
-      'bt-seed-choking-algorithm' in opts ||
-      'bt-enable-holepunch' in opts ||
-      'bt-dht-enforce-bep42' in opts
-    if (hasBtSchedOpts.value) {
-      settingsSuperSeeding.value = opts['bt-super-seeding'] ?? 'false'
-      settingsPeerPriority.value = opts['bt-enable-peer-priority'] ?? 'true'
-      settingsSmartBan.value = opts['bt-enable-smart-ban'] ?? 'true'
-      settingsFastExt.value = opts['bt-enable-fast-ext'] ?? 'true'
-      settingsTitForTat.value = opts['bt-enable-tit-for-tat'] ?? 'true'
-      settingsSequential.value = opts['bt-sequential-download'] ?? 'false'
-      settingsEndgame.value = opts['bt-enable-endgame'] ?? 'true'
-      settingsMaxGlobalUnchoked.value = opts['bt-max-global-unchoked'] ?? '16'
-      settingsIpFilter.value = opts['bt-ip-filter'] ?? ''
-      settingsSeedCacheSize.value = opts['bt-seed-cache-size'] ?? '16M'
-      settingsSeedChoking.value = opts['bt-seed-choking-algorithm'] ?? 'round_robin'
-      settingsHolepunch.value = opts['bt-enable-holepunch'] ?? 'true'
-      settingsDhtBep42.value = opts['bt-dht-enforce-bep42'] ?? 'false'
-    }
-    hasSeedGuardOpts.value = 'bt-seed-buffer-guard' in opts
-    if (hasSeedGuardOpts.value) {
-      settingsSeedGuard.value = opts['bt-seed-buffer-guard'] ?? 'true'
-      settingsMaxTimeWait.value = opts['bt-seed-max-time-wait'] ?? '12000'
-      settingsMaxNonpaged.value = opts['bt-seed-max-nonpaged-mib'] ?? '0'
-      settingsMaxTcpFail.value = opts['bt-seed-max-tcp-fail-rate'] ?? '0'
-      settingsMinAvailMem.value = opts['bt-seed-min-avail-mem-mib'] ?? '0'
-    }
   } catch (err) {
-    showToast(String(err), true)
+    showToast(err instanceof Error ? err.message : String(err), true)
   }
 }
 
@@ -218,65 +180,14 @@ function selectTab(next: Tab): void {
   if (next === 'settings') void loadSettings()
 }
 
-async function saveGlobalSettings(): Promise<void> {
-  try {
-    const payload: Record<string, string> = {
-      dir: settingsDir.value,
-      'max-concurrent-downloads': settingsMaxConcurrent.value,
-      'max-overall-download-limit': settingsDownLimit.value,
-      'max-overall-upload-limit': settingsUpLimit.value,
-      'enable-eta-tail-split': settingsEtaSplit.value
-    }
-    if (hasBtSchedOpts.value) {
-      if ('bt-super-seeding' in globalOpts.value) {
-        payload['bt-super-seeding'] = settingsSuperSeeding.value
-      }
-      if ('bt-enable-peer-priority' in globalOpts.value) {
-        payload['bt-enable-peer-priority'] = settingsPeerPriority.value
-      }
-      if ('bt-enable-smart-ban' in globalOpts.value) {
-        payload['bt-enable-smart-ban'] = settingsSmartBan.value
-      }
-      if ('bt-enable-fast-ext' in globalOpts.value) {
-        payload['bt-enable-fast-ext'] = settingsFastExt.value
-      }
-      if ('bt-enable-tit-for-tat' in globalOpts.value) {
-        payload['bt-enable-tit-for-tat'] = settingsTitForTat.value
-      }
-      if ('bt-sequential-download' in globalOpts.value) {
-        payload['bt-sequential-download'] = settingsSequential.value
-      }
-      if ('bt-enable-endgame' in globalOpts.value) {
-        payload['bt-enable-endgame'] = settingsEndgame.value
-      }
-      if ('bt-max-global-unchoked' in globalOpts.value) {
-        payload['bt-max-global-unchoked'] = settingsMaxGlobalUnchoked.value
-      }
-      if ('bt-ip-filter' in globalOpts.value) {
-        payload['bt-ip-filter'] = settingsIpFilter.value
-      }
-      if ('bt-seed-cache-size' in globalOpts.value) {
-        payload['bt-seed-cache-size'] = settingsSeedCacheSize.value
-      }
-      if ('bt-seed-choking-algorithm' in globalOpts.value) {
-        payload['bt-seed-choking-algorithm'] = settingsSeedChoking.value
-      }
-      if ('bt-enable-holepunch' in globalOpts.value) {
-        payload['bt-enable-holepunch'] = settingsHolepunch.value
-      }
-    }
-    if (hasSeedGuardOpts.value) {
-      payload['bt-seed-buffer-guard'] = settingsSeedGuard.value
-      payload['bt-seed-max-time-wait'] = settingsMaxTimeWait.value
-      payload['bt-seed-max-nonpaged-mib'] = settingsMaxNonpaged.value
-      payload['bt-seed-max-tcp-fail-rate'] = settingsMaxTcpFail.value
-      payload['bt-seed-min-avail-mem-mib'] = settingsMinAvailMem.value
-    }
-    await rpc.changeGlobalOption(payload)
-    showToast('全局设置已生效并写入配置文件（--no-conf 时不落盘）')
-  } catch (err) {
-    showToast(err instanceof Error ? err.message : String(err), true)
-  }
+function openNewModal(): void {
+  void ensureOptionSpecs()
+  modalMode.value = 'new'
+}
+
+function openDetailModal(task: TaskStatus): void {
+  void ensureOptionSpecs()
+  detailGid.value = task.gid
 }
 
 function taskTrackers(task: TaskStatus): Array<{ url: string; tier: number }> {
@@ -327,25 +238,6 @@ async function onRemoveTracker(gid: string, url: string): Promise<void> {
   }
 }
 
-async function onCreateTorrent(): Promise<void> {
-  try {
-    const trackers = createTorrentTrackers.value
-      .split(/\r?\n|,/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-    const res = await rpc.createTorrent({
-      path: createTorrentPath.value.trim(),
-      output: createTorrentOutput.value.trim(),
-      trackers,
-      private: createTorrentPrivate.value
-    })
-    createTorrentResult.value = `已生成 ${res.output}（infoHash: ${res.infoHash}，${res.pieces} 块）`
-    showToast('种子创建成功')
-  } catch (err) {
-    showToast(err instanceof Error ? err.message : String(err), true)
-  }
-}
-
 async function openChangeUri(task: TaskStatus): Promise<void> {
   try {
     const uris = await rpc.getUris(task.gid)
@@ -368,15 +260,18 @@ function openRelocate(task: TaskStatus): void {
 async function onSubmitNew(payload: {
   uris: string[]
   torrentBase64: string
+  metalinkBase64: string
   options: Record<string, string>
 }): Promise<void> {
   try {
     if (payload.torrentBase64) {
       await rpc.addTorrent(payload.torrentBase64, payload.options)
+    } else if (payload.metalinkBase64) {
+      await rpc.addMetalink(payload.metalinkBase64, payload.options)
     } else if (payload.uris.length > 0) {
       await rpc.addUri(payload.uris, payload.options)
     } else {
-      showToast('请输入链接或选择 .torrent 文件', true)
+      showToast('请输入链接或选择 .torrent / .metalink 文件', true)
       return
     }
     modalMode.value = null
@@ -419,6 +314,8 @@ async function onSubmitRelocate(payload: {
 
 function onSubmitRpc(payload: { endpoint: string; token: string }): void {
   rpc.token = payload.token
+  optionSpecs.value = []
+  metaError.value = ''
   if (payload.endpoint) rpc.endpoint = payload.endpoint
   modalMode.value = null
   showToast('已更新 RPC 设置')
@@ -499,7 +396,7 @@ onBeforeUnmount(() => {
 
     <div class="main">
       <header class="toolbar">
-        <button class="btn btn-primary" @click="modalMode = 'new'">+ 新建任务</button>
+        <button class="btn btn-primary" @click="openNewModal">+ 新建任务</button>
         <button class="btn" @click="runAction(() => rpc.unpauseAll(), '已全部继续')">全部开始</button>
         <button class="btn" @click="runAction(() => rpc.pauseAll(), '已全部暂停')">全部暂停</button>
         <button class="btn" @click="runAction(() => rpc.purgeDownloadResult(), '已清空停止列表')">
@@ -523,162 +420,16 @@ onBeforeUnmount(() => {
       </header>
 
       <main class="content">
-        <div v-if="tab === 'settings'" class="settings-card">
-          <h3 style="margin-top: 0">全局下载设置</h3>
-          <div class="task-meta" style="margin-bottom: 12px">
-            修改后立即生效，并写回 <code>aria2-next.conf</code> 或启动时指定的 <code>--conf-path</code>（<code>--no-conf</code> 时跳过写入）。
-          </div>
-          <div class="field">
-            <label>默认保存目录（dir）</label>
-            <input v-model="settingsDir" />
-          </div>
-          <div class="field">
-            <label>最大同时下载数（max-concurrent-downloads）</label>
-            <input v-model="settingsMaxConcurrent" />
-          </div>
-          <div class="field">
-            <label>全局下载限速（max-overall-download-limit，0 为不限速）</label>
-            <input v-model="settingsDownLimit" />
-          </div>
-          <div class="field">
-            <label>全局上传限速（max-overall-upload-limit，0 为不限速）</label>
-            <input v-model="settingsUpLimit" />
-          </div>
-          <div class="field">
-            <label>ETA 动态尾段切分（enable-eta-tail-split：true / false）</label>
-            <input v-model="settingsEtaSplit" />
-          </div>
-          <template v-if="hasBtSchedOpts">
-            <h4 style="margin: 16px 0 10px">BT 高级调度策略（仅原生后端）</h4>
-            <div v-if="'bt-super-seeding' in globalOpts" class="field">
-              <label>超级做种（bt-super-seeding，BEP 16：true / false）</label>
-              <input v-model="settingsSuperSeeding" />
-            </div>
-            <div v-if="'bt-enable-peer-priority' in globalOpts" class="field">
-              <label>BEP 40 节点优先级排序（bt-enable-peer-priority：true / false）</label>
-              <input v-model="settingsPeerPriority" />
-            </div>
-            <div v-if="'bt-enable-smart-ban' in globalOpts" class="field">
-              <label>块级 Smart Ban（bt-enable-smart-ban：true / false）</label>
-              <input v-model="settingsSmartBan" />
-            </div>
-            <div v-if="'bt-enable-fast-ext' in globalOpts" class="field">
-              <label>BEP 6 Fast Extension（bt-enable-fast-ext：true / false）</label>
-              <input v-model="settingsFastExt" />
-            </div>
-            <div v-if="'bt-enable-tit-for-tat' in globalOpts" class="field">
-              <label>Tit-for-Tat / 乐观解锁 / 反阻塞（bt-enable-tit-for-tat：true / false）</label>
-              <input v-model="settingsTitForTat" />
-            </div>
-            <div v-if="'bt-sequential-download' in globalOpts" class="field">
-              <label>顺序下载模式（bt-sequential-download：true / false）</label>
-              <input v-model="settingsSequential" />
-            </div>
-            <div v-if="'bt-enable-endgame' in globalOpts" class="field">
-              <label>Endgame 尾段抢块（bt-enable-endgame：true / false）</label>
-              <input v-model="settingsEndgame" />
-            </div>
-            <div v-if="'bt-max-global-unchoked' in globalOpts" class="field">
-              <label>跨任务全局 Unchoke 上限（bt-max-global-unchoked，0 为不限）</label>
-              <input v-model="settingsMaxGlobalUnchoked" />
-            </div>
-            <div v-if="'bt-ip-filter' in globalOpts" class="field">
-              <label>IP 过滤（bt-ip-filter：ipfilter.dat 路径或逗号分隔 CIDR）</label>
-              <input v-model="settingsIpFilter" placeholder="例如 192.0.2.0/24,2001:db8::/32" />
-            </div>
-            <div v-if="'bt-seed-cache-size' in globalOpts" class="field">
-              <label>做种共享 LRU 读缓存（bt-seed-cache-size，0 关闭）</label>
-              <input v-model="settingsSeedCacheSize" />
-            </div>
-            <div v-if="'bt-seed-choking-algorithm' in globalOpts" class="field">
-              <label>做种 Choking 策略（bt-seed-choking-algorithm）</label>
-              <select v-model="settingsSeedChoking">
-                <option value="round_robin">round_robin（轮转公平）</option>
-                <option value="fastest_upload">fastest_upload（高速优先）</option>
-                <option value="anti_leech">anti_leech（防吸血）</option>
-              </select>
-            </div>
-            <div v-if="'bt-enable-holepunch' in globalOpts" class="field">
-              <label>BEP 55 NAT 打洞（bt-enable-holepunch：true / false）</label>
-              <input v-model="settingsHolepunch" />
-            </div>
-            <div v-if="'bt-dht-enforce-bep42' in globalOpts" class="field">
-              <label>BEP 42 DHT 节点校验（bt-dht-enforce-bep42，只读，仅支持启动时配置）</label>
-              <input :value="settingsDhtBep42" disabled />
-            </div>
-          </template>
-          <template v-if="hasSeedGuardOpts">
-            <h4 style="margin: 16px 0 10px">做种缓冲保护</h4>
-            <div class="field">
-              <label>启用做种缓冲保护（bt-seed-buffer-guard：true / false）</label>
-              <input v-model="settingsSeedGuard" />
-            </div>
-            <div class="field">
-              <label>TIME_WAIT 临界阈值（bt-seed-max-time-wait，0 关闭）</label>
-              <input v-model="settingsMaxTimeWait" />
-            </div>
-            <div class="field">
-              <label>非分页池上限 MiB（bt-seed-max-nonpaged-mib，0 自动读取注册表）</label>
-              <input v-model="settingsMaxNonpaged" />
-            </div>
-            <div class="field">
-              <label>10 秒建连失败增量阈值（bt-seed-max-tcp-fail-rate，0 关闭）</label>
-              <input v-model="settingsMaxTcpFail" />
-            </div>
-            <div class="field">
-              <label>最低可用物理内存 MiB（bt-seed-min-avail-mem-mib，0 关闭）</label>
-              <input v-model="settingsMinAvailMem" />
-            </div>
-          </template>
-          <div style="display: flex; gap: 8px; align-items: center; margin-top: 12px">
-            <button class="btn btn-primary" @click="saveGlobalSettings">保存设置</button>
-          </div>
-
-          <template v-if="upnpStatus !== null">
-            <h4 style="margin: 20px 0 8px">制作种子（createTorrent）</h4>
-            <div class="field">
-              <label>源路径（文件或目录）</label>
-              <input v-model="createTorrentPath" placeholder="例如 D:\data\folder" />
-            </div>
-            <div class="field">
-              <label>输出 .torrent 路径</label>
-              <input v-model="createTorrentOutput" placeholder="例如 D:\out\sample.torrent" />
-            </div>
-            <div class="field">
-              <label>Tracker 列表（逗号或换行分隔，可选）</label>
-              <input v-model="createTorrentTrackers" placeholder="http://tracker.example/announce" />
-            </div>
-            <label class="field" style="display: flex; gap: 6px; align-items: center">
-              <input v-model="createTorrentPrivate" type="checkbox" style="width: auto" />
-              <span>设为私有种子（private=1）</span>
-            </label>
-            <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 8px">
-              <button class="btn" @click="onCreateTorrent">生成 .torrent</button>
-              <span v-if="createTorrentResult" class="task-meta">{{ createTorrentResult }}</span>
-            </div>
-
-            <h4 style="margin: 20px 0 8px">端口映射状态（UPnP / PCP / NAT-PMP，只读）</h4>
-            <div class="task-meta" style="margin-bottom: 8px">
-              <span>状态：{{ upnpStatus.enabled ? '已启用' : '未启用' }}</span>
-              <span>（<code>--bt-enable-upnp</code> 仅支持启动时配置）</span>
-            </div>
-            <div v-if="upnpStatus.enabled && upnpStatus.mappings.length === 0" class="task-meta">
-              当前暂无活跃端口映射记录。
-            </div>
-            <div
-              v-for="(m, idx) in upnpStatus.mappings"
-              :key="idx"
-              class="task-meta"
-              style="padding: 4px 0; border-top: 1px solid var(--border)"
-            >
-              <span class="tag">{{ m.method || 'upnp' }}</span>
-              <span>{{ m.protocol }} {{ m.internalPort }} → {{ m.externalPort }}</span>
-              <span>{{ m.state }}</span>
-              <span v-if="Number(m.leaseRemaining) > 0">剩余 {{ m.leaseRemaining }}s</span>
-              <span v-if="m.error" style="color: var(--danger)">{{ m.error }}</span>
-            </div>
-          </template>
-        </div>
+        <SettingsView
+          v-if="tab === 'settings'"
+          :global-opts="globalOpts"
+          :option-specs="optionSpecs"
+          :meta-error="metaError"
+          :upnp-status="upnpStatus"
+          @saved="(msg) => showToast(msg, false)"
+          @error="(msg) => showToast(msg, true)"
+          @refresh="loadSettings"
+        />
 
         <template v-else>
           <div v-if="visibleTasks.length === 0" class="empty-state">当前列表暂无任务</div>
@@ -688,6 +439,7 @@ onBeforeUnmount(() => {
                 {{ taskDisplayName(task) }}
               </div>
               <div class="task-actions">
+                <button class="btn btn-sm" @click="openDetailModal(task)">详情</button>
                 <button
                   v-if="task.status === 'active'"
                   class="btn btn-sm"
@@ -824,11 +576,20 @@ onBeforeUnmount(() => {
       :initial-endpoint="rpc.endpoint"
       :initial-token="rpc.token"
       :picked-dir="pickedDir"
+      :option-specs="optionSpecs"
       @close="modalMode = null"
       @submit-new="onSubmitNew"
       @submit-change-uri="onSubmitChangeUri"
       @submit-relocate="onSubmitRelocate"
       @submit-rpc="onSubmitRpc"
+    />
+
+    <TaskDetailModal
+      :task="detailTask"
+      :option-specs="optionSpecs"
+      @close="detailGid = null"
+      @changed="refresh"
+      @notify="(msg, error) => showToast(msg, error ?? false)"
     />
 
     <div v-if="toast" class="toast" :class="{ error: toast.error }">{{ toast.msg }}</div>
