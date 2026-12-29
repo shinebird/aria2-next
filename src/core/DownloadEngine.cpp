@@ -1462,6 +1462,8 @@ namespace aria2_next::core
                                         opts.getView(PrefId::input_file) != "-")))
                 co_await loadOne();
         std::uint64_t retired_bytes = 0;
+        std::vector<Item*> active_items;
+        std::map<Item*, std::uint64_t> paused_wire_bytes;
         std::size_t active = 0;
         std::size_t detached = 0;
         ExitCode last_error = ExitCode::finished;
@@ -1908,9 +1910,13 @@ namespace aria2_next::core
                 if (!item.request_.torrent_ && !item.runtime_.output_path_.empty())
                     item.request_.options_.put(PrefId::out, item.runtime_.output_path_);
                 item.pending_.reset();
+                std::erase(active_items, &item);
+                const auto paused_recv = item.runtime_.received_.load(std::memory_order_relaxed);
+                retired_bytes += paused_recv;
+                paused_wire_bytes[&item] = paused_recv;
                 // Keep bytes received since the last sample out of the next rate window.
                 item.rate_ = 0;
-                item.previous_wire_ = item.runtime_.received_.load(std::memory_order_relaxed);
+                item.previous_wire_ = paused_recv;
                 waiting.pause(item);
                 impl_->emit("aria2.onDownloadPause", item);
                 if (std::exchange(item.requeue_, false))
@@ -1951,6 +1957,8 @@ namespace aria2_next::core
                               ? PrefId::on_download_stop
                               : PrefId::on_download_error,
                           pool);
+            std::erase(active_items, &item);
+            retired_bytes += item.runtime_.received_.load(std::memory_order_relaxed);
             item.rate_ = 0;
             item.state_ = State::finished;
             impl_->recordResult(item, failed);
@@ -1982,7 +1990,10 @@ namespace aria2_next::core
                     ++it;
                     continue;
                 }
-                retired_bytes += it->runtime_.received_;
+                if (const auto pit = paused_wire_bytes.find(&*it); pit != paused_wire_bytes.end())
+                {
+                    paused_wire_bytes.erase(pit);
+                }
                 if (!it->archived_)
                     gids.erase(it->gid_);
                 it = items.erase(it);
@@ -2096,6 +2107,13 @@ namespace aria2_next::core
                         item->request_.options_.getBool(PrefId::enable_eta_tail_split),
                         std::memory_order_relaxed);
                     item->finishing_ = false;
+                    if (const auto pit = paused_wire_bytes.find(item);
+                        pit != paused_wire_bytes.end())
+                    {
+                        retired_bytes -= std::min(retired_bytes, pit->second);
+                        paused_wire_bytes.erase(pit);
+                    }
+                    active_items.push_back(item);
                     impl_->emit("aria2.onDownloadStart", *item);
                     ++active;
                     item->job_.emplace(run(*item, thread_index));
@@ -2121,11 +2139,31 @@ namespace aria2_next::core
                         if (item.state_ == State::active && item.job_)
                             interrupt(item);
                 }
-                wake.expires_after(std::chrono::milliseconds(200));
+                const bool need_1hz = (!opts.getBool(PrefId::quiet) &&
+                                       (opts.getBool(PrefId::show_console_readout) ||
+                                        opts.getInt64(PrefId::summary_interval) > 0)) ||
+                                      opts.getBool(PrefId::optimize_concurrent_downloads)
+#if defined(ARIA2_NEXT_ENABLE_BT)
+                                      || demand.torrents > 0 || demand.native.listener_.port() != 0
+#endif
+                    ;
+                auto next_due = Clock::time_point::max();
+                if (need_1hz)
+                    next_due = std::min(next_due, last_display + std::chrono::seconds(1));
+                if (!session.empty() && save_interval.count() > 0)
+                    next_due = std::min(next_due, last_save + save_interval);
+                if (watch_pid > 0U)
+                {
+                    const auto watch_due = last_watch == Clock::time_point::min()
+                                               ? Clock::now()
+                                               : (last_watch + std::chrono::seconds(1));
+                    next_due = std::min(next_due, watch_due);
+                }
+                wake.expires_at(next_due);
                 (void)co_await boost::cobalt::as_tuple(wake.async_wait(boost::cobalt::use_op));
                 auto now = Clock::now();
                 check_watched_process(now);
-                if (now - last_display >= std::chrono::seconds(1))
+                if (need_1hz && now - last_display >= std::chrono::seconds(1))
                 {
 #if defined(ARIA2_NEXT_ENABLE_BT)
                     if (bt_session_)
@@ -2134,29 +2172,20 @@ namespace aria2_next::core
                     std::uint64_t bytes = retired_bytes;
 #if defined(ARIA2_NEXT_ENABLE_BT)
                     bool has_seeding = false;
-                    for (const auto& item : items)
-                    {
-                        if (item.state_ == State::active && item.request_.torrent_ &&
-                            item.request_.torrent_->status_.seeding_)
-                        {
-                            has_seeding = true;
-                            break;
-                        }
-                    }
-                    impl_->updateSeedPressure(now, has_seeding);
 #endif
-                    for (auto& item : items)
+                    const double dt = std::chrono::duration<double>(now - last_display).count();
+                    for (auto* item_ptr : active_items)
                     {
+                        auto& item = *item_ptr;
                         const auto received =
                             item.runtime_.received_.load(std::memory_order_relaxed);
                         bytes += received;
-                        if (item.state_ != State::active)
-                            continue;
-                        item.rate_ = static_cast<double>(received - item.previous_wire_) /
-                                     std::chrono::duration<double>(now - last_display).count();
+                        item.rate_ = static_cast<double>(received - item.previous_wire_) / dt;
                         item.previous_wire_ = received;
 #if defined(ARIA2_NEXT_ENABLE_BT)
                         const auto& task = item.request_.torrent_;
+                        if (task && task->status_.seeding_)
+                            has_seeding = true;
                         if (demand.torrents)
                             (task ? demand.bt_rate : demand.direct_rate) += item.rate_;
                         if (task && task->sample_peers_)
@@ -2164,14 +2193,14 @@ namespace aria2_next::core
 #endif
                     }
 #if defined(ARIA2_NEXT_ENABLE_BT)
+                    impl_->updateSeedPressure(now, has_seeding);
                     if (demand.torrents)
                         impl_->allocateRates(bt_session_.get(), true);
                     if ((demand.native.listener_.port() || demand.native_count) &&
                         demand.legacy_active)
                         impl_->allocateUploads(bt_session_.get());
 #endif
-                    auto speed = static_cast<double>(bytes - previous_bytes) /
-                                 std::chrono::duration<double>(now - last_display).count();
+                    auto speed = static_cast<double>(bytes - previous_bytes) / dt;
                     previous_bytes = bytes;
                     last_display = now;
                     if (opts.getBool(PrefId::optimize_concurrent_downloads) && speed > 0)

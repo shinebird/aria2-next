@@ -495,7 +495,7 @@ namespace aria2_next::bt::native
         if (!current_ || current_->kind_ != Kind::piece || cached_ == r.piece_)
             co_return;
         const auto& source = swarm_.source_;
-        if (source.cacheBudget() > 0U && !bytes_)
+        if (source.cacheBudget() > 0U)
         {
             if (!reserved_)
             {

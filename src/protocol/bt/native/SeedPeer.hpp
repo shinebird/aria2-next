@@ -118,7 +118,7 @@ namespace aria2_next::bt::native
             bool reserved_{}, sending_{};
             std::unique_ptr<Hashes> hashes_;
             std::unique_ptr<std::byte[]> bytes_;
-            std::shared_ptr<const std::vector<std::byte>> shared_piece_;
+            std::shared_ptr<const SeedSource::PieceBytes> shared_piece_;
             std::optional<std::uint32_t> cached_;
             std::vector<std::uint32_t> allowed_fast_;
             std::uint64_t last_rate_bps_{};

@@ -1505,6 +1505,7 @@ namespace aria2_next::core
                 {
                     co_return;
                 }
+                std::uint64_t last_saved_version = disk_cache.flushedVersion();
                 while (!workers_done.load(std::memory_order_relaxed) && !stopping())
                 {
                     autosave_timer.expires_after(std::chrono::seconds(auto_save_sec));
@@ -1518,10 +1519,25 @@ namespace aria2_next::core
                     }
                     if (!workers_done.load(std::memory_order_relaxed))
                     {
+                        const auto cur_ver = disk_cache.flushedVersion();
+                        if (cur_ver == last_saved_version)
+                        {
+                            continue;
+                        }
                         auto checkpoint = disk_cache.committedRanges();
                         co_await disk_adaptor->syncData();
-                        persisted_task_id = co_await resume_db_->asyncUpsertTask(buildResumeRecord(
-                            storage::PersistedTaskState::active, checkpoint, total_len));
+                        if (persisted_task_id > 0)
+                        {
+                            co_await resume_db_->asyncUpdateProgress(
+                                persisted_task_id, checkpoint.completedBytes(), 0U, checkpoint);
+                        }
+                        else
+                        {
+                            persisted_task_id =
+                                co_await resume_db_->asyncUpsertTask(buildResumeRecord(
+                                    storage::PersistedTaskState::active, checkpoint, total_len));
+                        }
+                        last_saved_version = cur_ver;
                     }
                 }
             };
@@ -1616,21 +1632,38 @@ namespace aria2_next::core
                 runtime_, probe.total_length_, nullptr, &preopened_http_stream);
             (void)co_await source->openRange(0U, std::nullopt);
 
-            std::vector<std::byte> buf(256U * 1024U);
+            storage::WriteDiskCache::Lane lane;
+            std::vector<std::byte> buf;
             std::uint64_t offset = 0U;
+            const bool borrowed = lane.borrow(disk_cache, offset);
+            if (!borrowed)
+                buf.resize(256U * 1024U);
+            const auto bucket = source->protocolBucket();
             std::exception_ptr read_error;
             try
             {
                 while (!stopping())
                 {
-                    const std::size_t got = co_await source->readChunk(buf);
+                    const bool unlimited = rate_limiter_->isDownloadUnlimited(bucket, task_bucket);
+                    const std::size_t want =
+                        (borrowed && unlimited) ? (1024UZ * 1024UZ) : (256U * 1024U);
+                    auto dest = borrowed ? lane.writable(want) : std::span(buf).first(want);
+                    const std::size_t got = co_await source->readChunk(dest);
                     if (got == 0U)
                     {
                         break;
                     }
-                    co_await rate_limiter_->acquireDownload(source->protocolBucket(), task_bucket,
-                                                            got);
-                    co_await disk_cache.write(offset, std::span<const std::byte>(buf.data(), got));
+                    if (!unlimited)
+                        co_await rate_limiter_->acquireDownload(bucket, task_bucket, got);
+                    if (borrowed)
+                    {
+                        if (!lane.tryCommit(offset, got))
+                            co_await lane.commit(offset, got);
+                    }
+                    else
+                    {
+                        co_await disk_cache.write(offset, dest.first(got));
+                    }
                     offset += got;
                     if (runtime_)
                         runtime_->bytes_ = offset;
@@ -1640,7 +1673,18 @@ namespace aria2_next::core
             {
                 read_error = std::current_exception();
             }
+            lane.release();
             co_await boost::asio::this_coro::reset_cancellation_state();
+            if (!stopping() && !read_error)
+            {
+                try
+                {
+                    co_await source->finishClean();
+                }
+                catch (...)
+                {
+                }
+            }
             source->close();
             co_await disk_cache.flush();
             co_await disk_adaptor->flushAndClose();

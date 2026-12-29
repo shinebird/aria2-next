@@ -167,17 +167,21 @@ namespace
         // Returning a prefix must preserve any longer dirty extent at the same offset.
         constexpr std::size_t two_slots = 2UZ * 1024UZ * 1024UZ;
         storage::WriteDiskCache overlapping(disk, two_slots);
+        BOOST_CHECK_EQUAL(overlapping.flushedVersion(), 0U);
         storage::WriteDiskCache::Lane overwrite;
         BOOST_REQUIRE(overwrite.borrow(overlapping, 0U));
         std::ranges::copy(input.first(prefix), overwrite.writable(prefix).begin());
         co_await overwrite.commit(0U, prefix);
+        BOOST_CHECK_EQUAL(overlapping.flushedVersion(), 0U);
         auto dirty = expected;
         std::ranges::fill(std::span(dirty).first(prefix), std::byte{0xff});
         co_await overlapping.write(0U, std::span(dirty).first(block));
+        BOOST_CHECK_EQUAL(overlapping.flushedVersion(), 0U);
         BOOST_CHECK_EQUAL(overlapping.cachedBytes(), block + prefix);
         overwrite.release();
         BOOST_CHECK_EQUAL(overlapping.cachedBytes(), block);
         co_await overlapping.flush();
+        BOOST_CHECK_EQUAL(overlapping.flushedVersion(), 1U);
         BOOST_CHECK(overlapping.committedRanges().isComplete(block));
         // Re-borrowing two concurrent lanes must reuse pooled buffers without reallocation.
         {

@@ -83,6 +83,7 @@ namespace aria2_next::storage
 
             [[nodiscard]] auto cachedBytes() const noexcept -> std::size_t;
             [[nodiscard]] auto committedRanges() const noexcept -> const segment::ByteRangeSet&;
+            [[nodiscard]] auto flushedVersion() const noexcept -> std::uint64_t;
             auto seedCommittedRanges(segment::ByteRangeSet existing) noexcept -> void;
 
         private:
@@ -102,5 +103,6 @@ namespace aria2_next::storage
             BlockMap dirty_blocks_;
             std::vector<BlockMap::node_type> spare_nodes_;
             segment::ByteRangeSet committed_ranges_;
+            std::uint64_t flushed_version_ = 0U;
     };
 } // namespace aria2_next::storage

@@ -40,16 +40,9 @@ namespace aria2_next::net
         }
     } // namespace
 
-    auto encodeUtpPacket(const UtpHeader& header, std::span<const std::byte> sack_bits,
-                         std::span<const std::byte> payload, std::vector<std::byte>& out) -> void
+    auto encodeUtpHeader(const UtpHeader& header, bool has_sack,
+                         std::span<std::byte, utp_header_size> out) noexcept -> void
     {
-        const bool has_sack = !sack_bits.empty();
-        // BEP 29 requires SACK extension length to be a non-zero multiple of 4 bytes.
-        const std::size_t sack_padded_len =
-            has_sack ? ((sack_bits.size() + 3U) & ~std::size_t{3U}) : 0U;
-        const std::size_t ext_total = has_sack ? (2U + sack_padded_len) : 0U;
-        out.resize(utp_header_size + ext_total + payload.size());
-
         std::byte* dst = out.data();
         const auto ver_type = static_cast<std::uint8_t>(
             (static_cast<std::uint8_t>(header.type_) << 4U) | (header.version_ & 0x0FU));
@@ -61,6 +54,20 @@ namespace aria2_next::net
         writeBe32(dst + 12, header.wnd_size_);
         writeBe16(dst + 16, header.seq_nr_);
         writeBe16(dst + 18, header.ack_nr_);
+    }
+
+    auto encodeUtpPacket(const UtpHeader& header, std::span<const std::byte> sack_bits,
+                         std::span<const std::byte> payload, std::vector<std::byte>& out) -> void
+    {
+        const bool has_sack = !sack_bits.empty();
+        // BEP 29 requires SACK extension length to be a non-zero multiple of 4 bytes.
+        const std::size_t sack_padded_len =
+            has_sack ? ((sack_bits.size() + 3U) & ~std::size_t{3U}) : 0U;
+        const std::size_t ext_total = has_sack ? (2U + sack_padded_len) : 0U;
+        out.resize(utp_header_size + ext_total + payload.size());
+
+        encodeUtpHeader(header, has_sack,
+                        std::span<std::byte, utp_header_size>(out.data(), utp_header_size));
 
         std::size_t offset = utp_header_size;
         if (has_sack)

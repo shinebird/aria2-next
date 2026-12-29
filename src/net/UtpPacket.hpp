@@ -68,6 +68,9 @@ namespace aria2_next::net
         return static_cast<std::int32_t>(lhs - rhs);
     }
 
+    auto encodeUtpHeader(const UtpHeader& header, bool has_sack,
+                         std::span<std::byte, utp_header_size> out) noexcept -> void;
+
     auto encodeUtpPacket(const UtpHeader& header, std::span<const std::byte> sack_bits,
                          std::span<const std::byte> payload, std::vector<std::byte>& out) -> void;
 

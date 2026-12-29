@@ -251,6 +251,116 @@ namespace aria2_next::bt::native
                         ends[i] = layout_.begin(i) + size;
                     }
                 });
+#if defined(BOOST_ASIO_HAS_FILE)
+        const std::size_t hw = std::max<std::size_t>(1U, std::thread::hardware_concurrency());
+        const std::size_t budget_slots = std::max<std::size_t>(
+            1U, (16U * 1024U * 1024U) / std::max<std::size_t>(1U, payload_.piece_size_));
+        const std::size_t slot_count = std::clamp<std::size_t>(std::min(hw, budget_slots), 2U, 8U);
+        struct ScanSlot
+        {
+                std::unique_ptr<std::byte[]> buf_;
+                std::uint32_t index_{};
+                bool ok_{false};
+                std::optional<co::promise<void>> job_;
+        };
+        std::vector<ScanSlot> slots;
+        std::deque<std::size_t> in_flight;
+        std::size_t next_free = 0U;
+        std::exception_ptr first_error;
+        auto wait_oldest = [&]() -> co::promise<void>
+        {
+            const auto sid = in_flight.front();
+            in_flight.pop_front();
+            auto& s = slots[sid];
+            try
+            {
+                co_await *s.job_;
+            }
+            catch (...)
+            {
+                if (!first_error)
+                    first_error = std::current_exception();
+            }
+            s.job_.reset();
+            if (!first_error && s.ok_)
+                verified.mark(s.index_);
+        };
+
+        std::uint32_t index = 0;
+        // Scan each contiguous run once. Skip whole holes without reading zeros.
+        for (std::size_t i = 0; i <= ends.size() && !stopping && !first_error; ++i)
+        {
+            if (i < ends.size() && ends[i] == layout_.end(i))
+                continue;
+            // Trailing virtual bytes are available even after the last real file.
+            const auto available = i < ends.size() ? ends[i] : layout_.size();
+            while (index < verified.count() && !stopping && !first_error)
+            {
+                const auto n = pieceLength(index);
+                if (std::uint64_t(index) * payload_.piece_size_ + n > available)
+                    break;
+                if (verified.has(index))
+                {
+                    ++index;
+                    continue;
+                }
+                if (cache_budget_ > 0U)
+                {
+                    if (const auto it = cache_map_.find(index);
+                        it != cache_map_.end() && it->second->bytes_->size() == n)
+                    {
+                        cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
+                        ++cache_hits_;
+                        verified.mark(index);
+                        ++index;
+                        continue;
+                    }
+                    ++cache_misses_;
+                }
+                if (slots.empty())
+                {
+                    slots.resize(slot_count);
+                    for (auto& s : slots)
+                        s.buf_ = std::make_unique_for_overwrite<std::byte[]>(
+                            std::min<std::uint64_t>(payload_.piece_size_, payload_.length_));
+                }
+                if (in_flight.size() == slot_count)
+                    co_await wait_oldest();
+                if (first_error)
+                    break;
+                const auto sid = next_free;
+                next_free = (next_free + 1U) % slot_count;
+                auto& s = slots[sid];
+                try
+                {
+                    co_await readPieceRaw(index, {s.buf_.get(), n}, false);
+                }
+                catch (...)
+                {
+                    first_error = std::current_exception();
+                    break;
+                }
+                s.index_ = index;
+                s.ok_ = false;
+                const std::span<const std::byte> full_span(s.buf_.get(), n);
+                const auto data = payload_.pureV2()
+                                      ? full_span.first(payload_.v2_->piece(index).size_)
+                                      : full_span;
+                s.job_.emplace(pool_.asyncRunEager([this, &s, idx = index, data]
+                                                   { s.ok_ = payload_.verifyPiece(idx, data); }));
+                in_flight.push_back(sid);
+                ++index;
+            }
+            if (i == ends.size())
+                break;
+            index = static_cast<std::uint32_t>((layout_.end(i) + payload_.piece_size_ - 1) /
+                                               payload_.piece_size_);
+        }
+        while (!in_flight.empty())
+            co_await wait_oldest();
+        if (first_error)
+            std::rethrow_exception(first_error);
+#else
         const auto size = std::min<std::uint64_t>(payload_.piece_size_, payload_.length_);
         std::unique_ptr<std::byte[]> scratch;
         std::uint32_t index = 0;
@@ -282,6 +392,7 @@ namespace aria2_next::bt::native
             index = static_cast<std::uint32_t>((layout_.end(i) + payload_.piece_size_ - 1) /
                                                payload_.piece_size_);
         }
+#endif
         co_return missingEmpty;
     }
 
@@ -336,7 +447,7 @@ namespace aria2_next::bt::native
     }
 
     auto SeedSource::readVerifiedRangeShared(std::uint32_t index) const
-        -> co::promise<std::shared_ptr<const std::vector<std::byte>>>
+        -> co::promise<std::shared_ptr<const PieceBytes>>
     {
         auto out = co_await readPieceShared(index, false);
         if (!out)
@@ -345,7 +456,7 @@ namespace aria2_next::bt::native
     }
 
     auto SeedSource::readVerifiedShared(std::uint32_t index) const
-        -> co::promise<std::shared_ptr<const std::vector<std::byte>>>
+        -> co::promise<std::shared_ptr<const PieceBytes>>
     {
         auto out = co_await readPieceShared(index, true);
         if (!out)
@@ -407,15 +518,13 @@ namespace aria2_next::bt::native
                         auto res = opened->open(path_utf8, boost::cobalt::io::file::read_only);
                         if (!res)
                             throw ProtocolError("Seed file changed or unreadable");
+                        const auto sz_res = opened->size();
+                        if (!sz_res || *sz_res > expected_len ||
+                            (strictSize && *sz_res != expected_len))
+                            throw ProtocolError("Seed file changed or unreadable");
                     });
                 file = std::move(opened);
                 open_files_->put(i, file);
-            }
-            const auto sz_res = file->size();
-            if (!sz_res || *sz_res > expected_len || (strictSize && *sz_res != expected_len))
-            {
-                open_files_->erase(i);
-                throw ProtocolError("Seed file changed or unreadable");
             }
             std::size_t done = 0U;
             while (done < count)
@@ -461,7 +570,7 @@ namespace aria2_next::bt::native
     }
 
     auto SeedSource::readPieceShared(std::uint32_t index, bool strictSize) const
-        -> co::promise<std::shared_ptr<const std::vector<std::byte>>>
+        -> co::promise<std::shared_ptr<const PieceBytes>>
     {
         const auto len = pieceLength(index);
         if (cache_budget_ > 0)
@@ -477,16 +586,16 @@ namespace aria2_next::bt::native
             }
             ++cache_misses_;
         }
-        auto buf = std::make_shared<std::vector<std::byte>>(len);
-        co_await readPieceRaw(index, *buf, strictSize);
-        const std::span<const std::byte> full_span(*buf);
+        auto buf = std::make_shared<PieceBytes>(len);
+        co_await readPieceRaw(index, {buf->data_.get(), len}, strictSize);
+        const auto full_span = buf->span();
         const auto data =
             payload_.pureV2() ? full_span.first(payload_.v2_->piece(index).size_) : full_span;
         bool matches = false;
         co_await pool_.asyncRun([&] { matches = payload_.verifyPiece(index, data); });
         if (!matches)
             co_return nullptr;
-        std::shared_ptr<const std::vector<std::byte>> shared = std::move(buf);
+        std::shared_ptr<const PieceBytes> shared = std::move(buf);
         if (cache_budget_ > 0 && shared->size() <= cache_budget_ / 2U)
         {
             if (const auto it = cache_map_.find(index); it != cache_map_.end())
@@ -550,8 +659,8 @@ namespace aria2_next::bt::native
                 }
                 if (cache_bytes_ + buffer.size() <= cache_budget_)
                 {
-                    auto copy =
-                        std::make_shared<std::vector<std::byte>>(buffer.begin(), buffer.end());
+                    auto copy = std::make_shared<PieceBytes>(buffer.size());
+                    std::memcpy(copy->data_.get(), buffer.data(), buffer.size());
                     cache_bytes_ += copy->size();
                     cache_lru_.push_front(CacheEntry{index, std::move(copy)});
                     cache_map_[index] = cache_lru_.begin();

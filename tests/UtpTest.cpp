@@ -36,6 +36,7 @@ namespace
 {
     using aria2_next::net::AnyStream;
     using aria2_next::net::decodeUtpPacket;
+    using aria2_next::net::encodeUtpHeader;
     using aria2_next::net::encodeUtpPacket;
     using aria2_next::net::utp_ext_none;
     using aria2_next::net::utp_ext_sack;
@@ -565,4 +566,65 @@ BOOST_AUTO_TEST_CASE(utpLossReorderAndDupRelayTest)
 BOOST_AUTO_TEST_CASE(utpResetAndCancelShutdownTest)
 {
     boost::cobalt::run(runResetAndCancelShutdownTest());
+}
+
+BOOST_AUTO_TEST_CASE(utpBatch4HeaderDelayedAckAndIdleWakeTest)
+{
+    UtpHeader hdr;
+    hdr.type_ = UtpPacketType::data;
+    hdr.version_ = utp_version;
+    hdr.conn_id_ = 0x55AAU;
+    hdr.timestamp_us_ = 0x11223344U;
+    hdr.timestamp_diff_us_ = 0x55667788U;
+    hdr.wnd_size_ = 0x00080000U;
+    hdr.seq_nr_ = 19U;
+    hdr.ack_nr_ = 18U;
+    std::vector<std::byte> full_pkt;
+    encodeUtpPacket(hdr, {}, {}, full_pkt);
+    std::array<std::byte, utp_header_size> hdr_only{};
+    encodeUtpHeader(hdr, false, hdr_only);
+    BOOST_REQUIRE_EQUAL(full_pkt.size(), utp_header_size);
+    BOOST_CHECK(std::equal(hdr_only.begin(), hdr_only.end(), full_pkt.begin()));
+
+    auto run_idle_and_delayed_ack = []() -> boost::cobalt::task<void>
+    {
+        UtpContext server;
+        UtpContext client;
+        server.open();
+        client.open();
+        const udp::endpoint server_ep(address_v4::loopback(), server.localPort());
+
+        // Let both contexts sit idle with empty connection maps, then wake cleanly on SYN.
+        boost::asio::steady_timer idle_wait(co_await boost::cobalt::this_coro::executor,
+                                            std::chrono::milliseconds(80));
+        co_await idle_wait.async_wait(boost::cobalt::use_op);
+
+        auto [srv_stream, cli_stream] =
+            co_await boost::cobalt::join(server.asyncAccept(), client.asyncConnect(server_ep));
+
+        const std::uint64_t srv_pkts_before = server.stats().packets_sent_;
+        const std::array<std::byte, 64> one_pkt{};
+        co_await cli_stream.writeAll(one_pkt);
+
+        std::array<std::byte, 64> recv_buf{};
+        std::size_t got = 0U;
+        while (got < recv_buf.size())
+        {
+            got += co_await srv_stream.readSomeOrEof(std::span(recv_buf).subspan(got));
+        }
+        // Single isolated packet should wait for the 20 ms delayed ACK timer rather than ACK
+        // immediately in recvLoop.
+        BOOST_CHECK_EQUAL(server.stats().packets_sent_, srv_pkts_before);
+
+        boost::asio::steady_timer ack_wait(co_await boost::cobalt::this_coro::executor,
+                                           std::chrono::milliseconds(45));
+        co_await ack_wait.async_wait(boost::cobalt::use_op);
+        BOOST_CHECK_GT(server.stats().packets_sent_, srv_pkts_before);
+
+        cli_stream.close();
+        srv_stream.close();
+        co_await client.shutdown();
+        co_await server.shutdown();
+    };
+    boost::cobalt::run(run_idle_and_delayed_ack());
 }

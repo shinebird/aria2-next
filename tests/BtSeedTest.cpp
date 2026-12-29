@@ -1,14 +1,19 @@
 #define BOOST_TEST_MODULE Aria2NextBtSeedTests
 
+#include "checksum/DigestEngine.hpp"
 #include "core/DownloadItem.hpp"
 #include "protocol/bt/native/SeedListener.hpp"
 #include "protocol/bt/native/SeedSession.hpp"
 #include "protocol/bt/native/SeedSource.hpp"
+#include "protocol/bt/native/VerifiedPieces.hpp"
 
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -149,4 +154,84 @@ BOOST_AUTO_TEST_CASE(localSeed)
         return;
     BOOST_REQUIRE_EQUAL(suite.argc, 5);
     co::run(exercise(suite.argv));
+}
+
+BOOST_AUTO_TEST_CASE(scanPipelineAndPieceBytesCache)
+{
+    auto run_coro = []() -> co::task<void>
+    {
+        const auto dir = std::filesystem::temp_directory_path() / "aria2_next_bt_seed_scan_test";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        constexpr std::uint32_t piece_sz = block_size;
+        constexpr std::uint32_t piece_cnt = 6U;
+        const std::uint64_t total_len = static_cast<std::uint64_t>(piece_sz) * piece_cnt;
+        std::vector<std::byte> content(total_len);
+        for (std::size_t i = 0U; i < content.size(); ++i)
+            content[i] = static_cast<std::byte>((i * 73U + 19U) & 0xFFU);
+
+        V1Payload payload;
+        payload.length_ = total_len;
+        payload.piece_size_ = piece_sz;
+        payload.piece_hashes_.resize(piece_cnt);
+        for (std::uint32_t i = 0U; i < piece_cnt; ++i)
+        {
+            auto dig = checksum::DigestEngine::create("sha-1");
+            BOOST_REQUIRE(dig.has_value());
+            dig->update(std::span(content).subspan(std::size_t(i) * piece_sz, piece_sz));
+            const auto hex = dig->finalizeHex();
+            BOOST_REQUIRE_EQUAL(hex.size(), 40U);
+            auto hexVal = [](char c) -> unsigned
+            {
+                return c >= '0' && c <= '9'   ? static_cast<unsigned>(c - '0')
+                       : c >= 'a' && c <= 'f' ? static_cast<unsigned>(c - 'a' + 10)
+                                              : static_cast<unsigned>(c - 'A' + 10);
+            };
+            for (std::size_t b = 0U; b < 20U; ++b)
+                payload.piece_hashes_[i][b] =
+                    static_cast<std::byte>((hexVal(hex[b * 2]) << 4U) | hexVal(hex[b * 2 + 1]));
+        }
+
+        // Write pieces 0..4, corrupt piece 2, leave piece 5 missing (short file).
+        std::vector<std::byte> on_disk(std::size_t(5) * piece_sz);
+        std::memcpy(on_disk.data(), content.data(), on_disk.size());
+        on_disk[std::size_t(2) * piece_sz] ^= std::byte{0xFF};
+        {
+            std::ofstream out(dir / "data.bin", std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(on_disk.data()),
+                      static_cast<std::streamsize>(on_disk.size()));
+        }
+
+        core::BlockingPool pool(2);
+        std::array<bt::File, 1> files{{{0, "data.bin", total_len}}};
+        {
+            SeedSource source(dir, files, payload, pool);
+            VerifiedPieces verified(payload);
+            bool stopping = false;
+            const bool missing_empty = co_await source.scan(verified, stopping);
+            BOOST_CHECK(!missing_empty);
+            BOOST_CHECK(verified.has(0));
+            BOOST_CHECK(verified.has(1));
+            BOOST_CHECK(!verified.has(2));
+            BOOST_CHECK(verified.has(3));
+            BOOST_CHECK(verified.has(4));
+            BOOST_CHECK(!verified.has(5));
+
+            source.setCacheBudget(std::size_t(piece_sz) * 4U);
+            const auto p0_a = co_await source.readVerifiedRangeShared(0);
+            const auto p0_b = co_await source.readVerifiedRangeShared(0);
+            BOOST_REQUIRE(p0_a != nullptr && p0_b != nullptr);
+            BOOST_CHECK(p0_a.get() == p0_b.get());
+            BOOST_CHECK_EQUAL(source.cacheHits(), 1U);
+            BOOST_CHECK_EQUAL(p0_a->size(), piece_sz);
+            BOOST_CHECK(std::memcmp(p0_a->data(), content.data(), piece_sz) == 0);
+            // Repeated read must also succeed without per-read file->size() regressions.
+            const auto p1 = co_await source.readVerifiedRangeShared(1);
+            BOOST_REQUIRE(p1 != nullptr);
+            BOOST_CHECK(std::memcmp(p1->data(), content.data() + piece_sz, piece_sz) == 0);
+        }
+
+        std::filesystem::remove_all(dir);
+    };
+    co::run(run_coro());
 }

@@ -161,6 +161,7 @@ namespace aria2_next::storage
     {
         co_await (*disk_)->writeAt(offset, data);
         committed_ranges_.add(offset, data.size());
+        ++flushed_version_;
     }
 
     auto WriteDiskCache::flushBlock(BlockMap::iterator entry) -> boost::cobalt::promise<void>
@@ -271,6 +272,11 @@ namespace aria2_next::storage
     auto WriteDiskCache::committedRanges() const noexcept -> const segment::ByteRangeSet&
     {
         return committed_ranges_;
+    }
+
+    auto WriteDiskCache::flushedVersion() const noexcept -> std::uint64_t
+    {
+        return flushed_version_;
     }
 
     auto WriteDiskCache::seedCommittedRanges(segment::ByteRangeSet existing) noexcept -> void

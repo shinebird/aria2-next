@@ -258,11 +258,25 @@ namespace aria2_next::net
                 std::uint16_t seq_ = 0U;
                 bool is_syn_ = false;
                 bool is_fin_ = false;
+                std::size_t payload_offset_ = 0U;
                 std::vector<std::byte> payload_;
                 std::uint64_t time_sent_us_ = 0U;
                 std::uint32_t transmissions_ = 0U;
                 bool need_resend_ = false;
                 bool sack_acked_ = false;
+
+                [[nodiscard]] auto payloadLen() const noexcept -> std::size_t
+                {
+                    return payload_.size() > payload_offset_ ? payload_.size() - payload_offset_
+                                                             : 0U;
+                }
+
+                [[nodiscard]] auto payloadSpan() const noexcept -> std::span<const std::byte>
+                {
+                    return payload_.size() > payload_offset_
+                               ? std::span<const std::byte>(payload_).subspan(payload_offset_)
+                               : std::span<const std::byte>{};
+                }
         };
 
         struct PendingRead
@@ -687,13 +701,20 @@ namespace aria2_next::net
                     delayed_ack_pending_ = true;
                     delayed_ack_due_us_ = now_us + delayed_ack_us;
                 }
-                if (!ack_queued_)
+                if (unacked_recv_packets_ >= 2U)
                 {
-                    if (auto ctx = ctx_.lock())
+                    if (!ack_queued_)
                     {
-                        ack_queued_ = true;
-                        ctx->pending_ack_conns_.push_back(shared_from_this());
+                        if (auto ctx = ctx_.lock())
+                        {
+                            ack_queued_ = true;
+                            ctx->pending_ack_conns_.push_back(shared_from_this());
+                        }
                     }
+                }
+                else if (auto ctx = ctx_.lock())
+                {
+                    ctx->wakeTimer(delayed_ack_due_us_);
                 }
             }
 
@@ -756,6 +777,58 @@ namespace aria2_next::net
                 }
             }
 
+            auto sendDataPacket(OutPacket& pkt, std::uint64_t now_us) -> void
+            {
+                auto ctx = ctx_.lock();
+                if (!ctx || !ctx->open_ || ctx->shutting_down_)
+                {
+                    return;
+                }
+                const bool is_v6 = key_.remote_.address().is_v6();
+                if (is_v6 && !ctx->sock_v6_.is_open())
+                {
+                    return;
+                }
+                UtpHeader hdr;
+                hdr.type_ = UtpPacketType::data;
+                hdr.conn_id_ = send_id_;
+                hdr.timestamp_us_ = static_cast<std::uint32_t>(now_us);
+                hdr.timestamp_diff_us_ = reply_micro_;
+                hdr.wnd_size_ = advertisedWindow();
+                hdr.seq_nr_ = pkt.seq_;
+                hdr.ack_nr_ = ack_nr_;
+
+                sack_scratch_.clear();
+                buildSackBits(sack_scratch_);
+                auto& sock = is_v6 ? ctx->sock_v6_ : ctx->sock_v4_;
+                auto& queue = is_v6 ? ctx->send_queue_v6_ : ctx->send_queue_v4_;
+                auto& sending = is_v6 ? ctx->sending_v6_ : ctx->sending_v4_;
+                if (sack_scratch_.empty() && pkt.payload_offset_ == utp_header_size && !sending &&
+                    queue.empty())
+                {
+                    encodeUtpHeader(hdr, false,
+                                    std::span<std::byte, utp_header_size>(pkt.payload_.data(),
+                                                                          utp_header_size));
+                    boost::system::error_code ec;
+                    (void)sock.send_to(asio::buffer(pkt.payload_), key_.remote_, 0, ec);
+                    last_sent_us_ = now_us;
+                    if (ec != asio::error::would_block && ec != asio::error::try_again)
+                    {
+                        ++ctx->stats_.packets_sent_;
+                        return;
+                    }
+                    auto copy = ctx->allocBuf();
+                    copy.assign(pkt.payload_.begin(), pkt.payload_.end());
+                    ctx->enqueueDatagram(key_.remote_, std::move(copy));
+                    return;
+                }
+
+                auto buf = ctx->allocBuf();
+                encodeUtpPacket(hdr, sack_scratch_, pkt.payloadSpan(), buf);
+                ctx->enqueueDatagram(key_.remote_, std::move(buf));
+                last_sent_us_ = now_us;
+            }
+
             auto flushOutgoing() -> void
             {
                 const auto now = nowMicros();
@@ -783,7 +856,7 @@ namespace aria2_next::net
                     }
                     else
                     {
-                        sendRaw(UtpPacketType::data, pkt.seq_, pkt.payload_, true);
+                        sendDataPacket(pkt, now);
                     }
                 }
 
@@ -826,12 +899,14 @@ namespace aria2_next::net
                         {
                             pkt.payload_ = ctx->allocBuf();
                         }
-                        pkt.payload_.resize(chunk);
-                        static_cast<void>(send_buf_.pop(pkt.payload_));
+                        pkt.payload_offset_ = utp_header_size;
+                        pkt.payload_.resize(utp_header_size + chunk);
+                        static_cast<void>(
+                            send_buf_.pop(std::span(pkt.payload_).subspan(utp_header_size, chunk)));
                         pkt.time_sent_us_ = now;
                         pkt.transmissions_ = 1U;
                         bytes_in_flight_ += chunk;
-                        sendRaw(UtpPacketType::data, pkt.seq_, pkt.payload_, true);
+                        sendDataPacket(pkt, now);
                         outgoing_.push_back(std::move(pkt));
                     }
 
@@ -1028,8 +1103,9 @@ namespace aria2_next::net
                     }
                     if (!front.is_syn_ && !front.is_fin_)
                     {
-                        bytes_acked += front.payload_.size();
-                        bytes_in_flight_ -= std::min(bytes_in_flight_, front.payload_.size());
+                        const auto plen = front.payloadLen();
+                        bytes_acked += plen;
+                        bytes_in_flight_ -= std::min(bytes_in_flight_, plen);
                     }
                     const bool was_fin = front.is_fin_;
                     if (!front.payload_.empty())
@@ -1064,6 +1140,7 @@ namespace aria2_next::net
                 bool new_sack = false;
                 if (!sack_bits.empty() && !outgoing_.empty())
                 {
+                    const auto base_seq = outgoing_.front().seq_;
                     const std::size_t max_bits = sack_bits.size() * 8U;
                     for (std::size_t k = 0U; k < max_bits; ++k)
                     {
@@ -1073,8 +1150,10 @@ namespace aria2_next::net
                             continue;
                         }
                         const auto sack_seq = static_cast<std::uint16_t>(ack_nr + 2U + k);
-                        for (auto& pkt : outgoing_)
+                        const auto diff = utpSeqDiff(sack_seq, base_seq);
+                        if (diff >= 0 && static_cast<std::size_t>(diff) < outgoing_.size())
                         {
+                            auto& pkt = outgoing_[static_cast<std::size_t>(diff)];
                             if (pkt.seq_ == sack_seq && !pkt.sack_acked_)
                             {
                                 pkt.sack_acked_ = true;
@@ -1083,7 +1162,6 @@ namespace aria2_next::net
                                 {
                                     updateRtt(now_us - pkt.time_sent_us_);
                                 }
-                                break;
                             }
                         }
                     }
@@ -1595,6 +1673,7 @@ namespace aria2_next::net
             }
             connections_.emplace(key, conn);
             conn->sendAck();
+            wakeTimer();
             deliverAccepted(std::move(conn));
             return;
         }
@@ -1667,6 +1746,18 @@ namespace aria2_next::net
     {
         while (!shutting_down_)
         {
+            if (connections_.empty())
+            {
+                timer_due_us_ = 0U;
+                timer_.expires_at(Clock::time_point::max());
+                auto [ec] = co_await co::as_tuple(timer_.async_wait(co::use_op));
+                if (shutting_down_)
+                {
+                    break;
+                }
+                (void)ec;
+                continue;
+            }
             const auto now = nowMicros();
             std::uint64_t next_due = now + max_tick_sleep_ms * 1000ULL;
             timer_snapshot_.clear();
