@@ -37,6 +37,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
 #include <set>
 #include <span>
@@ -2296,14 +2297,17 @@ namespace aria2_next::core
             else
             {
                 auto clear_task =
-                    [](std::shared_ptr<protocol::http::HttpConnectionPool> pool_to_clear)
+                    [](std::allocator_arg_t, std::pmr::polymorphic_allocator<>,
+                       std::shared_ptr<protocol::http::HttpConnectionPool> pool_to_clear)
                     -> boost::cobalt::task<void>
                 {
                     protocol::http::clearHttpConnectionPool(*pool_to_clear);
                     co_return;
                 };
                 co_await boost::cobalt::spawn(
-                    io_pool.executor(i), clear_task(std::move(pool_ptr)),
+                    io_pool.executor(i),
+                    clear_task(std::allocator_arg, std::pmr::new_delete_resource(),
+                               std::move(pool_ptr)),
                     boost::asio::bind_allocator(
                         std::allocator<void>{},
                         boost::asio::bind_executor(io_pool.executor(0), boost::cobalt::use_op)));
