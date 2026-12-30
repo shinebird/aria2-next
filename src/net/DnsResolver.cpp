@@ -332,12 +332,25 @@ namespace aria2_next::net
                 cache_.insert_or_assign(std::move(key), CacheEntry{endpoints, now + dns_cache_ttl});
             }
 
-            explicit Impl(DnsConfig config) : config_(std::move(config))
+            explicit Impl(DnsConfig config) : config_(std::move(config)) {}
+
+            // A channel owns a c-ares event thread. Pooled connections and literal
+            // addresses need neither the thread nor system DNS configuration.
+            auto ensureChannel() -> ares_channel_t*
             {
                 if (!config_.async_dns_)
                 {
-                    return;
+                    return nullptr;
                 }
+                std::call_once(channel_once_, &Impl::initChannel, this);
+                return channel_;
+            }
+
+        private:
+            std::once_flag channel_once_;
+
+            auto initChannel() -> void
+            {
                 ensureAresInitialized();
 
                 ares_options opts{};
@@ -358,6 +371,7 @@ namespace aria2_next::net
                 }
             }
 
+        public:
             ~Impl()
             {
                 if (channel_ != nullptr)
@@ -402,10 +416,17 @@ namespace aria2_next::net
             co_return std::move(*cached);
         }
 
-        if (impl_->channel_ != nullptr)
+        if (!!(co_await boost::cobalt::this_coro::cancelled))
         {
-            auto res = co_await AresResolveOp{impl_->channel_, std::string(clean_host), port,
-                                              impl_->config_.disable_ipv6_,
+            throw boost::system::system_error(boost::asio::error::operation_aborted);
+        }
+
+        // Keep the channel and cache alive across both asynchronous backends.
+        const auto impl = impl_;
+        if (auto* channel = impl->ensureChannel())
+        {
+            auto res = co_await AresResolveOp{channel, std::string(clean_host), port,
+                                              impl->config_.disable_ipv6_,
                                               boost::cobalt::this_thread::get_executor()};
             if (res.status_ == ARES_ECANCELLED)
                 throw boost::system::system_error(boost::asio::error::operation_aborted);
@@ -417,16 +438,20 @@ namespace aria2_next::net
             }
             if (res.status_ == ARES_SUCCESS && !res.endpoints_.empty())
             {
-                impl_->storeCache(cache_key, res.endpoints_);
+                impl->storeCache(cache_key, res.endpoints_);
                 co_return std::move(res.endpoints_);
             }
             // Fall through to system resolver for localhost / hosts-file edge cases.
         }
 
+        if (!!(co_await boost::cobalt::this_coro::cancelled))
+        {
+            throw boost::system::system_error(boost::asio::error::operation_aborted);
+        }
         const auto port_str = [&]() NO_INLINE { return std::format("{}", port); }();
         auto out = co_await SystemResolveOp{boost::cobalt::this_thread::get_executor(),
                                             std::string(clean_host), port_str,
-                                            impl_->config_.disable_ipv6_};
+                                            impl->config_.disable_ipv6_};
 
         if (out.empty())
         {
@@ -434,7 +459,7 @@ namespace aria2_next::net
             { return std::format("Failed to resolve host '{}'", clean_host); }();
             throw std::runtime_error(msg);
         }
-        impl_->storeCache(cache_key, out);
+        impl->storeCache(cache_key, out);
         co_return out;
     }
 } // namespace aria2_next::net

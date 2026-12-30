@@ -20,10 +20,15 @@
 #include <system_error>
 #include <vector>
 
+#include <boost/asio/error.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/run.hpp>
 #include <boost/cobalt/task.hpp>
+#include <boost/cobalt/this_thread.hpp>
 #include <boost/scope/scope_exit.hpp>
+#include <boost/system/system_error.hpp>
 #include <boost/test/unit_test.hpp>
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
@@ -68,6 +73,94 @@ namespace
         private:
             std::size_t attempts_ = 0U;
     };
+
+    class YieldingDisk final : public aria2_next::storage::SingleFileDiskAdaptor
+    {
+        public:
+            using SingleFileDiskAdaptor::SingleFileDiskAdaptor;
+
+            // Proxy dispatch uses this test double to keep a write in flight for one turn.
+            // NOLINTNEXTLINE(bugprone-derived-method-shadowing-base-method)
+            auto writeAt(std::uint64_t /*offset*/, std::span<const std::byte> /*data*/)
+                -> boost::cobalt::promise<void>
+            {
+                ++started_;
+                co_await boost::asio::post(boost::cobalt::this_thread::get_executor(),
+                                           boost::cobalt::use_op);
+                if (fail_next_)
+                {
+                    fail_next_ = false;
+                    throw std::runtime_error("Simulated high-offset write failure");
+                }
+            }
+
+            [[nodiscard]] auto writes() const noexcept -> std::size_t { return started_; }
+            void failNext() noexcept { fail_next_ = true; }
+
+        private:
+            std::size_t started_ = 0;
+            bool fail_next_ = false;
+    };
+
+    auto exerciseCoordinatedWrites(std::filesystem::path path) -> boost::cobalt::task<void>
+    {
+        using namespace aria2_next;
+        constexpr std::size_t block = 1024UZ * 1024UZ;
+        constexpr std::size_t cache_size = 16U * block;
+        constexpr std::uint64_t high = 64U * block;
+        constexpr std::uint64_t next = 128U * block;
+        constexpr std::uint64_t last = 192U * block;
+        core::BlockingPool pool(1U);
+        YieldingDisk file(path, pool);
+        pro::proxy<storage::DiskAdaptorFacade> disk = &file;
+        storage::WriteDiskCache cache(disk, cache_size);
+        cache.enableCoordination(last + block);
+        const std::vector<std::byte> bytes(block);
+        auto first = cache.write(high, bytes);
+        auto cancelled = cache.write(next, bytes);
+        auto waiting = cache.write(last, bytes);
+        auto low = cache.write(0U, bytes);
+        BOOST_CHECK_EQUAL(file.writes(), 2U);
+        cancelled.cancel();
+        co_await first;
+        co_await low;
+        bool aborted = false;
+        try
+        {
+            co_await cancelled;
+        }
+        catch (const boost::system::system_error& error)
+        {
+            aborted = error.code() == boost::asio::error::operation_aborted;
+        }
+        BOOST_CHECK(aborted);
+        co_await waiting;
+        BOOST_CHECK_EQUAL(file.writes(), 3U);
+        BOOST_CHECK(!cache.committedRanges().contains(next, block));
+        BOOST_CHECK_EQUAL(cache.committedRanges().completedBytes(), 3U * block);
+        BOOST_CHECK_EQUAL(cache.flushedVersion(), 3U);
+
+        storage::WriteDiskCache retry(disk, cache_size);
+        retry.enableCoordination(last + block);
+        file.failNext();
+        auto failing = retry.write(high, bytes);
+        auto trailing = retry.write(next, bytes);
+        bool failed = false;
+        try
+        {
+            co_await failing;
+        }
+        catch (const std::runtime_error&)
+        {
+            failed = true;
+        }
+        BOOST_CHECK(failed);
+        co_await trailing;
+        BOOST_CHECK(!retry.committedRanges().contains(high, block));
+        BOOST_CHECK(retry.committedRanges().contains(next, block));
+        co_await retry.write(high, bytes);
+        BOOST_CHECK_EQUAL(retry.committedRanges().completedBytes(), 2U * block);
+    }
 
     auto exerciseCache(std::filesystem::path path) -> boost::cobalt::task<void>
     {
@@ -314,6 +407,11 @@ namespace
     BOOST_AUTO_TEST_CASE(BorrowedBlockFailureAndTailTest)
     {
         runWithTempOutput(exerciseBorrowedBlock);
+    }
+
+    BOOST_AUTO_TEST_CASE(CoordinatedWriteCancellationAndFailureTest)
+    {
+        runWithTempOutput(exerciseCoordinatedWrites);
     }
 
     BOOST_AUTO_TEST_CASE(IndependentWriteBackBlocksTest) { runWithTempOutput(exerciseCache); }

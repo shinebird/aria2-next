@@ -84,12 +84,17 @@ namespace aria2_next::storage
             [[nodiscard]] auto cachedBytes() const noexcept -> std::size_t;
             [[nodiscard]] auto committedRanges() const noexcept -> const segment::ByteRangeSet&;
             [[nodiscard]] auto flushedVersion() const noexcept -> std::uint64_t;
+            static constexpr std::size_t max_coordinated_writers_ = 8;
+            // Enable before starting the writers on this file's executor.
+            void enableCoordination(std::uint64_t total);
             auto seedCommittedRanges(segment::ByteRangeSet existing) noexcept -> void;
 
         private:
             auto reserveSparePool() -> void;
             [[nodiscard]] auto takeNode(std::uint64_t offset) -> BlockMap::node_type;
             auto recycleNode(BlockMap::node_type node) noexcept -> void;
+            struct Frontier;
+            std::shared_ptr<Frontier> frontier_;
             auto writeBlock(std::uint64_t offset, std::span<const std::byte> data)
                 -> boost::cobalt::promise<void>;
             auto flushBlock(BlockMap::iterator entry) -> boost::cobalt::promise<void>;

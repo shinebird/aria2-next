@@ -1774,6 +1774,18 @@ namespace aria2_next::protocol::http
         return impl_ ? std::string_view(impl_->last_modified_) : std::string_view{};
     }
 
+    auto HttpRangeStream::isIdentityHttp2Body() const noexcept -> bool
+    {
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+        return impl_ && impl_->h2_stream_ && !impl_->content_decoder_ &&
+               impl_->content_length_.has_value() &&
+               (impl_->status_code_ == static_cast<unsigned>(boost::beast::http::status::ok) ||
+                isPartialContent());
+#else
+        return false;
+#endif
+    }
+
     auto HttpRangeStream::usesDirectRead() const noexcept -> bool
     {
         return impl_ && impl_->direct_remaining_.has_value();

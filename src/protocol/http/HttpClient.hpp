@@ -115,6 +115,7 @@ namespace aria2_next::protocol::http
             [[nodiscard]] auto etag() const noexcept -> std::string_view;
             [[nodiscard]] auto lastModified() const noexcept -> std::string_view;
 
+            [[nodiscard]] auto isIdentityHttp2Body() const noexcept -> bool;
             [[nodiscard]] auto usesDirectRead() const noexcept -> bool;
             [[nodiscard]] auto startOffset() const noexcept -> std::uint64_t;
             [[nodiscard]] auto clampDirectRead(std::size_t max_bytes) const noexcept -> std::size_t;

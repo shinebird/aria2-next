@@ -1467,10 +1467,22 @@ namespace aria2_next::core
                 std::min({split_opt, selector.capacity(), max_possible_splits});
 
             constexpr std::size_t mib = 1024UZ * 1024;
-            const bool direct = single_http && !resumed && identity_encoding &&
-                                probe.final_uri_ == uris_.front() && cache_bytes == 16 * mib &&
-                                min_split >= mib && worker_count > 0 &&
-                                worker_count <= segment::HttpSegmentGate::max_workers;
+            constexpr auto default_cache_size = 16 * mib;
+            constexpr auto large_file_size = 64 * mib;
+            const bool direct =
+                single_http && !resumed && identity_encoding && probe.final_uri_ == uris_.front() &&
+                cache_bytes == default_cache_size && min_split >= mib && worker_count > 0 &&
+                worker_count <= segment::HttpSegmentGate::max_workers;
+            if (uris_.size() == 1 && !resumed && identity_encoding &&
+                probe.final_uri_ == uris_.front() && cache_bytes == default_cache_size &&
+                !eager_persist && worker_count >= 2 &&
+                worker_count <= storage::WriteDiskCache::max_coordinated_writers_ &&
+                total_len >= large_file_size && min_split == mib &&
+                piece_selector == segment::PieceSelectorMode::default_largest &&
+                preopened_http_stream && preopened_http_stream->isIdentityHttp2Body())
+            {
+                disk_cache.enableCoordination(total_len);
+            }
             const bool non_http_lane_borrow =
                 !resumed && cache_bytes >= mib && worker_count > 0 &&
                 worker_count <= segment::HttpSegmentGate::max_workers &&

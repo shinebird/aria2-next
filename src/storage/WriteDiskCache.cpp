@@ -3,17 +3,26 @@
 #include "storage/DiskAdaptor.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
+#include <boost/asio/error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/this_coro.hpp>
+#include <boost/cobalt/this_thread.hpp>
+#include <boost/system/system_error.hpp>
 
 #include <proxy/proxy.h>
 
@@ -156,12 +165,210 @@ namespace aria2_next::storage
         }
         used_ = 0;
     }
+
+    // Each file's writers run on one executor. Only serialize writes that
+    // jump ahead of the highest successful write. The high-water mark says
+    // nothing about holes: resume data always comes from committed_ranges_.
+    struct WriteDiskCache::Frontier
+    {
+            static constexpr std::uint64_t gap_ = 1024ULL * 1024ULL;
+            static constexpr unsigned max_skips_ = 8;
+            enum class State : std::uint8_t
+            {
+                idle,
+                queued,
+                granted,
+                bypassed,
+            };
+
+            struct Permit
+            {
+                private:
+                    friend struct Frontier;
+                    friend class WriteDiskCache;
+                    Frontier& owner_;
+                    std::uint64_t offset_;
+                    State state_ = State::idle;
+                    unsigned skips_ = 0;
+                    std::optional<boost::asio::steady_timer> signal_;
+
+                public:
+                    Permit(Frontier& owner, std::uint64_t offset) noexcept
+                        : owner_(owner), offset_(offset)
+                    {
+                    }
+                    Permit(const Permit&) = delete;
+                    Permit& operator=(const Permit&) = delete;
+                    Permit(Permit&&) = delete;
+                    Permit& operator=(Permit&&) = delete;
+                    ~Permit()
+                    {
+                        if (state_ == State::queued)
+                        {
+                            owner_.remove(*this);
+                        }
+                        if (state_ == State::granted)
+                        {
+                            owner_.busy_ = false;
+                            if (owner_.waiting_ != 0)
+                            {
+                                owner_.wake();
+                            }
+                        }
+                    }
+
+                    auto wait() -> boost::cobalt::promise<void>
+                    {
+                        signal_.emplace(boost::cobalt::this_thread::get_executor());
+                        signal_->expires_at(std::chrono::steady_clock::time_point::max());
+                        owner_.enqueue(*this);
+                        const auto [error] = co_await boost::cobalt::as_tuple(
+                            signal_->async_wait(boost::cobalt::use_op));
+                        // Both an explicit wake and coroutine cancellation abort the timer.
+                        // A wake always records its reason before cancelling the wait.
+                        if (error && error != boost::asio::error::operation_aborted)
+                        {
+                            throw boost::system::system_error(error);
+                        }
+                        if (state_ != State::granted && state_ != State::bypassed)
+                        {
+                            throw boost::system::system_error(
+                                boost::asio::error::operation_aborted);
+                        }
+                    }
+            };
+
+            explicit Frontier(std::uint64_t total) noexcept : total_(total) {}
+
+        private:
+            friend class WriteDiskCache;
+            std::uint64_t total_;
+            std::uint64_t end_ = 0;
+            bool busy_ = false;
+            std::array<Permit*, max_coordinated_writers_> queue_{};
+            std::size_t waiting_ = 0;
+
+            [[nodiscard]] bool needsPermit(std::uint64_t offset) const noexcept
+            {
+                return offset > end_ && offset - end_ >= gap_;
+            }
+
+            void grant(Permit& entry) noexcept
+            {
+                busy_ = true;
+                entry.state_ = State::granted;
+            }
+
+            void enqueue(Permit& entry)
+            {
+                if (waiting_ == queue_.size())
+                {
+                    throw std::logic_error("Too many concurrent cache writers");
+                }
+                entry.state_ = State::queued;
+                queue_.at(waiting_++) = &entry;
+            }
+
+            void remove(Permit& entry) noexcept
+            {
+                for (std::size_t i = 0; i < waiting_; ++i)
+                {
+                    if (queue_.at(i) != &entry)
+                    {
+                        continue;
+                    }
+                    while (++i < waiting_)
+                    {
+                        queue_.at(i - 1) = queue_.at(i);
+                    }
+                    queue_.at(--waiting_) = nullptr;
+                    entry.state_ = State::idle;
+                    return;
+                }
+            }
+
+            void wake() noexcept
+            {
+                Permit* pick = nullptr;
+                for (std::size_t i = 0; i < waiting_;)
+                {
+                    auto* entry = queue_.at(i);
+                    if (!needsPermit(entry->offset_))
+                    {
+                        remove(*entry);
+                        entry->state_ = State::bypassed;
+                        entry->signal_->cancel();
+                        continue;
+                    }
+                    // Prefer nearby writes, then the oldest after repeated overtaking.
+                    if (pick == nullptr ||
+                        (pick->skips_ < max_skips_ &&
+                         (entry->skips_ >= max_skips_ || entry->offset_ < pick->offset_)))
+                    {
+                        pick = entry;
+                    }
+                    ++i;
+                }
+                if (busy_ || pick == nullptr)
+                {
+                    return;
+                }
+                remove(*pick);
+                for (std::size_t i = 0; i < waiting_; ++i)
+                {
+                    ++queue_.at(i)->skips_;
+                }
+                grant(*pick);
+                pick->signal_->cancel();
+            }
+    };
+
+    void WriteDiskCache::enableCoordination(std::uint64_t total)
+    {
+        if (!frontier_)
+        {
+            frontier_ = std::make_shared<Frontier>(total);
+        }
+    }
+
     auto WriteDiskCache::writeBlock(std::uint64_t offset, std::span<const std::byte> data)
         -> boost::cobalt::promise<void>
     {
+        if (frontier_ && (offset > frontier_->total_ || data.size() > frontier_->total_ - offset))
+        {
+            throw std::out_of_range("Write exceeds the coordinated file size");
+        }
+
+        std::optional<Frontier::Permit> permit;
+        if (frontier_ && frontier_->needsPermit(offset))
+        {
+            permit.emplace(*frontier_, offset);
+            if (frontier_->busy_)
+            {
+                co_await permit->wait();
+            }
+            else
+            {
+                frontier_->grant(*permit);
+            }
+            if (!!(co_await boost::cobalt::this_coro::cancelled))
+            {
+                throw boost::system::system_error(boost::asio::error::operation_aborted);
+            }
+        }
+
         co_await (*disk_)->writeAt(offset, data);
         committed_ranges_.add(offset, data.size());
         ++flushed_version_;
+        if (frontier_)
+        {
+            frontier_->end_ = std::max<std::uint64_t>(frontier_->end_, offset + data.size());
+            // A holder releases and wakes the queue in its destructor, also on failure.
+            if (frontier_->waiting_ != 0 && (!permit || permit->state_ != Frontier::State::granted))
+            {
+                frontier_->wake();
+            }
+        }
     }
 
     auto WriteDiskCache::flushBlock(BlockMap::iterator entry) -> boost::cobalt::promise<void>

@@ -22,6 +22,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -954,6 +955,72 @@ BOOST_AUTO_TEST_CASE(blockingPoolLazyCancellationAndTlsRaceTest)
     };
     boost::cobalt::run(run());
 }
+
+namespace
+{
+    BOOST_AUTO_TEST_CASE(DnsLiteralThenConcurrentHostnameTest)
+    {
+        auto run = []() -> boost::cobalt::task<void>
+        {
+            constexpr std::uint16_t http_port = 80;
+            constexpr std::uint16_t https_port = 443;
+            constexpr std::uint16_t first_port = 8080;
+            constexpr std::uint16_t second_port = 8081;
+            constexpr std::uint16_t system_port = 9000;
+            DnsResolver resolver;
+            const auto ipv4 = co_await resolver.asyncResolve("127.0.0.1", http_port);
+            BOOST_REQUIRE_EQUAL(ipv4.size(), 1U);
+            BOOST_CHECK(ipv4.front().address().is_v4());
+            BOOST_CHECK_EQUAL(ipv4.front().port(), 80U);
+            const auto ipv6 = co_await resolver.asyncResolve("[::1]", https_port);
+            BOOST_REQUIRE_EQUAL(ipv6.size(), 1U);
+            BOOST_CHECK(ipv6.front().address().is_v6());
+            BOOST_CHECK_EQUAL(ipv6.front().port(), 443U);
+
+            auto first = resolver.asyncResolve("localhost", first_port);
+            auto second = resolver.asyncResolve("localhost", second_port);
+            const auto first_result = co_await std::move(first);
+            const auto second_result = co_await std::move(second);
+            BOOST_REQUIRE(!first_result.empty());
+            BOOST_REQUIRE(!second_result.empty());
+            for (const auto& endpoint : first_result)
+            {
+                BOOST_CHECK_EQUAL(endpoint.port(), 8080U);
+            }
+            for (const auto& endpoint : second_result)
+            {
+                BOOST_CHECK_EQUAL(endpoint.port(), 8081U);
+            }
+            const auto cached = co_await resolver.asyncResolve("LOCALHOST", first_port);
+            BOOST_CHECK(cached == first_result);
+
+            DnsConfig config;
+            config.disable_ipv6_ = true;
+            DnsResolver ipv4_only(config);
+            bool rejected = false;
+            try
+            {
+                static_cast<void>(co_await ipv4_only.asyncResolve("[::1]", http_port));
+            }
+            catch (const std::runtime_error&)
+            {
+                rejected = true;
+            }
+            BOOST_CHECK(rejected);
+            config.async_dns_ = false;
+            DnsResolver system(config);
+            const auto endpoints = co_await system.asyncResolve("localhost", system_port);
+            BOOST_REQUIRE(!endpoints.empty());
+            for (const auto& endpoint : endpoints)
+            {
+                BOOST_CHECK(endpoint.address().is_v4());
+                BOOST_CHECK_EQUAL(endpoint.port(), 9000U);
+            }
+        };
+        boost::cobalt::run(run());
+    }
+
+} // namespace
 
 BOOST_AUTO_TEST_CASE(socketRecvBufferSizeTest)
 {
