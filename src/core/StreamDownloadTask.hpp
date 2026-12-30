@@ -3,6 +3,7 @@
 #include "core/BlockingPool.hpp"
 #include "core/ExitCode.hpp"
 #include "core/RateLimiter.hpp"
+#include "net/DnsResolver.hpp"
 #include "net/TlsContextFactory.hpp"
 #include "option/OptionStore.hpp"
 #include "protocol/http/CookieStore.hpp"
@@ -61,6 +62,7 @@ namespace aria2_next::core
             protocol::http::CookieStore* cookies_ = nullptr;
             std::shared_ptr<protocol::http::HttpConnectionPool> http_pool_;
             std::shared_ptr<net::TlsSessionCacheRegistry> tls_sessions_;
+            std::shared_ptr<net::DnsChannelPool> dns_pool_;
             mutable std::mutex metadata_mutex_;
             std::vector<std::shared_ptr<ActiveServer>> servers_;
             std::atomic<std::uint64_t> received_ = 0;

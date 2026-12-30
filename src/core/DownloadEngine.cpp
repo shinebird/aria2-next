@@ -5,6 +5,7 @@
 #include "core/SessionFile.hpp"
 #include "core/StreamDownloadTask.hpp"
 #include "metalink/Metalink.hpp"
+#include "net/DnsResolver.hpp"
 #include "net/TlsContextFactory.hpp"
 #include "option/InputFileReader.hpp"
 #include "option/OptionParser.hpp"
@@ -1590,6 +1591,7 @@ namespace aria2_next::core
         bool alt_svc_loaded = false;
 #endif
         auto tls_sessions = std::make_shared<net::TlsSessionCacheRegistry>();
+        std::vector<std::shared_ptr<net::DnsChannelPool>> dns_pools;
         auto target = limit;
 
 #if defined(ARIA2_NEXT_ENABLE_BT)
@@ -2039,6 +2041,7 @@ namespace aria2_next::core
                 {
                     item.runtime_.http_pool_.reset();
                     item.runtime_.tls_sessions_.reset();
+                    item.runtime_.dns_pool_.reset();
                     io_pool.release(thread_index);
                 }
                 --active;
@@ -2085,6 +2088,7 @@ namespace aria2_next::core
             {
                 item.runtime_.http_pool_.reset();
                 item.runtime_.tls_sessions_.reset();
+                item.runtime_.dns_pool_.reset();
                 io_pool.release(thread_index);
             }
             --active;
@@ -2193,6 +2197,16 @@ namespace aria2_next::core
                                 protocol::http::createHttpConnectionPool(http_resources);
                         item->runtime_.http_pool_ = http_pools[thread_index];
                         item->runtime_.tls_sessions_ = tls_sessions;
+                        if (dns_pools.size() <= thread_index)
+                        {
+                            dns_pools.resize(thread_index + 1);
+                        }
+                        auto& dns_pool = dns_pools.at(thread_index);
+                        if (!dns_pool)
+                        {
+                            dns_pool = net::makeDnsChannelPool(io_pool.executor(thread_index));
+                        }
+                        item->runtime_.dns_pool_ = dns_pool;
                     }
                     item->runtime_.stopping_ = std::make_shared<bool>(false);
                     item->runtime_.eta_tail_split_.store(
@@ -2341,26 +2355,36 @@ namespace aria2_next::core
         for (std::size_t i = 0; i < http_pools.size(); ++i)
         {
             auto pool_ptr = std::move(http_pools[i]);
+            auto dns = i < dns_pools.size() ? std::move(dns_pools.at(i)) : nullptr;
             if (!pool_ptr)
                 continue;
             if (i == 0)
             {
                 protocol::http::clearHttpConnectionPool(*pool_ptr);
+                if (dns)
+                {
+                    net::closeDnsChannelPool(*dns);
+                }
             }
             else
             {
                 auto clear_task =
                     [](std::allocator_arg_t, std::pmr::polymorphic_allocator<>,
-                       std::shared_ptr<protocol::http::HttpConnectionPool> pool_to_clear)
+                       std::shared_ptr<protocol::http::HttpConnectionPool> pool_to_clear,
+                       std::shared_ptr<net::DnsChannelPool> dns_to_clear)
                     -> boost::cobalt::task<void>
                 {
                     protocol::http::clearHttpConnectionPool(*pool_to_clear);
+                    if (dns_to_clear)
+                    {
+                        net::closeDnsChannelPool(*dns_to_clear);
+                    }
                     co_return;
                 };
                 co_await boost::cobalt::spawn(
                     io_pool.executor(i),
                     clear_task(std::allocator_arg, std::pmr::new_delete_resource(),
-                               std::move(pool_ptr)),
+                               std::move(pool_ptr), std::move(dns)),
                     boost::asio::bind_allocator(
                         std::allocator<void>{},
                         boost::asio::bind_executor(io_pool.executor(0), boost::cobalt::use_op)));

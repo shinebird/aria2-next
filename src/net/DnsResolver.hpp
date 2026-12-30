@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/cobalt/config.hpp>
 #include <boost/cobalt/promise.hpp>
 
 namespace aria2_next::net
@@ -19,10 +20,17 @@ namespace aria2_next::net
             std::uint32_t dns_timeout_sec_ = 30U;
     };
 
+    class DnsChannelPool;
+
+    // Create one pool per single-threaded download executor.
+    [[nodiscard]] auto makeDnsChannelPool(boost::cobalt::executor owner)
+        -> std::shared_ptr<DnsChannelPool>;
+    auto closeDnsChannelPool(DnsChannelPool& pool) -> void;
+
     class DnsResolver
     {
         public:
-            explicit DnsResolver(DnsConfig config = {});
+            explicit DnsResolver(DnsConfig config = {}, std::shared_ptr<DnsChannelPool> pool = {});
             ~DnsResolver();
 
             DnsResolver(const DnsResolver&) = delete;

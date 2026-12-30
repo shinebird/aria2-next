@@ -618,7 +618,8 @@ namespace aria2_next::core
         dns_cfg.async_dns_servers_ = std::string(opts.getView(PrefId::async_dns_server));
         dns_cfg.dns_timeout_sec_ = static_cast<std::uint32_t>(
             std::max<std::int64_t>(1, opts.getInt64(PrefId::dns_timeout)));
-        net::DnsResolver dns_resolver(dns_cfg);
+        net::DnsResolver dns_resolver(std::move(dns_cfg),
+                                      runtime_ != nullptr ? runtime_->dns_pool_ : nullptr);
 
         net::TlsContextOptions tls_opts;
         tls_opts.check_certificate_ = opts.getBool(PrefId::check_certificate);
