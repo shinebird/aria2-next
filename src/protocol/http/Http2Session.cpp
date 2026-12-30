@@ -22,11 +22,13 @@
 #include <vector>
 
 #include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/error.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/spawn.hpp>
 #include <boost/cobalt/task.hpp>
+#include <boost/system/system_error.hpp>
 
 #ifndef NGHTTP2_NO_SSIZE_T
     #define NGHTTP2_NO_SSIZE_T
@@ -656,17 +658,23 @@ namespace aria2_next::protocol::http
 
     auto Http2StreamHandle::asyncReadHeaders() -> boost::cobalt::promise<Http2ResponseHeaders>
     {
-        while (!state_->headers_done_ && !state_->eof_ && !state_->error_)
+        // close() can wake this wait and release the last handle before it resumes.
+        const auto state = state_;
+        while (!state->headers_done_ && !state->eof_ && !state->error_)
         {
-            co_await state_->headers_signal_.wait();
+            co_await state->headers_signal_.wait();
         }
-        if (state_->headers_done_)
+        if (state->closed_by_caller_)
         {
-            co_return state_->headers_;
+            throw boost::system::system_error(boost::asio::error::operation_aborted);
         }
-        if (state_->error_)
+        if (state->headers_done_)
         {
-            std::rethrow_exception(state_->error_);
+            co_return state->headers_;
+        }
+        if (state->error_)
+        {
+            std::rethrow_exception(state->error_);
         }
         throw std::runtime_error("HTTP/2 stream closed before response headers arrived");
     }

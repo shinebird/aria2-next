@@ -841,6 +841,15 @@ if(BUILD_TESTING)
     aria2_next_add_test(aria2_next_http_tests tests/HttpDownloadTest.cpp)
     if(ARIA2_NEXT_ENABLE_HTTP2)
         aria2_next_add_test(aria2_next_http2_tests tests/Http2Test.cpp)
+        # Resolve the client from the test executable instead of the static archive.
+        # No cancellation injection points are compiled into aria2next_core.
+        target_sources(aria2_next_http2_tests PRIVATE src/protocol/http/HttpClient.cpp)
+        target_compile_definitions(aria2_next_http2_tests PRIVATE ARIA2_NEXT_HTTP2_CANCEL_TEST_HOOKS=1)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME aria2_next_http2_cancellation_tests COMMAND Python3::Interpreter -B
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/Http2CancellationTest.py" $<TARGET_FILE:aria2-next>)
+            set_tests_properties(aria2_next_http2_cancellation_tests PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
+        endif()
         target_link_libraries(aria2_next_http2_tests PRIVATE ${ARIA2_NEXT_NGHTTP2_TARGET})
         if(ARIA2_NEXT_NGHTTP2_STATIC)
             target_compile_definitions(aria2_next_http2_tests PRIVATE NGHTTP2_STATICLIB)

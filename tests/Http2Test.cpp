@@ -9,6 +9,7 @@
 #include "option/OptionStore.hpp"
 #include "option/PrefId.hpp"
 #include "protocol/http/CookieStore.hpp"
+#include "protocol/http/Http2Session.hpp"
 #include "protocol/http/HttpClient.hpp"
 #include "storage/ResumeDatabase.hpp"
 
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -31,6 +33,7 @@
 #include <vector>
 
 #include <boost/asio/buffer.hpp>
+#include <boost/asio/error.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/read.hpp>
@@ -47,10 +50,13 @@
 #include <boost/beast/http/write.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/result.hpp>
 #include <boost/cobalt/run.hpp>
 #include <boost/cobalt/spawn.hpp>
 #include <boost/cobalt/task.hpp>
 #include <boost/cobalt/this_thread.hpp>
+#include <boost/scope/scope_exit.hpp>
+#include <boost/system/system_error.hpp>
 #include <boost/test/unit_test.hpp>
 
 #ifndef NGHTTP2_NO_SSIZE_T
@@ -72,6 +78,31 @@
 
 #ifdef ARIA2_NEXT_HAVE_ZSTD
     #include <zstd.h>
+#endif
+
+#ifdef ARIA2_NEXT_HTTP2_CANCEL_TEST_HOOKS
+namespace aria2_next::protocol::http
+{
+    namespace
+    {
+        auto cancelHook() -> auto&
+        {
+            static thread_local std::function<void(std::string_view,
+                                                   const std::shared_ptr<Http2StreamHandle>&)>
+                hook;
+            return hook;
+        }
+    } // namespace
+
+    auto onH2CancelBoundary(std::string_view stage,
+                            const std::shared_ptr<Http2StreamHandle>& stream) -> void
+    {
+        if (cancelHook())
+        {
+            cancelHook()(stage, stream);
+        }
+    }
+} // namespace aria2_next::protocol::http
 #endif
 
 namespace
@@ -185,6 +216,7 @@ namespace
 
             boost::asio::ssl::context ssl_ctx_{boost::asio::ssl::context::tls_server};
             tcp::acceptor acceptor_;
+            boost::asio::steady_timer header_request_{boost::cobalt::this_thread::get_executor()};
             boost::asio::steady_timer resume_{boost::cobalt::this_thread::get_executor()};
             std::shared_ptr<std::size_t> closed_ = std::make_shared<std::size_t>();
             std::vector<std::string> resumed_paths_;
@@ -434,6 +466,17 @@ namespace
                             nghttp2_submit_goaway(session, NGHTTP2_FLAG_NONE, sid, NGHTTP2_NO_ERROR,
                                                   nullptr, 0U);
                             return 0;
+                        }
+                        if (req.path_ == "/hold-headers")
+                        {
+                            c->server_->header_request_.cancel();
+                            return 0;
+                        }
+                        if (req.path_ == "/early-close" || req.path_ == "/reset")
+                        {
+                            const auto code =
+                                req.path_ == "/reset" ? NGHTTP2_REFUSED_STREAM : NGHTTP2_NO_ERROR;
+                            return nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, sid, code);
                         }
                         if (req.path_ == "/slow-hold")
                         {
@@ -1186,4 +1229,246 @@ BOOST_AUTO_TEST_CASE(http2ZeroCapacityAndIdleBudget)
         server.stop();
     };
     boost::cobalt::run(run());
+}
+
+namespace
+{
+    using namespace aria2_next::protocol::http;
+    using namespace std::chrono_literals;
+
+    struct HeaderFixture
+    {
+            EmbeddedH2Server server_{std::string(65536U, 'H'), true, false};
+            BlockingPool workers_{2U};
+            DnsResolver resolver_;
+            ClientTlsContext tls_{workers_, {.check_certificate_ = false}};
+            CookieStore cookies_;
+            std::shared_ptr<HttpConnectionPool> pool_ = createHttpConnectionPool();
+            std::string base_ = "https://127.0.0.1:" + std::to_string(server_.port());
+
+            static constexpr std::uint32_t kTimeoutSeconds = 5U;
+            auto client(std::uint32_t timeout = kTimeoutSeconds) -> HttpClient
+            {
+                HttpClientConfig cfg;
+                cfg.check_certificate_ = false;
+                cfg.no_proxy_ = "127.0.0.1";
+                cfg.use_head_ = false;
+                cfg.io_timeout_sec_ = timeout;
+                return HttpClient(resolver_, tls_, cookies_, cfg, pool_);
+            }
+
+            auto waitForRequest() -> boost::cobalt::promise<void>
+            {
+                server_.header_request_.expires_after(3s);
+                auto [wait_error] = co_await boost::cobalt::as_tuple(
+                    server_.header_request_.async_wait(boost::cobalt::use_op));
+                BOOST_REQUIRE(wait_error == boost::asio::error::operation_aborted);
+            }
+    };
+
+    auto runHeaderCase(boost::cobalt::task<void> (*test)(HeaderFixture*))
+        -> boost::cobalt::task<void>
+    {
+        HeaderFixture fixture;
+        const auto executor = boost::cobalt::this_thread::get_executor();
+        boost::cobalt::spawn(executor, fixture.server_.serveLoop(),
+                             [](const std::exception_ptr&) noexcept {});
+        auto result = co_await boost::cobalt::as_result(test(&fixture));
+        const auto stats = http2PoolStats(*fixture.pool_);
+        BOOST_CHECK_EQUAL(stats.active_streams_, 0U);
+        BOOST_CHECK_EQUAL(stats.waiting_, 0U);
+        clearHttpConnectionPool(*fixture.pool_);
+        fixture.server_.stop();
+        constexpr auto kDrainDelay = 10ms;
+        boost::asio::steady_timer drain(executor, kDrainDelay);
+        co_await drain.async_wait(boost::cobalt::use_op);
+        result.value();
+    }
+
+    auto aborted(const boost::system::system_error& error) -> bool
+    {
+        return error.code() == boost::asio::error::operation_aborted;
+    }
+
+#ifdef ARIA2_NEXT_HTTP2_CANCEL_TEST_HOOKS
+    auto cancelBoundary(HeaderFixture* fixture, std::string_view target, bool drop_handle = false)
+        -> boost::cobalt::task<void>
+    {
+        auto client = fixture->client();
+        auto request = client.asyncProbeOrOpen(fixture->base_ + "/hold-headers");
+        bool injected = false;
+        std::shared_ptr<Http2StreamHandle> retained;
+        boost::scope::scope_exit clear([]() noexcept { cancelHook() = {}; });
+        cancelHook() = [&](std::string_view stage, const std::shared_ptr<Http2StreamHandle>& stream)
+        {
+            if (stage == target)
+            {
+                injected = true;
+                if (drop_handle)
+                {
+                    retained = stream;
+                }
+                request.cancel();
+            }
+        };
+        BOOST_CHECK_EXCEPTION(static_cast<void>(co_await request), boost::system::system_error,
+                              aborted);
+        BOOST_REQUIRE(injected);
+        if (drop_handle)
+        {
+            BOOST_REQUIRE(retained);
+            auto pending = retained->asyncReadHeaders();
+            BOOST_REQUIRE(!pending.ready());
+            std::weak_ptr<Http2StreamHandle> weak = retained;
+            retained.reset();
+            BOOST_CHECK(weak.expired());
+            BOOST_CHECK_EXCEPTION(static_cast<void>(co_await pending), boost::system::system_error,
+                                  aborted);
+        }
+        const auto stats = http2PoolStats(*fixture->pool_);
+        BOOST_CHECK_EQUAL(stats.retries_, 0U);
+        BOOST_CHECK_EQUAL(stats.fresh_ + stats.reused_, 0U);
+        BOOST_CHECK_EQUAL(stats.created_, target != "beforeWait" ? 0U : 1U);
+        if (target != "beforeWait")
+        {
+            BOOST_CHECK_EQUAL(fixture->server_.h2_requests_.load(), 0U);
+        }
+    }
+#endif
+} // namespace
+
+#ifdef ARIA2_NEXT_HTTP2_CANCEL_TEST_HOOKS
+BOOST_AUTO_TEST_CASE(http2CancelBeforeHandshake)
+{
+    boost::cobalt::run(runHeaderCase([](HeaderFixture* fixture)
+                                     { return cancelBoundary(fixture, "beforeHandshake"); }));
+}
+
+BOOST_AUTO_TEST_CASE(http2CancelAfterConnect)
+{
+    boost::cobalt::run(runHeaderCase([](HeaderFixture* fixture)
+                                     { return cancelBoundary(fixture, "afterConnect"); }));
+}
+
+BOOST_AUTO_TEST_CASE(http2CancelBeforeHeaderWait)
+{
+    boost::cobalt::run(runHeaderCase([](HeaderFixture* fixture)
+                                     { return cancelBoundary(fixture, "beforeWait"); }));
+}
+
+BOOST_AUTO_TEST_CASE(http2HeaderStateLifetime)
+{
+    boost::cobalt::run(runHeaderCase([](HeaderFixture* fixture)
+                                     { return cancelBoundary(fixture, "beforeWait", true); }));
+}
+#endif
+
+BOOST_AUTO_TEST_CASE(http2CancelDuringHeaderWait)
+{
+    boost::cobalt::run(runHeaderCase(
+        [](HeaderFixture* fixture) -> boost::cobalt::task<void>
+        {
+            auto client = fixture->client();
+            std::vector<HttpRangeStream> keep;
+            keep.push_back(
+                co_await client.asyncOpenRange(fixture->base_ + "/slow-hold", 0, std::nullopt));
+            auto victim = client.asyncOpenRange(fixture->base_ + "/hold-headers", 0, std::nullopt);
+            co_await fixture->waitForRequest();
+            for (int i = 0; i < 2; ++i)
+            {
+                keep.push_back(
+                    co_await client.asyncOpenRange(fixture->base_ + "/slow-hold", 0, std::nullopt));
+            }
+            BOOST_CHECK_EQUAL(http2PoolStats(*fixture->pool_).active_streams_, 4U);
+            victim.cancel();
+            BOOST_CHECK_EXCEPTION(static_cast<void>(co_await victim), boost::system::system_error,
+                                  aborted);
+            BOOST_CHECK_EQUAL(http2PoolStats(*fixture->pool_).active_streams_, 3U);
+            BOOST_REQUIRE_EQUAL(
+                (co_await client.asyncProbe(fixture->base_ + "/release")).status_code_, 200U);
+            const auto expected = computeSha256Hex(fixture->server_.payload_);
+            constexpr std::size_t kReadSize = 4096;
+            std::array<std::byte, kReadSize> buffer{};
+            for (auto& stream : keep)
+            {
+                auto digest = DigestEngine::create("sha-256");
+                BOOST_REQUIRE(digest.has_value());
+                while (const auto size = co_await stream.asyncReadChunk(buffer))
+                {
+                    digest->update(std::span(buffer).first(size));
+                }
+                BOOST_CHECK_EQUAL(digest->finalizeHex(), expected);
+                stream.close();
+            }
+            BOOST_CHECK_EQUAL(
+                (co_await client.asyncProbe(fixture->base_ + "/file.bin")).status_code_, 206U);
+            BOOST_CHECK_EQUAL(fixture->server_.accepted_conns_.load(), 1U);
+            BOOST_CHECK_EQUAL(http2PoolStats(*fixture->pool_).retries_, 0U);
+        }));
+}
+
+BOOST_AUTO_TEST_CASE(http2CancelDoesNotRetry)
+{
+    boost::cobalt::run(runHeaderCase(
+        [](HeaderFixture* fixture) -> boost::cobalt::task<void>
+        {
+            auto client = fixture->client(0);
+            static_cast<void>(co_await client.asyncProbe(fixture->base_ + "/file.bin"));
+            auto request = client.asyncProbe(fixture->base_ + "/hold-headers");
+            co_await fixture->waitForRequest();
+            request.cancel();
+            BOOST_CHECK_EXCEPTION(static_cast<void>(co_await request), boost::system::system_error,
+                                  aborted);
+            const auto stats = http2PoolStats(*fixture->pool_);
+            BOOST_CHECK_EQUAL(stats.retries_ + stats.reused_, 0U);
+            BOOST_CHECK_EQUAL(fixture->server_.h2_requests_.load(), 2U);
+            BOOST_CHECK_EQUAL(fixture->server_.accepted_conns_.load(), 1U);
+        }));
+}
+
+BOOST_AUTO_TEST_CASE(http2CancelAndTimeoutRace)
+{
+    boost::cobalt::run(runHeaderCase(
+        [](HeaderFixture* fixture) -> boost::cobalt::task<void>
+        {
+            auto client = fixture->client(1);
+            static_cast<void>(co_await client.asyncProbe(fixture->base_ + "/file.bin"));
+            auto request = client.asyncProbe(fixture->base_ + "/hold-headers");
+            constexpr auto kCancelAfter = 950ms;
+            boost::asio::steady_timer near_deadline(boost::cobalt::this_thread::get_executor(),
+                                                    kCancelAfter);
+            co_await fixture->waitForRequest();
+            co_await near_deadline.async_wait(boost::cobalt::use_op);
+            request.cancel();
+            BOOST_CHECK_EXCEPTION(static_cast<void>(co_await request), boost::system::system_error,
+                                  aborted);
+            BOOST_CHECK_EXCEPTION(
+                static_cast<void>(co_await client.asyncProbe(fixture->base_ + "/hold-headers")),
+                boost::system::system_error, [](const boost::system::system_error& error)
+                { return error.code() == boost::asio::error::timed_out; });
+            BOOST_CHECK_EQUAL(http2PoolStats(*fixture->pool_).retries_, 0U);
+        }));
+}
+
+BOOST_AUTO_TEST_CASE(http2PeerEarlyClose)
+{
+    boost::cobalt::run(runHeaderCase(
+        [](HeaderFixture* fixture) -> boost::cobalt::task<void>
+        {
+            auto client = fixture->client();
+            BOOST_CHECK_EXCEPTION(
+                static_cast<void>(co_await client.asyncProbe(fixture->base_ + "/early-close")),
+                std::runtime_error,
+                [](const std::runtime_error& error)
+                {
+                    return std::string_view(error.what())
+                        .starts_with("HTTP/2 stream closed before");
+                });
+            BOOST_CHECK_EXCEPTION(
+                static_cast<void>(co_await client.asyncProbe(fixture->base_ + "/reset")),
+                std::runtime_error, [](const std::runtime_error& error)
+                { return std::string_view(error.what()).starts_with("HTTP/2 stream reset:"); });
+            BOOST_CHECK_EQUAL(http2PoolStats(*fixture->pool_).retries_, 1U);
+            BOOST_CHECK_EQUAL(fixture->server_.h2_requests_.load(), 3U);
+        }));
 }

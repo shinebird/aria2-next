@@ -41,7 +41,9 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/async_result.hpp>
 #include <boost/asio/buffer.hpp>
+#include <boost/asio/cancellation_state.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
 #ifdef ARIA2_NEXT_HAVE_HTTP3
     #include <boost/asio/ip/udp.hpp>
 #endif
@@ -59,6 +61,8 @@
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/race.hpp>
+#include <boost/cobalt/result.hpp>
+#include <boost/cobalt/task.hpp>
 #include <boost/cobalt/this_thread.hpp>
 #include <boost/scope/scope_exit.hpp>
 #include <boost/system/error_code.hpp>
@@ -71,6 +75,12 @@
 
 namespace aria2_next::protocol::http
 {
+#ifdef ARIA2_NEXT_HTTP2_CANCEL_TEST_HOOKS
+    // Only the HTTP/2 test executable links this copy of the client.
+    auto onH2CancelBoundary(std::string_view stage,
+                            const std::shared_ptr<Http2StreamHandle>& stream) -> void;
+#endif
+
     namespace
     {
         template <typename Seq> struct BufferSeqBox
@@ -439,6 +449,16 @@ namespace aria2_next::protocol::http
             return req;
         }
 
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+        auto checkHttpCancellation(const boost::asio::cancellation_state& cancellation) -> void
+        {
+            if (cancellation.cancelled() != boost::asio::cancellation_type::none)
+            {
+                throw boost::system::system_error(boost::asio::error::operation_aborted);
+            }
+        }
+#endif
+
         auto openTransportStreamInner(net::DnsResolver& resolver,
                                       net::ClientTlsContext& tls_context,
                                       const HttpClientConfig& cfg, const ParsedHttpUri& parsed,
@@ -453,7 +473,24 @@ namespace aria2_next::protocol::http
                 co_return net::wrapTcpSocket(std::move(tcp_sock));
             }
 
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+            if (negotiated_alpn != nullptr)
+            {
+                checkHttpCancellation(co_await boost::asio::this_coro::cancellation_state);
+            }
+#endif
             auto* ssl_ctx = co_await tls_context.asyncGet();
+#ifdef ARIA2_NEXT_HAVE_HTTP2
+            // The context lookup can finish on the blocking pool after the request was cancelled.
+            // Do not start an eager TLS handshake that would outlive its ALPN result storage.
+            if (negotiated_alpn != nullptr)
+            {
+    #ifdef ARIA2_NEXT_HTTP2_CANCEL_TEST_HOOKS
+                onH2CancelBoundary("beforeHandshake", {});
+    #endif
+                checkHttpCancellation(co_await boost::asio::this_coro::cancellation_state);
+            }
+#endif
             net::TlsHandshakeOptions hs_opts;
             hs_opts.sni_host_ = parsed.host_;
             hs_opts.verify_peer_ = cfg.check_certificate_;
@@ -875,13 +912,15 @@ namespace aria2_next::protocol::http
                 co_await boost::cobalt::as_tuple(timer.async_wait(boost::cobalt::use_op)));
         }
 
+        // Lazy tasks start only after the caller has installed its cancellation/continuation link.
         auto awaitH2Headers(Http2StreamHandle& stream, Http2Pool::Clock::time_point deadline)
-            -> boost::cobalt::promise<Http2ResponseHeaders>
+            -> boost::cobalt::task<Http2ResponseHeaders>
         {
             if (deadline == Http2Pool::Clock::time_point::max())
                 co_return co_await stream.asyncReadHeaders();
             auto outcome =
                 co_await boost::cobalt::race(stream.asyncReadHeaders(), waitUntil(deadline));
+            checkHttpCancellation(co_await boost::asio::this_coro::cancellation_state);
             if (outcome.index() == 1U)
                 throw boost::system::system_error(boost::asio::error::timed_out);
             co_return std::move(boost::variant2::get<0>(outcome));
@@ -901,12 +940,14 @@ namespace aria2_next::protocol::http
                             const net::ProxyConfig& proxy, std::string_view method,
                             std::span<const std::pair<std::string, std::string>> headers,
                             net::AnyStream& transport, bool& reused)
-            -> boost::cobalt::promise<H2Response>
+            -> boost::cobalt::task<H2Response>
         {
+            const auto cancellation = co_await boost::asio::this_coro::cancellation_state;
             auto deadline = Http2Pool::Clock::time_point::max();
             auto handle =
                 co_await pool.h2_->asyncOpen(key, method, parsed.host_header_, parsed.target_,
                                              headers, cfg.io_timeout_sec_, deadline);
+            checkHttpCancellation(cancellation);
             if (!handle && cfg.keep_alive_)
             {
                 transport = pool.take(key);
@@ -923,8 +964,25 @@ namespace aria2_next::protocol::http
                 if (!pooled)
                 {
                     std::string alpn;
-                    transport =
-                        co_await openTransportStream(resolver, tls, cfg, parsed, proxy, &alpn);
+                    checkHttpCancellation(cancellation);
+                    auto connected = co_await boost::cobalt::as_result(
+                        openTransportStream(resolver, tls, cfg, parsed, proxy, &alpn));
+    #ifdef ARIA2_NEXT_HTTP2_CANCEL_TEST_HOOKS
+                    if (connected)
+                    {
+                        onH2CancelBoundary("afterConnect", {});
+                    }
+    #endif
+                    // A successful TLS completion can already be queued when cancellation wins.
+                    if (cancellation.cancelled() != boost::asio::cancellation_type::none)
+                    {
+                        if (connected)
+                        {
+                            connected->close();
+                        }
+                        throw boost::system::system_error(boost::asio::error::operation_aborted);
+                    }
+                    transport = std::move(connected).value();
                     if (alpn != "h2")
                         co_return H2Response{};
                     auto session = Http2Session::create(std::move(transport));
@@ -943,10 +1001,17 @@ namespace aria2_next::protocol::http
                 }
                 try
                 {
+    #ifdef ARIA2_NEXT_HTTP2_CANCEL_TEST_HOOKS
+                    onH2CancelBoundary("beforeWait", handle);
+    #endif
+                    checkHttpCancellation(cancellation);
                     if (cfg.io_timeout_sec_ && deadline == Http2Pool::Clock::time_point::max())
                         deadline =
                             Http2Pool::Clock::now() + std::chrono::seconds(cfg.io_timeout_sec_);
-                    auto response = co_await awaitH2Headers(*handle, deadline);
+                    auto received =
+                        co_await boost::cobalt::as_result(awaitH2Headers(*handle, deadline));
+                    checkHttpCancellation(cancellation);
+                    auto response = std::move(received).value();
                     if (pooled)
                         pool.reused_count_.fetch_add(1U, std::memory_order_relaxed);
                     pool.h2_->received(pooled);
@@ -964,6 +1029,7 @@ namespace aria2_next::protocol::http
                         throw;
                 }
                 handle.reset();
+                checkHttpCancellation(cancellation);
                 pool.h2_->retry();
             }
         }

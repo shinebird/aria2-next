@@ -55,10 +55,13 @@
 #include <variant>
 #include <vector>
 
+#include <boost/asio/cancellation_state.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
 #include <boost/cobalt/gather.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/this_coro.hpp>
 #include <boost/cobalt/this_thread.hpp>
 #include <boost/url/parse.hpp>
 
@@ -875,10 +878,18 @@ namespace aria2_next::core
                 if (const auto opt_gid = opts.getView(PrefId::gid); !opt_gid.empty())
                 {
                     hint = co_await resume_db_->asyncFindByGid(std::string(opt_gid));
+                    if (stopping() || !!(co_await boost::cobalt::this_coro::cancelled))
+                    {
+                        co_return interrupted();
+                    }
                 }
                 if (!hint && !inferred_norm.empty())
                 {
                     hint = co_await resume_db_->asyncFindByPrimaryPath(inferred_norm);
+                    if (stopping() || !!(co_await boost::cobalt::this_coro::cancelled))
+                    {
+                        co_return interrupted();
+                    }
                 }
                 if (hint && hint->total_length_ > 0U)
                 {
@@ -1559,7 +1570,10 @@ namespace aria2_next::core
 
             auto autosave_task = auto_saver();
             auto outcomes = co_await boost::cobalt::gather(std::move(tasks));
-            co_await boost::asio::this_coro::reset_cancellation_state();
+            // A late stop must not detach an eager flush or close while the blocking
+            // pool still borrows the disk adaptor. Finish the checkpoint before returning.
+            co_await boost::asio::this_coro::reset_cancellation_state(
+                boost::asio::disable_cancellation{});
             if (gate)
                 gate->close();
             ticket.release();
@@ -1591,15 +1605,19 @@ namespace aria2_next::core
 
             result.downloaded_bytes_ = scheduler.completedBytes();
 
-            if (!scheduler.isComplete())
+            const bool complete = scheduler.isComplete();
+            if (!complete)
             {
                 persisted_task_id = co_await resume_db_->asyncUpsertTask(buildResumeRecord(
                     storage::PersistedTaskState::paused, disk_cache.committedRanges(), total_len));
-                if (stopping())
-                {
-                    result.exit_code_ = ExitCode::in_progress;
-                    co_return result;
-                }
+            }
+            co_await boost::asio::this_coro::reset_cancellation_state();
+            if (stopping())
+            {
+                co_return interrupted();
+            }
+            if (!complete)
+            {
                 for (const auto& outcome : outcomes)
                 {
                     if (outcome.has_error())
@@ -1701,8 +1719,12 @@ namespace aria2_next::core
                 }
             }
             source->close();
+            // Keep protocol shutdown cancellable. Only shield the outstanding disk work.
+            co_await boost::asio::this_coro::reset_cancellation_state(
+                boost::asio::disable_cancellation{});
             co_await disk_cache.flush();
             co_await disk_adaptor->flushAndClose();
+            co_await boost::asio::this_coro::reset_cancellation_state();
 
             if (read_error && !stopping())
                 std::rethrow_exception(read_error);
