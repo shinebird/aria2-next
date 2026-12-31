@@ -38,9 +38,21 @@ const server = h2.createSecureServer({
 });
 const data = Buffer.alloc(config.size, 'k');
 const mark = name => fs.writeFileSync(name, '');
-server.on('session', session => session.on('error', () => {}));
+function trace(event, port, detail) {
+    if (config.trace) fs.appendFileSync('http2-events.jsonl',
+        JSON.stringify({time: Number(process.hrtime.bigint()) / 1e9, event, port, detail}) + '\n');
+}
+server.on('session', session => {
+    const port = session.socket.remotePort;
+    trace('session', port);
+    session.on('error', err => trace('session-error', port, err.message));
+    if (config.trace) session.once('close', () => trace('session-close', port));
+});
 server.on('connection', socket => {
-    socket.on('error', () => {});
+    const port = socket.remotePort;
+    trace('connection', port);
+    socket.on('error', err => trace('connection-error', port, err.message));
+    if (config.trace) socket.once('close', () => trace('connection-close', port));
     if (config.phase === 'connect') {
         socket.pause();
         mark('ready');
@@ -48,8 +60,11 @@ server.on('connection', socket => {
     }
 });
 server.on('stream', (s, headers) => {
-    s.on('error', () => {});
+    const port = s.session.socket.remotePort;
     const name = headers[':path'].slice(1);
+    trace('stream', port, name);
+    s.on('error', err => trace('stream-error', port, [name, err.message]));
+    if (config.trace) s.once('close', () => trace('stream-close', port, [name, s.rstCode]));
     const prior = name === 'prior';
     const victim = name === config.victim + '.bin';
     const head = headers[':method'] === 'HEAD';
