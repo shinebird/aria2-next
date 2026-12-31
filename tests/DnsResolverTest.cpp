@@ -123,7 +123,12 @@ namespace
                                   {0, 1, 0, 1, 0, 0, 0, ttl, 0, 4, 127, 0, 0, last_.load()});
                 }
                 auto delay = 12ms;
-                if (name == "slow")
+                if (name == "near")
+                {
+                    constexpr auto near_deadline = 900ms;
+                    delay = near_deadline;
+                }
+                else if (name == "slow")
                 {
                     delay = 450ms;
                 }
@@ -249,6 +254,77 @@ namespace
         boost::cobalt::run(run());
     }
 
+    constexpr std::uint16_t first_port = 80, second_port = 81, recovery_port = 82;
+    BOOST_AUTO_TEST_CASE(RepeatedBurstsKeepTheInitialTimeoutAndExactQueryCount)
+    {
+        auto run = []() -> boost::cobalt::task<void>
+        {
+            LocalDns service;
+            auto pool = poolForTest();
+            constexpr unsigned int warmups = 8;
+            for (const bool ipv4 : {true, false})
+            {
+                auto config = service.config();
+                config.disable_ipv6_ = ipv4;
+                const auto before = service.requests_.load();
+                for (unsigned int i = 0; i < warmups; ++i)
+                {
+                    DnsResolver resolver(config, pool);
+                    auto answer = co_await resolver.asyncResolve("fast.test", first_port);
+                    BOOST_REQUIRE_EQUAL(answer.size(), 1U);
+                }
+                DnsResolver last(config, pool);
+                auto answer = co_await last.asyncResolve("near.test", second_port);
+                BOOST_REQUIRE_EQUAL(answer.size(), 1U);
+                BOOST_CHECK_EQUAL(answer.front().port(), second_port);
+                BOOST_CHECK_EQUAL(service.requests_.load() - before,
+                                  (warmups + 1) * (ipv4 ? 1U : 2U));
+            }
+            if (pool)
+            {
+                closeDnsChannelPool(*pool);
+            }
+        };
+        boost::cobalt::run(run());
+    }
+
+    BOOST_AUTO_TEST_CASE(ReuseDoesNotCrossPortsOrPoisonLaterQueries)
+    {
+        auto run = []() -> boost::cobalt::task<void>
+        {
+            LocalDns first;
+            LocalDns second(2);
+            auto pool = poolForTest();
+            constexpr int pairs = 6;
+            for (int i = 0; i < pairs * 2; ++i)
+            {
+                const bool even = i % 2 == 0;
+                DnsResolver resolver(even ? first.config() : second.config(), pool);
+                auto endpoints = co_await resolver.asyncResolve("same.test", first_port);
+                BOOST_REQUIRE_EQUAL(endpoints.size(), 1U);
+                BOOST_CHECK_EQUAL(endpoints.front().address().to_string(),
+                                  even ? "127.0.0.1" : "127.0.0.2");
+            }
+            BOOST_CHECK_EQUAL(first.requests_.load(), pairs);
+            BOOST_CHECK_EQUAL(second.requests_.load(), pairs);
+            DnsResolver resolver(first.config(), pool);
+            auto delayed = resolver.asyncResolve("slow.test", first_port);
+            auto quick = resolver.asyncResolve("fast.test", first_port);
+            auto fast_result = co_await std::move(quick);
+            BOOST_CHECK(!fast_result.empty());
+            auto another = co_await resolver.asyncResolve("next.test", second_port);
+            BOOST_CHECK(!another.empty());
+            auto slow_result = co_await std::move(delayed);
+            BOOST_CHECK(!slow_result.empty());
+            BOOST_CHECK_EQUAL(first.requests_.load(), pairs + 3);
+            if (pool)
+            {
+                closeDnsChannelPool(*pool);
+            }
+        };
+        boost::cobalt::run(run());
+    }
+
     BOOST_AUTO_TEST_CASE(DoNotShareTimeoutOrCancelOtherQueries)
     {
         auto run = []() -> boost::cobalt::task<void>
@@ -276,6 +352,10 @@ namespace
             BOOST_CHECK(timed_out);
             auto result = co_await std::move(delayed);
             BOOST_CHECK(!result.empty());
+            auto recovered = co_await quick.asyncResolve("slow.test", recovery_port);
+            BOOST_REQUIRE_EQUAL(recovered.size(), 1U);
+            BOOST_CHECK_EQUAL(recovered.front().port(), recovery_port);
+            BOOST_CHECK_EQUAL(service.requests_.load(), 4U);
             if (pool)
             {
                 closeDnsChannelPool(*pool);

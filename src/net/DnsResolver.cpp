@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -54,19 +55,67 @@ namespace aria2_next::net
             return count;
         }
 
+        class DnsPoolPermit
+        {
+                bool acquired_ = false;
+
+            public:
+                explicit DnsPoolPermit(bool pooled) noexcept
+                {
+                    if (!pooled)
+                    {
+                        return;
+                    }
+                    constexpr std::uint32_t max_retained = 16;
+                    auto& count = pooledChannels();
+                    auto used = count.load(std::memory_order_relaxed);
+                    while (used < max_retained)
+                    {
+                        if (count.compare_exchange_weak(used, used + 1, std::memory_order_relaxed))
+                        {
+                            acquired_ = true;
+                            return;
+                        }
+                    }
+                }
+                DnsPoolPermit(const DnsPoolPermit&) = delete;
+                DnsPoolPermit(DnsPoolPermit&& other) noexcept
+                    : acquired_(std::exchange(other.acquired_, false))
+                {
+                }
+                auto operator=(const DnsPoolPermit&) -> DnsPoolPermit& = delete;
+                auto operator=(DnsPoolPermit&&) -> DnsPoolPermit& = delete;
+                ~DnsPoolPermit()
+                {
+                    if (acquired_)
+                    {
+                        pooledChannels().fetch_sub(1, std::memory_order_relaxed);
+                    }
+                }
+                [[nodiscard]] auto acquired() const noexcept -> bool { return acquired_; }
+        };
         struct ChannelState
         {
                 std::atomic_uint32_t pending_{0};
-                std::atomic_bool retired_{false};
+                // A server response closes the current burst. Only the owner may
+                // open another one after draining all leases and resetting RTTs.
+                std::atomic_bool sealed_{false};
+                std::atomic_bool failed_{false};
+                std::atomic_uint32_t callbacks_{0};
         };
 
         struct AresChannel
         {
                 ares_channel_t* handle_ = nullptr;
                 ChannelState state_;
-                bool pooled_ = false;
 
-                AresChannel() = default;
+            private:
+                DnsPoolPermit permit_;
+
+            public:
+                [[nodiscard]] auto pooled() const noexcept -> bool { return permit_.acquired(); }
+
+                explicit AresChannel(DnsPoolPermit permit) noexcept : permit_(std::move(permit)) {}
                 AresChannel(const AresChannel&) = delete;
                 AresChannel(AresChannel&&) = delete;
                 auto operator=(AresChannel&&) -> AresChannel& = delete;
@@ -77,10 +126,6 @@ namespace aria2_next::net
                     if (handle_ != nullptr)
                     {
                         ares_destroy(handle_);
-                    }
-                    if (pooled_)
-                    {
-                        pooledChannels().fetch_sub(1, std::memory_order_relaxed);
                     }
                 }
         };
@@ -100,27 +145,27 @@ namespace aria2_next::net
 #ifdef ARES_SERV_STATE_UDP
         // A real reply can change c-ares' adaptive timeout. Share only the initial
         // burst; a completed lookup must not shorten a later task's timeout.
-        auto onServerState(const char* /*server*/, ares_bool_t /*success*/, int /*flags*/,
+        auto onServerState(const char* /*server*/, ares_bool_t success, int /*flags*/,
                            void* data) noexcept -> void
         {
-            static_cast<ChannelState*>(data)->retired_.store(true, std::memory_order_release);
+            auto& state = *static_cast<ChannelState*>(data);
+            if (success == ARES_FALSE)
+            {
+                state.failed_.store(true, std::memory_order_release);
+            }
+            state.sealed_.store(true, std::memory_order_release);
         }
 #endif
 
         [[nodiscard]] auto openChannel(const DnsConfig& config, bool pooled)
             -> std::shared_ptr<AresChannel>
         {
-            auto channel = std::make_shared<AresChannel>();
-            if (pooled)
+            DnsPoolPermit permit(pooled);
+            if (pooled && !permit.acquired())
             {
-                constexpr std::uint32_t max_retained = 8;
-                if (pooledChannels().fetch_add(1, std::memory_order_relaxed) >= max_retained)
-                {
-                    pooledChannels().fetch_sub(1, std::memory_order_relaxed);
-                    return {};
-                }
-                channel->pooled_ = true;
+                return {};
             }
+            auto channel = std::make_shared<AresChannel>(std::move(permit));
             ensureAresInitialized();
             ares_options opts{};
             opts.evsys = ARES_EVSYS_DEFAULT;
@@ -156,6 +201,113 @@ namespace aria2_next::net
 #endif
             return channel;
         }
+
+// Only 1.34.5 has been checked for removal of RTT samples with the server.
+// Other implementations must continue to retire after the first burst.
+#if defined(ARES_SERV_STATE_UDP) && ARES_VERSION_MAJOR == 1 && ARES_VERSION_MINOR == 34 &&         \
+    ARES_VERSION_PATCH == 5
+        [[nodiscard]] auto singleServer(std::string_view text) -> bool
+        {
+            if (text.empty() ||
+                text.find_first_not_of("0123456789abcdefABCDEF:.[]") != std::string_view::npos)
+            {
+                return false;
+            }
+            auto host = text;
+            const auto separator = text.find(':');
+            std::string_view suffix;
+            if (text.front() == '[')
+            {
+                const auto end = text.find(']');
+                if (end == std::string_view::npos)
+                {
+                    return false;
+                }
+                host = text.substr(1, end - 1);
+                suffix = text.substr(end + 1);
+            }
+            else if (separator != std::string_view::npos && separator == text.rfind(':'))
+            {
+                host = text.substr(0, separator);
+                suffix = text.substr(host.size());
+            }
+            if (!suffix.empty())
+            {
+                if (suffix.front() != ':')
+                {
+                    return false;
+                }
+                suffix.remove_prefix(1);
+                std::uint16_t port{};
+                const auto* last = std::to_address(suffix.end());
+                const auto result = std::from_chars(std::to_address(suffix.begin()), last, port);
+                if (result.ec != std::errc{} || result.ptr != last || port == 0)
+                {
+                    return false;
+                }
+            }
+            boost::system::error_code error;
+            (void)boost::asio::ip::make_address(host, error);
+            return !error;
+        }
+        using ServerList = std::unique_ptr<char, decltype(&ares_free_string)>;
+        [[nodiscard]] auto serverList(ares_channel_t* channel) -> ServerList
+        {
+            return {ares_get_servers_csv(channel), &ares_free_string};
+        }
+        [[nodiscard]] auto validatedServer(ares_channel_t* channel, const DnsConfig& config)
+            -> std::string
+        {
+            int version = 0;
+            if (singleServer(config.async_dns_servers_))
+            {
+                (void)ares_version(&version);
+                if (version == ARES_VERSION)
+                {
+                    const auto servers = serverList(channel);
+                    // Require the same explicit endpoint. An ambiguous spelling simply
+                    // uses the existing first-burst policy.
+                    if (servers && (config.async_dns_servers_ == servers.get() ||
+                                    config.async_dns_servers_ + ":53" == servers.get()))
+                    {
+                        return servers.get();
+                    }
+                }
+            }
+            return {};
+        }
+        [[nodiscard]] auto resetServers(AresChannel& channel, const DnsConfig& config,
+                                        std::string_view expected) -> bool
+        {
+            auto* handle = channel.handle_;
+            // On this version the queue check also takes the channel lock, synchronizing
+            // with the final server notification and callback before replacing servers.
+            if (ares_queue_active_queries(handle) != 0 ||
+                channel.state_.callbacks_.load(std::memory_order_acquire) != 0 ||
+                channel.state_.failed_.load(std::memory_order_acquire) ||
+                ares_set_servers_csv(handle, "") != ARES_SUCCESS)
+            {
+                return false;
+            }
+            const auto empty = serverList(handle);
+            if (!empty || *empty != '\0' ||
+                ares_set_servers_csv(handle, config.async_dns_servers_.c_str()) != ARES_SUCCESS)
+            {
+                return false;
+            }
+            const auto restored = serverList(handle);
+            return restored && expected == restored.get();
+        }
+#else
+        [[nodiscard]] auto validatedServer(ares_channel_t*, const DnsConfig&) -> std::string
+        {
+            return {};
+        }
+        [[nodiscard]] auto resetServers(AresChannel&, const DnsConfig&, std::string_view) -> bool
+        {
+            return false;
+        }
+#endif
     } // namespace
 
     class DnsChannelPool : public std::enable_shared_from_this<DnsChannelPool>
@@ -170,6 +322,40 @@ namespace aria2_next::net
                     ChannelPtr channel_;
                     Clock::time_point created_;
                     Clock::time_point last_use_;
+
+                private:
+                    // Empty for system DNS, multiple servers and unverified c-ares versions.
+                    std::string server_;
+
+                public:
+                    Entry(const DnsConfig& config, const ChannelPtr& channel, Clock::time_point now)
+                        : config_(config), channel_(channel), created_(now), last_use_(now),
+                          server_(validatedServer(channel->handle_, config))
+                    {
+                    }
+                    [[nodiscard]] auto exhausted() const -> bool
+                    {
+                        const auto& state = channel_->state_;
+                        return state.failed_.load(std::memory_order_acquire) ||
+                               (server_.empty() && state.sealed_.load(std::memory_order_acquire));
+                    }
+                    // All shared leases belong to the single owner executor. No external
+                    // operation can acquire a lease between the check and the synchronous reset.
+                    [[nodiscard]] auto canRestart() const -> bool
+                    {
+                        return !server_.empty() && channel_.use_count() == 1 &&
+                               channel_->state_.pending_.load(std::memory_order_acquire) == 0 &&
+                               channel_->state_.callbacks_.load(std::memory_order_acquire) == 0;
+                    }
+                    [[nodiscard]] auto restart() const -> bool
+                    {
+                        if (!resetServers(*channel_, config_, server_))
+                        {
+                            return false;
+                        }
+                        channel_->state_.sealed_.store(false, std::memory_order_release);
+                        return true;
+                    }
                     [[nodiscard]] auto matches(const DnsConfig& config) const -> bool
                     {
                         return config_.disable_ipv6_ == config.disable_ipv6_ &&
@@ -198,9 +384,7 @@ namespace aria2_next::net
                     {
                         continue;
                     }
-                    const auto& channel = *entry->channel_;
-                    if (now >= entry->expiry() ||
-                        channel.state_.retired_.load(std::memory_order_acquire))
+                    if (now >= entry->expiry() || entry->exhausted())
                     {
                         entry.reset();
                     }
@@ -262,14 +446,36 @@ namespace aria2_next::net
                         available = &entry;
                         continue;
                     }
-                    if (entry->matches(config) &&
-                        entry->channel_->state_.pending_.load(std::memory_order_acquire) <
-                            pending_limit &&
-                        !entry->channel_->state_.retired_.load(std::memory_order_acquire))
+                    if (!entry->matches(config))
                     {
-                        entry->last_use_ = now;
-                        return entry->channel_;
+                        continue;
                     }
+                    auto& state = entry->channel_->state_;
+                    if (state.pending_.load(std::memory_order_acquire) >= pending_limit)
+                    {
+                        continue;
+                    }
+                    if (state.failed_.load(std::memory_order_acquire))
+                    {
+                        continue;
+                    }
+                    if (state.sealed_.load(std::memory_order_acquire))
+                    {
+                        if (!entry->canRestart())
+                        {
+                            continue;
+                        }
+                        // No suspension or DNS submission between clear and restore.
+                        // Never hand out a partially configured channel.
+                        if (!entry->restart())
+                        {
+                            entry.reset();
+                            available = &entry;
+                            continue;
+                        }
+                    }
+                    entry->last_use_ = now;
+                    return entry->channel_;
                 }
                 if (available == nullptr)
                 {
@@ -278,18 +484,21 @@ namespace aria2_next::net
                 auto channel = openChannel(config, true);
                 if (channel)
                 {
-                    available->emplace(Entry{config, channel, now, now});
+                    available->emplace(config, channel, now);
                     scheduleExpiry();
                 }
                 return channel;
             }
-            auto retire(const AresChannel& channel) -> void
+            auto release(const AresChannel& channel) -> void
             {
                 for (auto& entry : entries_)
                 {
                     if (entry && entry->channel_.get() == &channel)
                     {
-                        entry.reset();
+                        if (entry->exhausted())
+                        {
+                            entry.reset();
+                        }
                         return;
                     }
                 }
@@ -361,20 +570,36 @@ namespace aria2_next::net
                 }
         };
 
-        auto aresAddrInfoCallback(void* arg, int status, int /*timeouts*/, ares_addrinfo* result)
+        [[nodiscard]] auto aliasTtl(const ares_addrinfo& result) -> std::chrono::seconds
+        {
+            auto ttl = dns_cache_ttl;
+            for (const auto* alias = result.cnames; alias != nullptr; alias = alias->next)
+            {
+                ttl = std::min(ttl, std::chrono::seconds(alias->ttl));
+            }
+            return ttl;
+        }
+
+        auto aresAddrInfoCallback(void* arg, int status, int timeouts, ares_addrinfo* result)
             -> void
         {
             std::unique_ptr<std::shared_ptr<AresResolveContext>> holder(
                 static_cast<std::shared_ptr<AresResolveContext>*>(arg));
             auto ctx = std::move(*holder);
 
+            auto& state = *ctx->state_;
+            state.callbacks_.fetch_add(1, std::memory_order_relaxed);
+            if (status != ARES_SUCCESS || timeouts != 0 || result == nullptr)
+            {
+                state.failed_.store(true, std::memory_order_release);
+            }
             const bool from_network = ctx->submitter_ != std::this_thread::get_id();
             if (from_network)
             {
-                ctx->state_->retired_.store(true, std::memory_order_release);
+                state.sealed_.store(true, std::memory_order_release);
             }
             // A borrower seeing the freed slot must also see retirement.
-            ctx->state_->pending_.fetch_sub(1, std::memory_order_release);
+            state.pending_.fetch_sub(1, std::memory_order_release);
 
             AresResolveResult out;
             out.status_ = status;
@@ -385,14 +610,7 @@ namespace aria2_next::net
                 {
                     // Hosts-file answers complete inline. With the c-ares query cache disabled,
                     // asynchronous answers come from the event thread, including zero TTLs.
-                    auto ttl = dns_cache_ttl;
-                    if (from_network)
-                    {
-                        for (auto* alias = result->cnames; alias != nullptr; alias = alias->next)
-                        {
-                            ttl = std::min(ttl, std::chrono::seconds(alias->ttl));
-                        }
-                    }
+                    auto ttl = from_network ? aliasTtl(*result) : dns_cache_ttl;
                     for (const ares_addrinfo_node* node = result->nodes; node != nullptr;
                          node = node->ai_next)
                     {
@@ -434,6 +652,7 @@ namespace aria2_next::net
             {
                 ares_freeaddrinfo(result);
             }
+            state.callbacks_.fetch_sub(1, std::memory_order_release);
         }
 
         struct AresResolveOp final : boost::cobalt::op<AresResolveResult>
@@ -471,7 +690,8 @@ namespace aria2_next::net
                                 if (!active ||
                                     active->completed_.exchange(true, std::memory_order_acq_rel))
                                     return;
-                                active->state_->retired_.store(true, std::memory_order_release);
+                                active->state_->failed_.store(true, std::memory_order_release);
+                                active->state_->sealed_.store(true, std::memory_order_release);
                                 active->finish(AresResolveResult{ARES_ECANCELLED, {}, {}});
                             });
 
@@ -648,6 +868,12 @@ namespace aria2_next::net
                         return channel;
                     }
                 }
+                // Budget misses must not warm up an unmonitored private channel
+                // across successive lookups on this resolver.
+                if (pool_ && !config_.async_dns_servers_.empty())
+                {
+                    return openChannel(config_, false);
+                }
                 std::call_once(channel_once_,
                                [this] { private_channel_ = openChannel(config_, false); });
                 return private_channel_;
@@ -702,6 +928,11 @@ namespace aria2_next::net
         {
             if (!!(co_await boost::cobalt::this_coro::cancelled))
             {
+                if (channel->pooled())
+                {
+                    channel->state_.failed_.store(true, std::memory_order_release);
+                    impl->pool_->release(*channel);
+                }
                 throw boost::system::system_error(boost::asio::error::operation_aborted);
             }
 
@@ -710,12 +941,17 @@ namespace aria2_next::net
                                               boost::cobalt::this_thread::get_executor()};
 
             // Retired channels with outstanding peers stay alive through their own leases.
-            if (channel->pooled_ && channel->state_.retired_.load(std::memory_order_acquire))
+            const bool cancelled = !!(co_await boost::cobalt::this_coro::cancelled);
+            if (cancelled)
             {
-                impl->pool_->retire(*channel);
+                channel->state_.failed_.store(true, std::memory_order_release);
             }
-            if (res.status_ == ARES_ECANCELLED || res.status_ == ARES_EDESTRUCTION ||
-                !!(co_await boost::cobalt::this_coro::cancelled))
+            if (channel->pooled() && (channel->state_.sealed_.load(std::memory_order_acquire) ||
+                                      channel->state_.failed_.load(std::memory_order_acquire)))
+            {
+                impl->pool_->release(*channel);
+            }
+            if (res.status_ == ARES_ECANCELLED || res.status_ == ARES_EDESTRUCTION || cancelled)
                 throw boost::system::system_error(boost::asio::error::operation_aborted);
             if (res.status_ == ARES_ETIMEOUT)
             {

@@ -27,6 +27,7 @@ class PendingDns:
         self.release = threading.Event()
         self.condition = threading.Condition()
         self.names = set()
+        self.requests = collections.Counter()
         self.by_client = collections.defaultdict(set)
         self.thread = threading.Thread(target=self.serve)
         self.thread.start()
@@ -46,10 +47,16 @@ class PendingDns:
                 packet, addr = self.sock.recvfrom(4096)
             except (socket.timeout, ConnectionResetError):
                 continue
+            # A cancelled client's UDP port can be reassigned before a late
+            # answer arrives. Never treat a DNS response as another question.
+            if len(packet) < 12 or packet[2] & 0x80:
+                continue
             pos = 12
             while packet[pos]:
                 pos += packet[pos] + 1
             name = packet[13:13 + packet[12]].lower()
+            with self.condition:
+                self.requests[name] += 1
             response = (packet[:2] + bytes.fromhex("81800001000100000000") +
                         packet[12:pos + 5] + bytes.fromhex("c00c000100010000000100047f000001"))
             if name.startswith(b"hold") and not self.release.is_set():
@@ -79,12 +86,26 @@ def exercise(ws, tmp, secret, port, dns, op, count, index):
             else:
                 events[msg["method"][6:]].add(msg["params"][0]["gid"])
 
+    # Alternate a cold burst with a burst after successful network replies.
+    # Different origins keep HTTP connection reuse out of the DNS assertion.
+    if index % 2:
+        for i in range(2):
+            name = f"prime{i}"
+            send(name, "addUri", [f"https://{name}.test:{port}/{name}.bin"])
+            until(lambda: name in replies and replies[name] in events["onDownloadComplete"])
+            data = (tmp / f"{name}.bin").read_bytes()
+            h2.check(hashlib.sha256(data).digest() == hashlib.sha256(b"k" * 65536).digest(), name)
+        replies.clear()
+        events.clear()
+
     for i in range(count):
         send(i, "addUri", [f"https://hold{i}.test:{port}/{i}.bin"])
     until(lambda: len(replies) == count)
     with dns.condition:
         h2.check(dns.condition.wait_for(lambda: len(dns.names) == count, timeout=3),
                  ("DNS fan-out", dns.names))
+        # Pausing and resuming may create a fresh query later.
+        h2.check(all(n == 1 for n in dns.requests.values()), ("duplicate lookup", dns.requests))
         # No packet has been released yet. A fourth A lookup sharing a
         # socket could inherit three fast replies before its native submission.
         h2.check(all(len(names) <= 3 for names in dns.by_client.values()),
