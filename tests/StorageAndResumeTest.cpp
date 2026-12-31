@@ -726,3 +726,34 @@ BOOST_AUTO_TEST_CASE(expiredReplacementRemovesPreviousAltSvc)
     };
     boost::cobalt::run(run());
 }
+
+BOOST_AUTO_TEST_CASE(resumeDatabaseEmptyFastPathTransitionsOnUpsert)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        aria2_next::core::BlockingPool pool(2);
+        aria2_next::storage::ResumeDatabase db(pool);
+        co_await db.asyncOpen(":memory:");
+        BOOST_CHECK(!(co_await db.asyncFindByGid("0000000000000001")).has_value());
+        BOOST_CHECK(!(co_await db.asyncFindByPrimaryPath("/tmp/none.bin")).has_value());
+
+        aria2_next::storage::ResumeRecord rec;
+        rec.gid_ = "0000000000000001";
+        rec.protocol_ = "http";
+        rec.base_dir_ = "/tmp";
+        rec.primary_path_ = "/tmp/none.bin";
+        rec.total_length_ = 128ULL;
+        const auto id = co_await db.asyncUpsertTask(rec);
+        BOOST_REQUIRE_GT(id, 0LL);
+
+        const auto by_gid = co_await db.asyncFindByGid("0000000000000001");
+        BOOST_REQUIRE(by_gid.has_value());
+        BOOST_CHECK_EQUAL(by_gid->task_id_, id);
+        const auto by_path = co_await db.asyncFindByPrimaryPath("/tmp/none.bin");
+        BOOST_REQUIRE(by_path.has_value());
+        BOOST_CHECK_EQUAL(by_path->gid_, rec.gid_);
+
+        co_await db.asyncClose();
+    };
+    boost::cobalt::run(run());
+}

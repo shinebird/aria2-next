@@ -68,6 +68,7 @@ namespace aria2_next::core
             std::atomic<std::uint64_t> received_ = 0;
             std::atomic<std::uint64_t> bytes_{0};
             std::atomic<bool> eta_tail_split_{true};
+            bool explicit_gid_ = false;
             std::optional<std::uint64_t> total_;
             std::string output_path_;
     };

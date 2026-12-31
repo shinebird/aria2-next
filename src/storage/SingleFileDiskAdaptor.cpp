@@ -1,7 +1,6 @@
 #include "storage/SingleFileDiskAdaptor.hpp"
 #include "core/BlockingPool.hpp"
 #include "storage/DiskAdaptor.hpp"
-#include "util/AsyncFile.hpp"
 #include "util/Compiler.hpp"
 
 #include <algorithm>
@@ -23,11 +22,14 @@
 
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/error.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/cobalt/io/file.hpp>
 #include <boost/cobalt/io/random_access_file.hpp>
+#include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/result.hpp>
 #include <boost/cobalt/this_coro.hpp>
+#include <boost/cobalt/this_thread.hpp>
 #include <boost/system/system_error.hpp>
 
 #include <proxy/proxy.h>
@@ -141,11 +143,14 @@ namespace aria2_next::storage
     {
         impl_->total_length_ = total_length;
 
-        co_await util::asyncCreateDirectories(*impl_->pool_, impl_->file_path_.parent_path());
-        // Do not post an eager open that borrows this object after cancellation.
+        // Defer enqueueing by one local executor turn so cancelling an eager promise
+        // before co_await cannot race a truncating open onto the blocking pool.
+        co_await boost::asio::post(boost::cobalt::this_thread::get_executor(),
+                                   boost::cobalt::use_op);
         if (!!(co_await boost::cobalt::this_coro::cancelled))
             throw boost::system::system_error(boost::asio::error::operation_aborted);
 
+        const auto parent = impl_->file_path_.parent_path();
 #if defined(BOOST_ASIO_HAS_FILE)
         using OpenFlags = boost::cobalt::io::file::flags;
         auto flags = OpenFlags::read_write | OpenFlags::create;
@@ -160,6 +165,8 @@ namespace aria2_next::storage
         co_await impl_->pool_->asyncRun(
             [&]
             {
+                if (!parent.empty())
+                    std::filesystem::create_directories(parent);
                 impl_->async_file_->open(utf8_path, flags).value();
                 if (truncate_existing)
                     impl_->async_file_->resize(0).value();
@@ -170,6 +177,8 @@ namespace aria2_next::storage
         co_await impl_->pool_->asyncRunSerial(
             *impl_->queue_, [&]
             {
+                if (!parent.empty())
+                    std::filesystem::create_directories(parent);
                 auto mode = std::ios::binary | std::ios::in | std::ios::out;
                 if (truncate_existing || !std::filesystem::exists(impl_->file_path_))
                     mode |= std::ios::trunc;

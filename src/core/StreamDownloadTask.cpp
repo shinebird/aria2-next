@@ -1130,34 +1130,49 @@ namespace aria2_next::core
         }
         // 3. Check ResumeDatabase or read-only legacy .aria2 migration.
         std::filesystem::path candidate_path;
+        std::filesystem::path abs_candidate;
+        std::filesystem::path candidate_key;
         std::string normalized_primary;
         bool candidate_exists = false;
+        const bool need_reservation = runtime_ != nullptr && runtime_->active_paths_ != nullptr;
+        const bool allow_overwrite = opts.getBool(PrefId::allow_overwrite);
         co_await blocking_pool_->asyncRun(
             [&]() -> void
             {
                 candidate_path = resolveOutputPath(opts, probe.suggested_filename_, true);
+                abs_candidate = std::filesystem::absolute(candidate_path).lexically_normal();
+                std::filesystem::path canonical_candidate;
                 if (!integrity.empty())
                 {
                     auto base = std::filesystem::weakly_canonical(
                         std::filesystem::absolute(toFsPath(opts.getView(PrefId::dir))));
-                    auto actual = std::filesystem::weakly_canonical(
-                        std::filesystem::absolute(candidate_path));
-                    auto relative = actual.lexically_relative(base);
+                    canonical_candidate = std::filesystem::weakly_canonical(abs_candidate);
+                    auto relative = canonical_candidate.lexically_relative(base);
                     if (relative.empty() || relative.is_absolute() || *relative.begin() == "..")
                         throw std::invalid_argument("Metalink output outside download directory");
                 }
                 candidate_exists = std::filesystem::exists(candidate_path);
                 // Match the path stored in ResumeRecord even when a new process assigns a new GID.
-                const auto resume_path = runtime_ != nullptr
-                                             ? std::filesystem::absolute(candidate_path)
-                                             : candidate_path;
-                normalized_primary = fromFsPath(resume_path.lexically_normal());
+                normalized_primary = fromFsPath(
+                    runtime_ != nullptr ? abs_candidate : candidate_path.lexically_normal());
+                if (need_reservation && !candidate_exists)
+                {
+                    candidate_key = canonical_candidate.empty()
+                                        ? std::filesystem::weakly_canonical(abs_candidate)
+                                        : std::move(canonical_candidate);
+#ifdef _WIN32
+                    auto native = candidate_key.native();
+                    CharLowerBuffW(native.data(), static_cast<DWORD>(native.size()));
+                    candidate_key = std::move(native);
+#endif
+                }
             });
 
         if (stopping())
             co_return interrupted();
         segment::ByteRangeSet completed_ranges;
         std::string gid = std::string(opts.getView(PrefId::gid));
+        const bool has_explicit_gid = runtime_ != nullptr ? runtime_->explicit_gid_ : !gid.empty();
         if (gid.empty())
         {
             gid = generateGid();
@@ -1166,31 +1181,34 @@ namespace aria2_next::core
         bool resumed = false;
         std::optional<std::filesystem::path> imported_legacy_ctrl;
 
-        auto existing = co_await resume_db_->asyncFindByGid(gid);
-        if (stopping())
-            co_return interrupted();
-        if (existing)
+        std::optional<storage::ResumeRecord> existing;
+        if (has_explicit_gid)
         {
-            bool same_path = false;
-            co_await blocking_pool_->asyncRun(
-                [&]
-                {
-                    auto prior = toFsPath(existing->primary_path_);
-                    std::error_code ec;
-                    same_path =
-                        std::filesystem::equivalent(prior, candidate_path, ec) ||
-                        std::filesystem::weakly_canonical(std::filesystem::absolute(prior)) ==
-                            std::filesystem::weakly_canonical(
-                                std::filesystem::absolute(candidate_path));
-                });
-            if (!same_path)
+            existing = co_await resume_db_->asyncFindByGid(gid);
+            if (stopping())
+                co_return interrupted();
+            if (existing)
             {
-                result.exit_code_ = ExitCode::duplicate_download;
-                result.error_message_ = "GID belongs to another output file";
-                co_return result;
+                bool same_path = false;
+                co_await blocking_pool_->asyncRun(
+                    [&]
+                    {
+                        auto prior = toFsPath(existing->primary_path_);
+                        std::error_code ec;
+                        same_path =
+                            std::filesystem::equivalent(prior, candidate_path, ec) ||
+                            std::filesystem::weakly_canonical(std::filesystem::absolute(prior)) ==
+                                std::filesystem::weakly_canonical(abs_candidate);
+                    });
+                if (!same_path)
+                {
+                    result.exit_code_ = ExitCode::duplicate_download;
+                    result.error_message_ = "GID belongs to another output file";
+                    co_return result;
+                }
             }
         }
-        else
+        if (!existing)
             existing = co_await resume_db_->asyncFindByPrimaryPath(normalized_primary);
         if (stopping())
             co_return interrupted();
@@ -1257,9 +1275,15 @@ namespace aria2_next::core
         if (stopping())
             co_return interrupted();
         auto final_path = candidate_path;
-        if (!resumed)
+        bool final_is_abs = false;
+        if (!resumed && candidate_exists)
             co_await blocking_pool_->asyncRun(
                 [&] { final_path = resolveOutputPath(opts, probe.suggested_filename_, false); });
+        else if (!resumed && !candidate_exists)
+        {
+            final_path = abs_candidate;
+            final_is_abs = true;
+        }
         struct Reservation
         {
                 OutputReservations* paths_ = nullptr;
@@ -1270,7 +1294,7 @@ namespace aria2_next::core
                         paths_->release(key_);
                 }
         } reservation;
-        if (runtime_ && runtime_->active_paths_)
+        if (need_reservation)
         {
             auto base = candidate_path;
             for (unsigned suffix = 0;; ++suffix)
@@ -1279,27 +1303,38 @@ namespace aria2_next::core
                     co_return interrupted();
                 std::filesystem::path key;
                 bool exists = false;
-                co_await blocking_pool_->asyncRun(
-                    [&]
-                    {
-                        key = std::filesystem::weakly_canonical(
-                            std::filesystem::absolute(final_path));
+                if (suffix == 0U && !candidate_key.empty())
+                {
+                    key = std::move(candidate_key);
+                }
+                else
+                {
+                    co_await blocking_pool_->asyncRun(
+                        [&]
+                        {
+                            final_path = std::filesystem::absolute(final_path).lexically_normal();
+                            key = std::filesystem::weakly_canonical(final_path);
 #ifdef _WIN32
-                        auto native = key.native();
-                        CharLowerBuffW(native.data(), static_cast<DWORD>(native.size()));
-                        key = std::move(native);
+                            auto native = key.native();
+                            CharLowerBuffW(native.data(), static_cast<DWORD>(native.size()));
+                            key = std::move(native);
 #endif
-                    });
+                        });
+                    final_is_abs = true;
+                }
                 if (stopping())
                     co_return interrupted();
                 if (runtime_->active_paths_->acquire(key))
                 {
                     reservation.key_ = std::move(key);
                     reservation.paths_ = runtime_->active_paths_;
-                    co_await blocking_pool_->asyncRun(
-                        [&] { exists = std::filesystem::exists(final_path); });
-                    if (!exists ||
-                        (suffix == 0 && (resumed || opts.getBool(PrefId::allow_overwrite))))
+                    const bool skip_exists = suffix == 0U && (resumed || allow_overwrite);
+                    if (!skip_exists)
+                    {
+                        co_await blocking_pool_->asyncRun(
+                            [&] { exists = std::filesystem::exists(final_path); });
+                    }
+                    if (!exists || skip_exists)
                         break;
                     reservation.paths_->release(reservation.key_);
                     reservation.paths_ = nullptr;
@@ -1311,11 +1346,12 @@ namespace aria2_next::core
                     co_return result;
                 }
                 final_path = toFsPath(fromFsPath(base) + "." + std::to_string(suffix + 1));
+                final_is_abs = false;
             }
         }
         if (stopping())
             co_return interrupted();
-        if (runtime_)
+        if (runtime_ && !final_is_abs)
             co_await blocking_pool_->asyncRun(
                 [&] { final_path = std::filesystem::absolute(final_path).lexically_normal(); });
         if (stopping())

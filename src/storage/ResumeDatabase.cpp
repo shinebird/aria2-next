@@ -3,6 +3,7 @@
 #include "segment/ByteRangeSet.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include <boost/cobalt/promise.hpp>
+#include <boost/scope/scope_exit.hpp>
 
 #include <sqlite3.h>
 
@@ -360,6 +362,8 @@ CREATE TABLE IF NOT EXISTS alt_svc_cache (
             core::BlockingPool* pool_ = nullptr;
             core::SerialQueuePtr queue_;
             sqlite3* db_ = nullptr;
+            std::atomic_bool may_have_rows_{true};
+            std::atomic_size_t pending_upserts_{0U};
 
             ~Impl()
             {
@@ -425,6 +429,19 @@ CREATE TABLE IF NOT EXISTS alt_svc_cache (
                 execSql(state->db_, "PRAGMA foreign_keys = ON;");
                 execSql(state->db_, "PRAGMA busy_timeout = 5000;");
                 execSql(state->db_, schema_ddl.data());
+                bool has_rows = false;
+                {
+                    const StmtGuard probe(state->db_, "SELECT 1 FROM tasks LIMIT 1;");
+                    has_rows = (sqlite3_step(probe.raw()) == SQLITE_ROW);
+                }
+                if (has_rows)
+                {
+                    state->may_have_rows_.store(true, std::memory_order_release);
+                }
+                else if (state->pending_upserts_.load(std::memory_order_acquire) == 0U)
+                {
+                    state->may_have_rows_.store(false, std::memory_order_release);
+                }
             });
     }
 
@@ -438,6 +455,8 @@ CREATE TABLE IF NOT EXISTS alt_svc_cache (
                                                       sqlite3_close_v2(state->db_);
                                                       state->db_ = nullptr;
                                                   }
+                                                  state->may_have_rows_.store(
+                                                      true, std::memory_order_release);
                                               });
     }
 
@@ -445,6 +464,10 @@ CREATE TABLE IF NOT EXISTS alt_svc_cache (
         -> boost::cobalt::promise<std::optional<ResumeRecord>>
     {
         auto state = impl_;
+        if (!state->may_have_rows_.load(std::memory_order_acquire))
+        {
+            co_return std::nullopt;
+        }
         std::optional<ResumeRecord> found;
         co_await state->pool_->asyncRunSerial(
             *state->queue_, [state, path = std::move(normalized_path), &found]() -> void
@@ -462,6 +485,10 @@ CREATE TABLE IF NOT EXISTS alt_svc_cache (
         -> boost::cobalt::promise<std::optional<ResumeRecord>>
     {
         auto state = impl_;
+        if (!state->may_have_rows_.load(std::memory_order_acquire))
+        {
+            co_return std::nullopt;
+        }
         std::optional<ResumeRecord> found;
         co_await state->pool_->asyncRunSerial(
             *state->queue_, [state, gid_val = std::move(gid), &found]() -> void
@@ -479,6 +506,11 @@ CREATE TABLE IF NOT EXISTS alt_svc_cache (
         -> boost::cobalt::promise<std::int64_t>
     {
         auto state = impl_;
+        state->pending_upserts_.fetch_add(1U, std::memory_order_acq_rel);
+        state->may_have_rows_.store(true, std::memory_order_release);
+        const boost::scope::scope_exit done(
+            [state]() noexcept
+            { state->pending_upserts_.fetch_sub(1U, std::memory_order_acq_rel); });
         std::int64_t assigned_id = 0LL;
         co_await state->pool_->asyncRunSerial(
             *state->queue_, [state, rec = std::move(record), &assigned_id]() -> void

@@ -1243,7 +1243,8 @@ namespace aria2_next::core
         auto add = [&](std::vector<std::string> sources)
         {
             auto gid = util::toLowerAscii(req.options_.getView(PrefId::gid));
-            if (gid.empty())
+            const bool explicit_gid = !gid.empty();
+            if (!explicit_gid)
             {
                 do
                 {
@@ -1257,6 +1258,7 @@ namespace aria2_next::core
             auto& item = items.emplace_back();
             item.request_ = {std::move(sources), req.options_, req.torrent_};
             item.gid_ = gid;
+            item.runtime_.explicit_gid_ = explicit_gid;
             item.request_.options_.put(PrefId::gid, gid);
             auto integrity = req.options_.getView(PrefId::metalink_integrity);
             auto size = util::parseInt64(integrity.substr(0, integrity.find(' ')));
@@ -2025,6 +2027,7 @@ namespace aria2_next::core
             {
                 if (!item.request_.torrent_ && !item.runtime_.output_path_.empty())
                     item.request_.options_.put(PrefId::out, item.runtime_.output_path_);
+                item.runtime_.explicit_gid_ = true;
                 item.pending_.reset();
                 std::erase(active_items, &item);
                 const auto paused_recv = item.runtime_.received_.load(std::memory_order_relaxed);
