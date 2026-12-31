@@ -86,6 +86,17 @@ namespace
         contents = co_await util::asyncReadFile(pool, path);
         BOOST_REQUIRE(contents && contents->size() == target);
         BOOST_CHECK(std::ranges::all_of(*contents, [](auto b) { return b == std::byte{}; }));
+
+        // A checkpoint must leave the file writable until the final sync and close.
+        co_await disk.openOrCreate(target, true);
+        const auto bytes = std::span(data).first(target);
+        co_await disk.writeAt(0, bytes.first(target / 2));
+        co_await disk.syncData();
+        co_await disk.writeAt(target / 2, bytes.subspan(target / 2));
+        co_await disk.flushAndClose();
+        contents = co_await util::asyncReadFile(pool, path);
+        BOOST_REQUIRE(contents && std::ranges::equal(*contents, bytes));
+
         co_await util::asyncWriteFileAtomic(pool, path, {});
         contents = co_await util::asyncReadFile(pool, path, 0);
         BOOST_REQUIRE(contents && contents->empty());
