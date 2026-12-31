@@ -107,6 +107,7 @@ namespace aria2_next::storage
     {
             std::filesystem::path file_path_;
             core::BlockingPool* pool_ = nullptr;
+            FileSyncPolicy sync_policy_ = FileSyncPolicy::shared;
             std::uint64_t total_length_ = 0ULL;
             bool opened_ = false;
 #if defined(BOOST_ASIO_HAS_FILE)
@@ -118,11 +119,13 @@ namespace aria2_next::storage
     };
 
     SingleFileDiskAdaptor::SingleFileDiskAdaptor(std::filesystem::path file_path,
-                                                 core::BlockingPool& pool)
+                                                 core::BlockingPool& pool,
+                                                 FileSyncPolicy sync_policy)
         : impl_(std::make_unique<Impl>())
     {
         impl_->file_path_ = std::move(file_path);
         impl_->pool_ = &pool;
+        impl_->sync_policy_ = sync_policy;
 #ifndef BOOST_ASIO_HAS_FILE
         impl_->queue_ = pool.createSerialQueue();
 #endif
@@ -337,18 +340,24 @@ namespace aria2_next::storage
     {
 #if defined(BOOST_ASIO_HAS_FILE)
         auto handle = impl_->async_file_->native_handle();
-        co_await impl_->pool_->asyncRun(
-            [handle]
-            {
+        auto sync = [handle]
+        {
     #ifdef _WIN32
-                if (!FlushFileBuffers(handle))
-                    throw std::system_error(static_cast<int>(GetLastError()),
-                                            std::system_category());
+            if (!FlushFileBuffers(handle))
+                throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
     #else
-                if (::fsync(handle) != 0)
-                    throw std::system_error(errno, std::generic_category());
+            if (::fsync(handle) != 0)
+                throw std::system_error(errno, std::generic_category());
     #endif
-            });
+        };
+        if (impl_->sync_policy_ == FileSyncPolicy::isolated)
+        {
+            co_await impl_->pool_->asyncRunFileSync(sync);
+        }
+        else
+        {
+            co_await impl_->pool_->asyncRun(sync);
+        }
 #else
         co_await impl_->pool_->asyncRunSerial(*impl_->queue_, [&]
                                               { syncStream(impl_->stream_, impl_->file_path_); });
@@ -359,12 +368,19 @@ namespace aria2_next::storage
 #if defined(BOOST_ASIO_HAS_FILE)
         if (impl_->async_file_)
         {
-            co_await impl_->pool_->asyncRun(
-                [&]
-                {
-                    impl_->async_file_->sync_all().value();
-                    impl_->async_file_->close().value();
-                });
+            auto finish = [file = impl_->async_file_.get()]
+            {
+                file->sync_all().value();
+                file->close().value();
+            };
+            if (impl_->sync_policy_ == FileSyncPolicy::isolated)
+            {
+                co_await impl_->pool_->asyncRunFileSync(finish);
+            }
+            else
+            {
+                co_await impl_->pool_->asyncRun(finish);
+            }
             impl_->async_file_.reset();
         }
 #else
@@ -394,10 +410,11 @@ namespace aria2_next::storage
         std::filesystem::last_write_time(impl_->file_path_, target_ftime, ec);
     }
 
-    auto SingleFileDiskAdaptor::makeProxy(std::filesystem::path file_path, core::BlockingPool& pool)
+    auto SingleFileDiskAdaptor::makeProxy(std::filesystem::path file_path, core::BlockingPool& pool,
+                                          FileSyncPolicy sync_policy)
         -> pro::proxy<DiskAdaptorFacade>
     {
-        return pro::make_proxy<DiskAdaptorFacade, SingleFileDiskAdaptor>(std::move(file_path),
-                                                                         pool);
+        return pro::make_proxy<DiskAdaptorFacade, SingleFileDiskAdaptor>(std::move(file_path), pool,
+                                                                         sync_policy);
     }
 } // namespace aria2_next::storage

@@ -16,10 +16,17 @@
 
 namespace aria2_next::storage
 {
+    enum class FileSyncPolicy : std::uint8_t
+    {
+        shared,
+        isolated,
+    };
+
     class SingleFileDiskAdaptor
     {
         public:
-            SingleFileDiskAdaptor(std::filesystem::path file_path, core::BlockingPool& pool);
+            SingleFileDiskAdaptor(std::filesystem::path file_path, core::BlockingPool& pool,
+                                  FileSyncPolicy sync_policy = FileSyncPolicy::shared);
             ~SingleFileDiskAdaptor();
 
             SingleFileDiskAdaptor(SingleFileDiskAdaptor&&) noexcept;
@@ -41,7 +48,8 @@ namespace aria2_next::storage
             auto applyRemoteTime(std::chrono::system_clock::time_point mtime) -> void;
 
             [[nodiscard]] static auto makeProxy(std::filesystem::path file_path,
-                                                core::BlockingPool& pool)
+                                                core::BlockingPool& pool,
+                                                FileSyncPolicy sync_policy = FileSyncPolicy::shared)
                 -> pro::proxy<DiskAdaptorFacade>;
 
         private:

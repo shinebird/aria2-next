@@ -1329,7 +1329,15 @@ namespace aria2_next::core
         }
 
         // 4. Open DiskAdaptor + WriteDiskCache.
-        auto disk_adaptor = storage::SingleFileDiskAdaptor::makeProxy(final_path, *blocking_pool_);
+        auto sync_policy = storage::FileSyncPolicy::shared;
+#if defined(_WIN32) && defined(BOOST_ASIO_HAS_FILE)
+        if (probe.protocol_ == UriProtocol::http || probe.protocol_ == UriProtocol::https)
+        {
+            sync_policy = storage::FileSyncPolicy::isolated;
+        }
+#endif
+        auto disk_adaptor =
+            storage::SingleFileDiskAdaptor::makeProxy(final_path, *blocking_pool_, sync_policy);
         const std::uint64_t initial_len =
             probe.is_compressed_transfer_ ? 0U : probe.total_length_.value_or(0U);
         co_await disk_adaptor->openOrCreate(initial_len, !resumed);

@@ -8,11 +8,20 @@
 #include "util/Netrc.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
+#include <mutex>
 #include <span>
+#include <stdexcept>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include <boost/asio/error.hpp>
+#include <boost/cobalt/gather.hpp>
+#include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/run.hpp>
 #include <boost/cobalt/task.hpp>
 #include <boost/system/system_error.hpp>
@@ -97,6 +106,16 @@ namespace
         contents = co_await util::asyncReadFile(pool, path);
         BOOST_REQUIRE(contents && std::ranges::equal(*contents, bytes));
 
+        // Verify isolated file sync policy preserves write/sync/write/close semantics.
+        storage::SingleFileDiskAdaptor isolated(path, pool, storage::FileSyncPolicy::isolated);
+        co_await isolated.openOrCreate(target, true);
+        co_await isolated.writeAt(0, bytes.first(target / 2));
+        co_await isolated.syncData();
+        co_await isolated.writeAt(target / 2, bytes.subspan(target / 2));
+        co_await isolated.flushAndClose();
+        contents = co_await util::asyncReadFile(pool, path);
+        BOOST_REQUIRE(contents && std::ranges::equal(*contents, bytes));
+
         co_await util::asyncWriteFileAtomic(pool, path, {});
         contents = co_await util::asyncReadFile(pool, path, 0);
         BOOST_REQUIRE(contents && contents->empty());
@@ -162,4 +181,174 @@ BOOST_AUTO_TEST_CASE(asyncFileRoundTrip)
         throw;
     }
     std::filesystem::remove_all(root);
+}
+
+BOOST_AUTO_TEST_CASE(fileSyncReservesWorkerAndTripsBreaker)
+{
+    struct Gate
+    {
+            std::mutex mutex_;
+            std::condition_variable cv_;
+            std::size_t entered_ = 0U;
+            std::size_t peak_ = 0U;
+            std::size_t active_ = 0U;
+            bool release_ = false;
+
+            auto enter() -> void
+            {
+                std::unique_lock lock(mutex_);
+                ++entered_;
+                ++active_;
+                peak_ = std::max(peak_, active_);
+                cv_.notify_all();
+                cv_.wait(lock, [&] { return release_; });
+                --active_;
+            }
+
+            auto waitForEntered(std::size_t count, std::chrono::milliseconds timeout) -> bool
+            {
+                std::unique_lock lock(mutex_);
+                return cv_.wait_for(lock, timeout, [&] { return entered_ >= count; });
+            }
+
+            auto open() -> void
+            {
+                std::lock_guard lock(mutex_);
+                release_ = true;
+                cv_.notify_all();
+            }
+
+            auto reset() -> void
+            {
+                std::lock_guard lock(mutex_);
+                entered_ = 0U;
+                peak_ = 0U;
+                active_ = 0U;
+                release_ = false;
+            }
+    };
+
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        using namespace std::chrono_literals;
+        core::BlockingPool pool(4U);
+        Gate gate;
+
+        auto sync_job = [&](Gate& target) -> boost::cobalt::promise<void>
+        { co_await pool.asyncRunFileSync([&target] { target.enter(); }); };
+
+        // Start 3 slow syncs first and let them pass sync_guard_us (500 us),
+        // then submit a 4th; C1 must keep 1 worker free for ordinary asyncRun.
+        auto s1 = sync_job(gate);
+        auto s2 = sync_job(gate);
+        auto s3 = sync_job(gate);
+        BOOST_REQUIRE(gate.waitForEntered(3U, 2000ms));
+        std::this_thread::sleep_for(5ms);
+        auto s4 = sync_job(gate);
+        std::this_thread::sleep_for(10ms);
+        BOOST_CHECK_EQUAL(gate.entered_, 3U);
+        BOOST_CHECK_EQUAL(gate.peak_, 3U);
+
+        std::atomic_bool ordinary_done{false};
+        co_await pool.asyncRun([&ordinary_done] { ordinary_done.store(true); });
+        BOOST_CHECK(ordinary_done.load());
+        BOOST_CHECK_EQUAL(gate.entered_, 3U);
+
+        gate.open();
+        co_await boost::cobalt::gather(s1, s2, s3, s4);
+        BOOST_CHECK_EQUAL(gate.entered_, 4U);
+
+        // One >= 16 ms sync trips the 100 ms breaker (safe cap = 4 - (7/4) = 3).
+        gate.reset();
+        co_await pool.asyncRunFileSync([] { std::this_thread::sleep_for(25ms); });
+        auto b1 = sync_job(gate);
+        auto b2 = sync_job(gate);
+        auto b3 = sync_job(gate);
+        BOOST_REQUIRE(gate.waitForEntered(3U, 2000ms));
+        auto b4 = sync_job(gate);
+        std::this_thread::sleep_for(10ms);
+        BOOST_CHECK_EQUAL(gate.entered_, 3U);
+        BOOST_CHECK_EQUAL(gate.peak_, 3U);
+        gate.open();
+        co_await boost::cobalt::gather(b1, b2, b3, b4);
+        BOOST_CHECK_EQUAL(gate.entered_, 4U);
+
+        // 8 quick syncs clear the breaker without stalling subsequent syncs.
+        for (int i = 0; i < 8; ++i)
+        {
+            co_await pool.asyncRunFileSync([] {});
+        }
+    };
+
+    boost::cobalt::run(run());
+}
+
+BOOST_AUTO_TEST_CASE(fileSyncFallbackErrorsAndStopDrain)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        // Single-worker pool falls back directly to asyncRun.
+        core::BlockingPool single(1U);
+        bool single_ok = false;
+        co_await single.asyncRunFileSync([&single_ok] { single_ok = true; });
+        BOOST_CHECK(single_ok);
+        BOOST_CHECK_THROW(
+            co_await single.asyncRunFileSync([] { throw std::runtime_error("single boom"); }),
+            std::runtime_error);
+
+        // Exceptions on multi-worker SyncQueue must propagate and release their slot.
+        core::BlockingPool pool(2U);
+        BOOST_CHECK_THROW(
+            co_await pool.asyncRunFileSync([] { throw std::runtime_error("multi boom"); }),
+            std::runtime_error);
+        bool recovered = false;
+        co_await pool.asyncRunFileSync([&recovered] { recovered = true; });
+        BOOST_CHECK(recovered);
+
+        // stop() closes admission to new jobs while draining already-queued syncs.
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+        std::atomic_int completed{0};
+        auto launch = [&](core::BlockingTask task) -> boost::cobalt::promise<void>
+        { co_await pool.asyncRunFileSync(std::move(task)); };
+        auto first_job = launch(
+            [&]
+            {
+                {
+                    std::lock_guard lock(mutex);
+                    entered = true;
+                    cv.notify_all();
+                }
+                std::unique_lock lock(mutex);
+                cv.wait(lock, [&] { return release; });
+                completed.fetch_add(1);
+            });
+        {
+            std::unique_lock lock(mutex);
+            BOOST_REQUIRE(
+                cv.wait_for(lock, std::chrono::milliseconds(2000), [&] { return entered; }));
+        }
+        // Let first_job pass sync_guard_us so second_job stays queued in SyncQueue.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        auto second_job = launch([&] { completed.fetch_add(1); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        BOOST_CHECK_EQUAL(completed.load(), 0);
+        std::jthread releaser(
+            [&]
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                std::lock_guard lock(mutex);
+                release = true;
+                cv.notify_all();
+            });
+        pool.stop();
+        releaser.join();
+        co_await boost::cobalt::gather(first_job, second_job);
+        BOOST_CHECK_EQUAL(completed.load(), 2);
+        BOOST_CHECK_THROW(co_await pool.asyncRunFileSync([] {}), std::runtime_error);
+    };
+
+    boost::cobalt::run(run());
 }

@@ -31,6 +31,8 @@ namespace aria2_next::core
             [[nodiscard]] auto createSerialQueue() -> SerialQueuePtr;
 
             auto asyncRun(BlockingTask task) -> boost::cobalt::task<void>;
+            // Keeps slow file syncs from occupying every blocking worker.
+            auto asyncRunFileSync(BlockingTask task) -> boost::cobalt::task<void>;
             auto asyncRunSerial(SerialQueue& queue, BlockingTask task) -> boost::cobalt::task<void>;
             auto asyncRunEager(BlockingTask task) -> boost::cobalt::promise<void>;
 
