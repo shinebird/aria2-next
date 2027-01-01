@@ -222,7 +222,7 @@ namespace aria2_next::protocol::http
 
                         auto session = std::move(e.session_);
                         it = sessions_.erase(it);
-                        session->close();
+                        session->retire();
                     }
                     stats_.peak_idle_ = std::max(stats_.peak_idle_, idle);
                     arm(due);

@@ -401,6 +401,15 @@ namespace aria2_next::net
         }
     }
 
+    auto AnyStream::asyncFinishTls() -> boost::cobalt::task<TlsFinishResult>
+    {
+        if (!impl_.has_value())
+        {
+            co_return TlsFinishResult::notApplicable;
+        }
+        co_return co_await impl_->asyncFinishTls();
+    }
+
     auto AnyStream::close() noexcept -> void
     {
         if (impl_.has_value())

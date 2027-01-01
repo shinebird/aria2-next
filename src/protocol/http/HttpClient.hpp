@@ -21,6 +21,7 @@
 #include <vector>
 
 #include <boost/cobalt/promise.hpp>
+#include <boost/cobalt/task.hpp>
 #include <boost/system/error_code.hpp>
 
 namespace aria2_next::protocol::http
@@ -128,6 +129,7 @@ namespace aria2_next::protocol::http
             [[nodiscard]] auto asyncReadChunk(std::span<std::byte> out)
                 -> boost::cobalt::promise<std::size_t>;
 
+            [[nodiscard]] auto asyncFinishClean() -> boost::cobalt::task<void>;
             auto close() noexcept -> void;
 
         private:

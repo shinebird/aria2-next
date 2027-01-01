@@ -159,10 +159,17 @@ namespace aria2_next::protocol::http
             bool in_rx_burst_ = false;
             bool closed_ = false;
             bool goaway_received_ = false;
+            bool abnormal_ = false;
+            bool reader_done_ = false;
             bool loops_started_ = false;
             std::size_t handles_ = 0;
             bool pool_dirty_ = false;
             std::function<void()> changed_;
+
+            [[nodiscard]] bool cleanDrain() const noexcept
+            {
+                return goaway_received_ && !abnormal_ && streams_.empty() && !closed_;
+            }
 
             // Do not close a session or resume a waiter inside an nghttp2 callback.
             void notifyPool() noexcept
@@ -398,12 +405,17 @@ namespace aria2_next::protocol::http
                 if (frame->hd.type == NGHTTP2_GOAWAY)
                 {
                     self->goaway_received_ = true;
+                    if (frame->goaway.error_code != NGHTTP2_NO_ERROR)
+                    {
+                        self->abnormal_ = true;
+                    }
                     self->pool_dirty_ = true;
                     self->last_stream_id_ = frame->goaway.last_stream_id;
                     for (auto it = self->streams_.begin(); it != self->streams_.end();)
                     {
                         if (it->first > self->last_stream_id_)
                         {
+                            self->abnormal_ = true;
                             if (!it->second->error_ && !it->second->eof_)
                             {
                                 it->second->error_ = std::make_exception_ptr(
@@ -500,6 +512,10 @@ namespace aria2_next::protocol::http
                 self->streams_.erase(it);
                 self->untrackStream(stream_id);
                 self->pool_dirty_ = true;
+                if (error_code != NGHTTP2_NO_ERROR)
+                {
+                    self->abnormal_ = true;
+                }
                 if (error_code != NGHTTP2_NO_ERROR && !st->closed_by_caller_ && !st->error_)
                 {
                     auto msg = [&]() NO_INLINE
@@ -555,6 +571,12 @@ namespace aria2_next::protocol::http
                         if (self->pool_dirty_)
                             self->notifyPool();
                         self->flushDataWakes();
+                        if (self->cleanDrain())
+                        {
+                            self->reader_done_ = true;
+                            self->write_signal_.notify();
+                            co_return;
+                        }
                         if (nghttp2_session_want_read(self->session_) == 0 &&
                             nghttp2_session_want_write(self->session_) == 0)
                         {
@@ -616,6 +638,21 @@ namespace aria2_next::protocol::http
                         {
                             co_await self->stream_.writeAll(self->send_buf_);
                             continue;
+                        }
+                        if (self->cleanDrain())
+                        {
+                            // The writer is the sole owner of TLS shutdown. No receive
+                            // callback or application handle may still access this stream.
+                            if (!self->reader_done_ || self->handles_ != 0U)
+                            {
+                                co_await self->write_signal_.wait();
+                                continue;
+                            }
+                            static_cast<void>(co_await self->stream_.asyncFinishTls());
+                            self->closed_ = true;
+                            self->stream_.close();
+                            self->notifyPool();
+                            co_return;
                         }
                         if (nghttp2_session_want_read(self->session_) == 0 &&
                             nghttp2_session_want_write(self->session_) == 0)
@@ -756,9 +793,14 @@ namespace aria2_next::protocol::http
                 }
                 if (!state_->eof_)
                 {
+                    session_->impl_->abnormal_ = true;
                     session_->cancelStream(state_->stream_id_);
                 }
                 --session_->impl_->handles_;
+                if (session_->impl_->cleanDrain())
+                {
+                    session_->impl_->write_signal_.notify();
+                }
                 if (!session_->impl_->closed_)
                     session_->impl_->notifyPool();
             }
@@ -901,6 +943,18 @@ namespace aria2_next::protocol::http
         st->eof_ = true;
         st->headers_signal_.notify();
         impl_->notifyData(*st);
+    }
+
+    void Http2Session::retire() noexcept
+    {
+        if (impl_ && impl_->cleanDrain() && !inUse())
+        {
+            impl_->write_signal_.notify();
+        }
+        else
+        {
+            close();
+        }
     }
 
     auto Http2Session::close() noexcept -> void

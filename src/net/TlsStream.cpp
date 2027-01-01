@@ -6,6 +6,7 @@
 #include "util/Compiler.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <format>
 #include <memory>
@@ -26,10 +27,12 @@
 #include <boost/asio/ssl/host_name_verification.hpp>
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/ssl/stream_base.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/task.hpp>
+#include <boost/cobalt/this_coro.hpp>
 #include <boost/system/error_code.hpp>
 
 #include <openssl/bio.h>
@@ -129,6 +132,7 @@ namespace aria2_next::net
                     return socket_.lowest_layer();
                 }
 
+                auto transportSocket() noexcept -> CobaltTcpSocket& { return socket_; }
                 auto finishHandshake() noexcept -> void { splitting_active_ = false; }
 
                 [[nodiscard]] auto takeSocket() noexcept -> CobaltTcpSocket
@@ -230,6 +234,33 @@ namespace aria2_next::net
                 }
         };
 
+        // Timer and TLS callbacks share the connection executor. A queued timer
+        // completion cannot reach the socket after the operation has left scope.
+        struct FinishDeadline
+        {
+                boost::asio::steady_timer timer_;
+                bool expired_ = false;
+
+                static auto start(CobaltTcpSocket& socket) -> std::shared_ptr<FinishDeadline>
+                {
+                    constexpr auto budget = std::chrono::milliseconds(50);
+                    auto state = std::make_shared<FinishDeadline>(
+                        boost::asio::steady_timer(socket.get_executor(), budget));
+                    state->timer_.async_wait(
+                        [weak = std::weak_ptr(state),
+                         &socket](boost::system::error_code timer_error)
+                        {
+                            if (auto guard = weak.lock(); guard && !timer_error)
+                            {
+                                guard->expired_ = true;
+                                boost::system::error_code ignored;
+                                socket.close(ignored);
+                            }
+                        });
+                    return state;
+                }
+        };
+
         class TlsStreamImpl
         {
             public:
@@ -306,6 +337,31 @@ namespace aria2_next::net
                 [[nodiscard]] auto getExecutor() const -> boost::asio::any_io_executor
                 {
                     return stream_->get_executor();
+                }
+
+                auto asyncFinishTls() -> boost::cobalt::task<TlsFinishResult>
+                {
+                    auto* ssl = stream_->native_handle();
+                    if (!stream_->lowest_layer().is_open() ||
+                        ::SSL_version(ssl) != TLS1_3_VERSION || ::SSL_is_init_finished(ssl) == 0 ||
+                        !!(co_await boost::cobalt::this_coro::cancelled))
+                    {
+                        co_return TlsFinishResult::notApplicable;
+                    }
+                    auto deadline = FinishDeadline::start(stream_->next_layer().transportSocket());
+                    auto [shutdown_error] = co_await boost::cobalt::as_tuple(
+                        stream_->async_shutdown(boost::cobalt::use_op));
+                    const bool complete = !shutdown_error && !deadline->expired_ &&
+                                          stream_->lowest_layer().is_open() &&
+                                          !(co_await boost::cobalt::this_coro::cancelled) &&
+                                          (::SSL_get_shutdown(ssl) & SSL_SENT_SHUTDOWN) != 0;
+                    finishTlsTickets(ssl, complete);
+                    if (complete)
+                    {
+                        co_return TlsFinishResult::complete;
+                    }
+                    co_return deadline->expired_ ? TlsFinishResult::timedOut
+                                                 : TlsFinishResult::failed;
                 }
 
                 auto cancel() noexcept -> void
@@ -516,6 +572,31 @@ namespace aria2_next::net
                 [[nodiscard]] auto getExecutor() const -> boost::asio::any_io_executor
                 {
                     return socket_.get_executor();
+                }
+
+                auto asyncFinishTls() -> boost::cobalt::task<TlsFinishResult>
+                {
+                    if (!socket_.is_open() || ssl_ == nullptr ||
+                        ::SSL_version(ssl_) != TLS1_3_VERSION ||
+                        ::SSL_is_init_finished(ssl_) == 0 || flush_in_flight_ || pending_error_ ||
+                        ::SSL_pending(ssl_) != 0 ||
+                        !!(co_await boost::cobalt::this_coro::cancelled))
+                    {
+                        co_return TlsFinishResult::notApplicable;
+                    }
+                    auto deadline = FinishDeadline::start(socket_);
+                    auto result = co_await sendCloseNotify();
+                    if (deadline->expired_)
+                    {
+                        result = TlsFinishResult::timedOut;
+                    }
+                    else if (!socket_.is_open() || !!(co_await boost::cobalt::this_coro::cancelled))
+                    {
+                        result = TlsFinishResult::cancelled;
+                    }
+                    finishTlsTickets(ssl_, result == TlsFinishResult::sent ||
+                                               result == TlsFinishResult::complete);
+                    co_return result;
                 }
 
                 auto cancel() noexcept -> void
@@ -817,6 +898,54 @@ namespace aria2_next::net
                     boost::asio::post(socket_.get_executor(),
                                       [handler = std::move(handler), err_code]() mutable -> void
                                       { std::move(handler)(err_code, 0U); });
+                }
+
+                auto sendCloseNotify() -> boost::cobalt::task<TlsFinishResult>
+                {
+                    constexpr unsigned max_steps = 16;
+                    bool sent = false;
+                    for (unsigned step = 0; step < max_steps; ++step)
+                    {
+                        ::ERR_clear_error();
+                        const int result = ::SSL_shutdown(ssl_);
+                        const int err = result < 0 ? ::SSL_get_error(ssl_, result) : SSL_ERROR_NONE;
+                        if (result < 0 && err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
+                        {
+                            break;
+                        }
+                        if (::BIO_ctrl_pending(ext_bio_) != 0U)
+                        {
+                            if (co_await flushOutput())
+                            {
+                                break;
+                            }
+                            if (::BIO_ctrl_pending(ext_bio_) != 0U)
+                            {
+                                break;
+                            }
+                            sent = (::SSL_get_shutdown(ssl_) & SSL_SENT_SHUTDOWN) != 0;
+                        }
+                        else if (err == SSL_ERROR_WANT_WRITE)
+                        {
+                            break;
+                        }
+                        if (err == SSL_ERROR_WANT_WRITE)
+                        {
+                            continue;
+                        }
+                        if (!sent)
+                        {
+                            break;
+                        }
+                        if (result == 1)
+                        {
+                            co_return TlsFinishResult::complete;
+                        }
+                        // One-way shutdown is sufficient after a complete HTTP message.
+                        // A sent flag alone is insufficient. The BIO must have been drained.
+                        co_return TlsFinishResult::sent;
+                    }
+                    co_return TlsFinishResult::failed;
                 }
 
                 auto flushOutput() -> boost::cobalt::task<boost::system::error_code>
@@ -1165,6 +1294,16 @@ namespace aria2_next::net
         co_await ssl_stream->async_handshake(boost::asio::ssl::stream_base::client,
                                              boost::cobalt::use_op);
         ssl_stream->next_layer().finishHandshake();
+        // The first small HTTP request follows the client's Finished record.
+        // Avoid waiting for a delayed TCP ACK before sending that request.
+        auto* established = ssl_stream->native_handle();
+        if (options.session_cache_key_.starts_with("http:") &&
+            ::SSL_version(established) == TLS1_3_VERSION && ::SSL_session_reused(established) == 1)
+        {
+            boost::system::error_code ignored;
+            ssl_stream->next_layer().transportSocket().set_option(
+                boost::asio::ip::tcp::no_delay(true), ignored);
+        }
 
         if (options.negotiated_alpn_ != nullptr)
         {

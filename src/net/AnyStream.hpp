@@ -50,6 +50,7 @@ namespace aria2_next::net
 
             [[nodiscard]] auto getExecutor() const -> boost::asio::any_io_executor;
             auto cancel() noexcept -> void;
+            [[nodiscard]] auto asyncFinishTls() -> boost::cobalt::task<TlsFinishResult>;
             auto close() noexcept -> void;
 
         private:

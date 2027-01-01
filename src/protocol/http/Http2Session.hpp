@@ -73,6 +73,7 @@ namespace aria2_next::protocol::http
                        std::string_view path,
                        std::span<const std::pair<std::string, std::string>> headers)
                 -> std::shared_ptr<Http2StreamHandle>;
+            void retire() noexcept;
             auto close() noexcept -> void;
 
         private:

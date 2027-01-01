@@ -1724,6 +1724,41 @@ namespace aria2_next::protocol::http
                 return timeout_state_ && timeout_state_->timed_out_;
             }
 
+            [[nodiscard]] bool needsTlsFinish() const noexcept
+            {
+                // Reaching the requested segment end does not prove HTTP EOF.
+                if (!body_eof_ || !pool_key_.is_https_ || pool_returned_ ||
+                    (keep_alive_eligible_ && pool_) || !stream_.valid() || readTimedOut() ||
+                    read_buf_.size() != 0U)
+                {
+                    return false;
+                }
+                if (direct_remaining_)
+                {
+                    return *direct_remaining_ == 0U;
+                }
+                return parser_ && parser_->is_done() && !parser_->need_eof() &&
+                       (!content_decoder_ ||
+                        (content_decoder_->complete() && !content_decoder_->hasPendingOutput() &&
+                         encoded_raw_offset_ >= encoded_raw_len_));
+            }
+
+            // Called only at a verified HTTP message boundary. Keep the synchronous
+            // release path for interruption, parser errors and unfinished bodies.
+            auto finishResponse() -> boost::cobalt::task<void>
+            {
+                if (!stream_.valid())
+                {
+                    co_return;
+                }
+                if (timeout_state_)
+                {
+                    timeout_state_->stop();
+                }
+                static_cast<void>(co_await boost::cobalt::as_result(stream_.asyncFinishTls()));
+                releaseStream();
+            }
+
             auto releaseStream() noexcept -> void
             {
                 if (pool_returned_)
@@ -2235,6 +2270,15 @@ namespace aria2_next::protocol::http
         co_return 0U;
     }
 
+    auto HttpRangeStream::asyncFinishClean() -> boost::cobalt::task<void>
+    {
+        if (!impl_ || !impl_->needsTlsFinish() || !!(co_await boost::cobalt::this_coro::cancelled))
+        {
+            co_return;
+        }
+        co_await impl_->finishResponse();
+    }
+
     auto HttpRangeStream::close() noexcept -> void
     {
         if (impl_)
@@ -2270,6 +2314,24 @@ namespace aria2_next::protocol::http
     {
         return config_.ftp_get_proxy_.has_value() && !net::matchesNoProxy(host, config_.no_proxy_);
     }
+
+    namespace
+    {
+        auto finishProbe(HttpConnectionPool* pool, net::AnyStream& stream, const PoolKey& key,
+                         bool can_pool_head, bool finish_tls) -> boost::cobalt::task<void>
+        {
+            if (can_pool_head)
+            {
+                pool->put(key, std::move(stream));
+                co_return;
+            }
+            if (finish_tls && !(co_await boost::cobalt::this_coro::cancelled))
+            {
+                static_cast<void>(co_await boost::cobalt::as_result(stream.asyncFinishTls()));
+            }
+            stream.close();
+        }
+    } // namespace
 
     auto HttpClient::asyncProbe(std::string uri, std::string_view if_modified_since)
         -> boost::cobalt::promise<HttpProbeResult>
@@ -2575,13 +2637,7 @@ namespace aria2_next::protocol::http
             const bool can_pool_head =
                 (!use_get_probe && config_.keep_alive_ && parser->keep_alive() &&
                  !parser->need_eof() && read_buf.size() == 0U && pool_);
-            auto finish_stream = [&]() noexcept
-            {
-                if (can_pool_head)
-                    pool_->put(pool_key, std::move(stream));
-                else
-                    stream.close();
-            };
+            const bool finish_tls = parsed.is_https_ && parser->is_done() && read_buf.size() == 0U;
 
             if (status == 304U)
             {
@@ -2590,7 +2646,7 @@ namespace aria2_next::protocol::http
                 out.status_code_ = 304U;
                 out.etag_ = std::string(msg[boost::beast::http::field::etag]);
                 out.last_modified_ = std::string(msg[boost::beast::http::field::last_modified]);
-                finish_stream();
+                co_await finishProbe(pool_.get(), stream, pool_key, can_pool_head, finish_tls);
                 co_return out;
             }
 
@@ -2604,7 +2660,7 @@ namespace aria2_next::protocol::http
             HttpProbeResult out;
             populateProbeFromMessage(out, current_uri, parsed, msg,
                                      config_.content_disposition_default_utf8_);
-            finish_stream();
+            co_await finishProbe(pool_.get(), stream, pool_key, can_pool_head, finish_tls);
 
             if (!use_get_probe && !out.total_length_.has_value() && status >= 200U && status < 300U)
             {

@@ -84,6 +84,7 @@ namespace aria2_next::net
     // Helpers for per-SSL_CTX client session resumption (TLS 1.2 & TLS 1.3 tickets).
     auto attachTlsSessionCache(SSL_CTX* ctx,
                                std::shared_ptr<TlsSessionCache> shared_cache = nullptr) -> void;
+    void finishTlsTickets(SSL* ssl, bool success) noexcept;
     auto setTlsSessionCacheKey(SSL* ssl, std::string key) -> void;
     [[nodiscard]] auto acquireCachedTlsSession(SSL_CTX* ctx, std::string_view key) noexcept
         -> SSL_SESSION*;

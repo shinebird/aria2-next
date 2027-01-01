@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -720,6 +721,113 @@ BOOST_AUTO_TEST_CASE(tlsSplitRecordAndTcpLoopbackTest)
 {
     boost::cobalt::run(runTlsSplitRoundtrip(TlsSplitMode::record, 64U));
     boost::cobalt::run(runTlsSplitRoundtrip(TlsSplitMode::tcp, 64U));
+}
+
+namespace
+{
+    auto serveTicketTest(boost::asio::ip::tcp::acceptor* listener, boost::asio::ssl::context* tls,
+                         int sequence) -> boost::cobalt::promise<void>
+    {
+        using namespace aria2_next::net;
+        CobaltTcpSocket socket(boost::cobalt::this_thread::get_executor());
+        co_await listener->async_accept(socket, boost::cobalt::use_op);
+        boost::asio::ssl::stream<CobaltTcpSocket> peer(std::move(socket), *tls);
+        co_await peer.async_handshake(boost::asio::ssl::stream_base::server, boost::cobalt::use_op);
+        BOOST_CHECK_EQUAL(::SSL_session_reused(peer.native_handle()), sequence == 1 ? 1 : 0);
+        std::array<char, 1> byte{'k'};
+        co_await boost::asio::async_write(peer, boost::asio::buffer(byte), boost::cobalt::use_op);
+        auto [read_error, count] = co_await boost::cobalt::as_tuple(
+            peer.async_read_some(boost::asio::buffer(byte), boost::cobalt::use_op));
+        BOOST_CHECK_EQUAL(count, 0U);
+        const bool notified =
+            (::SSL_get_shutdown(peer.native_handle()) & SSL_RECEIVED_SHUTDOWN) != 0;
+        BOOST_CHECK_EQUAL(notified, sequence != 1);
+        if (notified)
+        {
+            static_cast<void>(
+                co_await boost::cobalt::as_tuple(peer.async_shutdown(boost::cobalt::use_op)));
+        }
+    }
+
+    auto fetchTicketTest(boost::asio::ip::tcp::endpoint remote, boost::asio::ssl::context* tls,
+                         std::string cache_key, std::size_t capacity, bool interrupted)
+        -> boost::cobalt::promise<void>
+    {
+        using namespace aria2_next::net;
+        CobaltTcpSocket socket(boost::cobalt::this_thread::get_executor());
+        co_await socket.async_connect(remote, boost::cobalt::use_op);
+        TlsHandshakeOptions opts;
+        opts.verify_peer_ = false;
+        opts.sni_host_ = "localhost";
+        opts.session_cache_key_ = std::move(cache_key);
+        opts.input_buffer_size_ = capacity;
+        auto stream = co_await upgradeToTlsStream(std::move(socket), *tls, std::move(opts));
+        std::array<std::byte, 1> data{};
+        const auto count = co_await stream.readSome(data);
+        BOOST_REQUIRE_EQUAL(count, 1U);
+        BOOST_CHECK(data.front() == std::byte{'k'});
+        if (!interrupted)
+        {
+            const auto result = co_await stream.asyncFinishTls();
+            BOOST_CHECK(result == TlsFinishResult::sent || result == TlsFinishResult::complete);
+        }
+        stream.close();
+    }
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(Tls13FinalTicketAndCloseNotify)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        using namespace aria2_next::net;
+        const auto executor = boost::cobalt::this_thread::get_executor();
+        auto server = createSelfSignedServerContext();
+        BOOST_REQUIRE_EQUAL(SSL_CTX_set_min_proto_version(server.native_handle(), TLS1_3_VERSION),
+                            1);
+        BOOST_REQUIRE_EQUAL(SSL_CTX_set_num_tickets(server.native_handle(), 1), 1);
+        boost::asio::ip::tcp::acceptor acceptor(executor,
+                                                {boost::asio::ip::address_v4::loopback(), 0});
+        const auto endpoint = acceptor.local_endpoint();
+
+        for (const auto size : {0U, 262144U})
+        {
+            auto client = createClientTlsContext({.check_certificate_ = false});
+            constexpr int exchanges = 5;
+            for (int step = 0; step < exchanges; ++step)
+            {
+                const bool abort = step == 1;
+                const std::string key = step == 4 ? "http:other" : "http:loopback";
+                co_await boost::cobalt::join(serveTicketTest(&acceptor, &server, step),
+                                             fetchTicketTest(endpoint, &client, key, size, abort));
+                if (step == 2)
+                {
+                    // A TLS 1.3 ticket may be consumed by exactly one executor.
+                    auto* ctx = client.native_handle();
+                    std::atomic<unsigned> acquired{0};
+                    {
+                        std::vector<std::jthread> consumers;
+                        constexpr int contenders = 32;
+                        consumers.reserve(contenders);
+                        for (int i = 0; i < contenders; ++i)
+                        {
+                            consumers.emplace_back(
+                                [&]
+                                {
+                                    if (auto* session = acquireCachedTlsSession(ctx, key))
+                                    {
+                                        ++acquired;
+                                        ::SSL_SESSION_free(session);
+                                    }
+                                });
+                        }
+                    }
+                    BOOST_CHECK_EQUAL(acquired.load(), 1U);
+                }
+            }
+        }
+    };
+    boost::cobalt::run(run());
 }
 
 BOOST_AUTO_TEST_CASE(socks5hLoopbackHandshakeTest) { boost::cobalt::run(runSocks5HandshakeTest()); }

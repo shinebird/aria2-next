@@ -457,6 +457,12 @@ namespace aria2_next::core
 
                 auto finishClean() -> boost::cobalt::promise<void>
                 {
+                    if (auto* http_stream =
+                            std::get_if<protocol::http::HttpRangeStream>(&active_stream_))
+                    {
+                        co_await http_stream->asyncFinishClean();
+                        co_return;
+                    }
                     if (auto* fs = std::get_if<protocol::ftp::FtpRangeStream>(&active_stream_))
                     {
                         try

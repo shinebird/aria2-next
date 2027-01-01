@@ -41,6 +41,15 @@ namespace aria2_next::net
 {
     namespace
     {
+        using Ticket = std::unique_ptr<SSL_SESSION, decltype(&SSL_SESSION_free)>;
+
+        struct ClientSessionBinding
+        {
+                std::string key_;
+                Ticket pending_{nullptr, &SSL_SESSION_free};
+                bool finished_ = false;
+        };
+
         // Check on publication and use. SSL_SESSION_is_resumable alone is not a clock check.
         bool ticketExpired(const SSL_SESSION* session) noexcept
         {
@@ -296,7 +305,8 @@ namespace aria2_next::net
         auto freeSessionKeyHolder(void* /*parent*/, void* ptr, CRYPTO_EX_DATA* /*ad*/, int /*idx*/,
                                   long /*argl*/, void* /*argp*/) -> void
         {
-            delete static_cast<std::string*>(ptr);
+            const std::unique_ptr<ClientSessionBinding> binding(
+                static_cast<ClientSessionBinding*>(ptr));
         }
 
         auto sessionCacheExIndex() noexcept -> int
@@ -329,28 +339,48 @@ namespace aria2_next::net
             return holder ? holder->get() : nullptr;
         }
 
-        auto onNewClientSession(SSL* ssl, SSL_SESSION* session) -> int
+        void publishTicket(ClientSessionBinding& binding, TlsSessionCache& cache) noexcept
+        {
+            auto ticket = std::move(binding.pending_);
+            if (ticket && ::SSL_SESSION_is_resumable(ticket.get()) == 1 &&
+                !ticketExpired(ticket.get()) && cache.store(binding.key_, ticket.get()))
+            {
+                // The cache now owns the reference supplied by the OpenSSL callback.
+                [[maybe_unused]] auto* stored = ticket.release();
+            }
+        }
+
+        auto onNewClientSession(SSL* ssl, SSL_SESSION* session) noexcept -> int
         {
             if (ssl == nullptr || session == nullptr)
             {
                 return 0;
             }
             auto* cache = getCtxSessionCache(::SSL_get_SSL_CTX(ssl));
-            const int kidx = sessionKeyExIndex();
-            if (cache == nullptr || kidx < 0)
+            const int idx = sessionKeyExIndex();
+            if (cache == nullptr || idx < 0)
             {
                 return 0;
             }
-            auto* key = static_cast<std::string*>(::SSL_get_ex_data(ssl, kidx));
-            if (key == nullptr || key->empty())
+            auto* binding = static_cast<ClientSessionBinding*>(::SSL_get_ex_data(ssl, idx));
+            if (binding == nullptr || binding->finished_ || binding->key_.empty())
             {
                 return 0;
             }
-            if (key->starts_with("http:") && ticketExpired(session))
+            if (binding->key_.starts_with("http:") &&
+                ::SSL_SESSION_get_protocol_version(session) == TLS1_3_VERSION)
             {
-                return 0;
+                if (ticketExpired(session))
+                {
+                    return 0;
+                }
+                // OpenSSL can invalidate the current ticket at SSL_free. Keep only that
+                // ticket private until a successor arrives or a successful close commits it.
+                publishTicket(*binding, *cache);
+                binding->pending_.reset(session);
+                return 1;
             }
-            return cache->store(*key, session) ? 1 : 0;
+            return cache->store(binding->key_, session) ? 1 : 0;
         }
 
         auto onRemoveClientSession(SSL_CTX* ctx, SSL_SESSION* session) -> void
@@ -787,15 +817,33 @@ namespace aria2_next::net
             auto holder = std::make_unique<std::shared_ptr<TlsSessionCache>>(
                 shared_cache ? std::move(shared_cache) : std::make_shared<TlsSessionCache>());
             if (::SSL_CTX_set_ex_data(ctx, cidx, holder.get()) != 1)
-            {
                 throw std::runtime_error("Could not attach TLS session cache");
-            }
             static_cast<void>(holder.release());
             ::SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT |
                                                       SSL_SESS_CACHE_NO_INTERNAL_STORE);
             ::SSL_CTX_sess_set_new_cb(ctx, &onNewClientSession);
             ::SSL_CTX_sess_set_remove_cb(ctx, &onRemoveClientSession);
         }
+    }
+
+    void finishTlsTickets(SSL* ssl, bool success) noexcept
+    {
+        const int idx = sessionKeyExIndex();
+        if (ssl == nullptr || idx < 0)
+        {
+            return;
+        }
+        auto* binding = static_cast<ClientSessionBinding*>(::SSL_get_ex_data(ssl, idx));
+        if (binding == nullptr || binding->finished_)
+        {
+            return;
+        }
+        binding->finished_ = true;
+        if (auto* cache = getCtxSessionCache(::SSL_get_SSL_CTX(ssl)); success && cache != nullptr)
+        {
+            publishTicket(*binding, *cache);
+        }
+        binding->pending_.reset();
     }
 
     auto setTlsSessionCacheKey(SSL* ssl, std::string key) -> void
@@ -809,14 +857,13 @@ namespace aria2_next::net
         {
             return;
         }
-        auto entry = std::make_unique<std::string>(std::move(key));
-        auto* prev = static_cast<std::string*>(::SSL_get_ex_data(ssl, idx));
+        auto entry = std::make_unique<ClientSessionBinding>();
+        entry->key_ = std::move(key);
+        auto* prev = static_cast<ClientSessionBinding*>(::SSL_get_ex_data(ssl, idx));
         if (::SSL_set_ex_data(ssl, idx, entry.get()) != 1)
-        {
             throw std::runtime_error("Could not bind TLS session cache");
-        }
         static_cast<void>(entry.release());
-        const std::unique_ptr<std::string> previous(prev);
+        const std::unique_ptr<ClientSessionBinding> previous(prev);
     }
 
     auto acquireCachedTlsSession(SSL_CTX* ctx, std::string_view key) noexcept -> SSL_SESSION*
