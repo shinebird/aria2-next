@@ -722,6 +722,22 @@ BOOST_AUTO_TEST_CASE(altSvcParsingTest)
 
     // Reject cross-origin host hijack.
     BOOST_CHECK(!parseAltSvcH3("h3=\"evil.example:443\"; ma=600", 443U).has_value());
+
+    // Match ma= only on parameter boundaries and case-insensitively.
+    const auto xma_only = parseAltSvcH3("h3=\":443\"; xma=0", 443U);
+    BOOST_REQUIRE(xma_only.has_value());
+    BOOST_CHECK(!xma_only->clear_);
+    BOOST_CHECK_EQUAL(xma_only->max_age_sec_, 86400U);
+
+    const auto xma_then_ma = parseAltSvcH3("h3=\":443\"; xma=0; ma=120", 443U);
+    BOOST_REQUIRE(xma_then_ma.has_value());
+    BOOST_CHECK(!xma_then_ma->clear_);
+    BOOST_CHECK_EQUAL(xma_then_ma->max_age_sec_, 120U);
+
+    const auto upper_ma = parseAltSvcH3("h3=\":443\"; persist=1; MA= 300", 443U);
+    BOOST_REQUIRE(upper_ma.has_value());
+    BOOST_CHECK(!upper_ma->clear_);
+    BOOST_CHECK_EQUAL(upper_ma->max_age_sec_, 300U);
 }
 
 BOOST_AUTO_TEST_CASE(http3OpenSslQuicMultiplexAndEncodingTest)
@@ -1279,6 +1295,92 @@ BOOST_AUTO_TEST_CASE(altSvcRevisionAndBackoff)
     BOOST_CHECK_EQUAL(cache.pending(), 0U);
     cache.record(key, 443, "clear", now);
     BOOST_CHECK_EQUAL(wakes, 2U);
+
+    // Duplicate same-port refresh within persist window must not dirty or wake writer.
+    AltSvcCache dup;
+    unsigned dup_wakes = 0;
+    dup.setWake([&] { ++dup_wakes; });
+    const std::string dup_key = "dup.example:443";
+    dup.record(dup_key, 443, "h3=\":443\"; ma=86400", now);
+    auto dup_batch = dup.snapshot(1);
+    BOOST_REQUIRE_EQUAL(dup_batch.size(), 1U);
+    dup.acknowledge(dup_batch);
+    BOOST_CHECK_EQUAL(dup.pending(), 0U);
+    BOOST_CHECK_EQUAL(dup_wakes, 1U);
+    dup.record(dup_key, 443, "h3=\":443\"; ma=86400", now + std::chrono::seconds(10));
+    BOOST_CHECK_EQUAL(dup.pending(), 0U);
+    BOOST_CHECK_EQUAL(dup_wakes, 1U);
+
+    // Shortening TTL bumps revision while keeping route_id; markFailed with prior route still wins.
+    const auto prior_route = dup.lookup(dup_key, now + std::chrono::seconds(10)).value();
+    dup.record(dup_key, 443, "h3=\":443\"; ma=3600", now + std::chrono::seconds(10));
+    BOOST_CHECK_EQUAL(dup.pending(), 1U);
+    BOOST_CHECK_EQUAL(dup_wakes, 2U);
+    const auto refreshed_route = dup.lookup(dup_key, now + std::chrono::seconds(10)).value();
+    BOOST_CHECK_EQUAL(refreshed_route.route_id_, prior_route.route_id_);
+    BOOST_CHECK_NE(refreshed_route.revision_, prior_route.revision_);
+    dup.markFailed(dup_key, prior_route, now + std::chrono::seconds(10));
+    BOOST_CHECK(!dup.lookup(dup_key, now + std::chrono::seconds(10)));
+    dup.acknowledge(dup.snapshot(1));
+
+    // Extending TTL significantly persists again.
+    dup.record(dup_key, 443, "h3=\":443\"; ma=86400", now + std::chrono::seconds(10));
+    BOOST_CHECK_EQUAL(dup.pending(), 1U);
+    BOOST_CHECK_EQUAL(dup_wakes, 3U);
+}
+
+BOOST_AUTO_TEST_CASE(http3SessionTicketsSurviveContextRotation)
+{
+    auto run = []() -> boost::cobalt::task<void>
+    {
+        EmbeddedH3Server h3_srv("ticket-rotation");
+        const boost::asio::ip::udp::endpoint peer(boost::asio::ip::address_v4::loopback(),
+                                                  h3_srv.port_);
+        const std::string authority = "127.0.0.1:" + std::to_string(h3_srv.port_);
+        TlsContextOptions tls_opts{.check_certificate_ = false};
+        BlockingPool tls_workers(2U);
+        ClientTlsContext factory(tls_workers, tls_opts);
+
+        auto tls1 = co_await factory.asyncGetHttp3(tls_opts);
+        BOOST_REQUIRE(tls1 && tls1->ctx_);
+        auto s1 = co_await Http3Session::connect(boost::cobalt::this_thread::get_executor(), peer,
+                                                 "127.0.0.1", tls1, 5U);
+        BOOST_REQUIRE(s1 && s1->isAlive());
+        BOOST_CHECK(!s1->sessionReused());
+        auto r1 = s1->openStream("GET", authority, "/f", {});
+        BOOST_CHECK_EQUAL((co_await r1->asyncReadHeaders()).status_code_, 200U);
+        std::vector<std::byte> buf(4096U);
+        while ((co_await r1->asyncReadData(buf)) > 0U)
+        {
+        }
+        r1->close();
+        s1->close();
+
+        // Force repeated system-root TTL expiries so resolveHttp3 rebuilds SSL_CTX while reusing
+        // the cache across both full-handshake and resumed-handshake closures.
+        auto cur_tls = tls1;
+        for (int iter = 0; iter < 4; ++iter)
+        {
+            cur_tls->expires_ = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+            auto next_tls = co_await factory.asyncGetHttp3(tls_opts);
+            BOOST_REQUIRE(next_tls && next_tls->ctx_);
+            BOOST_CHECK_NE(cur_tls->ctx_.get(), next_tls->ctx_.get());
+            cur_tls = std::move(next_tls);
+
+            auto s_rot = co_await Http3Session::connect(boost::cobalt::this_thread::get_executor(),
+                                                        peer, "127.0.0.1", cur_tls, 5U);
+            BOOST_REQUIRE(s_rot && s_rot->isAlive());
+            BOOST_CHECK(s_rot->sessionReused());
+            auto r_rot = s_rot->openStream("GET", authority, "/f", {});
+            BOOST_CHECK_EQUAL((co_await r_rot->asyncReadHeaders()).status_code_, 200U);
+            while ((co_await r_rot->asyncReadData(buf)) > 0U)
+            {
+            }
+            r_rot->close();
+            s_rot->close();
+        }
+    };
+    boost::cobalt::run(run());
 }
 
 BOOST_AUTO_TEST_CASE(http3CustomFilesRevalidated)

@@ -44,7 +44,20 @@ namespace aria2_next::protocol::http
         std::function<void()> wake;
         {
             std::lock_guard lock(mutex_);
-            auto& entry = entries_[origin];
+            auto [it, inserted] = entries_.try_emplace(origin);
+            auto& entry = it->second;
+            if (!hint->clear_ && !inserted)
+            {
+                const std::int64_t delta = expires - entry.expires_unix_;
+                const std::int64_t persist_step =
+                    std::min<std::int64_t>(300, std::max<std::int64_t>(1, hint->max_age_sec_ / 2));
+                if (entry.route_.port_ == hint->port_ && entry.expires_ > now && delta >= 0 &&
+                    delta < persist_step)
+                {
+                    entry.expires_ = now + std::chrono::seconds(hint->max_age_sec_);
+                    return;
+                }
+            }
             if (!entry.dirty_)
             {
                 if (dirty_.empty())
@@ -99,7 +112,7 @@ namespace aria2_next::protocol::http
     {
         std::lock_guard lock(mutex_);
         const auto it = entries_.find(origin);
-        if (it == entries_.end() || it->second.route_.revision_ != attempted.revision_)
+        if (it == entries_.end() || it->second.route_.route_id_ != attempted.route_id_)
             return;
         it->second.failed_until_ = std::min(it->second.expires_, now + std::chrono::minutes(5));
     }

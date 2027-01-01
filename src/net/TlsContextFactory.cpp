@@ -422,7 +422,8 @@ namespace aria2_next::net
             return digest;
         }
 #ifdef ARIA2_NEXT_HAVE_HTTP3
-        auto createHttp3Context(const TlsContextOptions& options)
+        auto createHttp3Context(const TlsContextOptions& options,
+                                std::shared_ptr<TlsSessionCache> shared_cache = nullptr)
             -> std::shared_ptr<Http3TlsContext>
         {
             auto state = std::make_shared<Http3TlsContext>();
@@ -444,6 +445,12 @@ namespace aria2_next::net
             {
                 if (::SSL_CTX_set_default_verify_paths(ctx) != 1)
                     throw std::runtime_error("Failed to load HTTP/3 root certificates");
+    #ifdef _WIN32
+                if (auto* store = ::SSL_CTX_get_cert_store(ctx))
+                {
+                    addWindowsRoots(store);
+                }
+    #endif
                 state->expires_ =
                     std::chrono::steady_clock::now() + TlsSessionCacheRegistry::kSystemRootTtl;
             }
@@ -459,8 +466,8 @@ namespace aria2_next::net
                     ::SSL_CTX_check_private_key(ctx) != 1)
                     throw std::runtime_error("Invalid HTTP/3 client private key");
             }
-            // A replacement must never inherit tickets issued for an older identity.
-            attachTlsSessionCache(ctx);
+            // Custom-identity replacements pass nullptr so they never inherit older tickets.
+            attachTlsSessionCache(ctx, std::move(shared_cache));
             return state;
         }
 #endif
@@ -521,6 +528,7 @@ namespace aria2_next::net
             struct Http3Slot
             {
                     std::shared_ptr<Http3TlsContext> state_;
+                    std::shared_ptr<TlsSessionCache> session_cache_;
                     std::optional<DigestBytes> digest_;
             };
             std::unordered_map<ConfigKey, Http3Slot, ConfigKeyHash> http3_;
@@ -544,7 +552,13 @@ namespace aria2_next::net
                         before.state_->current())
                         return before.state_;
 
-                    auto candidate = createHttp3Context(options);
+                    std::shared_ptr<TlsSessionCache> cache;
+                    if (!custom)
+                    {
+                        cache = before.session_cache_ ? before.session_cache_
+                                                      : std::make_shared<TlsSessionCache>();
+                    }
+                    auto candidate = createHttp3Context(options, cache);
                     if (custom && !digest)
                     {
                         candidate->cacheable_ = false;
@@ -564,7 +578,7 @@ namespace aria2_next::net
                     }
                     if (slot.state_)
                         slot.state_->current_.store(false, std::memory_order_release);
-                    slot = {candidate, digest};
+                    slot = {candidate, custom ? nullptr : std::move(cache), digest};
                     return candidate;
                 }
                 throw std::runtime_error("HTTP/3 TLS configuration changed during loading");

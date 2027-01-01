@@ -248,23 +248,47 @@ namespace aria2_next::protocol::http
                         if (port_parsed && *port_parsed > 0 && *port_parsed <= 65535)
                         {
                             std::uint32_t max_age = kMaxAltSvcAgeSec;
+                            std::size_t p_pos = 0U;
                             const auto params = entry.substr(end_q + 1U);
-                            if (const auto ma_pos = params.find("ma=");
-                                ma_pos != std::string_view::npos)
+                            while (p_pos < params.size())
                             {
-                                std::size_t end_num = ma_pos + 3U;
-                                while (end_num < params.size() && params[end_num] >= '0' &&
-                                       params[end_num] <= '9')
+                                const std::size_t semi = params.find(';', p_pos);
+                                const std::size_t tok_end =
+                                    (semi == std::string_view::npos) ? params.size() : semi;
+                                std::size_t s = p_pos;
+                                while (s < tok_end && (params[s] == ' ' || params[s] == '\t'))
                                 {
-                                    ++end_num;
+                                    ++s;
                                 }
-                                if (const auto ma_val = util::parseInt64(
-                                        params.substr(ma_pos + 3U, end_num - (ma_pos + 3U)));
-                                    ma_val && *ma_val >= 0)
+                                if (tok_end - s > 3U && (params[s] == 'm' || params[s] == 'M') &&
+                                    (params[s + 1U] == 'a' || params[s + 1U] == 'A') &&
+                                    params[s + 2U] == '=')
                                 {
-                                    max_age = static_cast<std::uint32_t>(
-                                        std::min<std::int64_t>(*ma_val, kMaxAltSvcAgeSec));
+                                    std::size_t v0 = s + 3U;
+                                    std::size_t v1 = tok_end;
+                                    while (v0 < v1 && (params[v0] == ' ' || params[v0] == '\t'))
+                                    {
+                                        ++v0;
+                                    }
+                                    while (v1 > v0 &&
+                                           (params[v1 - 1U] == ' ' || params[v1 - 1U] == '\t'))
+                                    {
+                                        --v1;
+                                    }
+                                    if (const auto ma_val =
+                                            util::parseInt64(params.substr(v0, v1 - v0));
+                                        ma_val && *ma_val >= 0)
+                                    {
+                                        max_age = static_cast<std::uint32_t>(
+                                            std::min<std::int64_t>(*ma_val, kMaxAltSvcAgeSec));
+                                    }
+                                    break;
                                 }
+                                if (semi == std::string_view::npos)
+                                {
+                                    break;
+                                }
+                                p_pos = semi + 1U;
                             }
                             if (max_age == 0U)
                             {
@@ -370,6 +394,7 @@ namespace aria2_next::protocol::http
             bool draining_ = false;
             bool goaway_received_ = false;
             bool handshake_done_ = false;
+            bool crypto_failed_ = false;
             bool session_reused_ = false;
             std::exception_ptr handshake_error_;
             std::uint64_t peer_max_streams_ = kMaxConcurrentStreams;
@@ -556,6 +581,13 @@ namespace aria2_next::protocol::http
                 // Per ngtcp2_crypto_ossl.h: detach app_data and free SSL before ngtcp2_conn.
                 if (ssl_ != nullptr)
                 {
+                    if (handshake_done_ && !crypto_failed_)
+                    {
+                        // QUIC closes via CONNECTION_CLOSE rather than TLS close_notify.
+                        // Mark shutdown so SSL_free() does not trigger ssl_clear_bad_session()
+                        // and invalidate the freshly issued TLS 1.3 ticket.
+                        ::SSL_set_shutdown(ssl_, SSL_SENT_SHUTDOWN);
+                    }
                     SSL_set_app_data(ssl_, nullptr);
                     ::SSL_free(ssl_);
                     ssl_ = nullptr;
@@ -1086,6 +1118,7 @@ namespace aria2_next::protocol::http
                     }
                     else if (rv == NGTCP2_ERR_CRYPTO)
                     {
+                        crypto_failed_ = true;
                         ngtcp2_ccerr_set_liberr(&last_error_, rv, nullptr, 0U);
                         auto msg = [&]() NO_INLINE
                         { return lastOpenSslError("HTTP/3 QUIC TLS handshake failed"); }();
