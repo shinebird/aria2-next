@@ -3,9 +3,11 @@
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <deque>
 #include <format>
 #include <fstream>
@@ -37,6 +39,32 @@
 
 namespace aria2_next::net
 {
+    namespace
+    {
+        // Check on publication and use. SSL_SESSION_is_resumable alone is not a clock check.
+        bool ticketExpired(const SSL_SESSION* session) noexcept
+        {
+            if (::SSL_SESSION_get_protocol_version(session) != TLS1_3_VERSION)
+            {
+                return false;
+            }
+#if OPENSSL_VERSION_NUMBER >= 0x30400000L
+            const auto issued = ::SSL_SESSION_get_time_ex(session);
+#else
+            const auto issued = ::SSL_SESSION_get_time(session);
+#endif
+            const auto timeout = ::SSL_SESSION_get_timeout(session);
+            const auto hint = ::SSL_SESSION_get_ticket_lifetime_hint(session);
+            const auto now = std::time(nullptr);
+            if (timeout <= 0 || hint == 0 || now == std::time_t(-1) || now < issued)
+            {
+                return true;
+            }
+            const auto ttl = std::min({static_cast<unsigned long>(timeout), hint, 604800UL});
+            return std::difftime(now, issued) >= static_cast<double>(ttl);
+        }
+    } // namespace
+
     struct TlsSessionCache
     {
             static constexpr std::size_t max_entries = 128U;
@@ -61,6 +89,7 @@ namespace aria2_next::net
             }
 
             auto store(const std::string& key, SSL_SESSION* session) noexcept -> bool
+            try
             {
                 if (session == nullptr || key.empty())
                 {
@@ -94,9 +123,21 @@ namespace aria2_next::net
                     by_ptr_.erase(oldest);
                     ::SSL_SESSION_free(oldest);
                 }
-                queue.push_back(session);
-                by_ptr_.insert_or_assign(session, key);
+                auto index = by_ptr_.emplace(session, key).first;
+                try
+                {
+                    queue.push_back(session);
+                }
+                catch (...)
+                {
+                    by_ptr_.erase(index);
+                    throw;
+                }
                 return true;
+            }
+            catch (...)
+            {
+                return false;
             }
 
             auto remove(SSL_SESSION* session) noexcept -> void
@@ -124,6 +165,7 @@ namespace aria2_next::net
             }
 
             [[nodiscard]] auto acquire(std::string_view key) noexcept -> SSL_SESSION*
+            try
             {
                 if (key.empty())
                 {
@@ -139,7 +181,8 @@ namespace aria2_next::net
                 while (!queue.empty())
                 {
                     SSL_SESSION* cand = queue.front();
-                    if (cand == nullptr || ::SSL_SESSION_is_resumable(cand) != 1)
+                    if (cand == nullptr || ::SSL_SESSION_is_resumable(cand) != 1 ||
+                        (key.starts_with("http:") && ticketExpired(cand)))
                     {
                         queue.pop_front();
                         if (cand != nullptr)
@@ -165,6 +208,10 @@ namespace aria2_next::net
                     return cand;
                 }
                 by_key_.erase(it);
+                return nullptr;
+            }
+            catch (...)
+            {
                 return nullptr;
             }
     };
@@ -296,6 +343,10 @@ namespace aria2_next::net
             }
             auto* key = static_cast<std::string*>(::SSL_get_ex_data(ssl, kidx));
             if (key == nullptr || key->empty())
+            {
+                return 0;
+            }
+            if (key->starts_with("http:") && ticketExpired(session))
             {
                 return 0;
             }
@@ -514,11 +565,8 @@ namespace aria2_next::net
 
             struct Entry
             {
-                    std::shared_ptr<TlsSessionCache> session_cache_;
                     std::shared_ptr<SharedClientTlsContext> context_;
                     std::chrono::steady_clock::time_point created_at_{};
-                    DigestBytes content_digest_{};
-                    bool has_content_digest_ = false;
             };
 
             std::mutex mutex_;
@@ -595,36 +643,21 @@ namespace aria2_next::net
                     options.check_certificate_ && options.ca_certificate_path_.empty();
                 const auto now = std::chrono::steady_clock::now();
 
+                if (custom && !digest)
+                    return std::make_shared<SharedClientTlsContext>(
+                        options, std::make_shared<TlsSessionCache>());
                 std::lock_guard lock(impl.mutex_);
                 auto& slot = impl.entries_[makeConfigKey(options)];
-                if (!slot.session_cache_)
-                {
-                    slot.session_cache_ = std::make_shared<TlsSessionCache>();
-                }
-                if (custom)
-                {
-                    if (!digest)
-                    {
-                        return std::make_shared<SharedClientTlsContext>(options,
-                                                                        slot.session_cache_);
-                    }
-                    if (!slot.context_ || !slot.has_content_digest_ ||
-                        slot.content_digest_ != *digest)
-                    {
-                        slot.context_ =
-                            std::make_shared<SharedClientTlsContext>(options, slot.session_cache_);
-                        slot.content_digest_ = *digest;
-                        slot.has_content_digest_ = true;
-                        slot.created_at_ = now;
-                    }
-                    return slot.context_;
-                }
-                if (!slot.context_ ||
+                if (!slot.context_ || (custom && slot.context_->file_digest_ != digest) ||
                     (uses_system_roots &&
-                     (now - slot.created_at_ >= TlsSessionCacheRegistry::kSystemRootTtl)))
+                     now - slot.created_at_ >= TlsSessionCacheRegistry::kSystemRootTtl))
                 {
-                    slot.context_ =
-                        std::make_shared<SharedClientTlsContext>(options, slot.session_cache_);
+                    // Keep tickets attached to exactly one generation, including late
+                    // callbacks from a retired context.
+                    auto cache = std::make_shared<TlsSessionCache>();
+                    auto state = std::make_shared<SharedClientTlsContext>(options, cache);
+                    state->file_digest_ = digest;
+                    slot.context_ = std::move(state);
                     slot.created_at_ = now;
                 }
                 return slot.context_;
@@ -637,13 +670,7 @@ namespace aria2_next::net
     auto TlsSessionCacheRegistry::getOrCreate(const TlsContextOptions& options)
         -> std::shared_ptr<TlsSessionCache>
     {
-        std::lock_guard lock(impl_->mutex_);
-        auto& slot = impl_->entries_[Impl::makeConfigKey(options)];
-        if (!slot.session_cache_)
-        {
-            slot.session_cache_ = std::make_shared<TlsSessionCache>();
-        }
-        return slot.session_cache_;
+        return getOrCreateContext(options)->shared_cache_;
     }
 
     auto TlsSessionCacheRegistry::getOrCreateContext(const TlsContextOptions& options)
@@ -711,8 +738,14 @@ namespace aria2_next::net
                         std::call_once(ctx_state->once_,
                                        [&ctx_state]
                                        {
-                                           ctx_state->context_.emplace(createClientTlsContext(
-                                               ctx_state->options_, ctx_state->shared_cache_));
+                                           auto ctx = createClientTlsContext(
+                                               ctx_state->options_, ctx_state->shared_cache_);
+                                           if (ctx_state->file_digest_ &&
+                                               hashCustomTlsFiles(ctx_state->options_) !=
+                                                   ctx_state->file_digest_)
+                                               throw std::runtime_error(
+                                                   "TLS configuration changed during loading");
+                                           ctx_state->context_.emplace(std::move(ctx));
                                            ctx_state->ready_.store(true, std::memory_order_release);
                                        });
                         *out = std::move(ctx_state);
@@ -751,9 +784,13 @@ namespace aria2_next::net
         }
         if (const int cidx = sessionCacheExIndex(); cidx >= 0)
         {
-            auto* holder = new std::shared_ptr<TlsSessionCache>(
+            auto holder = std::make_unique<std::shared_ptr<TlsSessionCache>>(
                 shared_cache ? std::move(shared_cache) : std::make_shared<TlsSessionCache>());
-            ::SSL_CTX_set_ex_data(ctx, cidx, holder);
+            if (::SSL_CTX_set_ex_data(ctx, cidx, holder.get()) != 1)
+            {
+                throw std::runtime_error("Could not attach TLS session cache");
+            }
+            static_cast<void>(holder.release());
             ::SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT |
                                                       SSL_SESS_CACHE_NO_INTERNAL_STORE);
             ::SSL_CTX_sess_set_new_cb(ctx, &onNewClientSession);
@@ -772,9 +809,14 @@ namespace aria2_next::net
         {
             return;
         }
+        auto entry = std::make_unique<std::string>(std::move(key));
         auto* prev = static_cast<std::string*>(::SSL_get_ex_data(ssl, idx));
-        delete prev;
-        ::SSL_set_ex_data(ssl, idx, new std::string(std::move(key)));
+        if (::SSL_set_ex_data(ssl, idx, entry.get()) != 1)
+        {
+            throw std::runtime_error("Could not bind TLS session cache");
+        }
+        static_cast<void>(entry.release());
+        const std::unique_ptr<std::string> previous(prev);
     }
 
     auto acquireCachedTlsSession(SSL_CTX* ctx, std::string_view key) noexcept -> SSL_SESSION*

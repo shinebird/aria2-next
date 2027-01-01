@@ -48,6 +48,7 @@
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
 #include <boost/cobalt/race.hpp>
+#include <boost/cobalt/result.hpp>
 #include <boost/cobalt/run.hpp>
 #include <boost/cobalt/spawn.hpp>
 #include <boost/cobalt/task.hpp>
@@ -59,6 +60,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
+#include <openssl/x509v3.h>
 
 #ifdef _WIN32
     #include <windows.h>
@@ -110,6 +112,12 @@ namespace
                                    reinterpret_cast<const unsigned char*>("localhost"), -1, -1, 0);
         BOOST_REQUIRE_EQUAL(X509_set_subject_name(x509.get(), name.get()), 1);
         BOOST_REQUIRE_EQUAL(X509_set_issuer_name(x509.get(), name.get()), 1);
+        BOOST_REQUIRE_EQUAL(X509_set_version(x509.get(), 2L), 1);
+        std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> san(
+            X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, "DNS:localhost"),
+            &X509_EXTENSION_free);
+        BOOST_REQUIRE(san != nullptr);
+        BOOST_REQUIRE_EQUAL(X509_add_ext(x509.get(), san.get(), -1), 1);
         BOOST_REQUIRE_EQUAL(X509_sign(x509.get(), pkey.get(), EVP_sha256()), 256);
 
         BOOST_REQUIRE_EQUAL(SSL_CTX_use_certificate(ctx.native_handle(), x509.get()), 1);
@@ -449,9 +457,8 @@ namespace
 
     BOOST_AUTO_TEST_CASE(SharedTlsContextRegistryHashesCustomCaFiles)
     {
-        auto serializeCert = []() -> std::string
+        auto serialize_cert = [](boost::asio::ssl::context& server) -> std::string
         {
-            auto server = createSelfSignedServerContext();
             auto* cert = SSL_CTX_get0_certificate(server.native_handle());
             BOOST_REQUIRE(cert != nullptr);
             std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()), &BIO_free);
@@ -483,8 +490,10 @@ namespace
             out.close();
         };
 
-        const std::string pem_a = serializeCert();
-        const std::string pem_b = serializeCert();
+        auto server_a = createSelfSignedServerContext();
+        auto server_b = createSelfSignedServerContext();
+        const std::string pem_a = serialize_cert(server_a);
+        const std::string pem_b = serialize_cert(server_b);
         BOOST_REQUIRE_NE(pem_a, pem_b);
 
         auto run = [&]() -> boost::cobalt::task<void>
@@ -500,6 +509,8 @@ namespace
             aria2_next::net::ClientTlsContext c2(pool, ca_opts, registry);
             auto* ctx1 = co_await c1.asyncGet();
             auto* ctx2 = co_await c2.asyncGet();
+            auto original_cache = registry.getOrCreate(ca_opts);
+            BOOST_CHECK_EQUAL(c1.generation(), c2.generation());
             BOOST_REQUIRE(ctx1 != nullptr);
             BOOST_REQUIRE(ctx2 != nullptr);
             BOOST_CHECK_EQUAL(ctx1->native_handle(), ctx2->native_handle());
@@ -511,12 +522,76 @@ namespace
             const auto original_time = std::filesystem::last_write_time(ca_path);
 #endif
 
+            BOOST_REQUIRE_EQUAL(
+                SSL_CTX_set_min_proto_version(server_a.native_handle(), TLS1_3_VERSION), 1);
+            BOOST_REQUIRE_EQUAL(SSL_CTX_set_num_tickets(server_a.native_handle(), 2), 1);
+            auto check_peer = [](boost::asio::ssl::context* server,
+                                 boost::asio::ssl::context* client,
+                                 bool trusted) -> boost::cobalt::promise<void>
+            {
+                const auto executor = boost::cobalt::this_thread::get_executor();
+                boost::asio::ip::tcp::acceptor acceptor(
+                    executor, {boost::asio::ip::address_v4::loopback(), 0});
+                auto serve = [](boost::asio::ip::tcp::acceptor* listener,
+                                boost::asio::ssl::context* ctx) -> boost::cobalt::promise<void>
+                {
+                    CobaltTcpSocket connection(boost::cobalt::this_thread::get_executor());
+                    co_await listener->async_accept(connection, boost::cobalt::use_op);
+                    boost::asio::ssl::stream<CobaltTcpSocket> peer(std::move(connection), *ctx);
+                    auto [error] = co_await boost::cobalt::as_tuple(peer.async_handshake(
+                        boost::asio::ssl::stream_base::server, boost::cobalt::use_op));
+                    if (error)
+                    {
+                        co_return;
+                    }
+                    std::array<char, 1> data{'k'};
+                    co_await boost::asio::async_write(peer, boost::asio::buffer(data),
+                                                      boost::cobalt::use_op);
+                    static_cast<void>(co_await boost::cobalt::as_tuple(
+                        peer.async_shutdown(boost::cobalt::use_op)));
+                };
+                auto fetch = [](boost::asio::ip::tcp::endpoint endpoint,
+                                boost::asio::ssl::context* ctx,
+                                bool expected) -> boost::cobalt::promise<void>
+                {
+                    CobaltTcpSocket socket(boost::cobalt::this_thread::get_executor());
+                    co_await socket.async_connect(endpoint, boost::cobalt::use_op);
+                    TlsHandshakeOptions opts;
+                    opts.sni_host_ = "localhost";
+                    opts.session_cache_key_ = "http:rotation";
+                    opts.verify_peer_ = true;
+                    auto handshake = co_await boost::cobalt::as_result(
+                        upgradeToTlsStream(std::move(socket), *ctx, std::move(opts)));
+                    BOOST_REQUIRE_EQUAL(handshake.has_value(), expected);
+                    if (!expected)
+                    {
+                        co_return;
+                    }
+                    auto stream = std::move(handshake).value();
+                    std::array<std::byte, 1> data{};
+                    auto count = co_await stream.readSome(data);
+                    BOOST_REQUIRE_EQUAL(count, 1U);
+                    stream.close();
+                };
+                co_await boost::cobalt::join(serve(&acceptor, server),
+                                             fetch(acceptor.local_endpoint(), client, trusted));
+            };
+            co_await check_peer(&server_a, ctx1, true);
+
             // Overwriting with another valid cert invalidates the cached SSL_CTX.
             writeText(pem_b);
             aria2_next::net::ClientTlsContext c3(pool, ca_opts, registry);
             auto* ctx3 = co_await c3.asyncGet();
             BOOST_REQUIRE(ctx3 != nullptr);
             BOOST_CHECK_NE(ctx1->native_handle(), ctx3->native_handle());
+            BOOST_CHECK_NE(original_cache.get(), registry.getOrCreate(ca_opts).get());
+            BOOST_CHECK_NE(c1.generation(), c3.generation());
+            co_await check_peer(&server_a, ctx3, false);
+            // The old context is still live and owns its unconsumed ticket.
+            auto* previous =
+                aria2_next::net::acquireCachedTlsSession(ctx1->native_handle(), "http:rotation");
+            BOOST_REQUIRE(previous != nullptr);
+            ::SSL_SESSION_free(previous);
 
 #ifdef ARIA2_NEXT_HAVE_HTTP3
             std::filesystem::last_write_time(ca_path, original_time);

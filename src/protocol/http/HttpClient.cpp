@@ -497,12 +497,29 @@ namespace aria2_next::protocol::http
             hs_opts.split_client_hello_size_ = cfg.tls_split_size_;
             hs_opts.split_mode_ = cfg.tls_split_mode_;
             hs_opts.input_buffer_size_ = 256U * 1024U;
-            hs_opts.session_cache_key_ =
-                util::toLowerAscii(parsed.host_) + ':' + std::to_string(parsed.port_);
+            // Authentication identity cannot safely be represented by a password-free key.
+            if (proxy.kind_ == net::ProxyKind::none ||
+                (proxy.username_.empty() && proxy.password_.empty()))
+            {
+                auto& key = hs_opts.session_cache_key_;
+                const auto host = util::toLowerAscii(parsed.host_);
+                key = "http:" + std::to_string(host.size()) + ":" + host + ":" +
+                      std::to_string(parsed.port_);
+                if (proxy.kind_ != net::ProxyKind::none)
+                {
+                    key += "|" + std::to_string(static_cast<int>(proxy.kind_)) + "|" +
+                           (proxy.use_connect_tunnel_ ? "1|" : "0|") +
+                           std::to_string(proxy.host_.size()) + ":" + proxy.host_ + ":" +
+                           std::to_string(proxy.port_);
+                }
+            }
 #ifdef ARIA2_NEXT_HAVE_HTTP2
             if (cfg.enable_http2_ && negotiated_alpn != nullptr)
             {
-                hs_opts.session_cache_key_.append("|h2");
+                if (!hs_opts.session_cache_key_.empty())
+                {
+                    hs_opts.session_cache_key_.append("|h2");
+                }
                 hs_opts.alpn_protocols_ = {"h2", "http/1.1"};
                 hs_opts.negotiated_alpn_ = negotiated_alpn;
             }
@@ -538,6 +555,16 @@ namespace aria2_next::protocol::http
             }
             co_return std::move(boost::variant2::get<0>(outcome));
         }
+        auto prepareTcpTls(net::ClientTlsContext* tls) -> boost::cobalt::task<void>
+        {
+            static_cast<void>(co_await tls->asyncGet());
+            if ((co_await boost::asio::this_coro::cancellation_state).cancelled() !=
+                boost::asio::cancellation_type::none)
+            {
+                throw boost::system::system_error(boost::asio::error::operation_aborted);
+            }
+        }
+
         auto makePoolKey(const ParsedHttpUri& parsed, const net::ProxyConfig& proxy,
                          const HttpClientConfig& cfg) -> PoolKey
         {
@@ -2256,7 +2283,7 @@ namespace aria2_next::protocol::http
         {
             const auto parsed = parseHttpUri(current_uri);
             const auto proxy = selectProxy(config_, parsed);
-            const auto pool_key = makePoolKey(parsed, proxy, config_);
+            auto pool_key = makePoolKey(parsed, proxy, config_);
 
             net::AnyStream stream;
             bool reused = false;
@@ -2351,6 +2378,14 @@ namespace aria2_next::protocol::http
                 }
             }
 #endif
+            if (parsed.is_https_)
+            {
+                if (tls_context_->generation() == 0U)
+                {
+                    co_await prepareTcpTls(tls_context_);
+                }
+                pool_key.tls_generation_ = tls_context_->generation();
+            }
 #ifdef ARIA2_NEXT_HAVE_HTTP2
             if (parsed.is_https_ && config_.enable_http2_)
             {
@@ -2604,12 +2639,11 @@ namespace aria2_next::protocol::http
         {
             const auto parsed = parseHttpUri(current_uri);
             const auto proxy = selectProxy(config_, parsed);
-            const auto pool_key = makePoolKey(parsed, proxy, config_);
+            auto pool_key = makePoolKey(parsed, proxy, config_);
 
             auto impl = std::make_unique<HttpRangeStream::Impl>();
             impl->io_timeout_sec_ = config_.io_timeout_sec_;
             impl->pool_ = pool_;
-            impl->pool_key_ = pool_key;
 
             bool reused = false;
 #ifdef ARIA2_NEXT_HAVE_HTTP3
@@ -2728,6 +2762,15 @@ namespace aria2_next::protocol::http
                 }
             }
 #endif
+            if (parsed.is_https_)
+            {
+                if (tls_context_->generation() == 0U)
+                {
+                    co_await prepareTcpTls(tls_context_);
+                }
+                pool_key.tls_generation_ = tls_context_->generation();
+            }
+            impl->pool_key_ = pool_key;
 #ifdef ARIA2_NEXT_HAVE_HTTP2
             if (parsed.is_https_ && config_.enable_http2_)
             {
@@ -3026,11 +3069,10 @@ namespace aria2_next::protocol::http
         {
             const auto parsed = parseHttpUri(current_uri);
             const auto proxy = selectProxy(config_, parsed);
-            const auto pool_key = makePoolKey(parsed, proxy, config_);
+            auto pool_key = makePoolKey(parsed, proxy, config_);
             auto impl = std::make_unique<HttpRangeStream::Impl>();
             impl->io_timeout_sec_ = config_.io_timeout_sec_;
             impl->pool_ = pool_;
-            impl->pool_key_ = pool_key;
 
             bool reused = false;
 #ifdef ARIA2_NEXT_HAVE_HTTP3
@@ -3154,6 +3196,15 @@ namespace aria2_next::protocol::http
                 }
             }
 #endif
+            if (parsed.is_https_)
+            {
+                if (tls_context_->generation() == 0U)
+                {
+                    co_await prepareTcpTls(tls_context_);
+                }
+                pool_key.tls_generation_ = tls_context_->generation();
+            }
+            impl->pool_key_ = pool_key;
 #ifdef ARIA2_NEXT_HAVE_HTTP2
             if (parsed.is_https_ && config_.enable_http2_)
             {

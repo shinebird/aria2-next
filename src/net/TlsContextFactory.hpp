@@ -1,7 +1,10 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,6 +36,11 @@ namespace aria2_next::net
 
     struct SharedClientTlsContext
     {
+            static constexpr std::size_t kDigestSize = 32U;
+            std::optional<std::array<unsigned char, kDigestSize>> file_digest_;
+            inline static std::atomic<std::uint64_t> next_generation_{1};
+            const std::uint64_t generation_ =
+                next_generation_.fetch_add(1, std::memory_order_relaxed);
             TlsContextOptions options_;
             std::shared_ptr<TlsSessionCache> shared_cache_;
             std::once_flag once_;
@@ -111,6 +119,10 @@ namespace aria2_next::net
             [[nodiscard]] auto asyncGetHttp3(TlsContextOptions options)
                 -> boost::cobalt::promise<std::shared_ptr<Http3TlsContext>>;
 #endif
+            [[nodiscard]] std::uint64_t generation() const noexcept
+            {
+                return state_ ? state_->generation_ : 0;
+            }
             [[nodiscard]] auto asyncGet() -> boost::cobalt::promise<boost::asio::ssl::context*>;
 
         private:
