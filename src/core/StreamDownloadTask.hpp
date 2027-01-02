@@ -52,6 +52,7 @@ namespace aria2_next::core
             std::chrono::steady_clock::time_point started_{};
             std::atomic<std::uint64_t> bytes_{0U};
     };
+    struct ReplacementState;
     struct DownloadRuntime
     {
             std::shared_ptr<bool> stopping_ =
@@ -69,6 +70,9 @@ namespace aria2_next::core
             std::atomic<std::uint64_t> bytes_{0};
             std::atomic<bool> eta_tail_split_{true};
             bool explicit_gid_ = false;
+            std::string replacement_origin_;
+            bool replacement_checkpoint_ = false;
+            ReplacementState* validation_ = nullptr;
             std::optional<std::uint64_t> total_;
             std::string output_path_;
     };

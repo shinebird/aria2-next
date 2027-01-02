@@ -12,6 +12,7 @@ namespace aria2_next::core
     auto torrentPath(const bt::Status&, const bt::File&, int attempt) -> std::filesystem::path;
     auto reserveTorrent(const bt::Status&, const option::OptionStore&, OutputReservations&,
                         bool resume) -> std::vector<std::string>;
+    struct ReplacementState;
     struct DownloadItem
     {
             option::DownloadRequest request_;
@@ -24,6 +25,8 @@ namespace aria2_next::core
             std::uint64_t previous_wire_ = 0;
             std::size_t error_order_ = 0;
             std::optional<TaskAction> pending_;
+            std::shared_ptr<ReplacementState> replacement_;
+            bool editing_sources_ = false;
             bool requeue_ = false;
             bool finishing_ = false;
             bool hidden_ = false;

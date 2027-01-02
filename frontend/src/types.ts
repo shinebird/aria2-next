@@ -124,3 +124,23 @@ export interface TaskServerGroup {
   index: string
   servers: TaskServerEntry[]
 }
+
+export interface ReplacementCheck {
+  ticket: string
+  status: 'checking' | 'verified' | 'sampled'
+  totalLength: string
+  completedLength: string
+  checkedBytes: string
+  rangeSupported: boolean
+  etagMatched: boolean
+  requiresConfirmation: boolean
+  downgrade: boolean
+  expiresIn: number
+}
+
+export interface ReplacementResult {
+  gid: string
+  updated: boolean
+  queued: boolean
+  completedLength: string
+}

@@ -110,6 +110,10 @@ namespace aria2_next::storage
                 -> boost::cobalt::promise<void>;
             auto asyncReplaceSources(std::int64_t task_id, std::vector<std::string> uris)
                 -> boost::cobalt::promise<void>;
+            auto asyncReplaceValidatedSources(const ResumeRecord& expected,
+                                              const std::vector<ResumeSourceEntry>& sources,
+                                              ProtocolExtensionBlob guard)
+                -> boost::cobalt::promise<void>;
             auto asyncRelocateTask(
                 std::int64_t task_id, std::string new_base_dir, std::string new_primary_path,
                 std::vector<std::pair<std::uint32_t, std::pair<std::string, std::string>>>

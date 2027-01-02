@@ -53,8 +53,20 @@ namespace aria2_next::protocol::http
                                      std::string_view authorization = {})
         -> boost::cobalt::promise<bool>;
 
+    struct ReplacementPolicy
+    {
+            std::string origin_;
+            std::optional<std::uint64_t> total_;
+            struct Validator
+            {
+                    std::string uri_, etag_, modified_;
+            };
+            std::vector<Validator> validators_;
+    };
+
     struct HttpClientConfig
     {
+            std::shared_ptr<const ReplacementPolicy> replacement_;
             std::string user_agent_ = "aria2-next/0.1.0";
             std::string referer_;
             std::vector<std::pair<std::string, std::string>> custom_headers_;

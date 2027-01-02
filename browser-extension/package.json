@@ -1,0 +1,6 @@
+{
+  "name": "aria2-next-link-refresh",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test tests/capture.test.mjs" }
+}

@@ -46,6 +46,7 @@
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include <boost/asio/bind_allocator.hpp>
@@ -55,10 +56,9 @@
 #include <boost/cobalt/op.hpp>
 #include <boost/cobalt/result.hpp>
 #include <boost/cobalt/spawn.hpp>
+#include <boost/cobalt/this_coro.hpp>
 #include <boost/cobalt/this_thread.hpp>
-#if defined(ARIA2_NEXT_ENABLE_BT)
-    #include <boost/scope/scope_exit.hpp>
-#endif
+#include <boost/scope/scope_exit.hpp>
 
 namespace aria2_next::core
 {
@@ -176,6 +176,19 @@ namespace aria2_next::core
         };
 #endif
 
+        void invalidateReplacement(Item& item)
+        {
+            if (item.editing_sources_)
+                throw std::invalid_argument("Download source update in progress");
+            if (auto state = std::exchange(item.replacement_, {}))
+            {
+                state->cancelled_ = true;
+                state->expiry_.reset();
+                if (auto check = state->checking_.lock())
+                    check->cancel();
+            }
+        }
+
         void interrupt(Item& item)
         {
             if (auto& task = item.request_.torrent_)
@@ -290,13 +303,39 @@ namespace aria2_next::core
                     {
                         if (!runnable)
                             return nullptr;
-                        auto it = std::ranges::find(order, State::waiting, &Item::state_);
+                        auto it = std::ranges::find_if(
+                            order, [](const Item* i)
+                            { return i->state_ == State::waiting && !i->editing_sources_; });
                         auto* item = *it;
                         order.erase(it);
                         --runnable;
                         return item;
                     }
             } waiting;
+
+            struct SourceEdit
+            {
+                    Impl& owner_;
+                    Item& item_;
+                    SourceEdit(Impl& owner, Item& item) : owner_(owner), item_(item)
+                    {
+                        invalidateReplacement(item);
+                        item.editing_sources_ = true;
+                        if (item.state_ == State::waiting)
+                            --owner.waiting.runnable;
+                    }
+                    SourceEdit(const SourceEdit&) = delete;
+                    SourceEdit& operator=(const SourceEdit&) = delete;
+                    SourceEdit(SourceEdit&&) = delete;
+                    SourceEdit& operator=(SourceEdit&&) = delete;
+                    ~SourceEdit()
+                    {
+                        item_.editing_sources_ = false;
+                        if (item_.state_ == State::waiting)
+                            ++owner_.waiting.runnable;
+                        owner_.wake.cancel();
+                    }
+            };
             std::set<std::string> gids;
             std::shared_ptr<OutputReservations> active_paths =
                 std::make_shared<OutputReservations>();
@@ -663,6 +702,7 @@ namespace aria2_next::core
         if (position < 0)
             throw std::invalid_argument("Negative position");
 
+        invalidateReplacement(item);
         // Each removal consumes just one occurrence, in the original source order.
         std::map<std::string_view, std::size_t> remaining;
         for (auto uri : drop)
@@ -690,15 +730,185 @@ namespace aria2_next::core
                                          std::vector<std::string> add, std::int64_t position)
         -> boost::cobalt::promise<std::pair<std::size_t, std::size_t>>
     {
-        auto result = changeUris(gid, drop, std::move(add), position);
         auto& item = impl_->find(gid);
-        auto updated_uris = item.request_.uris_;
+        auto before = item.request_.uris_;
+        auto result = changeUris(gid, drop, std::move(add), position);
+        item.request_.uris_.swap(before);
+        Impl::SourceEdit edit(*impl_, item);
         if (auto existing = co_await impl_->db.asyncFindByGid(item.gid_))
-        {
-            co_await impl_->db.asyncReplaceSources(existing->task_id_, std::move(updated_uris));
-        }
+            co_await impl_->db.asyncReplaceSources(existing->task_id_, before);
+        item.request_.uris_.swap(before);
         co_return result;
     }
+
+    auto DownloadEngine::asyncCheckReplacement(std::string gid, ReplacementRequest request)
+        -> boost::cobalt::promise<ReplacementReport>
+    {
+        auto& item = impl_->find(gid);
+        if (impl_->stop || item.state_ != State::paused || item.request_.torrent_ ||
+            item.editing_sources_ || item.request_.uris_.empty())
+            throw std::invalid_argument("Pause the HTTP task before updating its link");
+        if (validations_ >= 2)
+            throw std::invalid_argument("Two validations are already running");
+        if (item.replacement_ && !item.replacement_->checking_.expired())
+            throw std::invalid_argument("This task is already being checked");
+        if (request.uris_.empty() || request.uris_.size() > 32 || request.request_id_.size() > 128)
+            throw std::invalid_argument("Expected 1 to 32 HTTP download links");
+        auto state = std::make_shared<ReplacementState>();
+        const bool secure =
+            std::ranges::any_of(item.request_.uris_, [](const auto& uri)
+                                { return replacementOrigin(uri).starts_with("https://"); });
+        for (const auto& uri : request.uris_)
+        {
+            const auto next_origin = replacementOrigin(uri);
+            if (secure && next_origin.starts_with("http://"))
+                state->report_.downgrade_ = true;
+        }
+        state->gid_ = item.gid_;
+        state->origin_ = item.runtime_.replacement_origin_.empty()
+                             ? replacementOrigin(item.request_.uris_.front())
+                             : item.runtime_.replacement_origin_;
+        state->request_ = std::move(request);
+        state->report_.ticket_ = generateGid() + generateGid();
+        item.replacement_ = state;
+        ++validations_;
+        boost::scope::scope_exit cleanup(
+            [&]
+            {
+                --validations_;
+                if (state->report_.status_ == "checking")
+                    state->cancelled_ = true;
+                if (impl_->stop)
+                    impl_->wake.cancel();
+            });
+        auto operation = std::make_shared<boost::cobalt::promise<void>>(
+            validateSource(state, item.request_.options_, impl_->pool, impl_->limiter, impl_->db,
+                           item.runtime_.bytes_.load()));
+        state->checking_ = operation;
+        try
+        {
+            co_await *operation;
+        }
+        catch (...)
+        {
+            state->cancelled_ = true;
+            state->record_.reset();
+            state->request_.uris_.clear();
+            state->sources_.clear();
+            throw;
+        }
+        if (impl_->stop || state->cancelled_ || impl_->find(state->gid_).replacement_ != state)
+            throw std::invalid_argument("Link validation cancelled");
+        state->expires_ = Clock::now() + std::chrono::seconds(120);
+        state->expiry_ = std::make_unique<boost::asio::steady_timer>(
+            boost::cobalt::this_thread::get_executor(), state->expires_);
+        state->expiry_->async_wait(
+            [weak = std::weak_ptr(state)](boost::system::error_code ec)
+            {
+                auto pending = weak.lock();
+                if (!ec && pending && !pending->committing_)
+                {
+                    pending->cancelled_ = true;
+                    pending->record_.reset();
+                    pending->request_.uris_.clear();
+                    pending->sources_.clear();
+                }
+            });
+        co_return state->report_;
+    }
+
+    auto DownloadEngine::replacementProgress(std::string_view gid, std::string_view id) const
+        -> ReplacementReport
+    {
+        const auto& state = impl_->find(gid).replacement_;
+        if (!state || state->cancelled_ || id.empty() || id != state->request_.request_id_)
+            throw std::invalid_argument("No matching validation");
+        auto result = state->report_;
+        result.ticket_.clear();
+        return result;
+    }
+
+    void DownloadEngine::cancelReplacement(std::string_view gid, std::string_view id)
+    {
+        auto& item = impl_->find(gid);
+        if (item.replacement_ && (id.empty() || id == item.replacement_->request_.request_id_ ||
+                                  id == item.replacement_->report_.ticket_))
+            invalidateReplacement(item);
+    }
+
+    auto DownloadEngine::asyncReplaceUri(std::string gid, ReplacementCommit commit)
+        -> boost::cobalt::promise<std::uint64_t>
+    {
+        auto& item = impl_->find(gid);
+        auto state = item.replacement_;
+        if (impl_->stop || item.state_ != State::paused || item.editing_sources_ || !state ||
+            state->cancelled_ || !state->checking_.expired() ||
+            state->report_.ticket_ != commit.ticket_ || Clock::now() >= state->expires_)
+            throw std::invalid_argument("Validation expired or the task changed");
+        if ((state->report_.confirm_ && !commit.confirm_sampled_) ||
+            (state->report_.downgrade_ && !commit.confirm_downgrade_))
+            throw std::invalid_argument("Explicit confirmation required");
+
+        // Pin the paused item. Control, edits, relocate and deletion cannot pass
+        // this guard until the serial SQLite job and the no-throw swaps finish.
+        state->committing_ = true;
+        item.editing_sources_ = true;
+        boost::scope::scope_exit release(
+            [&]
+            {
+                item.editing_sources_ = false;
+                item.replacement_.reset();
+                if (impl_->stop)
+                    impl_->wake.cancel();
+            });
+        // Prepare everything that can allocate before entering the SQLite transaction.
+        auto next_options = item.request_.options_;
+        if (std::ranges::any_of(state->request_.uris_, [&](const auto& uri)
+                                { return replacementOrigin(uri) != state->origin_; }))
+        {
+            for (auto key : {PrefId::header, PrefId::http_user, PrefId::http_passwd,
+                             PrefId::referer, PrefId::certificate, PrefId::private_key})
+                next_options.put(key, {});
+            next_options.put(PrefId::no_netrc, "true");
+        }
+        if (state->report_.completed_)
+        {
+            // Also protect session restores if the side database is unavailable.
+            next_options.put(PrefId::allow_overwrite, "false");
+            next_options.put(PrefId::auto_file_renaming, "false");
+            next_options.put(PrefId::out, state->record_->primary_path_);
+        }
+        co_await checkLocalStamp(impl_->pool, *state);
+        if (impl_->stop || Clock::now() >= state->expires_ ||
+            !!(co_await boost::cobalt::this_coro::cancelled))
+            throw std::invalid_argument("Validation expired");
+        // Once the transaction has started, publish its result even if the RPC
+        // disconnects or shutdown begins while the DB worker is running.
+        co_await boost::asio::this_coro::reset_cancellation_state(
+            boost::asio::disable_cancellation());
+        if (state->record_)
+            co_await impl_->db.asyncReplaceValidatedSources(*state->record_, state->sources_,
+                                                            replacementGuard(*state));
+        static_assert(std::is_nothrow_move_assignable_v<option::OptionStore>);
+        item.request_.options_ = std::move(next_options);
+        item.request_.uris_.swap(state->request_.uris_);
+        item.result_.error_message_.clear();
+        item.runtime_.replacement_checkpoint_ = state->report_.completed_ != 0;
+        item.runtime_.replacement_origin_.swap(state->origin_);
+        if (state->record_)
+        {
+            item.runtime_.explicit_gid_ = true;
+            item.runtime_.total_ = state->report_.total_;
+            item.runtime_.bytes_ = state->report_.completed_;
+        }
+        if (commit.resume_ && !impl_->stop)
+        {
+            impl_->waiting.resume(item);
+            impl_->wake.cancel();
+        }
+        co_return state->report_.completed_;
+    }
+
     namespace
     {
         auto moveFileAcrossVolumes(const std::filesystem::path& from,
@@ -830,6 +1040,7 @@ namespace aria2_next::core
         if (item.request_.torrent_ && has_out)
             throw std::invalid_argument("Cannot change 'out' for a BitTorrent download");
 
+        Impl::SourceEdit edit(*impl_, item);
         const std::string item_gid = item.gid_;
         const bool is_torrent = item.request_.torrent_ != nullptr;
         auto existing = co_await impl_->db.asyncFindByGid(item_gid);
@@ -1039,6 +1250,7 @@ namespace aria2_next::core
         else
         {
             auto& item = impl_->find(gid);
+            invalidateReplacement(item);
             if (item.state_ == State::finished)
                 throw std::invalid_argument("Task has finished");
             if (item.request_.torrent_)
@@ -1185,6 +1397,7 @@ namespace aria2_next::core
     std::string DownloadEngine::control(std::string_view gid, TaskAction action)
     {
         auto& item = impl_->find(gid);
+        invalidateReplacement(item);
         if (action == TaskAction::resume)
         {
             if (item.pending_ == TaskAction::pause)
@@ -1995,6 +2208,14 @@ namespace aria2_next::core
                 item.result_.exit_code_ = stop ? ExitCode::in_progress : ExitCode::unknown_error;
                 item.result_.error_message_ = ex.what();
             }
+            if (!item.request_.torrent_ && !item.runtime_.replacement_origin_.empty() &&
+                !item.pending_ && !stop && item.result_.exit_code_ != ExitCode::finished &&
+                item.result_.exit_code_ != ExitCode::in_progress)
+            {
+                item.result_.error_message_ =
+                    "Updated download link failed. Check the link and checkpoint before resuming.";
+                item.pending_ = TaskAction::pause;
+            }
             item.finishing_ = true;
 #if defined(ARIA2_NEXT_ENABLE_BT)
             if (listening)
@@ -2350,6 +2571,14 @@ namespace aria2_next::core
         }
         prune();
         for (auto& item : items)
+            if (!item.editing_sources_ && item.replacement_)
+                invalidateReplacement(item);
+        while (validations_ || std::ranges::any_of(items, &Item::editing_sources_))
+        {
+            wake.expires_at(Clock::time_point::max());
+            (void)co_await boost::cobalt::as_tuple(wake.async_wait(boost::cobalt::use_op));
+        }
+        for (auto& item : items)
             if (item.job_)
                 co_await std::move(*item.job_);
 #ifdef ARIA2_NEXT_HAVE_HTTP3
@@ -2442,11 +2671,15 @@ namespace aria2_next::core
                                     : code == ExitCode::finished    ? "OK"
                                     : code == ExitCode::in_progress ? "INPR"
                                                                     : "ERR";
+                std::string_view display = item.runtime_.output_path_;
+                if (display.empty() && !item.request_.uris_.empty())
+                {
+                    display = item.request_.uris_.front();
+                    if (!item.runtime_.replacement_origin_.empty())
+                        display = display.substr(0, display.find_first_of("?#"));
+                }
                 out << item.gid_ << "  " << status << "  " << static_cast<int>(code) << "  "
-                    << (item.runtime_.output_path_.empty() && !item.request_.uris_.empty()
-                            ? item.request_.uris_.front()
-                            : item.runtime_.output_path_)
-                    << '\n';
+                    << display << '\n';
                 if (full)
                 {
                     out << "  " << item.runtime_.bytes_.load() << " bytes";

@@ -65,6 +65,9 @@ namespace aria2_next::rpc
                                               "aria2.saveSession",
                                               "aria2.shutdown",
                                               "aria2.forceShutdown",
+                                              "aria2next.checkReplacement",
+                                              "aria2next.replaceUri",
+                                              "aria2next.cancelReplacement",
                                               "aria2next.relocate",
                                               "aria2next.getSeedPressure",
                                               "aria2next.listOptions"
@@ -454,6 +457,76 @@ namespace aria2_next::rpc
             }
             co_return out;
         }
+        if (method == "aria2next.checkReplacement")
+        {
+            auto gid = stringAt(p, 0);
+            const auto& obj = p.at(1).as_object();
+            core::ReplacementRequest request;
+            if (const auto* id = obj.if_contains("requestId"))
+                request.request_id_ = id->as_string();
+            core::ReplacementReport report;
+            if (auto* progress = obj.if_contains("progress"); progress && progress->as_bool())
+            {
+                report = engine_.replacementProgress(gid, request.request_id_);
+            }
+            else
+            {
+                if (auto* mode = obj.if_contains("verification"))
+                {
+                    if (mode->as_string() != "sample" && mode->as_string() != "full")
+                        throw std::invalid_argument("Expected sample or full verification");
+                    request.full_ = mode->as_string() == "full";
+                }
+                if (auto* uris = obj.if_contains("uris"))
+                {
+                    if (obj.contains("uri"))
+                        throw std::invalid_argument("Specify either uri or uris");
+                    for (const auto& uri : uris->as_array())
+                        request.uris_.emplace_back(uri.as_string());
+                }
+                else
+                    request.uris_.emplace_back(obj.at("uri").as_string());
+                report = co_await engine_.asyncCheckReplacement(gid, std::move(request));
+            }
+            co_return json::object{
+                {              "ticket",                    report.ticket_},
+                {              "status",                    report.status_},
+                {         "totalLength",     std::to_string(report.total_)},
+                {     "completedLength", std::to_string(report.completed_)},
+                {        "checkedBytes",   std::to_string(report.checked_)},
+                {      "rangeSupported",                     report.range_},
+                {         "etagMatched",                   report.matched_},
+                {"requiresConfirmation",                   report.confirm_},
+                {           "downgrade",                 report.downgrade_},
+                {           "expiresIn",                               120}
+            };
+        }
+        if (method == "aria2next.cancelReplacement")
+        {
+            engine_.cancelReplacement(stringAt(p, 0),
+                                      p.size() > 1 ? stringAt(p, 1) : std::string{});
+            co_return "OK";
+        }
+        if (method == "aria2next.replaceUri")
+        {
+            auto gid = stringAt(p, 0);
+            const auto& obj = p.at(1).as_object();
+            auto flag = [&](std::string_view k)
+            {
+                const auto* value = obj.if_contains(k);
+                return value && value->as_bool();
+            };
+            const bool resume = flag("resume");
+            core::ReplacementCommit commit{std::string(obj.at("ticket").as_string()), resume,
+                                           flag("confirmSampled"), flag("confirmDowngrade")};
+            auto completed = co_await engine_.asyncReplaceUri(gid, std::move(commit));
+            co_return json::object{
+                {            "gid",                       gid},
+                {        "updated",                      true},
+                {         "queued",                    resume},
+                {"completedLength", std::to_string(completed)}
+            };
+        }
         if (method == "aria2next.relocate")
         {
             auto gid = util::toLowerAscii(stringAt(p, 0));
@@ -702,6 +775,10 @@ namespace aria2_next::rpc
             for (const auto& u : p.at(3).as_array())
                 if (u.is_string() && !downloadUriError(u.as_string()))
                     add.emplace_back(u.as_string());
+            // An explicit empty list still means remove-only. Invalid input must
+            // not silently turn a replacement request into a removal.
+            if (!drop.empty() && add.empty() && !p.at(3).as_array().empty())
+                throw std::invalid_argument("No usable replacement URI");
             auto [removed, added] =
                 co_await engine_.asyncChangeUris(gid, drop, std::move(add), pos);
             co_return json::array{removed, added};

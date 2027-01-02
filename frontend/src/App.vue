@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import ReplaceUriModal from './components/ReplaceUriModal.vue'
 import SettingsView from './components/SettingsView.vue'
 import TaskDetailModal from './components/TaskDetailModal.vue'
 import TaskModal, { type ModalMode } from './components/TaskModal.vue'
@@ -53,6 +54,8 @@ const modalGid = ref('')
 const modalDir = ref('')
 const modalOut = ref('')
 const modalUris = ref<string[]>([])
+const replacementGid = ref('')
+const replacementTask = computed(() => pausedTasks.value.find(t => t.gid === replacementGid.value))
 const detailGid = ref<string | null>(null)
 const pickedDir = ref('')
 let prevActiveGids = new Map<string, string>()
@@ -148,6 +151,7 @@ async function refresh(): Promise<void> {
     }
     activeTasks.value = act
     waitingTasks.value = wait
+    if (!replacementTask.value) replacementGid.value = ''
     stoppedTasks.value = stop
     if (!version.value) {
       version.value = await rpc.getVersion()
@@ -243,7 +247,12 @@ async function openChangeUri(task: TaskStatus): Promise<void> {
     const uris = await rpc.getUris(task.gid)
     modalGid.value = task.gid
     modalUris.value = uris.map((u) => u.uri)
-    modalMode.value = 'changeUri'
+    detailGid.value = null
+    if (task.status === 'paused' && uris.length && uris.every(u => /^https?:\/\//i.test(u.uri))) {
+      replacementGid.value = task.gid
+    } else {
+      modalMode.value = 'changeUri'
+    }
   } catch (err) {
     showToast(err instanceof Error ? err.message : String(err), true)
   }
@@ -288,7 +297,16 @@ async function onSubmitChangeUri(payload: {
   addUris: string[]
 }): Promise<void> {
   try {
-    await rpc.changeUri(payload.gid, payload.delUris, payload.addUris, 0)
+    if (!payload.addUris.length || payload.addUris.some(raw => {
+      try {
+        const u = new URL(raw)
+        return !u.hostname || !['http:', 'https:', 'ftp:', 'ftps:', 'sftp:'].includes(u.protocol) || /\s/.test(raw)
+      } catch { return true }
+    })) throw new Error('请输入有效的下载地址')
+    const [removed, added] = await rpc.changeUri(payload.gid, payload.delUris, payload.addUris, 0)
+    if (removed !== payload.delUris.length || added !== payload.addUris.length) {
+      throw new Error('地址列表已变化，请重新打开检查')
+    }
     modalMode.value = null
     showToast('已更换下载地址并同步断点')
     await refresh()
@@ -459,7 +477,7 @@ onBeforeUnmount(() => {
                   class="btn btn-sm"
                   @click="openChangeUri(task)"
                 >
-                  换地址
+                  {{ task.status === 'paused' ? '更新下载链接' : '编辑地址' }}
                 </button>
                 <button
                   v-if="task.bittorrent && task.status !== 'removed' && task.status !== 'error'"
@@ -584,7 +602,17 @@ onBeforeUnmount(() => {
       @submit-rpc="onSubmitRpc"
     />
 
+    <ReplaceUriModal
+      v-if="replacementTask"
+      :key="replacementTask.gid"
+      :task="replacementTask"
+      :original="modalUris"
+      @close="replacementGid = ''"
+      @updated="(resume) => { replacementGid = ''; showToast(resume ? '链接已更新，任务已加入队列' : '链接已更新，任务保持暂停'); refresh() }"
+    />
+
     <TaskDetailModal
+      @replace="openChangeUri"
       :task="detailTask"
       :option-specs="optionSpecs"
       @close="detailGid = null"

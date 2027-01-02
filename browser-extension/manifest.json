@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "aria2-next 下载链接助手",
+  "version": "0.1.0",
+  "description": "将链接交给已绑定的暂停任务，由 aria2-next 验证并等待你的确认。",
+  "minimum_chrome_version": "106",
+  "permissions": ["activeTab", "scripting", "contextMenus", "storage", "alarms"],
+  "optional_permissions": ["downloads"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_title": "更新 aria2-next 下载链接", "default_popup": "popup.html" }
+}

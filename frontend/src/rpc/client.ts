@@ -1,5 +1,7 @@
 import type {
   GlobalStat,
+  ReplacementCheck,
+  ReplacementResult,
   OptionDescriptor,
   SeedPressureStatus,
   TaskFile,
@@ -293,6 +295,51 @@ export class RpcClient {
 
   forceShutdown(): Promise<string> {
     return this.call('aria2.forceShutdown')
+  }
+
+  // A long validation must not occupy the socket used for cancellation and progress.
+  async checkReplacement(gid: string, uris: string[], full: boolean, requestId: string,
+                         signal: AbortSignal): Promise<ReplacementCheck> {
+    const validation = new RpcClient()
+    const close = () => validation.disconnect()
+    try {
+      signal.throwIfAborted()
+      await new Promise<void>((resolve, reject) => {
+        const finish = (ok: boolean) => {
+          window.clearTimeout(timeout)
+          signal.removeEventListener('abort', failed)
+          validation.onStatusChange = null
+          if (ok) resolve()
+          else reject(new Error('无法连接验证服务'))
+        }
+        const failed = () => finish(false)
+        const timeout = window.setTimeout(failed, 10000)
+        signal.addEventListener('abort', failed, { once: true })
+        validation.onStatusChange = finish
+        validation.connect()
+      })
+      signal.throwIfAborted()
+      signal.addEventListener('abort', close, { once: true })
+      return await validation.call('aria2next.checkReplacement',
+        [gid, { uris, verification: full ? 'full' : 'sample', requestId }])
+    } finally {
+      signal.removeEventListener('abort', close)
+      validation.onStatusChange = null
+      close()
+    }
+  }
+
+  replacementProgress(gid: string, requestId: string): Promise<ReplacementCheck> {
+    return this.call('aria2next.checkReplacement', [gid, { requestId, progress: true }])
+  }
+
+  cancelReplacement(gid: string, requestId: string): Promise<string> {
+    return this.call('aria2next.cancelReplacement', [gid, requestId])
+  }
+
+  replaceUri(gid: string, ticket: string, resume: boolean, confirmSampled: boolean,
+             confirmDowngrade: boolean): Promise<ReplacementResult> {
+    return this.call('aria2next.replaceUri', [gid, { ticket, resume, confirmSampled, confirmDowngrade }])
   }
 
   changeUri(gid: string, delUris: string[], addUris: string[], pos = 0): Promise<[number, number]> {

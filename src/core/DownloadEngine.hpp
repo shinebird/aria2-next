@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/BlockingPool.hpp"
+#include "core/DownloadSourceValidator.hpp"
 #include "core/ExitCode.hpp"
 #include "core/RateLimiter.hpp"
 #include "option/InputFileReader.hpp"
@@ -114,6 +115,13 @@ namespace aria2_next::core
             auto asyncChangeUris(std::string_view gid, std::span<const std::string_view> drop,
                                  std::vector<std::string> add, std::int64_t position)
                 -> boost::cobalt::promise<std::pair<std::size_t, std::size_t>>;
+            auto asyncCheckReplacement(std::string gid, ReplacementRequest request)
+                -> boost::cobalt::promise<ReplacementReport>;
+            auto replacementProgress(std::string_view gid, std::string_view request_id) const
+                -> ReplacementReport;
+            void cancelReplacement(std::string_view gid, std::string_view id);
+            auto asyncReplaceUri(std::string gid, ReplacementCommit commit)
+                -> boost::cobalt::promise<std::uint64_t>;
             auto asyncRelocate(std::string_view gid, std::optional<std::string> new_dir,
                                std::optional<std::string> new_out) -> boost::cobalt::promise<void>;
             auto addTracker(std::string_view gid, std::string_view url, int tier = 0) -> bool;
@@ -131,6 +139,7 @@ namespace aria2_next::core
             void requestStop() noexcept;
 
         private:
+            std::size_t validations_ = 0;
             struct Impl;
             std::unique_ptr<Impl> impl_;
             std::shared_ptr<bt::Session> bt_session_;

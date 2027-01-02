@@ -123,7 +123,7 @@ watch(
     dir.value = props.initialDir ?? ''
     out.value = props.initialOut ?? ''
     oldUris.value = [...(props.initialUris ?? [])]
-    newUri.value = props.initialUris?.[0] ?? ''
+    newUri.value = props.initialUris?.join('\n') ?? ''
     endpoint.value = props.initialEndpoint ?? ''
     token.value = props.initialToken ?? ''
   }
@@ -229,7 +229,7 @@ function submit(): void {
   <div v-if="mode" class="modal-backdrop" @click.self="emit('close')">
     <div class="modal" :class="{ 'modal-lg': mode === 'new' }">
       <h3 v-if="mode === 'new'">新建下载任务</h3>
-      <h3 v-else-if="mode === 'changeUri'">更换下载地址（保留断点）</h3>
+      <h3 v-else-if="mode === 'changeUri'">编辑下载镜像</h3>
       <h3 v-else-if="mode === 'relocate'">移动 / 重命名任务文件</h3>
       <h3 v-else>RPC 连接设置</h3>
 
@@ -334,7 +334,7 @@ function submit(): void {
 
       <template v-else-if="mode === 'changeUri'">
         <div class="field">
-          <label>原有地址（将被替换，保留 SQLite 断点进度）</label>
+          <label>原有地址（替换前请确认新地址指向相同文件）</label>
           <textarea :value="oldUris.join('\n')" disabled style="min-height: 54px" />
         </div>
         <div class="field">

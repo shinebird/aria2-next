@@ -219,6 +219,30 @@ namespace aria2_next::protocol::http
             return out;
         }
 
+        // Only copy request settings for a protected hop outside the credential scope.
+        auto strippedRedirect(const HttpClientConfig& config, const ParsedHttpUri& parsed,
+                              bool secure_start) -> std::unique_ptr<HttpClientConfig>
+        {
+            if (!config.replacement_)
+                return {};
+            if (parsed.is_ftp_ || !parsed.user_.empty() || !parsed.password_.empty() ||
+                (secure_start && !parsed.is_https_))
+                throw std::runtime_error("Unsafe replacement redirect");
+            const auto origin = (parsed.is_https_ ? "https://" : "http://") +
+                                util::toLowerAscii(parsed.host_header_);
+            if (origin == config.replacement_->origin_)
+                return {};
+            if (!config.tls_options_.client_certificate_path_.empty())
+                throw std::runtime_error("Cross-origin client certificate redirect");
+            auto out = std::make_unique<HttpClientConfig>(config);
+            out->custom_headers_.clear();
+            out->http_user_.clear();
+            out->http_passwd_.clear();
+            out->referer_.clear();
+            out->netrc_.reset();
+            return out;
+        }
+
         auto resolveRedirectUri(std::string_view base_uri, std::string_view location) -> std::string
         {
             const auto base = boost::urls::parse_uri(base_uri);
@@ -2336,6 +2360,8 @@ namespace aria2_next::protocol::http
     auto HttpClient::asyncProbe(std::string uri, std::string_view if_modified_since)
         -> boost::cobalt::promise<HttpProbeResult>
     {
+        const bool secure_start =
+            config_.replacement_ && util::iequalsAscii(uri.substr(0, 6), "https:");
         std::string current_uri = std::move(uri);
         const std::string ims_copy(if_modified_since);
         bool use_get_probe = !config_.use_head_;
@@ -2344,6 +2370,8 @@ namespace aria2_next::protocol::http
         for (std::uint32_t hop = 0U; hop <= config_.max_redirects_; ++hop)
         {
             const auto parsed = parseHttpUri(current_uri);
+            const auto anonymous = strippedRedirect(config_, parsed, secure_start);
+            const auto& request_config = anonymous ? *anonymous : config_;
             const auto proxy = selectProxy(config_, parsed);
             auto pool_key = makePoolKey(parsed, proxy, config_);
 
@@ -2361,8 +2389,8 @@ namespace aria2_next::protocol::http
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {0U, 0U})
                         : std::nullopt;
-                const auto h3_hdrs = buildH2OrH3Headers(parsed, config_, *cookie_store_, range, {},
-                                                        false, send_auth, ims_copy);
+                const auto h3_hdrs = buildH2OrH3Headers(parsed, request_config, *cookie_store_,
+                                                        range, {}, false, send_auth, ims_copy);
                 std::shared_ptr<Http3StreamHandle> h3_stream;
                 Http3ResponseHeaders h3_resp;
                 bool ok_h3 = false;
@@ -2408,7 +2436,7 @@ namespace aria2_next::protocol::http
                             continue;
                         }
                     }
-                    if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+                    if (status == 401U && !send_auth && hasCredentials(parsed, request_config))
                     {
                         send_auth = true;
                         continue;
@@ -2458,8 +2486,8 @@ namespace aria2_next::protocol::http
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {0U, 0U})
                         : std::nullopt;
-                const auto h2_hdrs = buildH2OrH3Headers(parsed, config_, *cookie_store_, range, {},
-                                                        false, send_auth, ims_copy);
+                const auto h2_hdrs = buildH2OrH3Headers(parsed, request_config, *cookie_store_,
+                                                        range, {}, false, send_auth, ims_copy);
                 auto [h2_stream, h2_resp] =
                     co_await asyncH2Request(*pool_, pool_key, *resolver_, *tls_context_, config_,
                                             parsed, proxy, verb_str, h2_hdrs, stream, reused);
@@ -2490,7 +2518,7 @@ namespace aria2_next::protocol::http
                             continue;
                         }
                     }
-                    if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+                    if (status == 401U && !send_auth && hasCredentials(parsed, request_config))
                     {
                         send_auth = true;
                         continue;
@@ -2548,8 +2576,8 @@ namespace aria2_next::protocol::http
                               {0U, 0U})
                         : std::nullopt;
 
-                auto req = buildRequest(verb, parsed, current_uri, config_, *cookie_store_, proxy,
-                                        range, {}, false, send_auth, ims_copy);
+                auto req = buildRequest(verb, parsed, current_uri, request_config, *cookie_store_,
+                                        proxy, range, {}, false, send_auth, ims_copy);
 
                 read_buf.consume(read_buf.size());
                 parser.emplace();
@@ -2627,7 +2655,7 @@ namespace aria2_next::protocol::http
                 }
             }
 
-            if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+            if (status == 401U && !send_auth && hasCredentials(parsed, request_config))
             {
                 stream.close();
                 send_auth = true;
@@ -2686,6 +2714,8 @@ namespace aria2_next::protocol::http
             co_return res;
         }
 
+        const bool secure_start =
+            config_.replacement_ && util::iequalsAscii(uri.substr(0, 6), "https:");
         std::string current_uri = std::move(uri);
         const std::string ims_copy(if_modified_since);
         bool want_range = resume_offset.has_value() && *resume_offset > 0U;
@@ -2694,6 +2724,8 @@ namespace aria2_next::protocol::http
         for (std::uint32_t hop = 0U; hop <= config_.max_redirects_; ++hop)
         {
             const auto parsed = parseHttpUri(current_uri);
+            const auto anonymous = strippedRedirect(config_, parsed, secure_start);
+            const auto& request_config = anonymous ? *anonymous : config_;
             const auto proxy = selectProxy(config_, parsed);
             auto pool_key = makePoolKey(parsed, proxy, config_);
 
@@ -2712,8 +2744,9 @@ namespace aria2_next::protocol::http
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {*resume_offset, std::nullopt})
                         : std::nullopt;
-                const auto h3_hdrs = buildH2OrH3Headers(parsed, config_, *cookie_store_, range_opt,
-                                                        {}, !want_range, send_auth, ims_copy);
+                const auto h3_hdrs =
+                    buildH2OrH3Headers(parsed, request_config, *cookie_store_, range_opt, {},
+                                       !want_range, send_auth, ims_copy);
                 std::shared_ptr<Http3StreamHandle> h3_stream;
                 Http3ResponseHeaders h3_resp;
                 bool ok_h3 = false;
@@ -2759,7 +2792,7 @@ namespace aria2_next::protocol::http
                             continue;
                         }
                     }
-                    if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+                    if (status == 401U && !send_auth && hasCredentials(parsed, request_config))
                     {
                         h3_stream->close();
                         send_auth = true;
@@ -2835,8 +2868,9 @@ namespace aria2_next::protocol::http
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {*resume_offset, std::nullopt})
                         : std::nullopt;
-                const auto h2_hdrs = buildH2OrH3Headers(parsed, config_, *cookie_store_, range_opt,
-                                                        {}, !want_range, send_auth, ims_copy);
+                const auto h2_hdrs =
+                    buildH2OrH3Headers(parsed, request_config, *cookie_store_, range_opt, {},
+                                       !want_range, send_auth, ims_copy);
                 auto [h2_stream, h2_resp] =
                     co_await asyncH2Request(*pool_, pool_key, *resolver_, *tls_context_, config_,
                                             parsed, proxy, "GET", h2_hdrs, impl->stream_, reused);
@@ -2866,7 +2900,7 @@ namespace aria2_next::protocol::http
                             continue;
                         }
                     }
-                    if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+                    if (status == 401U && !send_auth && hasCredentials(parsed, request_config))
                     {
                         h2_stream->close();
                         send_auth = true;
@@ -2944,9 +2978,9 @@ namespace aria2_next::protocol::http
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {*resume_offset, std::nullopt})
                         : std::nullopt;
-                auto req = buildRequest(boost::beast::http::verb::get, parsed, current_uri, config_,
-                                        *cookie_store_, proxy, range_opt, {}, !want_range,
-                                        send_auth, ims_copy);
+                auto req = buildRequest(boost::beast::http::verb::get, parsed, current_uri,
+                                        request_config, *cookie_store_, proxy, range_opt, {},
+                                        !want_range, send_auth, ims_copy);
 
                 impl->read_buf_.consume(impl->read_buf_.size());
                 impl->parser_ = std::make_unique<
@@ -3025,7 +3059,7 @@ namespace aria2_next::protocol::http
                 }
             }
 
-            if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+            if (status == 401U && !send_auth && hasCredentials(parsed, request_config))
             {
                 impl->releaseStream();
                 send_auth = true;
@@ -3117,18 +3151,54 @@ namespace aria2_next::protocol::http
                                     std::string_view if_range, bool allow_direct_read)
         -> boost::cobalt::promise<HttpRangeStream>
     {
+        const auto* policy = config_.replacement_.get();
+        const ReplacementPolicy::Validator* expected = nullptr;
+        if (policy && !policy->validators_.empty())
+        {
+            for (const auto& entry : policy->validators_)
+                if (uri == entry.uri_)
+                {
+                    expected = &entry;
+                    break;
+                }
+            if (!expected)
+                throw std::runtime_error("Unvalidated replacement source");
+            const auto& tag = expected->etag_;
+            if_range = tag.size() >= 2 && tag.front() == '"' && tag.back() == '"'
+                           ? std::string_view(tag)
+                           : std::string_view{};
+        }
+        const bool secure_start =
+            config_.replacement_ && util::iequalsAscii(uri.substr(0, 6), "https:");
         std::string current_uri = std::move(uri);
-        const bool want_range = (range_start > 0U || range_end_inclusive.has_value());
+        const bool want_range =
+            (range_start > 0U || range_end_inclusive.has_value() || (policy && policy->total_));
         bool send_auth = !config_.http_auth_challenge_;
 
         for (std::uint32_t hop = 0U; hop <= config_.max_redirects_; ++hop)
         {
             const auto parsed = parseHttpUri(current_uri);
+            const auto anonymous = strippedRedirect(config_, parsed, secure_start);
+            const auto& request_config = anonymous ? *anonymous : config_;
             const auto proxy = selectProxy(config_, parsed);
             auto pool_key = makePoolKey(parsed, proxy, config_);
             auto impl = std::make_unique<HttpRangeStream::Impl>();
             impl->io_timeout_sec_ = config_.io_timeout_sec_;
             impl->pool_ = pool_;
+            auto checkReplacement = [&](std::string_view type, bool encoded)
+            {
+                const auto media = util::toLowerAscii(util::trim(type.substr(0, type.find(';'))));
+                if (encoded || media == "text/html" || media == "application/xhtml+xml" ||
+                    (policy->total_ &&
+                     (impl->status_code_ != 206 || impl->range_total_ != policy->total_)) ||
+                    (!if_range.empty() && impl->etag_ != if_range) ||
+                    (expected &&
+                     (expected->etag_ != impl->etag_ ||
+                      (if_range.empty() && expected->modified_ != impl->last_modified_))) ||
+                    (impl->status_code_ == 206 && range_end_inclusive && impl->content_length_ &&
+                     *impl->content_length_ != *range_end_inclusive - range_start + 1))
+                    throw std::runtime_error("Replacement response changed or is incompatible");
+            };
 
             bool reused = false;
 #ifdef ARIA2_NEXT_HAVE_HTTP3
@@ -3141,8 +3211,9 @@ namespace aria2_next::protocol::http
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {range_start, range_end_inclusive})
                         : std::nullopt;
-                const auto h3_hdrs = buildH2OrH3Headers(parsed, config_, *cookie_store_, range_opt,
-                                                        if_range, !want_range, send_auth, {});
+                const auto h3_hdrs =
+                    buildH2OrH3Headers(parsed, request_config, *cookie_store_, range_opt, if_range,
+                                       !want_range, send_auth, {});
                 std::shared_ptr<Http3StreamHandle> h3_stream;
                 Http3ResponseHeaders h3_resp;
                 bool ok_h3 = false;
@@ -3188,7 +3259,7 @@ namespace aria2_next::protocol::http
                             continue;
                         }
                     }
-                    if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+                    if (status == 401U && !send_auth && hasCredentials(parsed, request_config))
                     {
                         h3_stream->close();
                         send_auth = true;
@@ -3243,6 +3314,8 @@ namespace aria2_next::protocol::http
                     impl->start_offset_ = (status == 206U) ? range_start : 0U;
                     const auto ce_list =
                         parseContentEncodingList(joinH3Header(h3_resp, "content-encoding"));
+                    if (policy)
+                        checkReplacement(findH3Header(h3_resp, "content-type"), !ce_list.empty());
                     if (!ce_list.empty())
                     {
                         impl->content_decoder_ = std::make_unique<ContentDecoder>(ce_list);
@@ -3269,8 +3342,9 @@ namespace aria2_next::protocol::http
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {range_start, range_end_inclusive})
                         : std::nullopt;
-                const auto h2_hdrs = buildH2OrH3Headers(parsed, config_, *cookie_store_, range_opt,
-                                                        if_range, !want_range, send_auth, {});
+                const auto h2_hdrs =
+                    buildH2OrH3Headers(parsed, request_config, *cookie_store_, range_opt, if_range,
+                                       !want_range, send_auth, {});
                 auto [h2_stream, h2_resp] =
                     co_await asyncH2Request(*pool_, pool_key, *resolver_, *tls_context_, config_,
                                             parsed, proxy, "GET", h2_hdrs, impl->stream_, reused);
@@ -3300,7 +3374,7 @@ namespace aria2_next::protocol::http
                             continue;
                         }
                     }
-                    if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+                    if (status == 401U && !send_auth && hasCredentials(parsed, request_config))
                     {
                         h2_stream->close();
                         send_auth = true;
@@ -3355,6 +3429,8 @@ namespace aria2_next::protocol::http
                     impl->start_offset_ = (status == 206U) ? range_start : 0U;
                     const auto ce_list =
                         parseContentEncodingList(joinH2Header(h2_resp, "content-encoding"));
+                    if (policy)
+                        checkReplacement(findH2Header(h2_resp, "content-type"), !ce_list.empty());
                     if (!ce_list.empty())
                     {
                         impl->content_decoder_ = std::make_unique<ContentDecoder>(ce_list);
@@ -3383,9 +3459,9 @@ namespace aria2_next::protocol::http
                         ? std::optional<std::pair<std::uint64_t, std::optional<std::uint64_t>>>(
                               {range_start, range_end_inclusive})
                         : std::nullopt;
-                auto req = buildRequest(boost::beast::http::verb::get, parsed, current_uri, config_,
-                                        *cookie_store_, proxy, range_opt, if_range, !want_range,
-                                        send_auth);
+                auto req = buildRequest(boost::beast::http::verb::get, parsed, current_uri,
+                                        request_config, *cookie_store_, proxy, range_opt, if_range,
+                                        !want_range, send_auth);
 
                 impl->read_buf_.consume(impl->read_buf_.size());
                 PrivateBeastStreamBridge bridge{impl->stream_};
@@ -3467,7 +3543,7 @@ namespace aria2_next::protocol::http
                 }
             }
 
-            if (status == 401U && !send_auth && hasCredentials(parsed, config_))
+            if (status == 401U && !send_auth && hasCredentials(parsed, request_config))
             {
                 impl->stream_.close();
                 send_auth = true;
@@ -3513,6 +3589,8 @@ namespace aria2_next::protocol::http
 
             const auto ce = joinContentEncoding(msg);
             const auto ce_list = parseContentEncodingList(ce);
+            if (policy)
+                checkReplacement(msg[boost::beast::http::field::content_type], !ce_list.empty());
             if (!ce_list.empty())
             {
                 impl->content_decoder_ = std::make_unique<ContentDecoder>(ce_list);

@@ -833,6 +833,81 @@ CREATE TABLE IF NOT EXISTS alt_svc_cache (
             });
     }
 
+    auto ResumeDatabase::asyncReplaceValidatedSources(const ResumeRecord& expected,
+                                                      const std::vector<ResumeSourceEntry>& sources,
+                                                      ProtocolExtensionBlob guard)
+        -> boost::cobalt::promise<void>
+    {
+        auto state = impl_;
+        // The caller owns the immutable snapshots through completion of the serial job.
+        co_await state->pool_->asyncRunSerial(
+            *state->queue_, [state, &expected, &sources, &guard]
+            {
+                auto* db = state->db_;
+                if (!db || sources.empty())
+                    throw std::runtime_error("Resume database unavailable");
+                TxGuard tx(db);
+                const auto current = querySingleTask(db, "gid = ?", expected.gid_);
+                if (!current || current->task_id_ != expected.task_id_ ||
+                    current->primary_path_ != expected.primary_path_ ||
+                    current->protocol_ != expected.protocol_ ||
+                    current->downloaded_bytes_ != expected.downloaded_bytes_ ||
+                    current->whole_hash_alg_ != expected.whole_hash_alg_ ||
+                    current->whole_hash_ != expected.whole_hash_ ||
+                    !std::ranges::equal(current->proto_extensions_, expected.proto_extensions_,
+                                        [](const auto& a, const auto& b)
+                                        {
+                                            return a.proto_ns_ == b.proto_ns_ &&
+                                                   a.ext_version_ == b.ext_version_ &&
+                                                   a.payload_json_ == b.payload_json_ &&
+                                                   a.payload_blob_ == b.payload_blob_;
+                                        }) ||
+                    current->total_length_ != expected.total_length_ ||
+                    current->completed_ranges_.serializePackedLe() !=
+                        expected.completed_ranges_.serializePackedLe() ||
+                    !std::ranges::equal(current->sources_, expected.sources_,
+                                        [](const auto& a, const auto& b)
+                                        {
+                                            return a.uri_ == b.uri_ && a.etag_ == b.etag_ &&
+                                                   a.last_modified_ == b.last_modified_;
+                                        }))
+                    throw std::runtime_error("Checkpoint changed during validation");
+
+                const auto id = expected.task_id_;
+                const StmtGuard del(db, "DELETE FROM task_sources WHERE task_id=?;");
+                sqlite3_bind_int64(del.raw(), 1, id);
+                del.execute();
+                const StmtGuard ins(db,
+                                    "INSERT INTO task_sources(task_id,ord,uri,etag,last_modified) "
+                                    "VALUES(?,?,?,?,?);");
+                std::int64_t ordinal = 0;
+                for (const auto& entry : sources)
+                {
+                    sqlite3_reset(ins.raw());
+                    sqlite3_bind_int64(ins.raw(), 1, id);
+                    sqlite3_bind_int64(ins.raw(), 2, ordinal++);
+                    bindText(ins.raw(), 3, entry.uri_);
+                    bindText(ins.raw(), 4, entry.etag_);
+                    bindText(ins.raw(), 5, entry.last_modified_);
+                    ins.execute();
+                }
+                const StmtGuard ext(db, "INSERT OR REPLACE INTO task_proto_ext"
+                                        "(task_id,proto_ns,ext_version,payload_blob,payload_json) "
+                                        "VALUES(?,?,?,?,?);");
+                sqlite3_bind_int64(ext.raw(), 1, id);
+                bindText(ext.raw(), 2, guard.proto_ns_);
+                sqlite3_bind_int64(ext.raw(), 3, guard.ext_version_);
+                bindBlob(ext.raw(), 4, guard.payload_blob_);
+                bindText(ext.raw(), 5, guard.payload_json_);
+                ext.execute();
+                const StmtGuard upd(db, "UPDATE tasks SET updated_at=? WHERE task_id=?;");
+                sqlite3_bind_int64(upd.raw(), 1, unixNowSeconds());
+                sqlite3_bind_int64(upd.raw(), 2, id);
+                upd.execute();
+                tx.commit();
+            });
+    }
+
     auto ResumeDatabase::asyncRelocateTask(
         std::int64_t task_id, std::string new_base_dir, std::string new_primary_path,
         std::vector<std::pair<std::uint32_t, std::pair<std::string, std::string>>> updated_files)

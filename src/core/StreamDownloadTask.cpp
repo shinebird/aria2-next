@@ -1,6 +1,7 @@
 #include "core/StreamDownloadTask.hpp"
 #include "checksum/DigestEngine.hpp"
 #include "core/BlockingPool.hpp"
+#include "core/DownloadSourceValidator.hpp"
 #include "core/ExitCode.hpp"
 #include "core/RateLimiter.hpp"
 #include "net/DnsResolver.hpp"
@@ -761,12 +762,74 @@ namespace aria2_next::core
         sftp_cfg.no_proxy_ = no_proxy;
         sftp_cfg.socket_recv_buffer_size_ = socket_recv_buffer_size;
 
+        auto* validation = runtime_ ? runtime_->validation_ : nullptr;
+        std::unique_ptr<ReplacementState> guarded;
+        if (!validation && runtime_ && runtime_->explicit_gid_ && !opts.isBlank(PrefId::gid))
+        {
+            if (stopping() || !!(co_await boost::cobalt::this_coro::cancelled))
+                co_return interrupted();
+            auto saved =
+                co_await resume_db_->asyncFindByGid(std::string(opts.getView(PrefId::gid)));
+            if (stopping() || !!(co_await boost::cobalt::this_coro::cancelled))
+                co_return interrupted();
+            if (saved)
+            {
+                if (auto origin = guardOrigin(*saved))
+                {
+                    runtime_->replacement_origin_ = *origin;
+                    if (saved->downloaded_bytes_ != saved->completed_ranges_.completedBytes() ||
+                        saved->sources_.empty() ||
+                        !std::ranges::equal(uris_, saved->sources_, std::ranges::equal_to{},
+                                            std::identity{}, &storage::ResumeSourceEntry::uri_))
+                        throw std::runtime_error(
+                            "Replacement sources changed, validate the links again");
+                    if (!saved->completed_ranges_.empty())
+                    {
+                        guarded = std::make_unique<ReplacementState>();
+                        guarded->request_.uris_ = uris_;
+                        guarded->origin_ = *origin;
+                        guarded->record_ = std::move(saved);
+                    }
+                }
+            }
+        }
+        if (runtime_ && runtime_->replacement_checkpoint_ && !guarded)
+            throw std::runtime_error("Protected download checkpoint is missing");
+        if (guarded)
+            runtime_->replacement_checkpoint_ = true;
+        if (validation || (runtime_ && !runtime_->replacement_origin_.empty()))
+        {
+            const auto& origin = validation ? validation->origin_ : runtime_->replacement_origin_;
+            protectReplacement(http_cfg, origin, uris_);
+            tls_opts = http_cfg.tls_options_;
+            auto policy = std::make_shared<protocol::http::ReplacementPolicy>();
+            policy->origin_ = origin;
+            if (guarded)
+            {
+                policy->total_ = guarded->record_->total_length_;
+                for (const auto& source : guarded->record_->sources_)
+                    policy->validators_.push_back(
+                        {source.uri_, source.etag_, source.last_modified_});
+            }
+            http_cfg.replacement_ = std::move(policy);
+        }
+
         net::ClientTlsContext tls_context =
-            (runtime_ && runtime_->tls_sessions_)
+            (runtime_ && runtime_->tls_sessions_ && !http_cfg.replacement_)
                 ? net::ClientTlsContext(*blocking_pool_, tls_opts, *runtime_->tls_sessions_)
                 : net::ClientTlsContext(*blocking_pool_, std::move(tls_opts));
-        protocol::http::HttpClient http_client(dns_resolver, tls_context, cookie_store, http_cfg,
-                                               runtime_ ? runtime_->http_pool_ : nullptr);
+        protocol::http::HttpClient http_client(
+            dns_resolver, tls_context, cookie_store, http_cfg,
+            runtime_ && !http_cfg.replacement_ ? runtime_->http_pool_ : nullptr);
+        if (validation || guarded)
+        {
+            if (stopping() || !!(co_await boost::cobalt::this_coro::cancelled))
+                co_return interrupted();
+            co_await compareSources(http_client, *blocking_pool_, *rate_limiter_, opts,
+                                    validation ? *validation : *guarded, !validation);
+            if (validation || stopping())
+                co_return interrupted();
+        }
         protocol::ftp::FtpClient ftp_client(dns_resolver, tls_context, ftp_cfg);
         protocol::sftp::SftpClient sftp_client(dns_resolver, sftp_cfg);
 
@@ -790,7 +853,7 @@ namespace aria2_next::core
         std::string size;
         if (metadata >> size && size != "-")
             declared = std::stoull(size);
-        const auto preferred = probe_selector.pick(0, true);
+        const auto preferred = guarded ? 0UZ : probe_selector.pick(0, true);
         std::rotate(uris_.begin(), uris_.begin() + static_cast<std::ptrdiff_t>(preferred),
                     uris_.end());
         const bool conditional_get = opts.getBool(PrefId::conditional_get);
@@ -799,6 +862,7 @@ namespace aria2_next::core
         std::string if_modified_since;
         std::uint64_t conditional_local_size = 0U;
         std::optional<std::uint64_t> preprobe_resume_offset;
+        if (!guarded)
         {
             std::string initial_name;
             if (const auto out_opt = opts.getView(PrefId::out); !out_opt.empty())
@@ -946,7 +1010,17 @@ namespace aria2_next::core
                 {
                     preopened_http_stream.reset();
                     protocol::http::HttpProbeResult hp;
-                    if (dry_run_opt || http_cfg.use_head_)
+                    if (guarded)
+                    {
+                        const auto& source = guarded->sources_.at(primary);
+                        hp.status_code_ = 206;
+                        hp.total_length_ = guarded->report_.total_;
+                        hp.accept_ranges_ = true;
+                        hp.final_uri_ = source.uri_;
+                        hp.etag_ = source.etag_;
+                        hp.last_modified_ = source.last_modified_;
+                    }
+                    else if (dry_run_opt || http_cfg.use_head_)
                     {
                         hp = co_await http_client.asyncProbe(uri, if_modified_since);
                     }
@@ -1145,7 +1219,8 @@ namespace aria2_next::core
         co_await blocking_pool_->asyncRun(
             [&]() -> void
             {
-                candidate_path = resolveOutputPath(opts, probe.suggested_filename_, true);
+                candidate_path = guarded ? toFsPath(guarded->record_->primary_path_)
+                                         : resolveOutputPath(opts, probe.suggested_filename_, true);
                 abs_candidate = std::filesystem::absolute(candidate_path).lexically_normal();
                 std::filesystem::path canonical_candidate;
                 if (!integrity.empty())
@@ -1218,6 +1293,28 @@ namespace aria2_next::core
             existing = co_await resume_db_->asyncFindByPrimaryPath(normalized_primary);
         if (stopping())
             co_return interrupted();
+        if (guarded)
+        {
+            if (!existing || existing->task_id_ != guarded->record_->task_id_ ||
+                guardOrigin(*existing) != guarded->origin_ ||
+                existing->primary_path_ != guarded->record_->primary_path_ ||
+                !std::ranges::equal(existing->sources_, guarded->record_->sources_,
+                                    [](const auto& a, const auto& b)
+                                    {
+                                        return a.uri_ == b.uri_ && a.etag_ == b.etag_ &&
+                                               a.last_modified_ == b.last_modified_;
+                                    }) ||
+                existing->total_length_ != guarded->report_.total_ ||
+                !std::ranges::equal(existing->completed_ranges_.intervals(),
+                                    guarded->record_->completed_ranges_.intervals()))
+                throw std::runtime_error("Checkpoint changed before resume");
+            if (stopping() || !!(co_await boost::cobalt::this_coro::cancelled))
+                co_return interrupted();
+            co_await checkLocalStamp(*blocking_pool_, *guarded);
+        }
+        else if (existing && !existing->completed_ranges_.empty() &&
+                 (guardOrigin(*existing) || (runtime_ && !runtime_->replacement_origin_.empty())))
+            throw std::runtime_error("Resume this protected file with its original task GID");
         std::string identity;
         if (!integrity.empty())
         {
@@ -1280,6 +1377,8 @@ namespace aria2_next::core
 
         if (stopping())
             co_return interrupted();
+        if (guarded && !resumed)
+            throw std::runtime_error("Cannot safely resume replacement file");
         auto final_path = candidate_path;
         bool final_is_abs = false;
         if (!resumed && candidate_exists)
@@ -1459,6 +1558,15 @@ namespace aria2_next::core
             rec.completed_ranges_ = ranges;
             if (!identity.empty())
                 rec.proto_extensions_.push_back({"metalink", 1, {}, identity});
+            if (guarded)
+            {
+                rec.proto_extensions_.push_back({replacement_ns, 1, {}, guarded->origin_});
+                rec.sources_ = guarded->sources_;
+                return rec;
+            }
+            if (runtime_ && !runtime_->replacement_origin_.empty())
+                rec.proto_extensions_.push_back(
+                    {replacement_ns, 1, {}, runtime_->replacement_origin_});
             for (const auto& u : effective_uris)
             {
                 rec.sources_.push_back({u, probe.etag_, probe.last_modified_});
@@ -1671,8 +1779,12 @@ namespace aria2_next::core
             const bool complete = scheduler.isComplete();
             if (!complete)
             {
-                persisted_task_id = co_await resume_db_->asyncUpsertTask(buildResumeRecord(
-                    storage::PersistedTaskState::paused, disk_cache.committedRanges(), total_len));
+                auto checkpoint = buildResumeRecord(storage::PersistedTaskState::paused,
+                                                    disk_cache.committedRanges(), total_len);
+                if (runtime_ && !runtime_->replacement_origin_.empty())
+                    co_await blocking_pool_->asyncRun([&checkpoint]
+                                                      { updatePausedStamp(checkpoint); });
+                persisted_task_id = co_await resume_db_->asyncUpsertTask(std::move(checkpoint));
             }
             co_await boost::asio::this_coro::reset_cancellation_state();
             if (stopping())

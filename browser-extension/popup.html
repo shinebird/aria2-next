@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>更新下载链接</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header><b>aria2-next</b><span>更新下载链接</span></header>
+  <main>
+    <section id="target" hidden>
+      <strong id="filename"></strong>
+      <div id="metadata"></div>
+    </section>
+    <p id="help">在 aria2-next 的暂停任务中点“从浏览器捕获”，再在该标签页绑定任务。</p>
+    <button id="bind">绑定当前暂停任务</button>
+    <button id="enable" class="secondary" hidden>允许捕获本次浏览器下载</button>
+    <div id="candidates"></div>
+    <button id="stop" class="secondary" hidden>解除绑定</button>
+    <p id="message" role="status"></p>
+  </main>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

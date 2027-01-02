@@ -200,6 +200,7 @@ add_library(
     src/rpc/Server.cpp
     src/rpc/Xml.cpp
     src/core/DownloadEngine.cpp
+    src/core/DownloadSourceValidator.cpp
     src/core/OutputReservations.cpp
     src/option/InputFileReader.cpp
     src/option/UriExpander.cpp
@@ -828,6 +829,8 @@ if(BUILD_TESTING)
             endif()
         endif()
         add_test(NAME aria2_next_metalink_tests COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/MetalinkTest.py" $<TARGET_FILE:aria2-next>)
+        add_test(NAME aria2_next_replace_uri_tests COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/ReplaceUriTest.py" $<TARGET_FILE:aria2-next>)
         add_test(NAME aria2_next_rpc_tests COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/RpcTest.py" $<TARGET_FILE:aria2-next>)
         add_executable(aria2_next_hook_recorder tests/HookRecorder.cpp)
         target_link_libraries(aria2_next_hook_recorder PRIVATE aria2next_core)
@@ -835,6 +838,7 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/QueueCliTest.py" $<TARGET_FILE:aria2-next> $<TARGET_FILE:aria2_next_hook_recorder>)
     endif()
     aria2_next_add_test(aria2_next_option_tests tests/OptionParserTest.cpp)
+    aria2_next_add_test(aria2_next_source_validator_tests tests/DownloadSourceValidatorTest.cpp)
     aria2_next_add_test(aria2_next_storage_tests tests/StorageAndResumeTest.cpp)
     aria2_next_add_test(aria2_next_net_tests tests/NetAndTlsSplitTest.cpp)
     aria2_next_add_test(aria2_next_dns_tests tests/DnsResolverTest.cpp)

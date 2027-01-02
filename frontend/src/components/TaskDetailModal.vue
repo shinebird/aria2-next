@@ -2,6 +2,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import OptionField from './OptionField.vue'
 import { rpc } from '../rpc/client'
+import { masked } from '../utils/browserCapture'
 import type {
   OptionDescriptor,
   TaskFile,
@@ -21,6 +22,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   changed: []
+  replace: [task: TaskStatus]
   notify: [msg: string, error?: boolean]
 }>()
 
@@ -249,6 +251,8 @@ async function runTaskAction(fn: () => Promise<unknown>, msg: string): Promise<v
               <button class="btn btn-sm" @click="runTaskAction(() => rpc.changePosition(task!.gid, 0, 'POS_END'), '已置底')">置底</button>
             </div>
             <div class="detail-action-group">
+              <button v-if="task.status === 'paused' && !task.bittorrent" class="btn btn-sm"
+                @click="emit('replace', task!)">更新下载链接</button>
               <span class="detail-label">强制控制</span>
               <button
                 v-if="isActive || task.status === 'waiting'"
@@ -343,8 +347,8 @@ async function runTaskAction(fn: () => Promise<unknown>, msg: string): Promise<v
               <tbody>
                 <template v-for="grp in serverGroups" :key="grp.index">
                   <tr v-for="(srv, idx) in grp.servers" :key="`${grp.index}:${idx}`">
-                    <td class="break-all">{{ srv.uri }}</td>
-                    <td class="break-all">{{ srv.currentUri }}</td>
+                    <td class="break-all">{{ masked(srv.uri) }}</td>
+                    <td class="break-all">{{ masked(srv.currentUri) }}</td>
                     <td>{{ formatSpeed(srv.downloadSpeed) }}</td>
                   </tr>
                 </template>
